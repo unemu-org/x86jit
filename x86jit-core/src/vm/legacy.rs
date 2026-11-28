@@ -731,7 +731,16 @@ struct MachineBoundary {
     // leaves out the NMI term: its models nest NMIs and are never blocked (the
     // assertion in nmi.rs). The slow arm gates its IRET checks
     // (`nmi_after_progress`) on this field, as the fast arm gates its epilogue.
+    // An enabled delivery log also sets it (`record_unit`).
     cold_epilogue: bool,
+    // The cold epilogue's terms a completed compiled block needs: the A20 and
+    // NMI terms, not the delivery log's. The log records a unit's software
+    // interrupt, and a compiled block completes only lowered instructions,
+    // which never take one (`machine_jit::plain_outcome`); an INT n defers,
+    // and the walk that runs it takes the slow arm. So under the log alone a
+    // chain starts (decision-31 Q6, amended) and a completion takes the fast
+    // arm, as with the log off.
+    compiled_epilogue: bool,
     irq_pending: bool,
 }
 
@@ -3509,16 +3518,17 @@ impl Vcpu {
         };
         let irq_pending = self.pending_irq.is_some();
         let a20_pending = execution.pending_a20_enabled.is_some();
+        // A twenty-bit model is never blocked (`nmi.rs`).
+        let compiled_epilogue =
+            a20_pending || (KIND != super::DIRECT20_DISPATCH && self.nmi_state != 0);
         MachineBoundary {
             task_pending,
             single_step,
             irq_pending,
-            // A twenty-bit model is never blocked (`nmi.rs`). An enabled
-            // delivery log reads each unit's software interrupt in the
-            // epilogue (`record_unit`).
-            cold_epilogue: a20_pending
-                || (KIND != super::DIRECT20_DISPATCH && self.nmi_state != 0)
-                || self.delivery_log.is_some(),
+            // An enabled delivery log reads each unit's software interrupt in
+            // the epilogue (`record_unit`).
+            cold_epilogue: compiled_epilogue || self.delivery_log.is_some(),
+            compiled_epilogue,
             one_step: SINGLE
                 || single_step
                 || self.sti_shadow
@@ -4301,8 +4311,12 @@ impl Vcpu {
                 // instructions with the default outcome takes the fast arm.
                 // It armed no shadow, changed no boundary input and left no
                 // retry (E3-E5), so the boundary stays valid for the next turn.
+                // It took no software interrupt, so the delivery log has
+                // nothing to record (`MachineBoundary::compiled_epilogue`).
                 let compiled = match compiled {
-                    Some(compiled::Compiled::Done { count, stop }) if !boundary.cold_epilogue => {
+                    Some(compiled::Compiled::Done { count, stop })
+                        if !boundary.compiled_epilogue =>
+                    {
                         if DEVICES {
                             devices.unit_start = crate::DevicePosition {
                                 retired_instructions: self.retired + count,

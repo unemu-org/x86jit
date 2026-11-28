@@ -936,6 +936,9 @@ fn run_with(
             b.paging_tlb_for_test(),
             "{at}: TLB"
         );
+        if let (Some(log_a), Some(log_b)) = (a.delivery_log(), b.delivery_log()) {
+            assert_eq!(format!("{log_a:?}"), format!("{log_b:?}"), "{at}: log");
+        }
         same_hot(&avm, &bvm, &at);
         if budget >= 997 || slice % 61 == 0 {
             assert_eq!(hash(&avm), hash(&bvm), "{at}: memory");
@@ -1176,15 +1179,20 @@ fn an_operating_system_with_in_process_devices_equals_the_interpreter() {
     DEVICES.with(|d| d.set(false));
 }
 
-/// With the delivery log on, compiled blocks take the cold epilogue: no
-/// chains, and every completion goes through the outcome arm.
+/// With the delivery log on, the log and the state equal the interpreter's
+/// after every slice. Compiled blocks still chain (decision-31 Q6, amended):
+/// a completed compiled block takes no software interrupt, so the log has
+/// nothing to record for it.
 #[test]
 fn an_operating_system_with_the_delivery_log_equals_the_interpreter() {
     DELIVERY_LOG.with(|d| d.set(true));
     const MIX: [u64; 7] = [10_000, 997, 65_536, 97, 7, 4093, 1];
     for subject in SUBJECTS {
         let what = format!("{subject:?} delivery log");
-        run(subject, &mut |i| MIX[i % MIX.len()], 300_000, 2003, &what);
+        let c = run(subject, &mut |i| MIX[i % MIX.len()], 300_000, 2003, &what);
+        if subject == Subject::Mode(MachineJitMode::Forced) {
+            assert!(c.chained > 0 && c.paged_entries > 0, "{what}: {c:?}");
+        }
     }
     DELIVERY_LOG.with(|d| d.set(false));
 }

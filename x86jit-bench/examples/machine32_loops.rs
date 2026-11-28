@@ -22,6 +22,8 @@
 //! pages, with a CR3 load every MACHINE32_CR3_INTERVAL iterations (default
 //! 1000), on the CPL-0 paged32 paths only.
 //! Decision-33: MACHINE32_SPARSE=1 runs the -bg paths on a 4 GiB sparse span.
+//! MACHINE32_DELIVERY_LOG=1 enables the vCPU's delivery log (64 entries), as
+//! an embedder's harness may (the sliced workloads disable it each slice).
 use std::sync::Arc;
 use std::time::Instant;
 use x86jit_core::{
@@ -410,6 +412,9 @@ fn setup(path: &str, work: &str) -> (Vm, x86jit_core::Vcpu) {
         cpu.cpu.rflags_system = 0x23000; // VM=1, IOPL=3 (SDM Vol 3A §21.2).
     }
     cpu.set_a20_enabled(true);
+    if std::env::var("MACHINE32_DELIVERY_LOG").as_deref() == Ok("1") {
+        cpu.enable_delivery_log(64).unwrap();
+    }
     (vm, cpu)
 }
 

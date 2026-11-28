@@ -783,6 +783,93 @@ fn user_mode_kernel_calls_and_privileged_instructions_equal_the_interpreter() {
     }
 }
 
+/// Decision-31 Q6 as amended: an enabled delivery log does not stop chains.
+/// A completed compiled block takes no software interrupt, so the log has
+/// nothing to record for it; INT 80h defers, and the walk that delivers it
+/// records the delivery. A chained inner loop with a kernel call per outer
+/// iteration, paged and unpaged, at CPL 0 and CPL 3, in every compiled mode:
+/// the state and the log equal the interpreter's after every call, and the
+/// Forced runs chain.
+#[test]
+fn chains_run_under_the_delivery_log() {
+    let code = asm(|a| {
+        let mut top = a.create_label();
+        let mut inner = a.create_label();
+        let mut next = a.create_label();
+        a.mov(edi, 6u32).unwrap();
+        a.set_label(&mut top).unwrap();
+        a.mov(ecx, 20u32).unwrap();
+        a.set_label(&mut inner).unwrap();
+        a.inc(eax).unwrap();
+        a.add(dword_ptr(0x6000), eax).unwrap();
+        a.jmp(next).unwrap();
+        a.set_label(&mut next).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(inner).unwrap();
+        a.int(0x80).unwrap();
+        a.add(ebx, esi).unwrap();
+        a.dec(edi).unwrap();
+        a.jne(top).unwrap();
+        a.hlt().unwrap();
+    });
+    let logged = |vm: &Vm, cpu: &mut Vcpu| {
+        kernel(vm, cpu);
+        cpu.enable_delivery_log(64).unwrap();
+    };
+    let setups = [
+        (
+            "unpaged",
+            Setup {
+                paged: false,
+                ..PAGED
+            },
+        ),
+        ("paged", PAGED),
+        ("paged-cpl3", PAGED_USER),
+        ("unpaged-cpl3", UNPAGED_USER),
+    ];
+    for model in MODELS {
+        for (kind, setup) in setups {
+            let subjects = MODES
+                .into_iter()
+                .map(Subject::Mode)
+                .chain([Subject::Background(2)]);
+            for subject in subjects {
+                for budget in [7u64, 64, 10_000] {
+                    let what = format!("{kind} {model:?} {subject:?} budget={budget}");
+                    let ((avm, mut a), (bvm, mut b)) =
+                        pair(model, &code, subject, setup, 1, &logged);
+                    for call in 0.. {
+                        assert!(call < 6000, "{what}: no end");
+                        let ar = a.run_steps(&avm, budget, StepOptions::default()).unwrap();
+                        let br = b.run_steps(&bvm, budget, StepOptions::default()).unwrap();
+                        let at = format!("{what} call {call}");
+                        assert_eq!(format!("{ar:?}"), format!("{br:?}"), "{at}");
+                        same(&a, &b, &at);
+                        assert_eq!(
+                            format!("{:?}", a.delivery_log()),
+                            format!("{:?}", b.delivery_log()),
+                            "{at}: delivery log"
+                        );
+                        let go = answer(&mut a, ar.stop());
+                        answer(&mut b, br.stop());
+                        if !go {
+                            break;
+                        }
+                    }
+                    same_memory(&avm, &bvm, &SPANS, &what);
+                    let total = a.delivery_log().unwrap().total();
+                    assert_eq!(total, 6, "{what}: one delivery per kernel call");
+                    let c = a.machine_jit_counters_for_test();
+                    if subject == Subject::Mode(MachineJitMode::Forced) {
+                        assert!(c.chained > 50, "{what}: {c:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Decision-32 §6: the Intel486 alignment gate at CPL 3 in all four AM and
 /// AC combinations. #AC needs CPL 3, CR0.AM and EFLAGS.AC (SDM Vol 3A §7.15,
 /// Event 17, p. 7-53); with both set the compiled block defers at the gate

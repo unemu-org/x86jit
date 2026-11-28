@@ -1295,7 +1295,7 @@ impl Vcpu {
                 // the lift and proof-map witnesses count that. It chains the
                 // J2 class only, unpaged at CPL 0; paged and CPL-3 scripted
                 // units complete, defer and stop without chaining.
-                let chain = chains(vm) && !boundary.cold_epilogue && !paged && cpl == 0;
+                let chain = chains(vm) && !boundary.compiled_epilogue && !paged && cpl == 0;
                 let before = state.counters.compiled_retired;
                 let result = self.scripted::<ROUTED, ORDER>(
                     vm, ir, context, remaining, seed, runs, exit_word, chain, hook,
@@ -1486,12 +1486,14 @@ impl Vcpu {
         // the guard's epoch, which this vCPU announces until the call returns.
         let mut code = unsafe { crate::jit_abi::call_block_in_mode(entry, &mut self.cpu, ctx) };
         // Decision-31 §2.3: the chain loop. No chain starts under the cold
-        // epilogue (Q6). `cur` is the running block's target; `None` for the
-        // first block, which `ir` names.
+        // epilogue's A20 and NMI terms (Q6, amended: the delivery log has
+        // nothing to record for a completed compiled block). `cur` is the
+        // running block's target; `None` for the first block, which `ir`
+        // names.
         let mut cur: Option<&MachineTarget> = None;
         let mut prefix = 0u64;
         let mut flags = None;
-        let chain = code == RET_CHAIN && !boundary.cold_epilogue && chains(vm);
+        let chain = code == RET_CHAIN && !boundary.compiled_epilogue && chains(vm);
         if code == RET_CHAIN && !chain {
             // No chain starts: the block's end is an unchained exit, which
             // `machine_result` does not count for a `RET_CHAIN`.

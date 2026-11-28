@@ -416,3 +416,36 @@ Recorded while implementing J2b (bead xj-to9.54). None changes an answered quest
    raises an exit request, an NMI edge, a code write, a retirement or exhausted code space at
    a chosen edge (`ChainEdgeAction`). Scripted chains end each completed scripted block with a
    seeded chain to the block the resolver returns, a link or a continue.
+
+## Amendment (2026-11-28, xj-to9.87, accepted): chains under the delivery log
+
+Accepted by the maintainer on 2026-11-28.
+
+An embedder's protected-mode OS boot, run with the delivery log enabled, entered compiled
+blocks 91.8 M times and chained none of them (unchained 77.1 M), while a flat game on the same
+backend chained 209.6 M of 219.7 M. Q6 (a) was the cause: an enabled delivery log set the cold epilogue,
+and under it no chain started and every compiled completion took the slow arm.
+
+Q6 is answered (b) for the delivery log: the log records a unit's software interrupt
+(`record_unit`), and a compiled block completes only lowered instructions, whose outcome is
+plain (`machine_jit::plain_outcome`: no software interrupt); an INT n defers, and the walk
+that delivers it takes the slow arm and records it. A completed compiled block, and every
+block of a chain before its last, has nothing to record. `MachineBoundary` gains
+`compiled_epilogue`, the cold epilogue's A20 and NMI terms, which the chain start (and the
+scripted chain) and the compiled fast arm read; `cold_epilogue` keeps the log term for
+interpreted units and the slow arm. NMI blocking and a queued A20 change still start no chain
+(§4.5 otherwise unchanged).
+
+Witnesses: `machine_j34_paged::chains_run_under_the_delivery_log` (a chained loop with INT 80h
+per outer iteration, paged and unpaged, CPL 0 and 3, every compiled mode and background:
+state and log equal the interpreter's after every call, Forced runs chain);
+`machine_determinism::an_operating_system_with_the_delivery_log_equals_the_interpreter` now
+compares the logs after every slice and asserts chains in Forced. Both fail at base.
+
+Measured (`machine32_loops`, release, I80386, 100,000 iterations, median of five, host
+instructions per step, register / memory / callret; `MACHINE32_DELIVERY_LOG=1` enables the
+log): with the log, `machine-paged32-bg` 204.4 / 220.1 / 619.4 → 19.8 / 35.4 / 65.7,
+`machine-paged32-cpl3-bg` 204.8 / 220.1 / 620.4 → 19.8 / 35.2 / 65.5, `machine-protected32-bg`
+183.4 / 199.4 / 556.5 → 19.8 / 35.5 / 65.7, equal to the runs without the log, which move by
+at most 0.15 %. The determinism guest with the log goes from 0 chained of 78,169 entries to
+26,044 chained, the counters of the run without it.
