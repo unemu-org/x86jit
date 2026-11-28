@@ -718,6 +718,30 @@ fn double_fault(generation: CpuGeneration, first: EventSource, second: EventSour
 /// reaches it. Only the delivery path reads or writes the count.
 const DELIVERY_STALL_LIMIT: u32 = 1024;
 
+/// Whether a block can set IF before its last instruction
+/// (`device::sets_if_before_last`), for a stop-when-ready run's cap. The
+/// walk the lift chose answers without a scan for every block but a
+/// multi-instruction one of the Direct class: a singleton has no instruction
+/// before its last, and an ordinary Flat32, Segmented or paged block
+/// (`flat32_ordinary`, `BlockWalk::for_flat32`) holds no op that sets IF.
+#[inline(always)]
+fn may_set_if_before_last(ir: &IrBlock, walk: BlockWalk) -> bool {
+    let proven = ir.icount <= 1
+        || matches!(walk, BlockWalk::Paged)
+        || (matches!(walk, BlockWalk::Direct)
+            && ir.legacy_context.is_some_and(|c| {
+                matches!(
+                    c.segment_class,
+                    crate::SegmentClass::Flat32 | crate::SegmentClass::Segmented
+                )
+            }));
+    debug_assert!(
+        !proven || !super::device::sets_if_before_last(ir),
+        "a block proven not to set IF before its last instruction does"
+    );
+    !proven && super::device::sets_if_before_last(ir)
+}
+
 #[derive(Clone, Copy, Default)]
 struct MachineBoundary {
     task_pending: bool,
@@ -742,6 +766,11 @@ struct MachineBoundary {
     // arm, as with the log off.
     compiled_epilogue: bool,
     irq_pending: bool,
+    /// Test-only: which of the single-step run, a queued A20 change, the
+    /// stop-when-ready option and an external request (bits 0-3) forced
+    /// `one_step`, for the refusal census (`compiled::one_step_class`).
+    #[cfg(any(test, feature = "test-hooks"))]
+    one_step_why: u8,
 }
 
 // Qualified while MachineContext is unchanged. Keeping the Arc prevents
@@ -3488,6 +3517,49 @@ impl Vcpu {
         )
     }
 
+    /// `StepOptions::with_stop_when_irq_ready` stops at the first boundary
+    /// where `irq_ready` holds, which needs IF = 1 (SDM Vol 3A §7.8.1,
+    /// `irq_delivery_ready`). With IF = 0 no boundary before one where an
+    /// instruction sets IF can stop, so when the option is the boundary's
+    /// only one-step term the Machine dispatcher runs whole blocks: every
+    /// other term of `machine_boundary`'s `one_step` is clear, and no queued
+    /// paging invalidation (`Run::single_step`) or host request or NMI edge
+    /// (`External::OneStep`, both of which set `one_step` after this) is
+    /// pending. A block that can set IF before its last instruction runs one
+    /// unit (`stop_when_ready_capped`), and the boundary is derived again
+    /// after every turn; an IF a turn's last instruction sets is seen at the
+    /// boundary after it, where the service step tests it, and a compiled
+    /// block that sets IF returns there (`RET_MACHINE_BOUNDARY`) (xj-to9.79).
+    /// Out of line: no other run reaches it.
+    #[cold]
+    #[inline(never)]
+    fn lift_stop_one_step<const SINGLE: bool>(&self, boundary: &mut MachineBoundary) {
+        if boundary.one_step
+            && !SINGLE
+            && !self.cpu.flags.if_
+            && !boundary.single_step
+            && !boundary.irq_pending
+            && !self.sti_shadow
+            && self.ss_shadow & SS_HOLD == 0
+            && self
+                .legacy_execution
+                .as_ref()
+                .is_some_and(|e| e.pending_a20_enabled.is_none())
+            && !self.device_cpu().invalidate
+            && self.exit_request.word.load(Ordering::Relaxed) & (EXIT_REQUESTED | NMI_EDGE) == 0
+        {
+            boundary.one_step = false;
+        }
+    }
+
+    /// Whether a stop-when-ready Machine turn's block runs one unit
+    /// (`may_set_if_before_last`, as `Run::cap` caps under INTR).
+    #[cold]
+    #[inline(never)]
+    fn stop_when_ready_capped(&self, ir: &IrBlock, walk: BlockWalk) -> bool {
+        may_set_if_before_last(ir, walk)
+    }
+
     #[inline]
     fn machine_pending_io(&self, task_pending: bool) -> bool {
         task_pending
@@ -3545,6 +3617,10 @@ impl Vcpu {
             // Its I/O eligibility is queried only when a host request exists.
             pending_io: !SINGLE && self.machine_pending_io(task_pending),
             instruction_retry: execution.instruction_retry.is_some(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            one_step_why: u8::from(SINGLE)
+                | u8::from(a20_pending) << 1
+                | u8::from(options.stop_when_irq_ready) << 2,
         }
     }
 
@@ -3759,13 +3835,20 @@ impl Vcpu {
         let mut boundary = MachineBoundary::default();
         let mut refresh_boundary = true;
         // Decision-28 stage 3: a handled MMIO transfer of a shared walk can
-        // complete inside its block (`device::in_block_access`).
+        // complete inside its block (`device::in_block_access`), and in a
+        // compiling run a compiled IN or OUT can (`device::in_block_port`).
         // A run without devices holds an empty slot that has no drop.
+        let port_hook = KIND == MACHINE_DISPATCH && DEVICES && ctx.ret_stack != 0;
         let in_block = super::device::InBlockSlot::<DEVICES>::new(|| {
-            (devices.handler.is_some() && vm.device_table.has_mmio())
-                .then(|| super::device::InBlock::new(vm, self.device_cpu().id))
+            (devices.handler.is_some()
+                && (vm.device_table.has_mmio()
+                    || (port_hook && vm.device_table.has_ports() && self.machine_ports_wanted())))
+            .then(|| super::device::InBlock::new(vm, self.device_cpu().id))
         });
         let _in_block_scope = in_block.get().map(super::device::InBlock::publish);
+        // Interpreted walks complete MMIO transfers in place; a hook made for
+        // compiled port accesses alone leaves them on the plain walk.
+        let walk_hook = DEVICES && vm.device_table.has_mmio();
         // Stores wholly inside live fields are absorbed where they are made
         // (`live::absorb_at_store`, xj-to9.48).
         let _store_site = if KIND == MACHINE_DISPATCH {
@@ -3904,6 +3987,11 @@ impl Vcpu {
                 }
                 if refresh_boundary {
                     boundary = self.machine_boundary::<SINGLE, KIND>(options);
+                    // xj-to9.79: a stop-when-ready Machine run with IF = 0
+                    // runs whole blocks (`lift_stop_one_step`).
+                    if KIND == MACHINE_DISPATCH && options.stop_when_irq_ready {
+                        self.lift_stop_one_step::<SINGLE>(&mut boundary);
+                    }
                     // NEC V20/V30 8080 mode decides its boundary after the
                     // service steps (decision-23 C4a).
                     if direct20 && self.cpu.legacy.reserved & crate::legacy::NEC_EMULATION != 0 {
@@ -3934,6 +4022,10 @@ impl Vcpu {
                         External::OneStep => {
                             boundary.service = true;
                             boundary.one_step = true;
+                            #[cfg(any(test, feature = "test-hooks"))]
+                            {
+                                boundary.one_step_why |= 8;
+                            }
                         }
                         External::Serviced(next, bus) => {
                             boundary = next;
@@ -4243,7 +4335,11 @@ impl Vcpu {
                     }
                 };
                 let single_step = boundary.single_step;
-                let remaining = if boundary.one_step {
+                let remaining = if boundary.one_step
+                    || (KIND == MACHINE_DISPATCH
+                        && options.stop_when_irq_ready
+                        && self.stop_when_ready_capped(&ir, walk))
+                {
                     1
                 } else if DEVICES {
                     devices.cap(
@@ -4265,8 +4361,12 @@ impl Vcpu {
                 let compiled = if KIND == MACHINE_DISPATCH && ctx.ret_stack != 0 {
                     // Decision-30 §4: compiled accesses to devices served in
                     // process take the in-block path, armed for this block.
+                    // A turn with a transfer or retry open (E5, `pending_io`)
+                    // or a queued A20 change (E3) enters no compiled unit, so
+                    // the hook is armed without `InBlock::arm`'s own tests.
                     let armed = DEVICES
                         && hook.is_some()
+                        && !boundary.pending_io
                         && self
                             .legacy_execution
                             .as_ref()
@@ -4274,7 +4374,7 @@ impl Vcpu {
                             .event_retry
                             .is_none();
                     if armed {
-                        hook.unwrap().arm(devices, self, &ir, steps);
+                        hook.unwrap().arm_compiled(devices, self, &ir, steps);
                     }
                     let compiled = self.machine_progress::<ROUTED, ORDER>(
                         vm,
@@ -4330,7 +4430,7 @@ impl Vcpu {
                         self.executed += count;
                         self.sti_shadow = false;
                         self.ss_shadow = 0;
-                        refresh_boundary = false;
+                        refresh_boundary = options.stop_when_irq_ready;
                         link_from = linking && ir.link_exit && !stop;
                         #[cfg(test)]
                         self.note_link_exit(&ir);
@@ -4409,6 +4509,7 @@ impl Vcpu {
                     // keeps it queued there. Were one queued here, a handoff
                     // with no retry open would apply it before re-executing,
                     // which a walk going on would not.
+                    let hook = hook.filter(|_| walk_hook);
                     if DEVICES && matches!(walk, BlockWalk::Shared | BlockWalk::Direct) {
                         if let Some(hook) = hook {
                             let execution = self.legacy_execution.as_ref().unwrap();
@@ -4523,6 +4624,7 @@ impl Vcpu {
                     // 8086 Family UM §2.6 p. 2-28: a lifted POPF or IRET can load
                     // TF; the instruction after it is the first one trapped.
                     refresh_boundary = boundary.one_step
+                        || (KIND == MACHINE_DISPATCH && options.stop_when_irq_ready)
                         || boundary.pending_io
                         || self.sti_shadow
                         || self.ss_shadow & SS_HOLD != 0
