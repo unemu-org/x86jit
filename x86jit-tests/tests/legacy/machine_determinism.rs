@@ -972,9 +972,10 @@ fn run_with(
     );
     let c = a.machine_jit_counters_for_test();
     println!(
-        "{what}: retired {}, compiled_retired {}",
+        "{what}: retired {}, compiled_retired {}, compiled string steps {}",
         a.retired_instructions(),
-        c.compiled_retired
+        c.compiled_retired,
+        c.string_steps
     );
     for ((name, n), r) in MachineJitCounters::REFUSAL_NAMES
         .iter()

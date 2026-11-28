@@ -128,6 +128,9 @@ pub struct Helpers {
     pub machine_port: Helper,
     pub machine_pushf: Helper,
     pub machine_popf: Helper,
+    /// xj-to9.76: a Machine MOVS, STOS or LODS singleton
+    /// (`jit_abi::machine::machine_string`).
+    pub machine_string: Helper,
     pub cpuid: Helper,
     pub tsc: Helper,
     pub random: Helper,
@@ -247,6 +250,7 @@ impl Helpers {
             machine_port: mk(),
             machine_pushf: mk(),
             machine_popf: mk(),
+            machine_string: mk(),
             cpuid: mk(),
             tsc: mk(),
             random: mk(),

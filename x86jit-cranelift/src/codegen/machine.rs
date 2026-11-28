@@ -17,7 +17,9 @@
 use super::*;
 use x86jit_core::jit_abi::machine as abi;
 use x86jit_core::jit_abi::MEMCTX_GUEST_BASE;
-use x86jit_core::jit_abi::{MemCtx, RET_MACHINE_BOUNDARY, RET_MACHINE_DEFER, RET_MACHINE_STOP};
+use x86jit_core::jit_abi::{
+    MemCtx, RET_MACHINE_BOUNDARY, RET_MACHINE_DEFER, RET_MACHINE_STOP, RET_MACHINE_STRING,
+};
 use x86jit_core::legacy::LegacyOp;
 
 /// `Flags::if_` in `CpuState`.
@@ -566,6 +568,34 @@ impl Translator<'_, '_> {
             IrOp::Legacy(LegacyOp::Flags { size, pop: true }) => {
                 self.machine_popf(*size);
                 Some(false)
+            }
+            // xj-to9.76: MOVS, STOS and LODS, the one instruction of a string
+            // singleton. The helper runs its elements within the turn's budget
+            // (`jit_abi::machine::machine_string`) and reports their steps;
+            // RIP holds the successor once the string completed, else the
+            // instruction (SDM Vol 2B REP: an interrupted string resumes at
+            // the instruction with its registers updated).
+            op @ IrOp::Legacy(LegacyOp::String { .. }) => {
+                let meta =
+                    x86jit_core::jit_abi::machine::string_meta(op).expect("a lowered string op");
+                self.sync_guest_fault_state();
+                let ip = self.iconst(self.cur_addr);
+                self.store_mem(std::mem::offset_of!(MemCtx, machine_value) as i32, ip);
+                let meta = self.iconst(meta);
+                let config = self.iconst(config);
+                let call = self.call_memory_helper(
+                    self.helpers.machine_string,
+                    &[self.cpu, self.mem, meta, config],
+                    Some(GuestAccessKind::ReadWrite),
+                );
+                let retired = self.builder.inst_results(call)[0];
+                self.reload_gprs();
+                let end = self.iconst(self.guest_end);
+                let start = self.iconst(self.cur_addr);
+                let rip = self.builder.ins().select(retired, end, start);
+                self.store_cpu(self.offsets.rip, rip);
+                self.ret(RET_MACHINE_STRING);
+                Some(true)
             }
             _ => None,
         }

@@ -36,6 +36,17 @@ pub const BOUNDARY_CONTEXT: u64 = 2;
 /// with the status's outcome bits.
 pub const BOUNDARY: u64 = 4;
 
+/// [`RET_MACHINE_STRING`](super::RET_MACHINE_STRING) in
+/// `MemCtx::machine_ordinal` (xj-to9.76): the low 32 bits count the steps
+/// the string took, one per element, or one for a REP with ECX = 0 (the
+/// interpreter's one turn per element, `interp::legacy` `L::String`).
+pub const STRING_STEPS: u64 = (1 << 32) - 1;
+/// The string instruction completed and RIP holds its successor.
+pub const STRING_RETIRED: u64 = 1 << 32;
+/// After the counted steps, the next element is the interpreter's: RIP holds
+/// the instruction, whose registers name that element.
+pub const STRING_DEFER: u64 = 1 << 33;
+
 /// One slot of a vCPU's compiled TLB view (decision-30 §4, decision-32 §3),
 /// `repr(C)` because compiled loads and stores read it inline. A tag is the
 /// linear page number plus one, so zero is invalid. The supervisor pair
@@ -120,6 +131,12 @@ pub struct MachineTlb {
     /// with, for the miss helper; zero otherwise. An address, so the view
     /// stays `Send` with its vCPU.
     source: usize,
+    /// The steps the turn's first unit may take (xj-to9.76): the turn's
+    /// remaining budget, set by the dispatcher before the turn's compiled
+    /// call. Only the string helper reads it ([`machine_string`]), since a
+    /// string singleton is the one unit whose steps are not its instruction
+    /// count; no chain enters one (`compiled::fill_slot`).
+    pub(crate) budget: u64,
 }
 
 /// Byte offset of [`MachineTlb::ring`], for generated code.
@@ -134,6 +151,7 @@ impl Default for MachineTlb {
             paged: false,
             mask: 0,
             source: 0,
+            budget: 0,
         }
     }
 }
@@ -298,6 +316,11 @@ pub fn lowered_op(op: &IrOp) -> bool {
     crate::interp::legacy::machine_jit::lowered_op(op)
 }
 
+/// The string helper's shape for a lowered string op (xj-to9.76), or `None`.
+pub fn string_meta(op: &IrOp) -> Option<u64> {
+    crate::interp::legacy::machine_jit::string_meta(op)
+}
+
 /// Whether a J1 compiled block completes this instruction itself, given its ops
 /// after the `InsnStart` marker. Every other instruction is an unconditional
 /// defer at its start.
@@ -410,7 +433,9 @@ pub unsafe extern "C" fn machine_load(
     let (mask, routed, order) = split(config);
     // In: the instruction's IP, which the compiled block stored there.
     let ip = ctx.machine_value;
-    match checked_access(ctx, cpu, memory, mask, routed, order, addr, size, None, ip) {
+    match checked_access(
+        ctx, cpu, memory, mask, routed, order, addr, size, None, ip, true,
+    ) {
         crate::interp::legacy::machine_jit::Access::Done(value) => {
             ctx.machine_value = value;
             fill(ctx, cpu, memory, mask, routed, addr, size);
@@ -451,6 +476,7 @@ pub unsafe extern "C" fn machine_store(
         size,
         Some(value),
         ip,
+        true,
     ) {
         crate::interp::legacy::machine_jit::Access::Done(_) => {
             fill(ctx, cpu, memory, mask, routed, addr, size);
@@ -482,10 +508,11 @@ fn checked_access(
     size: u64,
     store: Option<u64>,
     ip: u64,
+    devices: bool,
 ) -> crate::interp::legacy::machine_jit::Access {
     if cpu.legacy.cr0 & PAGING == 0 {
         return crate::interp::legacy::machine_jit::access(
-            cpu, memory, mask, routed, order, addr, size as u8, store, ip, None,
+            cpu, memory, mask, routed, order, addr, size as u8, store, ip, None, devices,
         );
     }
     if ctx.ret_stack == 0 {
@@ -500,7 +527,7 @@ fn checked_access(
     // SAFETY: as above; the paging state outlives the compiled call.
     let tlb = unsafe { &*(source as *const PagedTlb) };
     crate::interp::legacy::machine_jit::paged_access(
-        cpu, memory, tlb, routed, order, addr, size as u8, store, ip,
+        cpu, memory, tlb, routed, order, addr, size as u8, store, ip, devices,
     )
 }
 
@@ -621,6 +648,441 @@ pub unsafe extern "C" fn machine_popf(
     // SAFETY: the compiled-block ABI supplies this live, per-vCPU pointer.
     let cpu = unsafe { &mut *(cpu as *mut CpuState) };
     crate::interp::legacy::machine_jit::popf(cpu, image as u32, size as u8)
+}
+
+/// Machine string helper (xj-to9.76): the MOVS, STOS or LODS of a string
+/// singleton (`machine_jit::string_meta` gives `meta`), element by element as
+/// the interpreter runs it (`interp::legacy`, `L::String`; SDM Vol 2B §4.3
+/// MOVS/STOS and REP pp. 4-563-564, Vol 2A LODS): a REP is interruptible between
+/// iterations with ESI, EDI and ECX updated per iteration, so the helper may
+/// stop at any element boundary, and the interpreter's walk counts one step
+/// per element and retires the instruction at its last.
+///
+/// It runs up to `MachineTlb::budget` steps. Each element whose source and
+/// destination pages the view holds as plain RAM (no code tag, no watched
+/// page, a write right) joins a run of elements bounded by both pages' ends,
+/// the count and the budget, done as one host copy, fill or load; any other
+/// element goes through the checked access (`checked_access`), which defers
+/// a TLB miss, a missing right, a clean page's first write, a page crossing,
+/// a device and the 4 GiB end, before any effect. A store the walk's write
+/// reports into a code page, or any other notice in the dispatch word, ends
+/// the string after that element.
+///
+/// Writes the steps and the `STRING_*` bits to `MemCtx::machine_ordinal` and
+/// returns 1 when the instruction completed, else 0.
+///
+/// # Safety
+/// As [`machine_load`]; `MemCtx::ret_stack` names the vCPU's view.
+pub unsafe extern "C" fn machine_string(
+    cpu: *mut u8,
+    mem: *mut u8,
+    meta: u64,
+    config: u64,
+    _time_enabled: u64,
+) -> u64 {
+    // SAFETY: the compiled-block ABI supplies these live, per-vCPU pointers.
+    let (cpu, ctx) = unsafe { (&mut *(cpu as *mut CpuState), &mut *(mem as *mut MemCtx)) };
+    // SAFETY: `for_memory` retains the Memory for the whole compiled call.
+    let memory = unsafe { &*(ctx.mem_self as *const crate::Memory) };
+    let ordinal = string(ctx, cpu, memory, meta, config);
+    ctx.machine_ordinal = ordinal;
+    u64::from(ordinal & STRING_RETIRED != 0)
+}
+
+/// STOS and LODS in `machine_string`'s `meta` (MOVS is 0).
+const STRING_STOS: u64 = 1;
+const STRING_LODS: u64 = 2;
+
+/// What one element through the checked access did.
+enum Element {
+    Done,
+    Defer,
+}
+
+#[inline(never)]
+fn string(ctx: &MemCtx, cpu: &mut CpuState, memory: &crate::Memory, meta: u64, config: u64) -> u64 {
+    let (mask, routed, order) = split(config);
+    let kind = meta & 3;
+    let elem = (meta >> 8) as u8;
+    let rep = meta & (1 << 16) != 0;
+    // In: the instruction's IP, which the compiled block stored there.
+    let ip = ctx.machine_value;
+    // SAFETY: a compiling Machine run points `ret_stack` at its vCPU's view;
+    // a copy of the field, no reference kept across the accesses below.
+    let budget = unsafe { (*(ctx.ret_stack as *const MachineTlb)).budget };
+    // The dispatcher stores it before the turn's first compiled call, and no
+    // chain enters a string unit (`compiled::fill_slot`); were it missing,
+    // the element is the interpreter's.
+    debug_assert!(budget != 0, "a string unit entered without a budget");
+    if budget == 0 {
+        return STRING_DEFER;
+    }
+    // SAFETY: never null; a Machine run points it at its exit word.
+    let word = unsafe { &*(ctx.dispatch_word_ptr as *const AtomicU64) };
+    let back = cpu.flags.df;
+    let mut steps = 0u64;
+    loop {
+        let count = cpu.gpr[1] & 0xffff_ffff;
+        if rep && count == 0 {
+            // SDM Vol 2B REP: ECX = 0 performs no iteration. Only the
+            // first step can see it: the last element retires the string.
+            debug_assert_eq!(steps, 0);
+            return 1 | STRING_RETIRED;
+        }
+        // A boundary between iterations: the budget, and a notice the walk's
+        // commit test would stop at (`BlockPass::commit`): a store of the
+        // last element into code (`Memory::note_write` sets the word before
+        // it returns), or a request another thread posted.
+        if steps == budget || (steps != 0 && word.load(Ordering::Relaxed) != 0) {
+            return steps;
+        }
+        let left = if rep { count.min(budget - steps) } else { 1 };
+        let done = match run(ctx, cpu, memory, routed, order, kind, elem, left) {
+            0 => match element(ctx, cpu, memory, mask, routed, order, kind, elem, ip) {
+                Element::Done => 1,
+                Element::Defer => return steps | STRING_DEFER,
+            },
+            done => done,
+        };
+        steps += done;
+        // SDM Vol 2B MOVS: ESI and EDI move by the element size, down with
+        // DF = 1; with a 32-bit address size the registers are ESI and EDI.
+        let delta = (u64::from(elem) * done) as u32;
+        let step = |index: u64| {
+            let index = index as u32;
+            u64::from(if back {
+                index.wrapping_sub(delta)
+            } else {
+                index.wrapping_add(delta)
+            })
+        };
+        if kind != STRING_STOS {
+            let si = step(cpu.gpr[6]);
+            cpu.write_gpr(6, si, 4);
+        }
+        if kind != STRING_LODS {
+            let di = step(cpu.gpr[7]);
+            cpu.write_gpr(7, di, 4);
+        }
+        if !rep {
+            return steps | STRING_RETIRED;
+        }
+        cpu.write_gpr(1, count - done, 4);
+        if count == done {
+            return steps | STRING_RETIRED;
+        }
+    }
+}
+
+/// One element through the checked access (`checked_access`), without the
+/// in-block device path: the interpreter's re-execution of a deferred
+/// element issues the exit. The 4 GiB end of a flat segment defers too
+/// (`interp::legacy::flat32_address`; SDM Vol 3A §6.3), so the
+/// interpreter raises the #GP or #SS. A source read changes nothing a defer
+/// must undo; the store is the element's only effect.
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+fn element(
+    ctx: &MemCtx,
+    cpu: &mut CpuState,
+    memory: &crate::Memory,
+    mask: u32,
+    routed: bool,
+    order: u8,
+    kind: u64,
+    elem: u8,
+    ip: u64,
+) -> Element {
+    use crate::interp::legacy::machine_jit::Access;
+    let size = u64::from(elem);
+    let si = cpu.gpr[6] & 0xffff_ffff;
+    let di = cpu.gpr[7] & 0xffff_ffff;
+    let beyond = |offset: u64| offset + size - 1 > u64::from(u32::MAX);
+    if (kind != STRING_STOS && beyond(si)) || (kind != STRING_LODS && beyond(di)) {
+        return Element::Defer;
+    }
+    let value = if kind == STRING_STOS {
+        cpu.gpr[0]
+    } else {
+        match checked_access(
+            ctx, cpu, memory, mask, routed, order, si, size, None, ip, false,
+        ) {
+            Access::Done(value) => {
+                fill(ctx, cpu, memory, mask, routed, si, size);
+                value
+            }
+            Access::Defer => return Element::Defer,
+        }
+    };
+    if kind == STRING_LODS {
+        cpu.write_gpr(0, value, elem);
+        return Element::Done;
+    }
+    match checked_access(
+        ctx,
+        cpu,
+        memory,
+        mask,
+        routed,
+        order,
+        di,
+        size,
+        Some(value),
+        ip,
+        false,
+    ) {
+        Access::Done(_) => {
+            fill(ctx, cpu, memory, mask, routed, di, size);
+            Element::Done
+        }
+        Access::Defer => Element::Defer,
+    }
+}
+
+/// The elements of `cpu`'s string from its current one that lie in pages
+/// the view holds for this CPL, at most `left`, done in place on the host:
+/// 0 when the first element does not qualify. The source page needs a read
+/// tag; the destination page a write tag (RAM with a code-tag word and,
+/// paged, a write right and D set), no code tag set and no watched page in
+/// the memory, so a store needs no notice (`Memory::note_write`). Each tag
+/// is read again after the run, as inline stores do, and a notice a racing
+/// tag or watch asks for is made for the run's bytes.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn run(
+    ctx: &MemCtx,
+    cpu: &mut CpuState,
+    memory: &crate::Memory,
+    routed: bool,
+    order: u8,
+    kind: u64,
+    elem: u8,
+    left: u64,
+) -> u64 {
+    if routed || left == 0 {
+        return 0;
+    }
+    // SAFETY: the watch count `Memory` keeps for the whole run.
+    let watch = unsafe { &*(ctx.watch_count_ptr as *const std::sync::atomic::AtomicUsize) };
+    if kind != STRING_LODS && watch.load(Ordering::Relaxed) != 0 {
+        return 0;
+    }
+    let size = u64::from(elem);
+    let back = cpu.flags.df;
+    let (read_tag, write_tag) = tag_offsets(cpu.legacy.cpl);
+    // SAFETY: a compiling Machine run points `ret_stack` at its vCPU's view;
+    // entries are copied out, no reference kept.
+    let view = ctx.ret_stack as *const MachineTlb;
+    let entry = |linear: u64| unsafe { (*view).entries[(linear >> 12) as usize % TLB_SLOTS] };
+    let tag = |e: &FastEntry, offset: i32| match offset {
+        ENTRY_READ_TAG => e.read_tag,
+        ENTRY_WRITE_TAG => e.write_tag,
+        ENTRY_USER_READ_TAG => e.user_read_tag,
+        _ => e.user_write_tag,
+    };
+    // The elements from `offset` that lie in its page, in the string's
+    // direction; 0 when the first crosses the page's end.
+    let in_page = |offset: u64| {
+        let within = offset & 0xfff;
+        if within + size > 0x1000 {
+            0
+        } else if back {
+            within / size + 1
+        } else {
+            (0x1000 - within) / size
+        }
+    };
+    let mut n = left;
+    let si = cpu.gpr[6] & 0xffff_ffff;
+    let di = cpu.gpr[7] & 0xffff_ffff;
+    let source = if kind != STRING_STOS {
+        let e = entry(si);
+        if u64::from(tag(&e, read_tag)) != (si >> 12) + 1 {
+            return 0;
+        }
+        n = n.min(in_page(si));
+        Some(e.addend.wrapping_add(si))
+    } else {
+        None
+    };
+    let target = if kind != STRING_LODS {
+        let e = entry(di);
+        // SAFETY: a write tag names a page whose code-tag word exists
+        // (`MachineTlb::fill`), live for the run.
+        let code = |e: &FastEntry| unsafe {
+            (*(e.tag_word as *const AtomicU64)).load(Ordering::Relaxed) >> e.tag_bit & 1 != 0
+        };
+        if u64::from(tag(&e, write_tag)) != (di >> 12) + 1 || code(&e) {
+            return 0;
+        }
+        n = n.min(in_page(di));
+        Some((e, e.addend.wrapping_add(di)))
+    } else {
+        None
+    };
+    if n == 0 {
+        return 0;
+    }
+    let bytes = n * size;
+    // The lowest byte of the run from its first element's address.
+    let low = |first: u64| {
+        if back {
+            first.wrapping_sub(bytes - size)
+        } else {
+            first
+        }
+    };
+    // SDM Vol 3A §11.2.4 p. 11-14: the stores of a fast-string operation may be
+    // performed out of order; the run is ordered against other accesses as
+    // the helpers' accesses are (`interp::ordering`).
+    let _ordering = Fences::new(order);
+    // SAFETY: each address lies in a page the view holds as RAM (or ROM for
+    // a source) of the backing, which the run retains; the run stays inside
+    // both pages.
+    unsafe {
+        match (source, target) {
+            (Some(from), Some((_, to))) => movs(from, to, elem, n, back, memory.has_code_aliases()),
+            (None, Some((_, to))) => stos(low(to), cpu.gpr[0], elem, n),
+            (Some(from), None) => {
+                let last = if back {
+                    from.wrapping_sub(bytes - size)
+                } else {
+                    from.wrapping_add(bytes - size)
+                };
+                cpu.write_gpr(0, load(last, elem), elem);
+            }
+            (None, None) => unreachable!("a string with neither operand"),
+        }
+    }
+    if let Some((e, _)) = target {
+        // As an inline store's barrier (`machine_note`): a code tag or a watch
+        // that another thread set during the run is reported for its bytes.
+        // SAFETY: as above.
+        let code = unsafe {
+            (*(e.tag_word as *const AtomicU64)).load(Ordering::Relaxed) >> e.tag_bit & 1 != 0
+        };
+        if code || watch.load(Ordering::Relaxed) != 0 {
+            let physical = (u64::from(e.frame) << 12) | (low(di) & 0xfff);
+            memory.note_write(physical, bytes as usize);
+        }
+    }
+    n
+}
+
+/// One host element of `elem` bytes at `host`.
+///
+/// # Safety
+/// `host` is readable for `elem` bytes.
+#[inline(always)]
+unsafe fn load(host: u64, elem: u8) -> u64 {
+    // SAFETY: the caller's.
+    unsafe {
+        match elem {
+            1 => u64::from(std::ptr::read_volatile(host as *const u8)),
+            2 => u64::from(std::ptr::read_unaligned(host as *const u16)),
+            _ => u64::from(std::ptr::read_unaligned(host as *const u32)),
+        }
+    }
+}
+
+/// Store the low `elem` bytes of `value` at `host`.
+///
+/// # Safety
+/// `host` is writable for `elem` bytes.
+#[inline(always)]
+unsafe fn put(host: u64, value: u64, elem: u8) {
+    // SAFETY: the caller's.
+    unsafe {
+        match elem {
+            1 => std::ptr::write_volatile(host as *mut u8, value as u8),
+            2 => std::ptr::write_unaligned(host as *mut u16, value as u16),
+            _ => std::ptr::write_unaligned(host as *mut u32, value as u32),
+        }
+    }
+}
+
+/// `n` MOVS elements from host `from` to host `to`, the first elements'
+/// addresses, stepping down with `back`. Element by element, each read
+/// before its store, the result is a block move unless a store lands on a
+/// later element's source: ahead of the source in the string's direction,
+/// within the run. That overlap repeats the elements as the iterations do;
+/// any other is a `memmove` of the run. With a declared code alias
+/// (`Memory::declare_code_alias`) two host addresses can share storage, so
+/// the host addresses do not show the overlap: the run goes element by
+/// element.
+///
+/// # Safety
+/// Both runs lie in host memory the caller validated.
+unsafe fn movs(from: u64, to: u64, elem: u8, n: u64, back: bool, aliased: bool) {
+    let size = u64::from(elem);
+    let bytes = n * size;
+    let ahead = if back {
+        from.wrapping_sub(to)
+    } else {
+        to.wrapping_sub(from)
+    };
+    if aliased || (ahead != 0 && ahead < bytes) {
+        for i in 0..n {
+            let offset = i * size;
+            let (s, d) = if back {
+                (from.wrapping_sub(offset), to.wrapping_sub(offset))
+            } else {
+                (from.wrapping_add(offset), to.wrapping_add(offset))
+            };
+            // SAFETY: inside the runs.
+            unsafe { put(d, load(s, elem), elem) };
+        }
+        return;
+    }
+    let (s, d) = if back {
+        (
+            from.wrapping_sub(bytes - size),
+            to.wrapping_sub(bytes - size),
+        )
+    } else {
+        (from, to)
+    };
+    // SAFETY: inside the runs; `copy` allows them to overlap.
+    unsafe { std::ptr::copy(s as *const u8, d as *mut u8, bytes as usize) };
+}
+
+/// `n` STOS elements of `value` from host `low` up.
+///
+/// # Safety
+/// The run lies in host memory the caller validated.
+unsafe fn stos(low: u64, value: u64, elem: u8, n: u64) {
+    // SAFETY: inside the run.
+    unsafe {
+        if elem == 1 {
+            std::ptr::write_bytes(low as *mut u8, value as u8, n as usize);
+            return;
+        }
+        for i in 0..n {
+            put(low + i * u64::from(elem), value, elem);
+        }
+    }
+}
+
+/// The ordering a helper's access gets in this tier (`interp::ordering`),
+/// for a host run of loads and stores. The barriers are held for their drop.
+#[allow(dead_code)]
+enum Fences {
+    None,
+    AcqRel(crate::interp::ordering::Barrier<1>),
+    Tso(crate::interp::ordering::Barrier<2>),
+}
+
+impl Fences {
+    #[inline(always)]
+    fn new(order: u8) -> Self {
+        use crate::interp::ordering::{Barrier, Direction};
+        match order {
+            0 => Self::None,
+            1 => Self::AcqRel(Barrier::new(Some(Direction::ReadWrite), true)),
+            _ => Self::Tso(Barrier::new(Some(Direction::ReadWrite), true)),
+        }
+    }
 }
 
 /// The access configuration's routing bit: set, compiled accesses always

@@ -4499,6 +4499,7 @@ impl Shared {
         let machine_port_sig = params(5, true); // (cpu, mem, port, value, meta) -> status
         let machine_pushf_sig = params(2, true); // (cpu, mem) -> image
         let machine_popf_sig = params(4, true); // (cpu, mem, image, size) -> status
+        let machine_string_sig = params(4, true); // (cpu, mem, meta, config) -> retired
         let str_sig = params(8, true); // string(cpu, mem, op, elem, rep, cur_addr, addr_bits, seg_base) -> i64
         let x87_sig = params(6, true); // x87(cpu, mem, kind, addr, sti, cur_addr) -> status + private FDP policy
         let xstate_sig = params(6, true);
@@ -4707,6 +4708,12 @@ impl Shared {
                 machine_popf: helper!(
                     machine_popf_sig,
                     x86jit_core::jit_abi::machine::machine_popf,
+                    NeedsDefault
+                ),
+                // Snapshots code on a store into a code page.
+                machine_string: helper!(
+                    machine_string_sig,
+                    x86jit_core::jit_abi::machine::machine_string,
                     NeedsDefault
                 ),
                 cpuid: helper!(cpuid_sig, cpuid_helper, IntegerOnly),

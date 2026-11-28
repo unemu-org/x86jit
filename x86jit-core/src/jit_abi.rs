@@ -104,6 +104,14 @@ pub const RET_MACHINE_STOP: u64 = 18;
 /// dispatcher handles the completion as the interpreted walk's outcome of the
 /// same instruction, refreshing the boundary; no chain crosses it.
 pub const RET_MACHINE_BOUNDARY: u64 = 19;
+/// Machine profile only (xj-to9.76): a string singleton ran some of its
+/// elements (`machine::machine_string`). `MemCtx::machine_ordinal` holds the
+/// steps they took and the `machine::STRING_*` bits: with `STRING_RETIRED`
+/// the instruction completed and RIP holds its successor; otherwise RIP holds
+/// the instruction, and with `STRING_DEFER` the interpreter runs its next
+/// element in the same turn. The dispatcher builds the interpreted walk's
+/// result of as many turns; no chain crosses it.
+pub const RET_MACHINE_STRING: u64 = 20;
 
 /// Maximum distinct guest-access descriptors in one compiled block or region.
 /// Cranelift user trap codes below 250 are reserved for these descriptors.
@@ -1294,6 +1302,7 @@ mod frozen_application_abi {
         assert_eq!(RET_MACHINE_DEFER, 17);
         assert_eq!(RET_MACHINE_STOP, 18);
         assert_eq!(RET_MACHINE_BOUNDARY, 19);
+        assert_eq!(RET_MACHINE_STRING, 20);
         assert_eq!(MAX_GUEST_ACCESS_DESCRIPTORS, 249);
         assert_eq!(RET_STACK_LEN, 64);
         assert_eq!(MEMCTX_BASE, 0);

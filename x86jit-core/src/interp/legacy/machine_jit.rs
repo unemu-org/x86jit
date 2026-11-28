@@ -147,6 +147,73 @@ pub(crate) fn system_entry(
     }
 }
 
+/// A string op a compiled Machine block runs as the one instruction of a
+/// singleton block (xj-to9.76): MOVS, STOS or LODS of 1, 2 or 4 bytes, with
+/// or without REP, with 32-bit addresses. The source segment is any of CS,
+/// DS, ES and SS, which Flat32 proves flat (`legacy::flat32_cache`); FS and
+/// GS keep their live segment check, so those stay interpreted.
+pub(crate) fn string_op(op: &IrOp) -> bool {
+    use crate::ir::{RepKind, StrOp};
+    matches!(
+        op,
+        IrOp::Legacy(L::String {
+            kind: StrOp::Movs | StrOp::Stos | StrOp::Lods,
+            elem: 1 | 2 | 4,
+            rep: RepKind::None | RepKind::Rep,
+            address_bits: 32,
+            source,
+        }) if !matches!(source, crate::legacy::SegmentId::Fs | crate::legacy::SegmentId::Gs)
+    )
+}
+
+/// Whether a block outside the ordinary walk is one string instruction a
+/// compiled Machine block runs (xj-to9.76, `string_op`), in Flat32
+/// protected-mode code, paged or not, at any CPL the dispatcher admits.
+/// The lifter ends a string's block with its op, so every other block is
+/// refused at its last op, before any scan.
+#[inline]
+pub(crate) fn string_singleton(ir: &IrBlock) -> bool {
+    if !ir.ops.last().is_some_and(string_op) {
+        return false;
+    }
+    let Some(context) = ir.legacy_context else {
+        return false;
+    };
+    if ir.icount != 1
+        || context.segment_class != crate::SegmentClass::Flat32
+        || context.regime != crate::MachineRegime::Protected
+    {
+        return false;
+    }
+    let ops = match ir.ops.first() {
+        Some(IrOp::InsnStart { .. }) => &ir.ops[1..],
+        _ => &ir.ops[..],
+    };
+    lowered_instruction(ops)
+}
+
+/// The string shape a compiled block passes the string helper
+/// (`jit_abi::machine::machine_string`): the kind in bits 0-1 (MOVS 0, STOS
+/// 1, LODS 2), the element size in bits 8-15 and REP in bit 16.
+pub(crate) fn string_meta(op: &IrOp) -> Option<u64> {
+    use crate::ir::{RepKind, StrOp};
+    if !string_op(op) {
+        return None;
+    }
+    let IrOp::Legacy(L::String {
+        kind, elem, rep, ..
+    }) = op
+    else {
+        return None;
+    };
+    let kind = match kind {
+        StrOp::Movs => 0,
+        StrOp::Stos => 1,
+        _ => 2,
+    };
+    Some(kind | (u64::from(*elem) << 8) | (u64::from(matches!(rep, RepKind::Rep)) << 16))
+}
+
 /// Whether a block takes the ordinary Flat32 walk (`flat32_ordinary`).
 pub(crate) fn ordinary_walk(ir: &IrBlock) -> bool {
     flat32_ordinary(ir)
@@ -221,7 +288,7 @@ fn fallible(op: &IrOp) -> bool {
                     | L::Flags { .. }
             )
             | IrOp::PortIo { .. }
-    )
+    ) || string_op(op)
 }
 
 /// Whether a lowered op changes architectural state: registers, flags,
@@ -275,7 +342,7 @@ pub(crate) fn lowered_instruction(ops: &[IrOp]) -> bool {
     let mut committed = false;
     let mut stored = false;
     for op in ops {
-        if !(lowered_op(op) || system_op(op)) || (committed && fallible(op)) {
+        if !(lowered_op(op) || system_op(op) || string_op(op)) || (committed && fallible(op)) {
             return false;
         }
         if matches!(op, IrOp::Store { .. }) {
@@ -386,6 +453,8 @@ pub(crate) enum Access {
 /// The helper runs with `cpu.rip` at the block's start, not at the
 /// instruction: the walk's `read`/`write` key their MMIO retry ledger by RIP,
 /// so the entry contract (E5) guarantees there is no ledger to consult.
+/// Without `devices` (a string element, xj-to9.76) a device defers as well:
+/// the interpreter's walk of the element issues its exit.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn access(
     cpu: &mut CpuState,
@@ -398,6 +467,7 @@ pub(crate) fn access(
     store: Option<u64>,
     ip: u64,
     linear: Option<u32>,
+    devices: bool,
 ) -> Access {
     debug_assert!(
         !cpu.mmio_retry_active
@@ -418,7 +488,7 @@ pub(crate) fn access(
         // completes here when the decision-28 in-block contract allows it;
         // any other result stays in the run's ledger, and the defer's
         // re-execution settles it without calling the handler again.
-        if part == size && !routed {
+        if part == size && !routed && devices {
             if let Some(value) = crate::vm::device::in_block_access(
                 std::ptr::null(),
                 ip,
@@ -496,6 +566,7 @@ pub(crate) fn paged_access(
     size: u8,
     store: Option<u64>,
     ip: u64,
+    devices: bool,
 ) -> Access {
     let Some(physical) =
         paging::compiled_translation(cpu, &tlb.borrow(), addr, size, store.is_some())
@@ -514,6 +585,7 @@ pub(crate) fn paged_access(
         store,
         ip,
         Some(addr as u32),
+        devices,
     )
 }
 
@@ -582,6 +654,22 @@ pub(crate) fn completed_at_boundary(count: u64, arm_sti: bool, context_changed: 
             retired: true,
             arm_sti,
             context_changed,
+            ..Outcome::default()
+        })),
+    }
+}
+
+/// The walk result of `steps` interpreted turns of one string instruction
+/// (xj-to9.76): one element each, the last retiring it when `retired`
+/// (`L::String` leaves `Outcome::retired` clear while iterations remain).
+pub(crate) fn string_progress(steps: u64, retired: bool) -> Progress {
+    Progress {
+        sti_shadow: false,
+        ss_shadow: 0,
+        steps,
+        retired: u64::from(retired),
+        outcome: Some(Ok(Outcome {
+            retired,
             ..Outcome::default()
         })),
     }

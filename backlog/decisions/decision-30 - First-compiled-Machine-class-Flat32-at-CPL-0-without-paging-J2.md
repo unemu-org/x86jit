@@ -606,3 +606,28 @@ outcome (the STI shadow armed, a context change for IOPL or NT), so no chain cro
 boundary that may accept an interrupt. Under `with_stop_when_irq_ready` the Machine
 dispatcher now steps one unit at a time only while IF = 1; with IF = 0 no boundary before
 the one after an IF-setting instruction can stop.
+
+## Note: MOVS, STOS and LODS compile as string singletons (2026-11-28, xj-to9.76)
+
+Decision-29 §3 kept strings interpreted because their steps are not their instruction
+count. A Flat32 protected-mode singleton holding MOVS, STOS or LODS (1, 2 or 4 bytes, REP
+or none, 32-bit addresses, a CS, DS, ES or SS source) now admits a compiled unit
+(`machine_jit::string_singleton`), paged or not. Its one op calls
+`jit_abi::machine::machine_string`, which runs the elements the interpreter would run in
+as many turns, one step each: the dispatcher puts the turn's remaining budget in the
+view (`MachineTlb::budget`; no chain enters a string unit, whose link descriptor's edge
+matches no chain), and the unit returns
+`RET_MACHINE_STRING` with the steps taken and whether the string retired. The dispatcher
+builds the walk result of those turns (`machine_jit::string_progress`: steps = elements,
+retired only at the last, RIP at the instruction until then), so a budget, device
+deadline or dispatch-word stop lands after the same element with the same ESI, EDI and
+ECX (SDM Vol 2B REP). Elements whose pages the view holds as plain RAM for this CPL, with
+no code tag and no watch, run as one host copy, fill or load per page pair; an overlap
+whose element-by-element result is not a block move runs element by element. Any other
+element takes the checked access without the in-block device path; a TLB miss, missing
+right, clean page, page crossing, device, the 4 GiB end or a host-fault VM's store
+returns with `STRING_DEFER`, and the interpreter runs that element in the same turn
+(walk, A/D, #PF with CR2, the device exit). A store the walk's write reports into code
+ends the string after that element, as the interpreted turn ends there. CMPS and SCAS
+(whose REPE/REPNE flags the dispatcher saves across turns), INS, OUTS and FS/GS sources
+stay interpreted.

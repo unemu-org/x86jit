@@ -289,8 +289,8 @@ fn print_census(c: &MachineJitCounters, retired: u64) {
         }
     }
     println!(
-        "  unconditional defers {}, helper defers {}",
-        c.unconditional_defers, c.helper_defers
+        "  unconditional defers {}, helper defers {}, compiled string steps {}",
+        c.unconditional_defers, c.helper_defers, c.string_steps
     );
 }
 

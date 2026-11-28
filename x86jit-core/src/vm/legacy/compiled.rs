@@ -8,7 +8,7 @@ use crate::interp::legacy::machine_jit;
 use crate::interp::legacy::Progress;
 use crate::jit_abi::{
     MemCtx, RET_CHAIN, RET_CONTINUE, RET_LINK, RET_MACHINE_BOUNDARY, RET_MACHINE_DEFER,
-    RET_MACHINE_STOP, RET_RETURN_MISS,
+    RET_MACHINE_STOP, RET_MACHINE_STRING, RET_RETURN_MISS,
 };
 
 use crate::jit_abi::machine::HELPER_DEFER;
@@ -122,6 +122,8 @@ pub struct MachineJitCounters {
     /// retired, row by row. Counted, as `no_unit` is, only with test-hooks;
     /// zero without.
     pub no_unit_retired: [u64; NO_UNITS],
+    /// Steps compiled string singletons took (xj-to9.76), one per element.
+    pub string_steps: u64,
 }
 
 /// Entry refusals (`MachineJitCounters::refusals`): E2's class tests, then
@@ -169,29 +171,32 @@ const NO_UNITS: usize = 6;
 /// `system_entry`). An IN or OUT of a port the device table serves needs the
 /// run's in-block hook; without one it stays interpreted, and the vCPU asks
 /// for the hook from its next run on (`Compiling::ports_wanted`), so a run
-/// whose code never reaches such a port arms none. Out of line: the turn of
-/// an ordinary block never reaches it.
+/// whose code never reaches such a port arms none. xj-to9.76: a MOVS, STOS
+/// or LODS singleton (`machine_jit::string_singleton`) is admitted too. Out
+/// of line: the turn of an ordinary block never reaches it.
 #[cold]
 #[inline(never)]
-fn system_admitted(
+fn singleton_admitted(
     cpu: &CpuState,
     vm: &Vm,
     ir: &IrBlock,
     hook: Option<&crate::vm::device::InBlock>,
     compiling: Option<&mut Compiling>,
 ) -> bool {
-    machine_jit::system_singleton(ir)
-        && machine_jit::system_entry(ir, cpu, |port, size| {
-            let served =
-                vm.device_table
-                    .serves(crate::vm::device::DeviceSpace::Port, u64::from(port), size);
-            if served && hook.is_none() {
-                if let Some(state) = compiling {
-                    state.ports_wanted = true;
-                }
+    if !machine_jit::system_singleton(ir) {
+        return machine_jit::string_singleton(ir);
+    }
+    machine_jit::system_entry(ir, cpu, |port, size| {
+        let served =
+            vm.device_table
+                .serves(crate::vm::device::DeviceSpace::Port, u64::from(port), size);
+        if served && hook.is_none() {
+            if let Some(state) = compiling {
+                state.ports_wanted = true;
             }
-            served && hook.is_some()
-        })
+        }
+        served && hook.is_some()
+    })
 }
 
 /// Test-only: which E2 walk refusal a block outside the ordinary walk is.
@@ -302,7 +307,13 @@ const CHAIN_END_PAGE: usize = 9;
 /// xj-to9.79: a CLI/STI or POPF whose outcome the next boundary must see
 /// (`RET_MACHINE_BOUNDARY`).
 const CHAIN_END_BOUNDARY: usize = 10;
-const CHAIN_ENDS: usize = 11;
+/// xj-to9.76: a string singleton, which returns `RET_MACHINE_STRING`, or
+/// the chain's next block was one (`STRING_EDGE`).
+const CHAIN_END_STRING: usize = 11;
+/// The edge of a string singleton's link descriptor (`fill_slot`), which no
+/// chain's edge equals (`edge_key` sets no bit above 53).
+const STRING_EDGE: u64 = u64::MAX;
+const CHAIN_ENDS: usize = 12;
 
 impl MachineJitCounters {
     /// The names of [`Self::defer_causes`]' entries, in order.
@@ -367,6 +378,7 @@ impl MachineJitCounters {
         "stop",
         "page",
         "boundary",
+        "string",
     ];
 }
 
@@ -1103,7 +1115,15 @@ fn fill_slot(vm: &Vm, fill: Fill, entry: crate::CompiledPtr, ir: &Arc<IrBlock>, 
         ir: ir.clone(),
         icount: ir.icount,
         flags: fill.flags,
-        edge: edge_key(fill.flags, ir.guest_start, bus),
+        // xj-to9.76: no chain enters a string singleton, whose steps are
+        // bounded by the budget the turn hands it (`MachineTlb::budget`);
+        // its edge matches no chain's, so a chain ends before it and the
+        // next turn enters it.
+        edge: if machine_jit::string_singleton(ir) {
+            STRING_EDGE
+        } else {
+            edge_key(fill.flags, ir.guest_start, bus)
+        },
     };
     let slot = fill.slot as *const AtomicU64;
     let _ = vm
@@ -1370,10 +1390,11 @@ impl Vcpu {
         // CPL <= IOPL, read live, and for IN or OUT a port the armed
         // in-block hook's handler serves (`system_entry`). Otherwise the
         // walk refuses it, as before, without an entry and a defer.
+        // xj-to9.76: a MOVS, STOS or LODS singleton (`string_singleton`).
         let paged = context.paging_enabled;
         let cpl = self.cpu.legacy.cpl;
-        let system = matches!(walk, BlockWalk::Protected)
-            && system_admitted(
+        let singleton = matches!(walk, BlockWalk::Protected)
+            && singleton_admitted(
                 &self.cpu,
                 vm,
                 ir,
@@ -1382,7 +1403,7 @@ impl Vcpu {
             );
         if !(context.segment_class == crate::SegmentClass::Flat32
             && (cpl == 0 || cpl == 3)
-            && (system
+            && (singleton
                 || if paged {
                     matches!(walk, BlockWalk::Paged)
                 } else {
@@ -1523,7 +1544,7 @@ impl Vcpu {
                 // modes.
                 // Its prefix walk is the ordinary one: singletons outside
                 // it run interpreted (`system_singleton`).
-                if paged || cpl != 0 || system {
+                if paged || cpl != 0 || singleton {
                     return None;
                 }
                 let runs = slot.runs;
@@ -1715,6 +1736,11 @@ impl Vcpu {
             counters.entries += 1;
         }
         ctx.machine_ordinal = 0;
+        // xj-to9.76: the steps a string singleton may take. Only a turn's
+        // first block can be one (`fill_slot`), so this one store before the
+        // first call serves every string unit; the helper defers an element
+        // when it finds none.
+        tlb.budget = remaining;
         if vm.time_enabled {
             crate::time_stats::compiled();
         }
@@ -1767,7 +1793,9 @@ impl Vcpu {
                 } else if lifetime.epoch() != epoch {
                     Some(CHAIN_END_EPOCH)
                 } else if t.edge != chain_edge {
-                    Some(if t.flags != chain_flags {
+                    Some(if t.edge == STRING_EDGE {
+                        CHAIN_END_STRING
+                    } else if t.flags != chain_flags {
                         CHAIN_END_FLAGS
                     } else {
                         CHAIN_END_PAGE
@@ -1798,6 +1826,10 @@ impl Vcpu {
                 prefix = done;
                 cur = Some(t);
                 ctx.machine_ordinal = 0;
+                debug_assert!(
+                    !machine_jit::string_singleton(&t.ir),
+                    "a chain entered a string singleton"
+                );
                 // SAFETY: published only while live (`fill_slot`), and its
                 // retirement would have advanced the epoch the edge tested,
                 // which the guard pins against reclamation.
@@ -2030,8 +2062,79 @@ impl Vcpu {
                     ordinal & BOUNDARY_CONTEXT != 0,
                 ))
             }
+            RET_MACHINE_STRING => {
+                self.string_result::<ROUTED, ORDER>(vm, ir, context, ordinal, remaining, exit_word)
+            }
             other => panic!("compiled Machine block returned invalid ABI code {other}"),
         }
+    }
+
+    /// `RET_MACHINE_STRING` (xj-to9.76): a string singleton took
+    /// `ordinal`'s steps. The walk result is the interpreted walk's of as
+    /// many turns, one element each (`execute_checked`): none retired but
+    /// the last, at the instruction's completion, with RIP held at it until
+    /// then. Out of line, so the block results of other units keep their
+    /// code.
+    #[inline(never)]
+    fn string_result<const ROUTED: bool, const ORDER: u8>(
+        &mut self,
+        vm: &Vm,
+        ir: &Arc<IrBlock>,
+        context: MachineContext,
+        ordinal: u64,
+        remaining: u64,
+        exit_word: &AtomicU64,
+    ) -> Compiled {
+        use crate::jit_abi::machine::{STRING_DEFER, STRING_RETIRED, STRING_STEPS};
+        let steps = ordinal & STRING_STEPS;
+        let retired = ordinal & STRING_RETIRED != 0;
+        let deferred = ordinal & STRING_DEFER != 0;
+        let counters = self
+            .legacy_execution
+            .as_mut()
+            .unwrap()
+            .machine_jit
+            .counters();
+        counters.string_steps += steps;
+        census(counters, CHAIN_END_STRING);
+        if deferred {
+            counters.helper_defers += 1;
+        } else {
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                counters.continues += 1;
+                counters.compiled_retired += u64::from(retired);
+            }
+        }
+        debug_assert!(steps <= remaining, "a string past its budget");
+        debug_assert!(
+            if retired {
+                static_successor(ir, self.cpu.rip)
+            } else {
+                self.cpu.rip == ir.guest_start
+            },
+            "a string left RIP at {:#x}",
+            self.cpu.rip
+        );
+        // `execute_protected_block` and `execute_paged` drop a
+        // comparison's saved flags before any other string.
+        let execution = self.legacy_execution.as_mut().unwrap();
+        execution.rep_flags = None;
+        if !deferred {
+            return Compiled::Walk(machine_jit::string_progress(steps, retired));
+        }
+        debug_assert!(!retired && steps < remaining);
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            let cause = machine_jit::take_defer_cause(ir, 0, &self.cpu);
+            execution.machine_jit.counters().defer_causes[usize::from(cause)] += 1;
+        }
+        let suffix =
+            self.deferred::<ROUTED, ORDER>(vm, ir, context, 0, remaining - steps, exit_word);
+        Compiled::Walk(Progress {
+            steps: steps + suffix.steps,
+            ..suffix
+        })
     }
 
     /// `RET_MACHINE_DEFER` at ordinal `c`: the interpreter walks the rest of
