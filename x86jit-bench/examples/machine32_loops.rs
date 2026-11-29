@@ -58,7 +58,7 @@ fn instructions() -> u64 {
     0
 }
 
-const PATHS: [&str; 22] = [
+const PATHS: [&str; 24] = [
     "machine-real16",
     "machine-protected32",
     "machine-paged32",
@@ -89,6 +89,10 @@ const PATHS: [&str; 22] = [
     "machine-paged32-cpl3-bg",
     // Decision-34 (J5d): real-mode Direct blocks, background T1 = 50.
     "machine-real16-bg",
+    // Decision-34 (J5e): big real mode (DS, ES, FS and GS keep 4 GiB limits
+    // from protected mode), interpreted and background T1 = 50.
+    "machine-bigreal",
+    "machine-bigreal-bg",
 ];
 const WORKS: [&str; 7] = [
     "register",
@@ -221,7 +225,8 @@ fn setup(path: &str, work: &str) -> (Vm, x86jit_core::Vcpu) {
     };
     vm.set_cpu_mode(CpuMode::Compat32);
     let machine = path.starts_with("machine");
-    let real = path.starts_with("machine-real16");
+    let bigreal = path.starts_with("machine-bigreal");
+    let real = path.starts_with("machine-real16") || bigreal;
     let seg16 = path.contains("protected16") || path.contains("paged16");
     let seg32 = path.contains("32seg");
     let v86 = path == "machine-paged-v86";
@@ -343,6 +348,19 @@ fn setup(path: &str, work: &str) -> (Vm, x86jit_core::Vcpu) {
     let mut cpu = vm.new_vcpu();
     if real {
         cpu.cpu = CpuState::legacy_real_entry([0x1000, 0, 0, 0, 0, 0]);
+        if bigreal {
+            // SDM Vol 3A §§12.9.1-12.9.2, decision-20: a real-mode reload
+            // keeps the 4 GiB limits a protected-mode load gave the data
+            // caches; the state is Checked.
+            for cache in &mut cpu.cpu.legacy.segments[1..] {
+                if cache.limit == 0xffff && cache.attributes & 8 == 0 {
+                    cache.limit = u32::MAX;
+                    cache.attributes |= 0x8000;
+                }
+            }
+            cpu.cpu.legacy.segments[3].limit = 0xffff;
+            cpu.cpu.legacy.segments[3].attributes &= !0x8000;
+        }
     } else if machine {
         // Same retained-cache fixture as legacy_paging.rs, with flat bases.
         cpu.cpu.legacy.cr0 = if paged { 0x80000001 } else { 1 };
@@ -527,11 +545,16 @@ fn main() {
                     || (base_work == "cr3switch"
                         && (!path.starts_with("machine-paged32") || path.contains("-cpl3")))
                     || (base_work == "farcall"
-                        && (!path.starts_with("machine") || path.starts_with("machine-real16")))
+                        && (!path.starts_with("machine")
+                            || path.starts_with("machine-real16")
+                            || path.starts_with("machine-bigreal")))
                 {
                     continue;
                 }
-                let real = path.starts_with("machine-real16") || seg16 || v86;
+                let real = path.starts_with("machine-real16")
+                    || path.starts_with("machine-bigreal")
+                    || seg16
+                    || v86;
                 let (vm, mut cpu) = setup(path, work);
                 let cr3 = base_work == "cr3switch";
                 execute(&vm, &mut cpu, real, 10000, sliced, cr3);

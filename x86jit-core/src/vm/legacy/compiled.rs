@@ -399,7 +399,8 @@ pub(super) struct Chain {
 
 /// A slot a `RET_LINK` left to fill (decision-31 §2.4): published by the next
 /// compiled entry of this vCPU when nothing retired in between, its block
-/// starts at `target` under the same key flags, and `epoch` is still current.
+/// starts at `target` under the same key flags and the same CS cache, and
+/// `epoch` is still current.
 #[derive(Clone, Copy)]
 struct Fill {
     slot: u64,
@@ -407,6 +408,34 @@ struct Fill {
     flags: u32,
     epoch: u64,
     retired: u64,
+    /// The CS cache the `RET_LINK` left under (decision-34 §7, J5e). A
+    /// delivery that retires nothing (an NMI, an IRQ, a fault delivered
+    /// through the IVT) can move CS between the leave and the next entry,
+    /// and in big real mode it keeps the limit and attributes, so the key
+    /// flags agree; a handler at the same IP under another CS is then
+    /// another unit, which the link's static successor is not. A real-mode
+    /// IP names its code only with the CS base, and a Checked unit's lift
+    /// names the whole cache (`machine_key`).
+    code_segment: crate::legacy::SegmentCache,
+}
+
+impl Fill {
+    /// Whether the block an entry starts, at `target` with key flags `flags`
+    /// under `code_segment` after `retired` instructions, is this link's
+    /// static successor: the unit the leave's chain would have entered.
+    #[inline(always)]
+    fn admits(
+        &self,
+        retired: u64,
+        target: u64,
+        flags: u32,
+        code_segment: &crate::legacy::SegmentCache,
+    ) -> bool {
+        self.retired == retired
+            && self.target == target
+            && self.flags == flags
+            && self.code_segment == *code_segment
+    }
 }
 
 /// Whether compiled Machine blocks chain (decision-31 §8: the test-only
@@ -841,12 +870,15 @@ pub(super) struct Compiling {
     /// The epoch the shadow return ring's continuation slots belong to: a new
     /// epoch discards them (decision-31 §5), as Application's `fast_clear`.
     ring_epoch: u64,
-    /// The CS base the ring's frames were pushed under (decision-34, J5d):
+    /// The CS cache the ring's frames were pushed under (decision-34, J5d):
     /// a frame names an IP, which names the same code only in the same code
     /// segment. CS changes only between compiled turns (every instruction
-    /// that loads it is interpreted), so a turn under another base empties
-    /// the ring. Flat32's base is zero.
-    ring_base: u32,
+    /// that loads it is interpreted), so a turn under another CS empties the
+    /// ring. J5e: the whole cache, base, limit and attributes, as the unit
+    /// key names it: a Checked unit's lift checked its fetches against that
+    /// limit, and a real-mode mode switch can keep the base and change the
+    /// limit. Flat32's cache is the flat one.
+    ring_base: crate::legacy::SegmentCache,
     /// Test-only: the census row this turn went to, for its walk's retired
     /// count (`Vcpu::census_retired`): a refusal index, or `REFUSALS` plus a
     /// no-unit index.
@@ -884,7 +916,7 @@ impl Default for Compiling {
             mapping: None,
             fill: None,
             ring_epoch: 0,
-            ring_base: 0,
+            ring_base: crate::legacy::SegmentCache::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             row: None,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -1088,7 +1120,9 @@ pub(super) fn admits(vm: &Vm) -> bool {
 /// The linear address of the instruction at `eip` in the code segment:
 /// the CS base plus the offset, mod 2^32 (SDM Vol 3A §3.4.3). Flat32's base
 /// is zero; a real-mode Direct block's is CS << 4 (80386 PRM §14.1 p. 14-1),
-/// and its blocks name IPs (`IrBlock::guest_start`).
+/// and its blocks name IPs (`IrBlock::guest_start`). A Checked block's is
+/// its cache's (J5e): kept from protected mode or a reset fetch in big
+/// real mode, CS << 4 in V86.
 #[inline(always)]
 fn code_linear(cpu: &CpuState, eip: u64) -> u64 {
     let base = cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize].base;
@@ -1121,6 +1155,15 @@ fn block_bus(
     crate::interp::legacy::paging::fetched_bus(cpu, &paging?.tlb.borrow(), linear as u32)
 }
 
+/// Decision-34 §4 (J5e): a Checked block's bytes lie in one 4 KiB linear
+/// page, so its bus span (`unit_sources`) is one span under A20 and the
+/// bus mask, which never split a page. The lift ends a block at its
+/// linear page's end, but keeps a first instruction that straddles one.
+#[inline(always)]
+fn checked_page(cpu: &CpuState, ir: &IrBlock) -> bool {
+    (code_linear(cpu, ir.guest_start & 0xffff_ffff) & 0xfff) + u64::from(ir.guest_len) <= 0x1000
+}
+
 /// Decision-32 §2: a paged block may enter a compiled unit when its bytes
 /// lie in one 4 KiB linear page (so one frame), no paged transaction or port
 /// completion is outstanding (E9), and the block came from a paged proof
@@ -1142,6 +1185,10 @@ fn paged_entry(paging: Option<&super::paging::State>, ir: &Arc<IrBlock>) -> bool
 /// the model; its data segments are read live. The bus address, IP and A20
 /// determine the CS base already (a base is below 100000h, so two bases
 /// never alias under the A20 mask), and the key names the cache as well.
+/// A Checked block's lift (J5e) reads the same, with the whole CS cache
+/// (base, limit, attributes: the fetch checks and the target checks; CS.D)
+/// and SS.B; it bakes no data cache, so those are read live, and the CS
+/// cache is the key's whenever the unit runs.
 fn machine_key(
     ir: &IrBlock,
     physical: u64,
@@ -1521,7 +1568,16 @@ impl Vcpu {
         // Intel486, its ordinary walk the Shared one (`direct_block`). Real
         // mode is CPL 0 and unpaged (SDM Vol 3A §§2.5, 9.1.1).
         let direct = matches!(walk, BlockWalk::Shared) && machine_jit::direct_block(ir);
+        // Decision-34 §2 (J5e): an unpaged Checked block, big real or V86,
+        // on its ordinary walk (`BlockWalk::for_checked`), whose bytes lie
+        // in one linear page (`checked_page`).
+        let checked = !paged
+            && matches!(walk, BlockWalk::Direct)
+            && context.segment_class != crate::SegmentClass::Flat32
+            && machine_jit::checked_block(ir)
+            && checked_page(&self.cpu, ir);
         if !(direct
+            || checked
             || context.segment_class == crate::SegmentClass::Flat32
                 && (cpl == 0 || cpl == 3)
                 && (singleton
@@ -1675,7 +1731,7 @@ impl Vcpu {
                 // modes.
                 // Its prefix walk is the ordinary one: singletons outside
                 // it run interpreted (`system_singleton`).
-                if paged || cpl != 0 || singleton || direct {
+                if paged || cpl != 0 || singleton || direct || checked {
                     return None;
                 }
                 let runs = slot.runs;
@@ -1851,10 +1907,12 @@ impl Vcpu {
             }
         };
         if let Some(fill) = fill {
-            if fill.retired == retired
-                && fill.target == ir.guest_start
-                && fill.flags == key_flags(context, &self.cpu)
-            {
+            if fill.admits(
+                retired,
+                ir.guest_start,
+                key_flags(context, &self.cpu),
+                &self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize],
+            ) {
                 fill_slot(vm, fill, entry, ir, slot.bus);
             }
         }
@@ -1864,10 +1922,10 @@ impl Vcpu {
             tlb.ring.sp = 0;
             *ring_epoch = epoch;
         }
-        let code_base = self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize].base;
-        if *ring_base != code_base {
+        let code_segment = self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize];
+        if *ring_base != code_segment {
             tlb.ring.sp = 0;
-            *ring_base = code_base;
+            *ring_base = code_segment;
         }
         let lifetime = lifetime.as_deref().expect("a Machine run lifetime");
         // The hot path's counters exist for the witnesses only.
@@ -1990,6 +2048,7 @@ impl Vcpu {
                 flags: flags.unwrap_or_else(|| key_flags(context, &self.cpu)),
                 epoch,
                 retired: retired + prefix + n_last,
+                code_segment: self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize],
             });
         }
         drop(guard);
@@ -2309,10 +2368,20 @@ impl Vcpu {
             crate::vm::device::advance_armed(c);
         }
         let from = machine_jit::instruction_op(ir, c);
+        // Decision-34 (J5e): an unpaged Checked block's rest takes its
+        // ordinary walk (`execute_instructions_from`, the V86 pass in V86),
+        // which serves a port in process inside the block as the compiled
+        // IN or OUT would (`BlockPass::port`).
+        let checked = ir
+            .legacy_context
+            .is_some_and(|c| c.segment_class == crate::SegmentClass::Checked);
+        if checked {
+            self.want_port(vm, &ir.ops[from..]);
+        }
         // xj-to9.79: a singleton outside the ordinary walk takes the walk the
         // dispatcher gives it (`BlockWalk::Protected`), which raises the
         // #GP, consults the I/O bitmap and issues the port exit itself.
-        if ir.icount == 1 && !machine_jit::ordinary_walk(ir) {
+        if !checked && ir.icount == 1 && !machine_jit::ordinary_walk(ir) {
             let suffix = if context.paging_enabled {
                 self.execute_paged::<ROUTED, ORDER>(vm, ir, context, remaining, false)
             } else {
@@ -2415,7 +2484,7 @@ impl Vcpu {
             crate::vm::device::rebase_armed(&suffix, c);
             suffix
         };
-        self.want_direct_port(vm, &suffix);
+        self.want_port(vm, &suffix.ops);
         let progress = crate::interp::legacy::execute_shared::<ROUTED, ORDER, false, true>(
             &suffix,
             &mut self.cpu,
@@ -2447,12 +2516,12 @@ impl Vcpu {
         }
     }
 
-    /// A deferred Direct instruction that is an IN or OUT of a port served
-    /// in process, in a run without the in-block hook: runs create it from
-    /// now on (`Compiling::ports_wanted`), as `singleton_admitted` asks.
-    fn want_direct_port(&mut self, vm: &Vm, suffix: &IrBlock) {
-        let port = suffix
-            .ops
+    /// A deferred Direct or Checked instruction, `ops` from its marker, that
+    /// is an IN or OUT of a port served in process, in a run without the
+    /// in-block hook: runs create it from now on (`Compiling::ports_wanted`),
+    /// as `singleton_admitted` asks.
+    fn want_port(&mut self, vm: &Vm, ops: &[IrOp]) {
+        let port = ops
             .iter()
             .skip(1)
             .take_while(|op| !matches!(op, IrOp::InsnStart { .. }));
@@ -2814,5 +2883,43 @@ fn static_successor(ir: &IrBlock, rip: u64) -> bool {
         }) => rip == *target,
         Some(IrOp::Jump { .. }) => true,
         _ => rip == ir.guest_start + u64::from(ir.guest_len),
+    }
+}
+
+#[cfg(test)]
+mod fill_tests {
+    use super::Fill;
+    use crate::legacy::SegmentCache;
+
+    /// Decision-34 §7 (J5e): a link is filled only by an entry under the CS
+    /// cache it was left under. A big-real handler that an NMI delivered
+    /// through the IVT between the leave and the entry, at the same IP, with
+    /// the same retired count and key flags (the delivery keeps CS's limit
+    /// and attributes), is refused: its unit is not the link's successor.
+    #[test]
+    fn a_link_is_filled_only_under_the_cs_it_was_left_under() {
+        let cs = |base: u32, limit: u32| SegmentCache {
+            base,
+            limit,
+            attributes: 0x9b,
+            ..SegmentCache::default()
+        };
+        let left = cs(0x1_0000, u32::MAX);
+        let fill = Fill {
+            slot: 0,
+            target: 0x40,
+            flags: 0x123,
+            epoch: 1,
+            retired: 7,
+            code_segment: left,
+        };
+        assert!(fill.admits(7, 0x40, 0x123, &left));
+        // The NMI handler Y:0040h: another base, the same limit and rights.
+        assert!(!fill.admits(7, 0x40, 0x123, &cs(0x2_0000, u32::MAX)));
+        // The same base under another retained limit.
+        assert!(!fill.admits(7, 0x40, 0x123, &cs(0x1_0000, 0xffff)));
+        assert!(!fill.admits(8, 0x40, 0x123, &left));
+        assert!(!fill.admits(7, 0x41, 0x123, &left));
+        assert!(!fill.admits(7, 0x40, 0x124, &left));
     }
 }

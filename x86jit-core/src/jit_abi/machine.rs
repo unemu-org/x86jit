@@ -340,6 +340,19 @@ pub fn direct_block(ir: &crate::ir::IrBlock) -> bool {
     crate::interp::legacy::machine_jit::direct_block(ir)
 }
 
+/// Whether a Machine block is an unpaged Checked block, big real or V86
+/// (decision-34 §2, J5e), whose instructions
+/// [`lowered_checked_instruction`] classifies.
+pub fn checked_block(ir: &crate::ir::IrBlock) -> bool {
+    crate::interp::legacy::machine_jit::checked_block(ir)
+}
+
+/// [`lowered_instruction`] for an instruction of an unpaged Checked block
+/// (decision-34 §3, J5e; [`checked_block`]); `v86` selects the V86 rule.
+pub fn lowered_checked_instruction(ops: &[IrOp], v86: bool) -> bool {
+    crate::interp::legacy::machine_jit::lowered_checked_instruction(ops, v86)
+}
+
 /// The IR a compiled unit of a real-mode Direct block lowers (decision-34,
 /// J5d): the block with each instruction's flag writes after its store.
 pub fn direct_unit_ir(ir: &crate::ir::IrBlock) -> crate::ir::IrBlock {

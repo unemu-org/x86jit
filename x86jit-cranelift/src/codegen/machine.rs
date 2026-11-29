@@ -43,6 +43,13 @@ pub(crate) struct MachineLowering {
     /// A real-mode Direct block (decision-34 §3, J5d): its instructions are
     /// classified by `lowered_direct_instruction`.
     direct: bool,
+    /// An unpaged Checked block (decision-34 §3, J5e): its instructions are
+    /// classified by `lowered_checked_instruction`, its `Address` checks are
+    /// the live rule of its regime, and a taken Jcc or checked LOOP target
+    /// is checked against the live CS cache.
+    checked: bool,
+    /// A Checked block of the V86 regime (`virtual8086_access`).
+    v86: bool,
 }
 
 impl MachineLowering {
@@ -59,6 +66,10 @@ impl MachineLowering {
             exit: abi::machine_exit(ir),
             tags: abi::tag_offsets(ir.legacy_context.map_or(0, |c| c.cpl)),
             direct: abi::direct_block(ir),
+            checked: abi::checked_block(ir),
+            v86: ir
+                .legacy_context
+                .is_some_and(|c| c.regime == x86jit_core::legacy::MachineRegime::Virtual8086),
         }
     }
 }
@@ -122,8 +133,11 @@ impl Translator<'_, '_> {
             .iter()
             .position(|op| matches!(op, IrOp::InsnStart { .. }))
             .unwrap_or(body.len());
-        let lowered = if self.machine.as_ref().unwrap().direct {
+        let machine = self.machine.as_ref().unwrap();
+        let lowered = if machine.direct {
             abi::lowered_direct_instruction(&body[..end])
+        } else if machine.checked {
+            abi::lowered_checked_instruction(&body[..end], machine.v86)
         } else {
             abi::lowered_instruction(&body[..end])
         };
@@ -232,6 +246,25 @@ impl Translator<'_, '_> {
                 let ac = self.builder.ins().band_imm_s(both, 1 << 18);
                 let deferred = self.builder.ins().icmp_imm_s(IntCC::NotEqual, ac, 0);
                 self.machine_defer_if(deferred);
+                Some(false)
+            }
+            // Decision-34 §3 (J5e): every operand check of an unpaged Checked
+            // block, the interpreter's function of its regime
+            // (`machine_real_address`, `machine_v86_address`).
+            IrOp::Legacy(LegacyOp::Address {
+                dst,
+                segment,
+                offset,
+                bytes,
+                ..
+            }) if self.machine.as_ref().unwrap().checked => {
+                let offset = self.val(*offset);
+                let linear = if self.machine.as_ref().unwrap().v86 {
+                    self.machine_v86_address(*segment, offset, *bytes)
+                } else {
+                    self.machine_real_address(*segment, offset, *bytes)
+                };
+                self.set(*dst, linear);
                 Some(false)
             }
             // The live segment check of a Flat32 FS or GS operand (decision-32
@@ -405,11 +438,20 @@ impl Translator<'_, '_> {
             IrOp::Legacy(LegacyOp::Loop {
                 kind,
                 count_bits,
+                check_target,
                 taken,
                 next,
-                ..
             }) => {
-                self.machine_loop(*kind, *count_bits / 8, u64::from(*taken), u64::from(*next));
+                // J5e: a Checked block checks a taken target against the
+                // live CS cache (`interp::legacy::loop_ip`).
+                let check = *check_target && self.machine.as_ref().unwrap().checked;
+                self.machine_loop(
+                    *kind,
+                    *count_bits / 8,
+                    u64::from(*taken),
+                    u64::from(*next),
+                    check,
+                );
                 Some(true)
             }
             // The compact real-mode LOOP, LOOPE, LOOPNE and JCXZ of a Direct
@@ -421,7 +463,7 @@ impl Translator<'_, '_> {
                 taken,
                 fallthrough,
             } => {
-                self.machine_loop(*kind, 2, *taken & 0xffff, *fallthrough);
+                self.machine_loop(*kind, 2, *taken & 0xffff, *fallthrough, false);
                 Some(true)
             }
             // Decision-34 §3 (J5d): the Direct data gate, the model-constant
@@ -495,6 +537,14 @@ impl Translator<'_, '_> {
                 self.builder.seal_block(tk);
                 self.builder.seal_block(fl);
                 self.builder.switch_to_block(tk);
+                // J5e: a taken target of a Checked block is checked against
+                // the live CS cache, as the interpreter's `target` checks it
+                // (SDM Vol 2A Jcc, "Operation"); the fallthrough is the next
+                // fetch's.
+                if self.machine.as_ref().unwrap().checked {
+                    let refused = self.machine_code_target(*taken & 0xffff_ffff);
+                    self.machine_defer_if(refused);
+                }
                 let target = self.iconst(*taken & 0xffff_ffff);
                 self.store_cpu(self.offsets.rip, target);
                 self.machine_chain();
@@ -624,14 +674,23 @@ impl Translator<'_, '_> {
 
     /// LOOP, LOOPE, LOOPNE or JECXZ/JCXZ with a `width`-byte count (CX or
     /// ECX), as the interpreter's `execute_loop`: the count and the branch.
-    /// Each target is a static exit.
-    fn machine_loop(&mut self, kind: x86jit_core::ir::LoopKind, width: u8, taken: u64, next: u64) {
+    /// Each target is a static exit. With `check` (a Checked block, J5e) a
+    /// taken target past the live CS limit defers before the count commit
+    /// (`interp::legacy::loop_ip`; SDM Vol 2A LOOP/LOOPcc, "Operation").
+    fn machine_loop(
+        &mut self,
+        kind: x86jit_core::ir::LoopKind,
+        width: u8,
+        taken: u64,
+        next: u64,
+        check: bool,
+    ) {
         use x86jit_core::ir::LoopKind;
         let mask = if width == 2 { 0xffff } else { 0xffff_ffff };
         let ecx = self.read_gpr(1);
         let count = self.builder.ins().band_imm_s(ecx, mask);
-        let take = if matches!(kind, LoopKind::Jcxz) {
-            self.builder.ins().icmp_imm_s(IntCC::Equal, count, 0)
+        let (take, less) = if matches!(kind, LoopKind::Jcxz) {
+            (self.builder.ins().icmp_imm_s(IntCC::Equal, count, 0), None)
         } else {
             let less = self.builder.ins().iadd_imm_s(count, -1);
             let less = self.builder.ins().band_imm_s(less, mask);
@@ -647,9 +706,16 @@ impl Translator<'_, '_> {
                 }
                 _ => more,
             };
-            self.write_gpr(1, less, width);
-            take
+            (take, Some(less))
         };
+        if check {
+            let refused = self.machine_code_target(taken);
+            let refused = self.builder.ins().band(refused, take);
+            self.machine_defer_if(refused);
+        }
+        if let Some(less) = less {
+            self.write_gpr(1, less, width);
+        }
         let tk = self.builder.create_block();
         let fl = self.builder.create_block();
         self.builder.ins().brif(take, tk, &[], fl, &[]);
@@ -663,6 +729,121 @@ impl Translator<'_, '_> {
         let target = self.iconst(next);
         self.store_cpu(self.offsets.rip, target);
         self.machine_chain();
+    }
+
+    /// The live CS check of a near transfer's constant `target` in a Checked
+    /// block (decision-34 §3, J5e): the interpreter's `target`, a one-byte
+    /// execute check of `legacy::access` on CS. Real mode checks the
+    /// unusable marker and the limit; a V86 CS cache is the fixed 9Bh form
+    /// with a FFFFh limit (`legacy::virtual8086_context`), for which the
+    /// rule is the same. Returns an I8 set when the transfer must defer.
+    fn machine_code_target(&mut self, target: u64) -> Value {
+        let (limit, unusable) = self.machine_segment_bounds(x86jit_core::legacy::SegmentId::Cs);
+        let beyond = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThan, limit, target as i64);
+        let unusable = self.builder.ins().icmp_imm_s(IntCC::NotEqual, unusable, 0);
+        self.builder.ins().bor(beyond, unusable)
+    }
+
+    /// The live limit and unusable marker of `segment`'s cache, zero-extended.
+    fn machine_segment_bounds(
+        &mut self,
+        segment: x86jit_core::legacy::SegmentId,
+    ) -> (Value, Value) {
+        let field = |f: usize| Self::machine_cache_field(segment, f);
+        let limit = self.builder.ins().uload32(
+            MemFlagsData::trusted(),
+            self.cpu,
+            field(std::mem::offset_of!(
+                x86jit_core::legacy::SegmentCache,
+                limit
+            )),
+        );
+        let unusable = self.builder.ins().uload8(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.cpu,
+            field(std::mem::offset_of!(
+                x86jit_core::legacy::SegmentCache,
+                unusable
+            )),
+        );
+        (limit, unusable)
+    }
+
+    /// The `CpuState` offset of field `f` of `segment`'s cache.
+    fn machine_cache_field(segment: x86jit_core::legacy::SegmentId, f: usize) -> i32 {
+        use x86jit_core::legacy::{LegacyCpuState, SegmentCache};
+        (std::mem::offset_of!(x86jit_core::CpuState, legacy)
+            + std::mem::offset_of!(LegacyCpuState, segments)
+            + segment as usize * std::mem::size_of::<SegmentCache>()
+            + f) as i32
+    }
+
+    /// A big-real `Address` (decision-34 §3, J5e): `legacy::access` with
+    /// CR0.PE clear, which checks no rights and no expand-down (SDM Vol 3B
+    /// §23.1.1; decision-18 §1, the retained limit): the live cache usable
+    /// and the whole operand within its limit, else a defer and the
+    /// interpreter's #GP or #SS (80386 PRM §14.6 Table 14-1). Linear =
+    /// base + offset mod 2^32.
+    fn machine_real_address(
+        &mut self,
+        segment: x86jit_core::legacy::SegmentId,
+        offset: Value,
+        bytes: u8,
+    ) -> Value {
+        let (limit, unusable) = self.machine_segment_bounds(segment);
+        let base = self.builder.ins().uload32(
+            MemFlagsData::trusted(),
+            self.cpu,
+            Self::machine_cache_field(
+                segment,
+                std::mem::offset_of!(x86jit_core::legacy::SegmentCache, base),
+            ),
+        );
+        let last = self
+            .builder
+            .ins()
+            .iadd_imm_s(offset, i64::from(bytes.saturating_sub(1)));
+        let beyond = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThan, last, limit);
+        let unusable = self.builder.ins().icmp_imm_s(IntCC::NotEqual, unusable, 0);
+        let refused = self.builder.ins().bor(beyond, unusable);
+        self.machine_defer_if(refused);
+        let linear = self.builder.ins().iadd(base, offset);
+        self.builder.ins().band_imm_s(linear, 0xffff_ffff)
+    }
+
+    /// A V86 `Address` (decision-34 §3, J5e): `legacy::virtual8086_access`,
+    /// the whole operand within FFFFh (80386 PRM §15.1.2 p. 15-2; SDM Vol 3B
+    /// §23.2 p. 23-5), else a defer and the interpreter's #GP or #SS; linear
+    /// = (selector << 4) + offset, the selector read live.
+    fn machine_v86_address(
+        &mut self,
+        segment: x86jit_core::legacy::SegmentId,
+        offset: Value,
+        bytes: u8,
+    ) -> Value {
+        use x86jit_core::legacy::SegmentId;
+        self.machine_direct_gate(offset, bytes);
+        let field = match segment {
+            SegmentId::Cs => std::mem::offset_of!(x86jit_core::CpuState, cs),
+            SegmentId::Ds => std::mem::offset_of!(x86jit_core::CpuState, ds),
+            SegmentId::Es => std::mem::offset_of!(x86jit_core::CpuState, es),
+            SegmentId::Ss => std::mem::offset_of!(x86jit_core::CpuState, ss),
+            SegmentId::Fs => std::mem::offset_of!(x86jit_core::CpuState, fs),
+            SegmentId::Gs => std::mem::offset_of!(x86jit_core::CpuState, gs),
+        } as i32;
+        let selector =
+            self.builder
+                .ins()
+                .uload16(types::I64, MemFlagsData::trusted(), self.cpu, field);
+        let base = self.builder.ins().ishl_imm_s(selector, 4);
+        self.builder.ins().iadd(base, offset)
     }
 
     /// The real-mode whole-operand gate of `size` bytes at `offset`

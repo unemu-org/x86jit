@@ -24,16 +24,16 @@ use x86jit_core::{
     SegmentCache, StepOptions, StepStop, SystemSegment, Vcpu, Vm, VmConfig,
 };
 
-const MODELS: [CpuModel; 2] = [CpuModel::I80386, CpuModel::I80486Dx];
-const MEMORY: u64 = 0x20_0000;
-const CODE_SEGMENT: u16 = 0x1000;
-const CODE: u64 = (CODE_SEGMENT as u64) << 4;
+pub(super) const MODELS: [CpuModel; 2] = [CpuModel::I80386, CpuModel::I80486Dx];
+pub(super) const MEMORY: u64 = 0x20_0000;
+pub(super) const CODE_SEGMENT: u16 = 0x1000;
+pub(super) const CODE: u64 = (CODE_SEGMENT as u64) << 4;
 /// The device page (a Trap region), reached through FS = A000h.
-const MMIO: u64 = 0xa_0000;
+pub(super) const MMIO: u64 = 0xa_0000;
 const TSS: u64 = 0x3000;
 const IO_MAP: u16 = 0x80;
 /// The port whose Fallback ends a program.
-const END: u16 = 0x48;
+pub(super) const END: u16 = 0x48;
 const _: () = assert!(END == 0x48);
 /// The ES values the mixed program rotates through.
 const ROTATE: u16 = 0x9000;
@@ -49,13 +49,13 @@ const ROTATE: u16 = 0x9000;
 /// seventh. MMIO reads return the address and position, writes are
 /// accepted, and `MMIO + F0h` falls back.
 #[derive(Default)]
-struct Recorder {
-    requests: Vec<DeviceRequest>,
-    latch: u16,
-    high: bool,
-    intr: bool,
+pub(super) struct Recorder {
+    pub(super) requests: Vec<DeviceRequest>,
+    pub(super) latch: u16,
+    pub(super) high: bool,
+    pub(super) intr: bool,
     /// The code byte a write to port 45h patches (offset in CS).
-    patch: u64,
+    pub(super) patch: u64,
 }
 
 impl DeviceIo for Recorder {
@@ -138,7 +138,7 @@ impl DeviceIo for Recorder {
     }
 }
 
-fn assemble(at: u64, build: impl FnOnce(&mut CodeAssembler)) -> Vec<u8> {
+pub(super) fn assemble(at: u64, build: impl FnOnce(&mut CodeAssembler)) -> Vec<u8> {
     let mut a = CodeAssembler::new(16).unwrap();
     build(&mut a);
     a.assemble(at).unwrap()
@@ -151,7 +151,7 @@ const MIXED: u64 = 0x300;
 /// The firmware-style timer read in a udelay-style busy wait: `loops` waits
 /// of `DELTA` ticks, each calling the timer routine (OUT 43h, IN 40h twice,
 /// ES reloaded twice, RETD) until the deadline passes.
-fn timer_program(v86: bool) -> Vec<(u64, Vec<u8>)> {
+pub(super) fn timer_program(v86: bool) -> Vec<(u64, Vec<u8>)> {
     let segment = if v86 { 0x9000u32 } else { 0 };
     let at = |offset: u32| {
         if v86 {
@@ -233,7 +233,7 @@ fn timer_program(v86: bool) -> Vec<(u64, Vec<u8>)> {
 /// an INTR change), MMIO reads and writes, ES reloaded with rotating values,
 /// a store into an immediate later in the same block, and STI/CLI windows.
 /// Returns the program and the offset of the patched `ADD EBP, imm8`.
-fn mixed_program() -> (Vec<(u64, Vec<u8>)>, u64) {
+pub(super) fn mixed_program() -> (Vec<(u64, Vec<u8>)>, u64) {
     let main = assemble(0, |a| {
         let mut top = a.create_label();
         a.set_label(&mut top).unwrap();
@@ -305,7 +305,7 @@ fn mixed_program() -> (Vec<(u64, Vec<u8>)>, u64) {
 
 /// The state a program runs in.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Env {
+pub(super) enum Env {
     /// Big real mode: DS, ES, FS and GS keep 4 GiB limits.
     BigReal,
     /// Unpaged V86 at this IOPL, the TSS bitmap permitting every port but
@@ -356,7 +356,26 @@ fn machine(
     loops: u32,
     blocks: bool,
 ) -> (Vm, Vcpu) {
-    let mut vm = Vm::new(VmConfig::flat(MEMORY));
+    machine_on(
+        Vm::new(VmConfig::flat(MEMORY)),
+        model,
+        env,
+        program,
+        loops,
+        blocks,
+    )
+}
+
+/// [`machine`] on `vm`, a flat VM of `MEMORY` bytes with nothing mapped
+/// (decision-34 J5e's witnesses pass one with the JIT backend).
+pub(super) fn machine_on(
+    mut vm: Vm,
+    model: CpuModel,
+    env: Env,
+    program: &[(u64, Vec<u8>)],
+    loops: u32,
+    blocks: bool,
+) -> (Vm, Vcpu) {
     vm.set_cpu_model(model);
     vm.set_exception_delivery(ExceptionDelivery::Outward);
     vm.set_checked_blocks_for_test(blocks);
@@ -464,7 +483,7 @@ fn machine(
 }
 
 /// The registers without the retry ledger's dead entries.
-fn live(cpu: &CpuState) -> String {
+pub(super) fn live(cpu: &CpuState) -> String {
     let mut cpu = cpu.clone();
     cpu.mmio_parts[usize::from(cpu.mmio_parts_len)..].fill((0, 0));
     format!("{cpu:?}")
@@ -632,10 +651,10 @@ fn lockstep(
     panic!("{what}: the program did not end");
 }
 
-const BUDGETS: [u64; 8] = [1, 2, 3, 7, 13, 64, 997, 100_000];
+pub(super) const BUDGETS: [u64; 8] = [1, 2, 3, 7, 13, 64, 997, 100_000];
 
 /// A mixed schedule: every budget of `BUDGETS` in turn, rotated by `seed`.
-fn schedule(seed: usize) -> impl FnMut(usize) -> u64 {
+pub(super) fn schedule(seed: usize) -> impl FnMut(usize) -> u64 {
     move |call| BUDGETS[(call * 5 + seed) % BUDGETS.len()]
 }
 
@@ -695,7 +714,7 @@ fn checked_device_outcomes_match_the_one_instruction_lift() {
 /// §§12.9.1-12.9.2); SMSW and LMSW; an INT 21h and IRET round trip through
 /// the IVT; the PIT-like reads; the A20 and deadline port 49h; the NMI and
 /// host-stop port 4Ah; and a load through FS above 1 MiB, which A20 decides.
-fn firmware_program() -> Vec<(u64, Vec<u8>)> {
+pub(super) fn firmware_program() -> Vec<(u64, Vec<u8>)> {
     const BODY: u64 = 0x400;
     let main = assemble(0, |a| {
         let mut top = a.create_label();
@@ -747,7 +766,7 @@ fn firmware_program() -> Vec<(u64, Vec<u8>)> {
 /// The 80286 in real mode with a LOADALL-style DS (`Env::Real286`): ports,
 /// ES reloaded with rotating values, loads through DS, effects, Fallback and
 /// an INT 21h and IRET round trip, in 16-bit code.
-fn real286_program() -> Vec<(u64, Vec<u8>)> {
+pub(super) fn real286_program() -> Vec<(u64, Vec<u8>)> {
     let main = assemble(0, |a| {
         let mut top = a.create_label();
         a.set_label(&mut top).unwrap();
@@ -780,7 +799,7 @@ fn real286_program() -> Vec<(u64, Vec<u8>)> {
 /// TSS bitmap permits, ES and FS loaded from the GDT inside the block, MMIO
 /// through FS, a denied IN, CLI and INT 21h (each #GP) after committed
 /// instructions of their block, an effect port and a Fallback.
-fn protected_program() -> Vec<(u64, Vec<u8>)> {
+pub(super) fn protected_program() -> Vec<(u64, Vec<u8>)> {
     let main = assemble(0, |a| {
         let mut top = a.create_label();
         a.set_label(&mut top).unwrap();

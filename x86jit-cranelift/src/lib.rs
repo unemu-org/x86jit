@@ -4349,9 +4349,9 @@ impl Shared {
 
     /// Decision-30 §2: whether a background request carries Machine IR, and
     /// the access configuration its helpers take. Only the Flat32 class is
-    /// admitted, paged or not, at CPL 0 or 3 (decision-32 §2), and real-mode
-    /// Direct blocks (decision-34, J5d); any other Machine IR fails
-    /// deterministically.
+    /// admitted, paged or not, at CPL 0 or 3 (decision-32 §2), real-mode
+    /// Direct blocks (decision-34, J5d) and unpaged Checked blocks (J5e);
+    /// any other Machine IR fails deterministically.
     fn machine_request_config(req: &TierUpRequest) -> Option<u64> {
         let TierUpUnit::Block(ir) = &req.unit else {
             return None;
@@ -4374,12 +4374,14 @@ impl Shared {
         access_config: u64,
         finish: impl FnOnce(&Self, &mut Jit, PendingCode) -> Publication<T>,
     ) -> Result<T, CompileError> {
-        // Flat32 (decision-30, decision-32) and real-mode Direct blocks of
-        // the 80386 and the Intel486 (decision-34 §2, J5d).
+        // Flat32 (decision-30, decision-32), real-mode Direct blocks of the
+        // 80386 and the Intel486 (decision-34 §2, J5d) and their unpaged
+        // Checked blocks, big real and V86 (J5e).
         if ir
             .legacy_context
             .is_none_or(|c| c.segment_class != x86jit_core::SegmentClass::Flat32)
             && !x86jit_core::jit_abi::machine::direct_block(ir)
+            && !x86jit_core::jit_abi::machine::checked_block(ir)
         {
             return Err(CompileError::BackendError);
         }

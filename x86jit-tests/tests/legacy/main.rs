@@ -69,6 +69,7 @@ mod legacy_v86_round_trip;
 mod legacy_x87_absent;
 mod legacy_x87_bcd;
 mod machine_after_demo;
+mod machine_big_real;
 mod machine_determinism;
 mod machine_flag_elision;
 mod machine_flag_reuse;

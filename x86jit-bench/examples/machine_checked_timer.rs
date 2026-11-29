@@ -7,7 +7,8 @@
 //! the busy wait calls it until a deadline passes.
 //!
 //! Arguments: steps per sample (default 4M), samples (default 3), optional
-//! path (`bigreal`, `v86`; default both). Path `paged-after` runs the big
+//! path (`bigreal`, `v86`; default both; `bigreal-bg` and `v86-bg` compile
+//! the Checked blocks with background tier-up at T1 = 50, decision-34 J5e). Path `paged-after` runs the big
 //! real loop to warm up, then a paged Flat32 register loop on the same vCPU
 //! in calls of 64 steps, as a protected-mode operating system runs long
 //! after its firmware (the in-block hook's cost per run). MACHINE32_MODEL=486 selects the
@@ -176,9 +177,22 @@ pub fn program(v86: bool) -> [(u64, Vec<u8>); 3] {
     [(0, main), (WAIT, wait), (TIMER, timer)]
 }
 
-/// A Machine with the program loaded and the vCPU at CS:0 with EDI = `loops`.
-pub fn machine(model: CpuModel, v86: bool, loops: u32) -> (Vm, Vcpu) {
-    let mut vm = Vm::new(VmConfig::flat(MEMORY));
+/// A Machine with the program loaded and the vCPU at CS:0 with EDI = `loops`;
+/// with `jit`, the Cranelift backend and background tier-up at T1 = 50.
+pub fn machine(model: CpuModel, v86: bool, loops: u32, jit: bool) -> (Vm, Vcpu) {
+    let mut vm = if jit {
+        let mut vm = Vm::with_backend(
+            VmConfig::flat(MEMORY),
+            Box::new(x86jit_cranelift::JitBackend::with_opt_level(
+                x86jit_cranelift::OptLevel::Speed,
+            )),
+        );
+        vm.set_tier_up_after(Some(50));
+        vm.set_tier_up_background(true);
+        vm
+    } else {
+        Vm::new(VmConfig::flat(MEMORY))
+    };
     vm.set_cpu_model(model);
     vm.set_exception_delivery(ExceptionDelivery::Outward);
     vm.map(0, MEMORY as usize, Prot::RWX, RegionKind::Ram)
@@ -232,7 +246,7 @@ fn paged_after(model: CpuModel, steps: u64, samples: usize) {
     const LOOP: u64 = 0x3_0000;
     let mut rates = vec![];
     for _ in 0..samples {
-        let (vm, mut cpu) = machine(model, false, u32::MAX);
+        let (vm, mut cpu) = machine(model, false, u32::MAX, false);
         let mut pit = Pit::default();
         // Two firmware runs: the first hands its ports off, the second
         // completes them in its blocks.
@@ -301,14 +315,15 @@ fn main() {
             paged_after(model, steps, samples);
             continue;
         }
-        let v86 = match path {
+        let jit = path.ends_with("-bg");
+        let v86 = match path.trim_end_matches("-bg") {
             "bigreal" => false,
             "v86" => true,
             _ => panic!("unknown path {path}"),
         };
         let mut rates = vec![];
         for _ in 0..samples {
-            let (vm, mut cpu) = machine(model, v86, u32::MAX);
+            let (vm, mut cpu) = machine(model, v86, u32::MAX, jit);
             let mut pit = Pit::default();
             // Warm-up.
             let warm = cpu

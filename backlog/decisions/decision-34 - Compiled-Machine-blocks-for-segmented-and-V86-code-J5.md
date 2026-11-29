@@ -476,3 +476,90 @@ CS-aware return ring land here first. None changes an answered question.
     9,345 retired (0.6 % of the run); big real (Checked) is 98.1 % of it and Direct real mode
     none, so J5d compiles none of the guest's real-mode piece. Its 2-4-instruction big-real
     blocks are the follow-up of note 1.
+
+## Implementation notes (2026-11-29, J5e, proposed record diff)
+
+Recorded while implementing J5e (bead xj-to9.105): the follow-up of J5d note 1, on top of the
+interpreter's multi-instruction unpaged Checked blocks (xj-to9.103) and its live-segment Checked
+lift (xj-to9.104). It amends §2's "Stays interpreted" row for Checked one-instruction blocks: an
+unpaged Checked state now lifts ordinary multi-instruction blocks, and J5e compiles them. None
+changes an answered question.
+
+1. **What E2 admits (§2).** An unpaged Checked block on its ordinary walk (`BlockWalk::Direct`,
+   which `BlockWalk::for_checked` gives a block of `checked_ordinary` ops), in big real mode
+   (regime Real: CR0.PE clear with a cache kept from protected mode, or a reset fetch) or in V86
+   (regime Virtual8086, PG = 0), on the 80386 and the Intel486, whose first instruction the
+   lowering completes, and whose bytes lie in one 4 KiB linear page (`checked_page`: the lift
+   keeps a first instruction that straddles a page, whose bus span under A20 off at the 1 MiB
+   wrap would not be one span). The one-instruction Checked blocks (retries, task
+   continuations, Direct-shaped SMC pages, the test-only reference) take the Checked or
+   Protected walk and stay interpreted. So do Checked protected-mode states (regime
+   Protected), the 80286 (the LOADALL-style real-mode state) and paged V86 (J5c). Scripted mode
+   keeps its J2 class.
+2. **The key (§4).** Unchanged from J5d: `code_segment` names the whole CS cache (base, limit,
+   attributes) of every non-Flat32 unit, so a big-real CS with a retained limit or CS.D = 1 keys
+   its own units; regime, class, CS.D, SS.B, CPL, PG, A20 and CR0.AM are `key_flags`. The
+   Checked lift bakes no data cache (xj-to9.103), so nothing else is keyed. The bus address is
+   `code_linear` (the CS cache's base plus IP: a protected-mode base kept in big real mode, the
+   reset base, CS << 4 in V86), never base 0. The shadow return ring is now emptied when any
+   field of the CS cache differs from the one its frames were pushed under, not only the base:
+   a real-mode mode switch can keep the base and change the limit, against which the
+   continuation's lift checked its fetches. A `RET_LINK`'s slot (decision-31 §2.4) is filled
+   only by an entry under the CS cache the link was left under (`Fill::admits`), which
+   enforces §7's "the slot was filled from a turn under the source's CS": a delivery that
+   retires nothing (an NMI, an IRQ, a fault through the IVT) can move CS between the leave
+   and the entry, and in big real mode keeps CS's limit and attributes, so a handler at the
+   same IP had the same key flags and would have been linked as the successor.
+3. **Address formation (§3).** Every data, stack and code-segment operand of a Checked lift is a
+   live `Address` check, lowered as the interpreter's own function for the regime, op for op:
+   - big real: `legacy::access` with CR0.PE clear checks no rights and no expand-down (the
+     unusable marker and the whole-operand limit of the live cache; SDM Vol 3B §23.1.1,
+     decision-18 §1), linear = base + offset mod 2^32, the base read from the cache and never
+     formed as selector << 4;
+   - V86: `legacy::virtual8086_access`, offset + size − 1 ≤ FFFFh and linear =
+     (selector << 4) + offset with the selector read live (80386 PRM §15.1.2 p. 15-2).
+   A failure defers at the instruction's start and the interpreter raises #GP(0) or #SS(0). The
+   linear address enters J2's unpaged view, whose fill applies A20 and the bus mask. A taken Jcc
+   and a checked LOOP target are checked against the live CS cache (unusable, limit) as the
+   interpreter's `target` does (SDM Vol 2A Jcc and LOOP/LOOPcc, "Operation"); LOOP's check
+   precedes its count write, so a deferred LOOP has written nothing. A near JMP, CALL or RET
+   carries the lift's `Address` execute check on CS. CS is the key's whenever a unit runs, and
+   is read live like the rest. The Checked lift already moves each instruction's flag writes
+   past its store (`defer_store_flags`), so no unit copy is needed (J5d note 5).
+4. **What stays interpreted:** DS, ES, FS and GS loads (as in J5d: the instruction defers and the
+   interpreted rest of the block performs the load, reports the context change and derives
+   the class again); SS loads, far transfers, INT n, IRET, HLT, STI, strings, x87, locked
+   operands, CR moves and mode switches (unconditional defers, or blocks of their own outside
+   the ordinary walk). In V86, IN and OUT carry the TSS bitmap test (`Privileged`, never
+   lowered: V86 consults the bitmap and not IOPL; SDM Vol 1 §20.5.2 pp. 20-4-5, 80386 PRM
+   §8.3.2 pp. 8-5-6) and defer, and the IOPL-sensitive CLI, STI, PUSHF, POPF, INT n and IRET
+   are singletons outside the ordinary walk. In big real mode IN, OUT and CLI lower as in a
+   Direct block, IN and OUT through `in_block_port`.
+5. **The DEFER suffix.** A deferred Checked unit's rest takes its ordinary walk from the
+   instruction's op (`execute_instructions_from`, the V86 pass in V86), with the armed in-block
+   hook advanced to the ordinal, so a port the pass serves in process (`BlockPass::port`)
+   reports the positions the whole block's walk reports. A deferred IN or OUT of a served port
+   in a run without the hook asks for it (`want_port`, J5d note 8).
+6. **Measured** (release, macOS arm64, host instructions per step). `machine32_loops`
+   `machine-bigreal-bg` (new; DS, ES, FS and GS with 4 GiB limits) register / memory /
+   callret: 21.0 / 37.2 / 70.4, steady over five rounds of 2 M iterations; with the fill's CS
+   compare (note 2) 21.2 / 37.4 / 71.0, and `machine-real16-bg` 20.6 / 36.6 / 63.0 (gate 42 / 74 / 128,
+   twice J5d's `machine-real16-bg`; interpreted `machine-bigreal` 485 / 641 / 1250).
+   `machine_checked_timer` (`-bg` paths, new): big real 800.3 → 499.5, unpaged V86 821.4 →
+   553.1; the routine's two ES loads defer every call, and V86's IN and OUT stay interpreted.
+   Against 7e571aed: the compiled `-bg` cells (protected32, paged32, paged32-cpl3, real16)
+   -1.6 to -3.2 %; the interpreted machine32_loops cells (protected32, paged32, real16,
+   protected16, paged-v86) within ±0.01 %; `real16_loops`, all 144 cells within ±0.05 %.
+7. **Witnesses.** `machine_big_real` (new): the `legacy_checked_blocks` programs (the timer loop
+   with in-block ports, big real and V86 at IOPL 3, at every budget 1-64; ports of every
+   outcome, MMIO, ES reloads, a store into the running block, V86 at IOPL 3 and 0; the
+   unreal-mode entry with FS at 4 GiB and loads above 1 MiB, A20 on and off and switched by a
+   port) in lockstep with the interpreter on the 80386 and the Intel486, Forced, Delayed(1),
+   Delayed(3), background T1 = 1 and 3, eight budgets and a mixed schedule, chains off; #GP at
+   every offset around a retained data limit above 1 MiB and past FFFFFFFFh (the linear address
+   wrapping mod 2^32), for loads and stores of 1, 2 and 4 bytes with A20 on and off; #SS at
+   every SP around 0 and FFFFh and around an SS limit of 7FFFh, for pushes, pops, CALL and RET;
+   #GP at a taken Jcc and a taken LOOP one byte past a retained CS limit; a routine on another
+   page rewritten through a CS-override store with CS base 10000h; the 80286's Checked real
+   mode and a Checked protected-mode state compile nothing. Dropping the limit check or the
+   CS target check fails them.

@@ -173,6 +173,67 @@ pub(crate) fn direct_unit_ir(ir: &IrBlock) -> IrBlock {
     }
 }
 
+/// An op a compiled Machine block of an unpaged Checked block lowers
+/// (decision-34 §3, J5e), besides the Flat32 set of [`lowered_op`]. Every
+/// data, stack and code-segment operand of a Checked lift is a live
+/// `Address` check (xj-to9.103: the Checked lift bakes no cache), lowered
+/// as the interpreter's passing set: `legacy::access` with CR0.PE clear in
+/// big real mode (the unusable marker and the whole-operand limit of the
+/// live cache, linear = base + offset mod 2^32; SDM Vol 3B §23.1.1,
+/// decision-18 §1), `legacy::virtual8086_access` in V86 (offset + size − 1
+/// ≤ FFFFh, linear = (selector << 4) + offset; 80386 PRM §15.1.2 p. 15-2).
+/// Execute checks included: a near transfer's target is checked against
+/// the live CS cache, which the unit's key names. LOOP's checked target
+/// lowers with that check before its count commit (SDM Vol 2A LOOP/LOOPcc,
+/// "Operation"). In big real mode IN, OUT and CLI lower as in a Direct
+/// block (no IOPL test in real mode, SDM Vol 2A IN, "Real-Address Mode
+/// Exceptions"). In V86 an IN or OUT carries its I/O permission bitmap
+/// test (`Privileged`, never lowered: V86 consults the TSS bitmap and not
+/// IOPL, SDM Vol 1 §20.5.2 pp. 20-4-5, 80386 PRM §8.3.2 pp. 8-5-6), and
+/// CLI, STI, PUSHF, POPF, INT n and IRET are blocks of their own outside
+/// the ordinary walk (`BlockWalk::for_checked`), so none of them compiles.
+/// A segment load is not lowered: its instruction defers.
+pub(crate) fn checked_op(op: &IrOp, v86: bool) -> bool {
+    match op {
+        IrOp::Legacy(L::Address { .. } | L::Loop { .. }) => true,
+        IrOp::PortIo { size, .. } => !v86 && matches!(size, 1 | 2 | 4),
+        IrOp::SetIf { value: false } => !v86,
+        IrOp::Legacy(L::Flat32Address { .. } | L::SegmentedAddress { .. }) => false,
+        _ => lowered_op(op),
+    }
+}
+
+/// Whether a block is an unpaged Checked block a compiled Machine block may
+/// run (decision-34 §2, J5e): big real mode (CR0.PE clear with a cache kept
+/// from protected mode, or a reset fetch) or unpaged V86, on the 80386 or
+/// the Intel486, whose first instruction the lowering completes. The
+/// dispatcher admits it only on its ordinary walk (`BlockWalk::Direct`,
+/// which `BlockWalk::for_checked` gives a block of `checked_ordinary` ops);
+/// the one-instruction Checked blocks take the Checked or Protected walk and
+/// stay interpreted. The 80286 stays interpreted (decision-23 §8).
+#[inline]
+pub(crate) fn checked_block(ir: &IrBlock) -> bool {
+    let Some(c) = ir.legacy_context else {
+        return false;
+    };
+    let v86 = c.regime == crate::MachineRegime::Virtual8086;
+    c.segment_class == crate::SegmentClass::Checked
+        && (v86 || c.regime == crate::MachineRegime::Real)
+        && c.generation == crate::CpuGeneration::I386
+        && !c.paging_enabled
+        && {
+            let ops = match ir.ops.first() {
+                Some(IrOp::InsnStart { .. }) => &ir.ops[1..],
+                _ => &ir.ops[..],
+            };
+            let end = ops
+                .iter()
+                .position(|op| matches!(op, IrOp::InsnStart { .. }))
+                .unwrap_or(ops.len());
+            lowered_checked_instruction(&ops[..end], v86)
+        }
+}
+
 /// An op a compiled Machine block lowers only as the one instruction of a
 /// singleton block outside the ordinary walk (`system_singleton`, xj-to9.79):
 /// the IOPL test of CLI, STI, IN and OUT, read live (decision-30 §7); CLI and
@@ -373,7 +434,8 @@ pub(crate) fn popf(cpu: &mut CpuState, image: u32, size: u8) -> u64 {
 /// Whether a lowered op can end its instruction with a defer in compiled code
 /// (decision-30 §3): an access, the 4 GiB operand check, a divide error. A
 /// Flat32 jump, branch or loop cannot fail: its target is masked to the
-/// operand size and CS's limit is 0xFFFFFFFF.
+/// operand size and CS's limit is 0xFFFFFFFF. In a Checked block (J5e) a
+/// taken Jcc or a checked LOOP target is checked against the CS limit.
 fn fallible(op: &IrOp) -> bool {
     matches!(
         op,
@@ -381,6 +443,7 @@ fn fallible(op: &IrOp) -> bool {
             | IrOp::Store { .. }
             | IrOp::Div { .. }
             | IrOp::SegLimitCheck { .. }
+            | IrOp::Branch { .. }
             | IrOp::Legacy(
                 L::Flat32Address { .. }
                     | L::Address { .. }
@@ -388,6 +451,10 @@ fn fallible(op: &IrOp) -> bool {
                     | L::Privileged { .. }
                     | L::Flags { .. }
                     | L::DirectStackAddress { .. }
+                    | L::Loop {
+                        check_target: true,
+                        ..
+                    }
             )
             | IrOp::PortIo { .. }
     ) || string_op(op)
@@ -453,6 +520,12 @@ pub(crate) fn lowered_instruction(ops: &[IrOp]) -> bool {
 /// (`direct_block`): its ops are [`direct_op`]s, under the same rule.
 pub(crate) fn lowered_direct_instruction(ops: &[IrOp]) -> bool {
     lowered_instruction_with(ops, direct_op)
+}
+
+/// [`lowered_instruction`] for an instruction of an unpaged Checked block
+/// (`checked_block`): its ops are [`checked_op`]s, under the same rule.
+pub(crate) fn lowered_checked_instruction(ops: &[IrOp], v86: bool) -> bool {
+    lowered_instruction_with(ops, |op| checked_op(op, v86))
 }
 
 fn lowered_instruction_with(ops: &[IrOp], lowered: impl Fn(&IrOp) -> bool) -> bool {
