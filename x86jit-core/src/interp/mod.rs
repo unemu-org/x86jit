@@ -1456,8 +1456,36 @@ trait InstructionExecutor<'ir> {
     ) -> Option<WalkResult> {
         None
     }
+    /// Whether [`Self::fused_stack`] runs stack headers. A constant of the
+    /// executor, so the walks of the others compile without the header's arm.
+    fn fuses(&self) -> bool {
+        false
+    }
+    /// A Flat32 stack header (`lift::fused`, xj-to9.96) whose sequence starts
+    /// `sequence`: run the sequence's ops as the walk would, or decline, and
+    /// the walk runs them itself.
+    fn fused_stack(
+        &mut self,
+        _header: &crate::legacy::LegacyOp,
+        _sequence: &[IrOp],
+        _cpu: &mut CpuState,
+        _temps: &mut [u64],
+    ) -> Fused {
+        Fused::Declined
+    }
 }
 impl InstructionExecutor<'_> for () {}
+
+/// What an instruction executor did with a stack header
+/// ([`InstructionExecutor::fused_stack`]).
+enum Fused {
+    /// The walk runs the sequence.
+    Declined,
+    /// The sequence's first `n` ops ran.
+    Ran(usize),
+    /// An op of the sequence stopped the walk.
+    Stop(WalkResult),
+}
 
 struct InstructionSlice<'ir, E> {
     ops: &'ir [IrOp],
@@ -1487,6 +1515,20 @@ impl<'ir, E: InstructionExecutor<'ir>> InstructionExecutor<'ir> for InstructionS
         temps: &mut [u64],
     ) -> Option<WalkResult> {
         self.executor.boundary(op_index, guest_addr, cpu, temps)
+    }
+    #[inline(always)]
+    fn fuses(&self) -> bool {
+        self.executor.fuses()
+    }
+    #[inline(always)]
+    fn fused_stack(
+        &mut self,
+        header: &crate::legacy::LegacyOp,
+        sequence: &[IrOp],
+        cpu: &mut CpuState,
+        temps: &mut [u64],
+    ) -> Fused {
+        self.executor.fused_stack(header, sequence, cpu, temps)
     }
 }
 
@@ -1583,6 +1625,28 @@ fn walk_ops<
             IrOp::Legacy(L::I486Gate)
                 if instruction.enabled() && !legacy::alignment_regime(cpu) =>
             {
+                continue;
+            }
+            // A Flat32 stack header (xj-to9.96): the executor runs the
+            // sequence after it in one dispatch, or the walk runs it.
+            IrOp::Legacy(header @ (L::FusedPush32 { .. } | L::FusedPop32 { .. }))
+                if instruction.fuses() =>
+            {
+                match instruction.fused_stack(header, &ops[walk_index..], cpu, temps) {
+                    Fused::Declined => {}
+                    Fused::Ran(n) => {
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        crate::lift::fused::note_taken();
+                        walk.nth(n - 1);
+                        walk_index += n;
+                    }
+                    Fused::Stop(stop) => return stop,
+                }
+                continue;
+            }
+            // Another Machine walk runs the sequence: the header is nothing,
+            // without a dispatch through the executor.
+            IrOp::Legacy(L::FusedPush32 { .. } | L::FusedPop32 { .. }) if instruction.enabled() => {
                 continue;
             }
             // The Machine instruction walks' own operations, in the same
@@ -1844,7 +1908,9 @@ fn walk_ops<
                 L::FusedPush { .. }
                 | L::FusedPop { .. }
                 | L::FusedPush20 { .. }
-                | L::FusedPop20 { .. } => {}
+                | L::FusedPop20 { .. }
+                | L::FusedPush32 { .. }
+                | L::FusedPop32 { .. } => {}
                 op @ L::Loop { .. } => {
                     return match legacy::execute_loop_op(
                         cpu,

@@ -21,6 +21,7 @@ mod legacy_direct;
 mod legacy_direct_parity;
 mod legacy_flat32;
 mod legacy_fused_stack;
+mod legacy_fused_stack32;
 mod legacy_i286;
 mod legacy_i286_loadall;
 mod legacy_i286_quirks;

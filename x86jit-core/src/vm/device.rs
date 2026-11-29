@@ -1236,6 +1236,8 @@ fn sole_access(ir: &crate::ir::IrBlock, ip: u64) -> Option<u64> {
                 | IrOp::GetCond { .. }
                 | IrOp::Fence { .. }
                 | IrOp::Legacy(L::SharedWalk)
+                // A stack header stands for the ops after it (xj-to9.96).
+                | IrOp::Legacy(L::FusedPush32 { .. } | L::FusedPop32 { .. })
         )
     };
     let mut completed = 0u64;

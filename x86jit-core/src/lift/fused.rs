@@ -22,6 +22,19 @@
 //!
 //! Real16 IR is interpreter-only (it never reaches a JIT backend), so this
 //! pass runs only on Real16 blocks.
+//!
+//! The Flat32 lowering (xj-to9.96) spells a 32-bit-ESP push as six ops and a
+//! pop as eight, nine for a near RET, whose pop checks its target against CS.
+//! [`fuse_flat32_instruction`] puts a [`L::FusedPush32`] or [`L::FusedPop32`]
+//! in front of each exact occurrence, last in the Machine instruction lift,
+//! after the rollback checkpoint. Only the Machine block walk
+//! (`interp::legacy::BlockPass`) runs one, on the unpaged walk's lane and on
+//! the paged walk's lazy and Fast lanes, through the same checks, adapters,
+//! window proof and failure paths as the sequence's own ops. Every other
+//! reader, the lane classes, the rollback groups, the compiled-admission
+//! tests and the compiled lowering included, treats the header as nothing
+//! and reads the sequence; a Machine instruction walked on its own runs the
+//! sequence.
 
 use crate::ir::{FlagMask, IrOp, Temp, Val};
 use crate::legacy::LegacyOp as L;
@@ -242,6 +255,164 @@ pub(crate) fn pop20_header(ops: &[IrOp]) -> Option<IrOp> {
         }))
     })
     .flatten()
+}
+
+/// Ops a [`L::FusedPush32`] header stands for.
+pub(crate) const PUSH32_OPS: usize = 6;
+/// Ops a [`L::FusedPop32`] header stands for, without its target check.
+pub(crate) const POP32_OPS: usize = 8;
+
+/// `dst = Temp(a) & 0xffff_ffff`: the stack pointer of a Flat32 stack.
+fn esp_mask(op: &IrOp, dst: Temp, a: Temp) -> bool {
+    address_op(op, false, dst, a) == Some(0xffff_ffff)
+}
+
+/// The SS whole-operand check of a Flat32 stack slot.
+fn flat32_stack_gate(op: &IrOp, dst: Temp, offset: Temp, size: u8, write: bool) -> bool {
+    let kind = if write {
+        crate::AccessKind::Write
+    } else {
+        crate::AccessKind::Read
+    };
+    matches!(
+        *op,
+        IrOp::Legacy(L::Flat32Address {
+            dst: d,
+            segment: crate::legacy::SegmentId::Ss,
+            offset: Val::Temp(o),
+            bytes,
+            access,
+        }) if d == dst && o == offset && bytes == size && access == kind
+    )
+}
+
+fn write_esp(op: &IrOp, src: Temp) -> bool {
+    matches!(*op, IrOp::WriteReg { reg: Reg::Rsp, src: Val::Temp(s), size: 4 } if s == src)
+}
+
+/// The Flat32 push header for `ops[..PUSH32_OPS]`, if they are exactly the
+/// sequence.
+pub(crate) fn push32_header(ops: &[IrOp]) -> Option<IrOp> {
+    let [sp, sum, masked, gate, store, write] = ops.get(..PUSH32_OPS)? else {
+        return None;
+    };
+    let first = read_sp(sp)?;
+    let IrOp::Store {
+        fault,
+        addr: Val::Temp(addr),
+        src,
+        size,
+        order: crate::ir::MemOrder::None,
+    } = *store
+    else {
+        return None;
+    };
+    first.checked_add(3)?;
+    let delta = address_op(sum, true, first + 1, first)?;
+    (matches!(size, 2 | 4)
+        && delta == u64::from(size).wrapping_neg()
+        && esp_mask(masked, first + 2, first + 1)
+        && flat32_stack_gate(gate, first + 3, first + 2, size, true)
+        && addr == first + 3
+        && write_esp(write, first + 2))
+    .then_some(IrOp::Legacy(L::FusedPush32 {
+        first,
+        src,
+        bytes: size,
+        fault,
+    }))
+}
+
+/// The Flat32 pop header for the sequence at the start of `ops`, if it is
+/// exactly one, with the number of ops it stands for. `ops` runs to the end
+/// of the instruction: the header's read is a plain read only when no store
+/// of the instruction goes to the popped slot (`execute_op`'s paged `Load`).
+pub(crate) fn pop32_header(ops: &[IrOp]) -> Option<(IrOp, usize)> {
+    let [sp, masked, gate, load, rest @ ..] = ops else {
+        return None;
+    };
+    let first = read_sp(sp)?;
+    let IrOp::Load {
+        fault,
+        dst,
+        addr: Val::Temp(addr),
+        size,
+    } = *load
+    else {
+        return None;
+    };
+    first.checked_add(7)?;
+    // A near RET checks its target, the loaded value, against CS.
+    let check = matches!(
+        rest.first(),
+        Some(IrOp::Legacy(L::Flat32Address {
+            dst: d,
+            segment: crate::legacy::SegmentId::Cs,
+            offset: Val::Temp(o),
+            bytes: 1,
+            access: crate::AccessKind::Execute,
+        })) if *d == first + 4 && *o == first + 3
+    );
+    let c = Temp::from(check);
+    let [again, sum, wrapped, write, ..] = rest.get(usize::from(check)..)? else {
+        return None;
+    };
+    let last = first + 6 + c;
+    let adjust = address_op(sum, true, first + 5 + c, first + 4 + c)?;
+    let slot = Val::Temp(addr);
+    (matches!(size, 2 | 4)
+        && esp_mask(masked, first + 1, first)
+        && flat32_stack_gate(gate, first + 2, first + 1, size, false)
+        && addr == first + 2
+        && dst == first + 3
+        && read_sp(again) == Some(first + 4 + c)
+        && esp_mask(wrapped, last, first + 5 + c)
+        && write_esp(write, last)
+        && !ops
+            .iter()
+            .any(|op| matches!(op, IrOp::Store { addr, .. } if *addr == slot)))
+    .then(|| {
+        Some((
+            IrOp::Legacy(L::FusedPop32 {
+                first,
+                adjust: u32::try_from(adjust).ok()?,
+                bytes: size,
+                check,
+                fault,
+            }),
+            POP32_OPS + usize::from(check),
+        ))
+    })
+    .flatten()
+}
+
+/// Put a header in front of every exact Flat32 stack sequence of the
+/// instruction whose ops are `ops[start..]` (xj-to9.96). Out of line: the
+/// instruction lift of every other class keeps its shape.
+#[inline(never)]
+pub(crate) fn fuse_flat32_instruction(ops: &mut Vec<IrOp>, start: usize) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if UNFUSED.with(std::cell::Cell::get) {
+        return;
+    }
+    let mut i = start;
+    while i < ops.len() {
+        let found = if matches!(ops[i], IrOp::ReadReg { reg: Reg::Rsp, .. }) {
+            let at = &ops[i..];
+            push32_header(at)
+                .map(|h| (h, PUSH32_OPS))
+                .or_else(|| pop32_header(at))
+        } else {
+            None
+        };
+        match found {
+            Some((header, len)) => {
+                ops.insert(i, header);
+                i += 1 + len;
+            }
+            None => i += 1,
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-hooks"))]

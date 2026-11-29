@@ -788,7 +788,9 @@ impl OperandAddress {
                     crate::legacy::LegacyOp::FusedPush { .. }
                     | crate::legacy::LegacyOp::FusedPop { .. }
                     | crate::legacy::LegacyOp::FusedPush20 { .. }
-                    | crate::legacy::LegacyOp::FusedPop20 { .. },
+                    | crate::legacy::LegacyOp::FusedPop20 { .. }
+                    | crate::legacy::LegacyOp::FusedPush32 { .. }
+                    | crate::legacy::LegacyOp::FusedPop32 { .. },
                 ) => continue,
                 IrOp::ReadReg { dst, reg } => (dst, crate::interp::read_reg(cpu, reg)),
                 IrOp::Legacy(crate::legacy::LegacyOp::DirectStackAddress {

@@ -781,6 +781,10 @@ fn instruction_with(
     if context.segment_class != crate::SegmentClass::Direct && rollback_required(&ops.values) {
         ops.values.insert(1, IrOp::Legacy(L::Checkpoint));
     }
+    // xj-to9.96: after the checkpoint, which stays the op after the marker.
+    if context.segment_class == crate::SegmentClass::Flat32 && super::fused::candidate(&insn) {
+        super::fused::fuse_flat32_instruction(&mut ops.values, 1);
+    }
     Ok(IrBlock {
         mode,
         guest_start: u64::from(ip),

@@ -402,6 +402,9 @@ impl Translator<'_, '_> {
             // classifier admits an instruction holding one only when nothing
             // that can defer follows its first commit (decision-30 §3).
             IrOp::Legacy(LegacyOp::Checkpoint) => Some(false),
+            // A stack header (xj-to9.96) is the interpreter's: the ops of
+            // its sequence follow it and are lowered one by one.
+            IrOp::Legacy(LegacyOp::FusedPush32 { .. } | LegacyOp::FusedPop32 { .. }) => Some(false),
             // DIV and IDIV: the shared helper; #DE defers, and the
             // interpreter raises it (decision-30 §3).
             IrOp::Div {

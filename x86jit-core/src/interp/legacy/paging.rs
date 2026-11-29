@@ -2542,6 +2542,8 @@ where
                             | L::LoadMsw { .. }
                             | L::Coprocessor { .. }
                             | L::CoprocessorOverrun { .. }
+                            | L::FusedPush32 { .. }
+                            | L::FusedPop32 { .. }
                     ),
                     IrOp::Jump { .. } | IrOp::Branch { .. } => false,
                     _ => true,
@@ -3192,6 +3194,8 @@ fn op_writes(op: &IrOp) -> Groups {
             | L::DirectStackAddress { .. }
             | L::FusedPush { .. }
             | L::FusedPop { .. }
+            | L::FusedPush32 { .. }
+            | L::FusedPop32 { .. }
             | L::Table { load: false, .. }
             // A test that raises its fault, or nothing; the I/O permission
             // tests read the TSS and its bitmap only.
@@ -4085,7 +4089,14 @@ fn register_effect(op: &IrOp) -> bool {
             | IrOp::Lahf
             | IrOp::Sahf
             | IrOp::Legacy(
-                L::Checkpoint | L::ReadSelector { .. } | L::I486Gate | L::LiveField { .. }
+                L::Checkpoint
+                    | L::ReadSelector { .. }
+                    | L::I486Gate
+                    | L::LiveField { .. }
+                    // A stack header stands for the ops after it, which
+                    // the lane tests decide on (xj-to9.96).
+                    | L::FusedPush32 { .. }
+                    | L::FusedPop32 { .. }
             )
     )
 }
@@ -4941,7 +4952,13 @@ fn exitless(op: &IrOp) -> bool {
             | IrOp::SetIf { .. }
             | IrOp::Lahf
             | IrOp::Sahf
-            | IrOp::Legacy(L::Checkpoint | L::ReadSelector { .. } | L::AdjustStack { .. })
+            | IrOp::Legacy(
+                L::Checkpoint
+                    | L::ReadSelector { .. }
+                    | L::AdjustStack { .. }
+                    | L::FusedPush32 { .. }
+                    | L::FusedPop32 { .. }
+            )
     )
 }
 
@@ -5016,7 +5033,9 @@ fn prepares(op: &IrOp) -> bool {
             | L::LiveField { .. }
             | L::SegmentedAddress { .. }
             | L::Flat32Address { .. }
-            | L::Address { .. },
+            | L::Address { .. }
+            | L::FusedPush32 { .. }
+            | L::FusedPop32 { .. },
         )
         | IrOp::ReadReg { .. } => true,
         IrOp::Add { set_flags, .. }
@@ -5037,7 +5056,10 @@ fn prepare(
     context: MachineContext,
 ) -> Option<()> {
     match op {
-        IrOp::InsnStart { .. } | IrOp::Legacy(L::Checkpoint | L::I486Gate) => {}
+        IrOp::InsnStart { .. }
+        | IrOp::Legacy(
+            L::Checkpoint | L::I486Gate | L::FusedPush32 { .. } | L::FusedPop32 { .. },
+        ) => {}
         IrOp::ReadReg { dst, reg } => temps[*dst as usize] = crate::interp::read_reg(cpu, *reg),
         IrOp::Legacy(L::LiveField {
             dst,
@@ -6400,6 +6422,120 @@ mod tests {
                     for addr in [0x2000, 0x3004] {
                         vm.read_bytes(addr, &mut bytes).unwrap();
                         assert_eq!(u32::from_le_bytes(bytes) & (ACCESSED | DIRTY), ad);
+                    }
+                }
+            }
+        }
+    }
+
+    /// xj-to9.96: a Flat32 stack header is invisible to every reader but the
+    /// block walk. Each stack form lifts to its unfused ops with one header
+    /// in front of each exact sequence, and the lane class, the rollback
+    /// groups, the TLB-lane shape, the ordinary-walk and compiled-admission
+    /// tests read the fused lift as they read the unfused one, paged and
+    /// unpaged, at CPL 0 and 3, on the 80386 and the Intel486.
+    #[test]
+    fn stack_headers_change_no_lane_or_admission() {
+        use crate::lift::fused::set_stack_fusion_for_test as fusion;
+        let forms: &[(&[u8], usize)] = &[
+            (&[0x50], 1),                         // push eax
+            (&[0x5b], 1),                         // pop ebx
+            (&[0x54], 1),                         // push esp
+            (&[0x5c], 1),                         // pop esp
+            (&[0x68, 0x78, 0x56, 0x34, 0x12], 1), // push imm32
+            (&[0x6a, 0x80], 1),                   // push imm8
+            (&[0x66, 0x50], 1),                   // push ax
+            (&[0x66, 0x5b], 1),                   // pop bx
+            (&[0x66, 0x68, 0x34, 0x12], 1),       // push imm16
+            (&[0x1e], 1),                         // push ds
+            (&[0xff, 0x33], 1),                   // push [ebx]
+            (&[0xe8, 0x10, 0, 0, 0], 1),          // call rel32
+            (&[0xff, 0xd0], 1),                   // call eax
+            (&[0xff, 0x13], 1),                   // call [ebx]
+            (&[0xc3], 1),                         // ret
+            (&[0xc2, 0x08, 0x00], 1),             // ret 8
+            (&[0x66, 0xc3], 1),                   // ret (16-bit)
+            (&[0x8f, 0x03], 0),                   // pop [ebx]: its own shape
+            (&[0x1f], 0),                         // pop ds: a segment load
+            (&[0x9c], 0),                         // pushfd: a helper
+            (&[0xc9], 0),                         // leave: a helper
+            (&[0x01, 0x07], 0),                   // add [edi], eax
+        ];
+        for model in [crate::CpuModel::I80386, crate::CpuModel::I80486Dx] {
+            for cpl in [0u8, 3] {
+                for paged in [false, true] {
+                    let mut cpu = CpuState::default();
+                    cpu.legacy.cr0 = if paged { 0x8004_0011 } else { 0x0004_0011 };
+                    cpu.legacy.cpl = cpl;
+                    cpu.legacy.a20_enabled = 1;
+                    for (i, cache) in cpu.legacy.segments.iter_mut().enumerate() {
+                        cache.base = 0;
+                        cache.limit = u32::MAX;
+                        cache.attributes = if i == 0 { 0x9b } else { 0x93 }
+                            | 0x4000
+                            | 0x8000
+                            | (u16::from(cpl) << 5);
+                    }
+                    let context =
+                        legacy::derive_legacy_context(model.legacy_model(), &cpu).unwrap();
+                    assert_eq!(context.segment_class, crate::SegmentClass::Flat32);
+                    for &(bytes, count) in forms {
+                        let lift = |fused| {
+                            fusion(fused);
+                            let ir = crate::lift::legacy::instruction(bytes, 0x1000, context);
+                            fusion(true);
+                            ir.unwrap_or_else(|e| panic!("{bytes:02x?}: {e:?}"))
+                        };
+                        let (fused, unfused) = (lift(true), lift(false));
+                        let at = format!("{model:?} CPL {cpl} paged {paged} {bytes:02x?}");
+                        let header = |op: &IrOp| {
+                            matches!(
+                                op,
+                                IrOp::Legacy(L::FusedPush32 { .. } | L::FusedPop32 { .. })
+                            )
+                        };
+                        let headers: Vec<_> = (0..fused.ops.len())
+                            .filter(|&i| header(&fused.ops[i]))
+                            .collect();
+                        assert_eq!(headers.len(), count, "{at}: {:?}", fused.ops);
+                        let stripped: Vec<_> =
+                            fused.ops.iter().filter(|op| !header(op)).cloned().collect();
+                        assert_eq!(
+                            format!("{stripped:?}"),
+                            format!("{:?}", unfused.ops),
+                            "{at}"
+                        );
+                        assert_eq!(fused.temp_count, unfused.temp_count, "{at}");
+                        // The header names the sequence after it.
+                        for &i in &headers {
+                            let after = &fused.ops[i + 1..];
+                            let again = crate::lift::fused::push32_header(after)
+                                .or_else(|| crate::lift::fused::pop32_header(after).map(|h| h.0));
+                            assert_eq!(
+                                format!("{again:?}"),
+                                format!("{:?}", Some(&fused.ops[i])),
+                                "{at}"
+                            );
+                        }
+                        let (f, u) = (&fused.ops, &unfused.ops);
+                        assert_eq!(classify(f), classify(u), "{at}");
+                        assert_eq!(Groups::of_ops(f), Groups::of_ops(u), "{at}");
+                        assert_eq!(tlb_shape(f), tlb_shape(u), "{at}");
+                        assert_eq!(f.iter().all(supported), u.iter().all(supported), "{at}");
+                        assert_eq!(flat32_ordinary(&fused), flat32_ordinary(&unfused), "{at}");
+                        assert_eq!(checked_ordinary(&fused), checked_ordinary(&unfused), "{at}");
+                        assert_eq!(
+                            machine_jit::lowered_instruction(&f[1..]),
+                            machine_jit::lowered_instruction(&u[1..]),
+                            "{at}"
+                        );
+                        let checkpoint =
+                            |ops: &[IrOp]| matches!(ops.get(1), Some(IrOp::Legacy(L::Checkpoint)));
+                        assert_eq!(
+                            checkpoint(f),
+                            checkpoint(u),
+                            "{at}: the checkpoint stays first"
+                        );
                     }
                 }
             }

@@ -449,7 +449,9 @@ impl IrBlock {
                     crate::legacy::LegacyOp::FusedPush { .. }
                     | crate::legacy::LegacyOp::FusedPop { .. }
                     | crate::legacy::LegacyOp::FusedPush20 { .. }
-                    | crate::legacy::LegacyOp::FusedPop20 { .. } => {}
+                    | crate::legacy::LegacyOp::FusedPop20 { .. }
+                    | crate::legacy::LegacyOp::FusedPush32 { .. }
+                    | crate::legacy::LegacyOp::FusedPop32 { .. } => {}
                     crate::legacy::LegacyOp::Address { dst, offset, .. }
                     | crate::legacy::LegacyOp::Flat32Address { dst, offset, .. }
                     | crate::legacy::LegacyOp::SegmentedAddress { dst, offset, .. }

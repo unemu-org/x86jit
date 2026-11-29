@@ -63,7 +63,11 @@ pub(crate) fn lowered_op(op: &IrOp) -> bool {
             | L::Loop { .. }
             // Decision-32 §6: the 486 alignment gate, which defers when
             // CR0.AM and EFLAGS.AC are both set.
-            | L::I486Gate,
+            | L::I486Gate
+            // A stack header (xj-to9.96) lowers to nothing; its sequence is
+            // lowered op by op.
+            | L::FusedPush32 { .. }
+            | L::FusedPop32 { .. },
         ) => true,
         // Decision-32 §6: the live segment check Flat32 leaves on FS and GS
         // operands, inline for its passing subset. An execute check is never
@@ -484,6 +488,8 @@ fn commits(op: &IrOp) -> bool {
             | L::DirectStackAddress { .. }
             | L::FusedPush { .. }
             | L::FusedPop { .. }
+            | L::FusedPush32 { .. }
+            | L::FusedPop32 { .. }
             | L::SharedWalk,
         ) => false,
         IrOp::Add { set_flags, .. }

@@ -2822,6 +2822,8 @@ pub(crate) fn flat32_ordinary_op(op: &L) -> bool {
             | L::Transfer { cs: None, .. }
             | L::Return { far: false, .. }
             | L::Loop { .. }
+            | L::FusedPush32 { .. }
+            | L::FusedPop32 { .. }
     ) || data_segment_load(op).is_some()
 }
 
@@ -2866,6 +2868,9 @@ fn repeats_exactly(op: &IrOp) -> bool {
                     | L::ReadSelector { .. }
                     | L::Checkpoint
                     | L::I486Gate
+                    // A stack header stands for the ops after it.
+                    | L::FusedPush32 { .. }
+                    | L::FusedPop32 { .. }
             )
     )
 }
@@ -3513,6 +3518,180 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
         Some(WalkResult::Continue)
     }
 
+    /// An op of a stack sequence (`fused_stack`) through the executor, as the
+    /// walk's own dispatch runs it: the cold path of a failed check, whose op
+    /// is pure and fails the same way again.
+    #[cold]
+    #[inline(never)]
+    fn fused_op(&mut self, op: &IrOp, cpu: &mut CpuState, temps: &mut [u64]) -> Option<WalkResult> {
+        super::InstructionExecutor::execute(&mut &mut *self, op, cpu, temps)
+    }
+
+    /// `lazy`'s proof of a stack sequence's access at `linear` on the lazy
+    /// lane: the instruction goes on on the Fast lane, or it is abandoned.
+    #[inline(always)]
+    fn fused_prove(&mut self, cpu: &CpuState, linear: u64, bytes: u8) -> Option<WalkResult> {
+        let Lane::Lazy { write } = self.lane else {
+            return None;
+        };
+        let (tlb, ..) = self.tlb.expect("paged walk");
+        let Some(operand) = paging::access_operand(cpu, self.memory, tlb, linear, bytes, write)
+        else {
+            return self.abandon();
+        };
+        self.lane = Lane::Fast;
+        self.fast = Some(operand);
+        self.paged.as_mut().expect("paged walk").paging.fast_operand = self.fast;
+        None
+    }
+
+    /// The `Store` (`store` holds its value) or `Load` of a stack sequence
+    /// on the Registers or Fast lane, as `execute_op` performs it on that
+    /// lane's adapter.
+    #[inline(always)]
+    fn fused_access(
+        &mut self,
+        cpu: &mut CpuState,
+        address: u64,
+        bytes: u8,
+        store: Option<u64>,
+        fault: crate::ir::MemoryAccess,
+    ) -> Result<u64, Exit> {
+        let result = match (LANES && self.lane == Lane::Fast, store) {
+            (true, Some(value)) => write(
+                cpu,
+                self.paged.as_ref().expect("paged walk"),
+                address,
+                bytes,
+                value,
+            )
+            .map(|()| 0),
+            (true, None) => read(
+                cpu,
+                self.paged.as_ref().expect("paged walk"),
+                address,
+                bytes,
+            ),
+            (false, Some(value)) => write(cpu, &self.registers, address, bytes, value).map(|()| 0),
+            (false, None) => read(cpu, &self.registers, address, bytes),
+        };
+        result.map_err(|exit| operand_fault(exit, cpu.rip, address, fault))
+    }
+
+    /// The six ops of a [`L::FusedPush32`] header (`lift::fused`), in order,
+    /// as the walk and `execute_op` run them on this lane.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn push32(
+        &mut self,
+        first: crate::ir::Temp,
+        src: Val,
+        bytes: u8,
+        fault: crate::ir::MemoryAccess,
+        sequence: &[IrOp],
+        cpu: &mut CpuState,
+        temps: &mut [u64],
+    ) -> super::Fused {
+        use super::Fused;
+        let t = first as usize;
+        let sp = read_reg(cpu, crate::Reg::Rsp);
+        let sum = sp.wrapping_add(u64::from(bytes).wrapping_neg());
+        let offset = sum & 0xffff_ffff;
+        temps[t] = sp;
+        temps[t + 1] = sum;
+        temps[t + 2] = offset;
+        self.locate();
+        match flat32_address(cpu, SegmentId::Ss, offset, bytes, AccessKind::Write) {
+            Ok(address) => temps[t + 3] = address,
+            Err(_) => {
+                if let Some(stop) = self.fused_op(&sequence[3], cpu, temps) {
+                    return Fused::Stop(stop);
+                }
+            }
+        }
+        let address = temps[t + 3];
+        if LANES {
+            if let Some(stop) = self.fused_prove(cpu, address, bytes) {
+                return Fused::Stop(stop);
+            }
+        }
+        let value = read_val(src, temps);
+        if let Err(exit) = self.fused_access(cpu, address, bytes, Some(value), fault) {
+            if let Some(stop) = self.failed(&sequence[4], exit, cpu, temps) {
+                return Fused::Stop(stop);
+            }
+        }
+        super::write_reg(cpu, crate::Reg::Rsp, temps[t + 2], 4);
+        Fused::Ran(crate::lift::fused::PUSH32_OPS)
+    }
+
+    /// The eight or nine ops of a [`L::FusedPop32`] header, in order, as the
+    /// walk and `execute_op` run them on this lane.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn pop32(
+        &mut self,
+        first: crate::ir::Temp,
+        adjust: u32,
+        bytes: u8,
+        check: bool,
+        fault: crate::ir::MemoryAccess,
+        sequence: &[IrOp],
+        cpu: &mut CpuState,
+        temps: &mut [u64],
+    ) -> super::Fused {
+        use super::Fused;
+        let t = first as usize;
+        let sp = read_reg(cpu, crate::Reg::Rsp);
+        let offset = sp & 0xffff_ffff;
+        temps[t] = sp;
+        temps[t + 1] = offset;
+        self.locate();
+        match flat32_address(cpu, SegmentId::Ss, offset, bytes, AccessKind::Read) {
+            Ok(address) => temps[t + 2] = address,
+            Err(_) => {
+                if let Some(stop) = self.fused_op(&sequence[2], cpu, temps) {
+                    return Fused::Stop(stop);
+                }
+            }
+        }
+        let address = temps[t + 2];
+        if LANES {
+            if let Some(stop) = self.fused_prove(cpu, address, bytes) {
+                return Fused::Stop(stop);
+            }
+        }
+        match self.fused_access(cpu, address, bytes, None, fault) {
+            Ok(value) => temps[t + 3] = value,
+            // A device answer completed in place (`device`) leaves the value
+            // in its temporary, as the Load arm does.
+            Err(exit) => {
+                if let Some(stop) = self.failed(&sequence[3], exit, cpu, temps) {
+                    return Fused::Stop(stop);
+                }
+            }
+        }
+        let c = usize::from(check);
+        if check {
+            match flat32_address(cpu, SegmentId::Cs, temps[t + 3], 1, AccessKind::Execute) {
+                Ok(target) => temps[t + 4] = target,
+                Err(_) => {
+                    if let Some(stop) = self.fused_op(&sequence[4], cpu, temps) {
+                        return Fused::Stop(stop);
+                    }
+                }
+            }
+        }
+        let sp = read_reg(cpu, crate::Reg::Rsp);
+        let sum = sp.wrapping_add(u64::from(adjust));
+        let offset = sum & 0xffff_ffff;
+        temps[t + 4 + c] = sp;
+        temps[t + 5 + c] = sum;
+        temps[t + 6 + c] = offset;
+        super::write_reg(cpu, crate::Reg::Rsp, offset, 4);
+        Fused::Ran(crate::lift::fused::POP32_OPS + c)
+    }
+
     /// `execute_instruction`'s exit for an instruction the walk completed:
     /// retirement clears RF (SDM Vol 3B §20.3.1.1; 80386 PRM §12.3.1.1).
     #[inline(always)]
@@ -3994,6 +4173,42 @@ impl<const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool>
     }
     fn boundaries(&self) -> bool {
         true
+    }
+    #[inline(always)]
+    fn fuses(&self) -> bool {
+        true
+    }
+    /// The Registers lane, the paged Fast lane and the lazy lane before its
+    /// proof run a Flat32 stack sequence here (xj-to9.96); the paged walk's
+    /// other lanes run their instruction on its own, outside the walk.
+    /// Out of line, so the walk's dispatch loop keeps its shape.
+    #[inline(never)]
+    fn fused_stack(
+        &mut self,
+        header: &L,
+        sequence: &[IrOp],
+        cpu: &mut CpuState,
+        temps: &mut [u64],
+    ) -> super::Fused {
+        if V86 || (LANES && !matches!(self.lane, Lane::Fast | Lane::Lazy { .. })) {
+            return super::Fused::Declined;
+        }
+        match *header {
+            L::FusedPush32 {
+                first,
+                src,
+                bytes,
+                fault,
+            } => self.push32(first, src, bytes, fault, sequence, cpu, temps),
+            L::FusedPop32 {
+                first,
+                adjust,
+                bytes,
+                check,
+                fault,
+            } => self.pop32(first, adjust, bytes, check, fault, sequence, cpu, temps),
+            _ => super::Fused::Declined,
+        }
     }
     #[inline(always)]
     fn boundary(
@@ -5256,7 +5471,9 @@ where
                 | L::FusedPush { .. }
                 | L::FusedPop { .. }
                 | L::FusedPush20 { .. }
-                | L::FusedPop20 { .. } => {}
+                | L::FusedPop20 { .. }
+                | L::FusedPush32 { .. }
+                | L::FusedPop32 { .. } => {}
                 L::Privileged { kind } => {
                     privilege::check::<ROUTED, ORDER, V86>(cpu, mem, context.generation, *kind)?
                 }

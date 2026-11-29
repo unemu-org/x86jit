@@ -2217,6 +2217,8 @@ fn legacy_reads(op: &crate::legacy::LegacyOp) -> u8 {
         | L::FusedPop { .. }
         | L::FusedPush20 { .. }
         | L::FusedPop20 { .. }
+        | L::FusedPush32 { .. }
+        | L::FusedPop32 { .. }
         | L::WrappedLoad { .. }
         | L::WrappedStore { .. }
         | L::InhibitIrq20

@@ -1229,6 +1229,31 @@ pub enum LegacyOp {
         bytes: u8,
         word_bus: bool,
     },
+    /// The Flat32 push sequence (xj-to9.96, [`crate::lift::fused`]), six
+    /// ops: `ReadReg` ESP, ESP − `bytes`, `& 0xffff_ffff`, the SS
+    /// [`Self::Flat32Address`] write check, the `Store` of `src` and the
+    /// 32-bit ESP write, with temporaries `first`..`first + 3`. Only the
+    /// Machine block walk (`interp::legacy::BlockPass`) runs it; every other
+    /// reader treats it as nothing and sees the six ops.
+    FusedPush32 {
+        first: crate::ir::Temp,
+        src: crate::ir::Val,
+        bytes: u8,
+        fault: crate::ir::MemoryAccess,
+    },
+    /// The Flat32 pop sequence, eight ops (nine with `check`): `ReadReg`
+    /// ESP, `& 0xffff_ffff`, the SS [`Self::Flat32Address`] read check, the
+    /// `Load`, with `check` the CS execute check of the loaded value (a near
+    /// RET's target), `ReadReg` ESP, ESP + `adjust`, `& 0xffff_ffff` and the
+    /// 32-bit ESP write, with temporaries `first`..`first + 6 + check`. The
+    /// value's consumer (a register write or the RET `Jump`) follows.
+    FusedPop32 {
+        first: crate::ir::Temp,
+        adjust: u32,
+        bytes: u8,
+        check: bool,
+        fault: crate::ir::MemoryAccess,
+    },
 
     /// Bytewise transfers through a segment-wrapping twenty-bit address.
     /// `word_bus` is the catalogue's sixteen-bit data bus (`data_bus_bits`):

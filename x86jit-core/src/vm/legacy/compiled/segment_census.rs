@@ -99,6 +99,8 @@ fn addressed(ir: &IrBlock) -> u8 {
                 | L::FusedPop { .. }
                 | L::FusedPush20 { .. }
                 | L::FusedPop20 { .. }
+                | L::FusedPush32 { .. }
+                | L::FusedPop32 { .. }
                 | L::Push { .. }
                 | L::Pop { .. }
                 | L::Enter { .. }
