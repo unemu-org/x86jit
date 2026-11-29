@@ -1777,8 +1777,10 @@ fn a_reduced_identity_reuses_its_proofs_exactly() {
 // same cases reuse their proofs under paging (identity pages, 80386 PRM
 // §5.2), MOV from CR3 too: its state B loads another directory that maps
 // the code to the same frame, and the paged proof key names the frame, not
-// CR3. Paged Segmented identities keep the complete stamp, so only Flat32
-// runs.
+// CR3. Paged Segmented runs them too (xj-to9.104): its live-segment identity
+// leaves out the same fields, and the DS, ES, FS and GS caches, which its
+// lift checks live; it names the CS and SS caches, so, as unpaged, the G and
+// A case (which edits SS) lifts again.
 #[test]
 fn a_paged_reduced_identity_reuses_its_proofs_exactly() {
     reduced_identity_cases(true);
@@ -1968,11 +1970,8 @@ fn reduced_identity_cases(paged: bool) {
         },
     ];
     // Segmented (64 KiB data and stack limits) as well as Flat32: its
-    // identity also names the caches, so only the G and A case lifts again.
+    // identity also names caches, so only the G and A case lifts again.
     for segmented in [false, true] {
-        if paged && segmented {
-            continue;
-        }
         let class_of = if segmented {
             SegmentClass::Segmented
         } else {
@@ -2179,16 +2178,29 @@ fn a_paged_flat32_proof_checks_the_segments_it_reads() {
             raises: Some(12),
         },
     ];
-    for case in &cases {
+    segment_cases(&cases, false);
+}
+
+// Runs `cases` as `a_paged_flat32_proof_checks_the_segments_it_reads` does,
+// from a Flat32 state or, with `segmented`, a paged Segmented one.
+fn segment_cases(cases: &[SegmentCase], segmented: bool) {
+    for case in cases {
         let name = case.name;
         let (vm, mut warm) = paged_setup(CpuModel::I80486Dx, case.code, false);
+        if segmented {
+            // 64 KiB data and stack segments: a paged Segmented state.
+            for cache in &mut warm.cpu.legacy.segments[1..4] {
+                cache.limit = 0xffff;
+            }
+        }
         let start = warm.cpu.clone();
         (case.a)(&vm, &mut warm);
-        assert_eq!(
-            class(&warm, CpuModel::I80486Dx),
-            SegmentClass::Flat32,
-            "{name}"
-        );
+        let expected = if segmented {
+            SegmentClass::Segmented
+        } else {
+            SegmentClass::Flat32
+        };
+        assert_eq!(class(&warm, CpuModel::I80486Dx), expected, "{name}");
         warm.run_steps(&vm, case.budget, StepOptions::default())
             .unwrap();
         let mut cold = vm.new_vcpu();
@@ -2227,4 +2239,177 @@ fn a_paged_flat32_proof_checks_the_segments_it_reads() {
             (Some(_), _) => panic!("{name}: {warm_run:?}"),
         }
     }
+}
+
+// xj-to9.104: a paged Segmented identity names the CS and SS caches and the
+// class, and its lift bakes only those: every DS, ES, FS and GS operand is
+// a live check of the live cache. Lifted under a 64 KiB-segment state A,
+// the same proof runs under state B, which moves a base, shrinks a limit
+// the operand or string element now exceeds (#GP(0), SDM Vol 3A §6.3),
+// makes DS expand-down with the operand at or below the limit (#GP(0),
+// §3.4.5.1), makes ES read-only under a store (#GP(0), §6.4) or loads a
+// null FS: none lifts again. A CS limit, an SS base, an SS limit PUSH
+// exceeds (#SS(0)), an expand-down SS and SS.B split the identity and lift
+// again.
+#[test]
+fn a_paged_segmented_proof_checks_the_segments_it_reads() {
+    let cases = [
+        SegmentCase {
+            name: "DS load, base",
+            // MOV EAX,[10h]; NOP.
+            code: b"\x8b\x05\x10\x00\x00\x00\x90",
+            budget: 2,
+            a: |_, _| {},
+            b: |_, c| set_segment(c, 1, 0x6800, 0xffff),
+            relifts: false,
+            raises: None,
+        },
+        SegmentCase {
+            name: "DS load, limit",
+            code: b"\x8b\x05\x10\x00\x00\x00\x90",
+            budget: 2,
+            a: |_, _| {},
+            b: |_, c| set_segment(c, 1, 0, 0x11),
+            relifts: false,
+            raises: Some(13),
+        },
+        SegmentCase {
+            name: "DS load, expand-down",
+            code: b"\x8b\x05\x10\x00\x00\x00\x90",
+            budget: 2,
+            a: |_, _| {},
+            b: |_, c| {
+                c.cpu.legacy.segments[1] = x86jit_core::SegmentCache {
+                    limit: 0x1f,
+                    attributes: 0x4097,
+                    ..Default::default()
+                };
+            },
+            relifts: false,
+            raises: Some(13),
+        },
+        SegmentCase {
+            name: "STOSD, ES limit",
+            // STOSD at EDI 6000h; NOP.
+            code: b"\xab\x90",
+            budget: 2,
+            a: |_, c| c.cpu.gpr[7] = 0x6000,
+            b: |_, c| {
+                c.cpu.gpr[7] = 0x6000;
+                set_segment(c, 2, 0, 0x5fff);
+            },
+            relifts: false,
+            raises: Some(13),
+        },
+        SegmentCase {
+            name: "STOSD, ES read-only",
+            code: b"\xab\x90",
+            budget: 2,
+            a: |_, c| c.cpu.gpr[7] = 0x6000,
+            b: |_, c| {
+                c.cpu.gpr[7] = 0x6000;
+                c.cpu.legacy.segments[2].attributes = 0x4091;
+            },
+            relifts: false,
+            raises: Some(13),
+        },
+        SegmentCase {
+            name: "MOVSB, ES base",
+            // MOVSB from DS:6000h to ES:6100h; NOP.
+            code: b"\xa4\x90",
+            budget: 2,
+            a: |vm, c| {
+                vm.write_bytes(0x6000, &[0x5a]).unwrap();
+                c.cpu.gpr[6] = 0x6000;
+                c.cpu.gpr[7] = 0x6100;
+            },
+            b: |vm, c| {
+                vm.write_bytes(0x6000, &[0xa5]).unwrap();
+                c.cpu.gpr[6] = 0x6000;
+                c.cpu.gpr[7] = 0x6100;
+                set_segment(c, 2, 0x200, 0xffff);
+            },
+            relifts: false,
+            raises: None,
+        },
+        SegmentCase {
+            name: "FS override, null",
+            // MOV EAX,FS:[10h]; NOP.
+            code: b"\x64\x8b\x05\x10\x00\x00\x00\x90",
+            budget: 2,
+            a: |_, c| set_segment(c, 4, 0x6000, 0xfff),
+            b: |_, c| {
+                c.cpu.fs = 0;
+                c.cpu.legacy.segments[4] = x86jit_core::SegmentCache {
+                    unusable: 1,
+                    ..Default::default()
+                };
+            },
+            relifts: false,
+            raises: Some(13),
+        },
+        SegmentCase {
+            name: "PUSH, SS base",
+            // PUSH EAX; NOP.
+            code: b"\x50\x90",
+            budget: 2,
+            a: |_, c| c.cpu.gpr[4] = 0x7000,
+            b: |_, c| {
+                c.cpu.gpr[4] = 0x7000;
+                set_segment(c, 3, 0x100, 0xffff);
+            },
+            relifts: true,
+            raises: None,
+        },
+        SegmentCase {
+            name: "PUSH, SS limit",
+            code: b"\x50\x90",
+            budget: 2,
+            a: |_, c| c.cpu.gpr[4] = 0x7000,
+            b: |_, c| {
+                c.cpu.gpr[4] = 0x7000;
+                set_segment(c, 3, 0, 0x6000);
+            },
+            relifts: true,
+            raises: Some(12),
+        },
+        SegmentCase {
+            name: "PUSH, SS expand-down",
+            code: b"\x50\x90",
+            budget: 2,
+            a: |_, c| c.cpu.gpr[4] = 0x7000,
+            b: |_, c| {
+                c.cpu.gpr[4] = 0x7000;
+                c.cpu.legacy.segments[3] = x86jit_core::SegmentCache {
+                    limit: 0x6ffc,
+                    attributes: 0x4097,
+                    ..Default::default()
+                };
+            },
+            relifts: true,
+            raises: Some(12),
+        },
+        SegmentCase {
+            name: "CS limit",
+            code: b"\x8b\x05\x10\x00\x00\x00\x90",
+            budget: 2,
+            a: |_, _| {},
+            b: |_, c| c.cpu.legacy.segments[0].limit = 0xf_ffff,
+            relifts: true,
+            raises: None,
+        },
+        SegmentCase {
+            name: "PUSH, SS.B",
+            code: b"\x50\x90",
+            budget: 2,
+            a: |_, c| c.cpu.gpr[4] = 0x7000,
+            b: |_, c| {
+                c.cpu.gpr[4] = 0x7000;
+                c.cpu.legacy.segments[3].attributes &= !0x4000;
+            },
+            relifts: true,
+            raises: None,
+        },
+    ];
+    segment_cases(&cases, true);
 }

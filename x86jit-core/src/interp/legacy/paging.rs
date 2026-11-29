@@ -5100,8 +5100,8 @@ fn prepare(
             temps[*dst as usize] =
                 flat32_address(cpu, *segment, read_val(*offset, temps), *bytes, *access).ok()?;
         }
-        // The live Checked access: Flat32 FS/GS, Segmented operands after an
-        // in-block reload of their segment, and V86 (`execute_op`).
+        // The live Checked access: Flat32 FS/GS, every Segmented data and
+        // stack operand (xj-to9.104), and V86 (`execute_op`).
         IrOp::Legacy(L::Address {
             dst,
             segment,
@@ -5112,6 +5112,10 @@ fn prepare(
             let offset = read_val(*offset, temps);
             temps[*dst as usize] = if context.regime == legacy::MachineRegime::Virtual8086 {
                 legacy::virtual8086_access(cpu, *segment, offset, *bytes, *access)
+            } else if let Some(linear) =
+                legacy::expand_up_access(cpu, *segment, offset, *bytes, *access)
+            {
+                Ok(linear)
             } else {
                 legacy::access(cpu, context.generation, *segment, offset, *bytes, *access)
             }

@@ -1707,6 +1707,38 @@ pub(crate) fn access(
     Ok(u64::from(cache.base.wrapping_add(offset as u32)))
 }
 
+/// The passing case of `access` for a usable expand-up data segment:
+/// readable, and writable for a write (SDM Vol 3A §§3.4.5.1, 6.3–6.4; 80386
+/// PRM §§6.3.1.1–6.3.1.2, pp. 6-4–6-6), whose limit holds the whole operand:
+/// its linear address, as `access` returns it in every mode. `None` for
+/// every other case, which `access` decides (expand-down, code segments,
+/// fetches, faults). The paged walks of the live-segment identity (xj-to9.104) take it
+/// before `access`.
+#[inline(always)]
+pub(crate) fn expand_up_access(
+    cpu: &CpuState,
+    segment: SegmentId,
+    offset: u64,
+    bytes: u8,
+    access: crate::AccessKind,
+) -> Option<u64> {
+    // Type bits 3:1 (code, expand-down, writable) and the unusable marker:
+    // usable expand-up data, and writable for a write. A fetch needs a code
+    // segment: `access`.
+    let (mask, want) = match access {
+        crate::AccessKind::Read => (0xff_000c, 0),
+        crate::AccessKind::Write => (0xff_000e, 2),
+        crate::AccessKind::Execute => return None,
+    };
+    let cache = &cpu.legacy.segments[segment as usize];
+    let tag = u32::from(cache.attributes) | (u32::from(cache.unusable) << 16);
+    (tag & mask == want
+        && offset
+            .checked_add(u64::from(bytes.saturating_sub(1)))
+            .is_some_and(|last| last <= u64::from(cache.limit)))
+    .then(|| u64::from(cache.base.wrapping_add(offset as u32)))
+}
+
 /// A protected operand's inclusive offset range and wrapping linear base.
 /// The retained context stamp guards the entire source cache (decision-27).
 #[derive(Clone, Copy, Debug)]
@@ -2155,6 +2187,86 @@ pub(crate) fn reported_interrupt20(report: u64) -> Option<(u8, u16, u16, u16)> {
 #[cfg(test)]
 mod segment_access_proof_tests {
     use super::*;
+
+    // xj-to9.104: `expand_up_access` answers only where `access` passes,
+    // with its linear address, and answers every expand-up data access
+    // `access` passes, in real and protected mode, on the 80286 and 80386.
+    #[test]
+    fn expand_up_access_is_the_passing_case_of_access() {
+        let mut cpu = CpuState::default();
+        for cr0 in [0, 1] {
+            cpu.legacy.cr0 = cr0;
+            for generation in [CpuGeneration::I286, CpuGeneration::I386] {
+                for attr in (0x90..=0x9fu16).chain([0x93 | 0x60, 0x9b | 0x60]) {
+                    for wide in [0, 0x4000] {
+                        for unusable in [0, 1] {
+                            for limit in [0, 0x1f, 0xff, 0xffff, u32::MAX] {
+                                cpu.legacy.segments[SegmentId::Es as usize] = SegmentCache {
+                                    base: 0xffff_f000,
+                                    limit,
+                                    attributes: attr | wide,
+                                    unusable,
+                                    reserved: 0,
+                                };
+                                for kind in [
+                                    crate::AccessKind::Read,
+                                    crate::AccessKind::Write,
+                                    crate::AccessKind::Execute,
+                                ] {
+                                    let data = attr & 0xc == 0
+                                        && unusable == 0
+                                        && match kind {
+                                            crate::AccessKind::Read => true,
+                                            crate::AccessKind::Write => attr & 2 != 0,
+                                            crate::AccessKind::Execute => false,
+                                        };
+                                    for offset in [
+                                        0,
+                                        0x1e,
+                                        0x1f,
+                                        0x20,
+                                        0xfe,
+                                        0xff,
+                                        0xfffe,
+                                        0xffff,
+                                        0x10000,
+                                        0xffff_fffe,
+                                        0xffff_ffff,
+                                        0x1_0000_0000,
+                                        u64::MAX,
+                                    ] {
+                                        for bytes in [1, 2, 4] {
+                                            let fast = expand_up_access(
+                                                &cpu,
+                                                SegmentId::Es,
+                                                offset,
+                                                bytes,
+                                                kind,
+                                            );
+                                            let slow = access(
+                                                &cpu,
+                                                generation,
+                                                SegmentId::Es,
+                                                offset,
+                                                bytes,
+                                                kind,
+                                            )
+                                            .ok();
+                                            let what = format!("cr0={cr0} {generation:?} attr={attr:x} B={wide:x} unusable={unusable} limit={limit:x} {kind:?} offset={offset:x} bytes={bytes}");
+                                            assert!(fast.is_none() || fast == slow, "{what}");
+                                            if data {
+                                                assert_eq!(fast, slow, "{what}");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn specialized_bounds_match_checked_types_widths_and_wrap() {

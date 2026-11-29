@@ -601,3 +601,189 @@ proofs count against the unpaged proof map's bound, beside Flat32 and Segmented 
   (`in_pass_census_equals_exit_and_stage_two`) completes MMIO transfers in unpaged V86
   blocks too. `legacy_smc_selective` counts its real-mode loop, which is a Checked state,
   as the multi-instruction proofs it now lifts.
+
+## Amendment: live-segment identity for paged Segmented and V86 proofs (2026-11-29, accepted)
+
+Status: **accepted** by the maintainer on 2026-11-29 for bead xj-to9.104 (decision-34 Q12). It amends, for the paged
+proofs' identity (`paging::State`), rule 3 of the amendment of 2026-11-28 ("Paged
+Segmented, Checked and V86 contexts keep the complete stamp"), the sentence of its
+rule 4 "Complete stamps (Segmented, Checked, V86) still name CR3", and its section "Why
+paged Segmented keeps the complete stamp". The dispatcher's identity (`Execution`) of
+those states, the unpaged identities, paged Flat32 and the proof key are unchanged.
+
+**Problem.** An embedder's census of a protected-mode operating system boot at 165a2340
+counted 3,352 paged Segmented lifts per million steps, the most of any class (paged
+Flat32 575, Checked 287), and more data-cache tuples per block start than the census's
+1,024 cap at many starts. The complete stamp names every selector and every cache, so
+16-bit protected code with many selectors (module calls that reload DS and ES) and V86
+code that reloads its paragraphs lifted the same blocks under every DS/ES pair, and
+under every CR3. Past the 64 retained and 4,096 retired stamps, each new pair also
+forgot an old one with its proofs.
+
+**Rule.**
+
+1. **Identity.** The paged proofs' identity of a paged Segmented or Checked state (V86
+   among them) is the *live-segment identity* (`LegacyContextStamp::live_segments`,
+   `live_identity`). It names:
+   - the model;
+   - CR0.PE, CR0.AM and CR0.PG;
+   - the CPL;
+   - A20, the reset-fetch state and the NEC state;
+   - EFLAGS.VM;
+   - the whole CS cache;
+   - for Segmented the whole SS cache, for Checked and V86 SS.B;
+   - the class.
+
+   It does not name the selectors, the DS, ES, FS and GS caches, GDTR, IDTR, LDTR, TR,
+   CR3, IOPL, NT or the other CR0 and EFLAGS bits. It is interned in the 64-entry table
+   and the retired map of rule 3 of 2026-11-28, as the complete stamps were. The proof
+   key still names the frame of the first byte and CR0 less MP, EM and TS.
+2. **The dispatcher keeps the complete stamp.** `Execution` still selects the complete
+   stamp of these states, with the context it keeps for it (`reselect_recent`). The
+   paging state maps the dispatcher's identity id to the live-segment identity, as it
+   did to the complete one (`paging_selection`, xj-to9.59): a recent entry records the
+   last complete id compared with it, and a hit takes it unread
+   (`State::reconcile_reduced`).
+3. **The lift bakes only what the identity names.** A paged Segmented lift specializes
+   the CS and SS operands (`flat32::specialize_segments`, `State::baked`). Every DS, ES,
+   FS and GS operand stays a live `Address` check of the live cache. The paged walks
+   check a usable expand-up data segment, readable and for a store writable, with the
+   whole operand within the limit, before `legacy::access`
+   (`legacy::expand_up_access`), and give `access` every other case.
+4. **Test-only reference.** `Vcpu::set_complete_paged_identity_for_test` restores the
+   complete stamp and the baked data segments.
+
+**Why it is exact.**
+
+- **The lift reads nothing more.** A paged Segmented or Checked lift is a pure function
+  of the code bytes, the IP, the `MachineContext`, the model profile and CR0.AM. Its
+  fetch reads the CS cache, the CPL (the U/S check) and A20. The context comes from the
+  model, CR0.PE and PG, EFLAGS.VM, the CPL, the class, CS.D and SS.B. The identity
+  names all of these. The page walk of the fetch is covered as for paged Flat32: the key
+  names the frame and CR0, and the code pages translate again after every TLB generation
+  advance.
+- **Baked caches are named.** `specialize_segments` folds CS and SS caches into
+  `SegmentedAddress` proofs of a Segmented block, and the identity names both caches
+  whole. A Checked lift folds none: its operands are `legacy::access` or
+  `legacy::virtual8086_access` checks of the live cache.
+- **Live reads.** DS, ES, FS and GS operands read the live cache. The other inputs are
+  read live by their helpers, as in the unpaged reductions: PUSH and POP read SS, and
+  selectors, descriptor-table reads and writes, segment loads, the IOPL tests, the I/O
+  permission bitmap through TR, CR3 and CR0.TS each have a helper. IOPL-sensitive
+  instructions are blocks of their own in both protected mode and V86.
+- **The fast check is the passing case of `access`.** In every mode it answers only
+  where `access` passes, with the same linear address (SDM Vol 3A §§3.4.5.1,
+  6.3–6.4; 80386 PRM §§6.3.1.1–6.3.1.2). A fetch, a code segment, an expand-down
+  segment, an unusable segment and an operand past the limit go to `access`.
+- **The class** is derived from the live state at every reselection. A walk that
+  reloads a data segment reports a context change, and the dispatcher derives the
+  context again from its complete stamp. Under the old identity, a Segmented block
+  also continued past a reload (`reload_continues`), with its later operands of the
+  reloaded segment live.
+- **The shortcut.** The live-segment identity is a function of the complete stamp, the
+  class included, because `derive_context` reads only stamped fields. An id names one
+  complete stamp until a translation flush, which clears the recorded ids
+  (`forget_dispatch_ids`).
+
+**Measured.** `machine32_paged_churn seg16:T` and `v86seg:T` (`paged_churn::setup_segments`)
+run a paged loop of 16-bit code, at CPL 3 and IOPL 0 (Segmented) or in V86 at IOPL 3.
+Each iteration loads DS and ES from T pairs at distinct bases (64 DS values, T/64 ES
+values) and runs DS, ES and SS operands, a near call with a BP frame and a far call
+into a second code segment. Each iteration is 30 instructions. The lift counts come
+from 20,000 iterations with `test-hooks`. Host instructions per step come from 100,000
+iterations, release, AArch64 Darwin, median of 3 rounds.
+
+| Variant | Lifts per million steps, before / after | Host instructions per step, before / after |
+|---|---:|---:|
+| `seg16:256` | 2,568 / 18 | 2,410.7 / 1,960.9 |
+| `v86seg:256` | 2,567 / 17 | 2,147.7 / 1,696.0 |
+| `seg16:4096` | 200,003 / 18 | 13,862.0 / 1,991.9 |
+| `v86seg:4096` | 200,003 / 17 | 13,549.5 / 1,725.9 |
+| `rotate128` | 985 / 35 | 2,157.8 / 2,086.8 |
+| `os16` | 19 / 19 | 2,407.0 / 2,372.0 |
+
+The remaining lifts are the warm-up's. The steady loop lifts nothing. What is left of
+the host cost is the dispatcher's complete identity of each new pair: 256 retained
+stamps, LRU eviction and a fresh id, which a follow-up can reduce.
+
+`machine32_loops` (1 M iterations, median of 3, against 165a2340), host instructions per
+step:
+
+- **Unchanged within ±0.2 %.** `segmix`, `farcall` and `farseg` on `machine-paged16`,
+  `machine-paged16-cpl3`, `machine-paged-v86`, `machine-paged32seg` and
+  `machine-paged32seg-cpl3` moved between −0.18 % and +0.00 %. Every
+  `machine-paged-v86` cell moved between −0.08 % and +0.19 %.
+- **`callret` on the paged Segmented paths:** +0.19 to +0.21 %.
+- **`register` on every paged path, Flat32 and V86 included:** +0.15 to +0.25 %. The
+  change does not touch the code this loop runs, so this is layout. Removing the walk's
+  fast check left it as it was.
+- **`memory` on the paged Segmented paths:** +1.15 %. This loop runs two DS operands in
+  five instructions, and each is now a live check, about 21 host instructions more than a
+  baked proof. Without the fast check it was +3.0 %.
+
+An earlier candidate that baked only CS cost +0.77 % on `callret`, because its SS
+operands were live. Naming SS for Segmented removed that cost. SS changes with the task
+or the ring, so SS does not fork identities per call.
+
+The `real16_loops` campaign compared the working tree against 165a2340, with all 16
+workloads × 9 paths, 3 processes per cell, in the release and `perf` profiles. It passes.
+Every `legacy-*` cell is within ±0.17 % (the largest are `smc-next-64` and
+`smc-next-1` on the 286 in release, +0.12 to +0.16 %). The one cell above +0.3 % is
+`smc-rmw-64` on the four twenty-bit paths. It was +0.32 to +0.35 % in both profiles in
+the first campaign. A second campaign, after the review fixes, measured +0.31 to +0.32 %
+in `perf` and +0.02 to +0.04 % in release. The change does not touch that path: it gives no new code to the twenty-bit, Direct or
+unpaged dispatch. Every path mean is within ±0.02 %, and the store probe is within
+±0.012 %.
+
+**Consequence.** Paged 16-bit protected code and V86 code keep one proof namespace per
+code and stack segment, whatever their data segments, selectors, descriptor tables and
+CR3, and the frame key shares their proofs across address spaces, as paged Flat32's
+are. The cost is that data operands of paged Segmented blocks are checked live (rule 3).
+Compiled Machine blocks for these classes (decision-34) read every data and stack
+segment live and name only CS in their key (decision-34 Q1). Paged Segmented IR still
+carries a baked SS proof (`SegmentedAddress`) that `MachineBlockKey` does not name.
+Only the interpreter's identity, which names the whole SS cache, guards that proof, and
+a compiled unit is shared across SS values. J5a must therefore read SS live and must
+not rely on the baked SS proof. Its lowering must also accept live `Address` operands
+of DS, ES, FS and GS in Segmented IR.
+
+**Witnesses.**
+
+- `legacy_paged_segment_identity::paged_segment_reload_loops_match_the_complete_identity`
+  and `paged_segment_faults_after_reloads_match_the_complete_identity` (386 and 486) run
+  each program on two machines: the live-segment identity against the complete stamp
+  with baked segments (rule 4). The step budgets per call are 1, 2, 3, 7, 13, 64, 997,
+  5, 4096 and 100,000, in turn. After every call the witnesses compare the step result,
+  the registers, the retired count and all RAM.
+  - The reload loops are `seg16:256` and `v86seg:256`. The live-segment identity lifts
+    less than a twentieth of the reference's blocks.
+  - The fault program (`paged_churn::setup_segment_faults`) reloads DS, ES and at CPL 3
+    SS from 64 sets. It has DS limits of 7Fh, FFFFFh and 1FFFFh, expand-down DS limits
+    of 1Fh and 8Fh with B clear and 1Fh with B set, a null DS used after its load, ES
+    limits of 20h, expand-down ES with B clear and set, and read-only ES under a
+    read-modify-write. A word at offset FFFFh runs through DS and ES: it is past a
+    64 KiB bound and an expand-down segment's bound with B clear, and within one with B
+    set. A 67h 32-bit offset of 12340h runs in the 16-bit code. SS has a 7FFFh limit and expand-down limits at the stack pointer,
+    with B clear and set, under PUSH, POP, CALL and the far routine's frame. CLI at CPL
+    3 and IOPL 0 is #GP. In V86 at IOPL 0, CLI, PUSHF, INT 21h, a word at offset FFFFh
+    and the 67h offset are each #GP. Ring-0 handlers count the faults and skip the faulting instruction.
+  - Making the lift bake DS and ES under the live-segment identity fails all three
+    witnesses.
+- `a_paged_segmented_proof_checks_the_segments_it_reads` runs state B on state A's proof.
+  - These B states reuse the proof: a moved DS or ES base, a DS limit and an expand-down
+    DS (#GP), an ES limit and a read-only ES under STOSD (#GP), and a null FS (#GP).
+  - These B states lift again: an SS base, an SS limit, an expand-down SS (#SS), a CS
+    limit, and SS.B.
+- `a_paged_reduced_identity_reuses_its_proofs_exactly` now runs paged Segmented too.
+- `a_paged_identity_names_only_what_its_lift_reads` (core) checks which edits share the
+  live-segment identity. The test-only reference splits on every field.
+- `expand_up_access_is_the_passing_case_of_access` (core) compares the fast check with
+  `access` over types, B, limits, offsets, widths and access kinds, in real and
+  protected mode on the 80286 and the 80386.
+- The context-table witnesses (`paged_context_table_evicts_the_least_recent_identity_and_keeps_its_proofs`,
+  `paged_context_capacity_is_bounded_without_expiring_translations`,
+  `retired_stamps_leave_one_at_a_time_with_their_proofs`) make their stamps from the CS
+  limit, which the identity still names. `a_returning_segmented_stamp_keeps_its_proofs`
+  now lifts its Segmented blocks once, not once per ES segment.
+  `tlb_context_edits_keep_stale_translations_and_reuse_prior_blocks` keeps its proof
+  through a DS limit, DS selector or IOPL edit, and splits it on a CPL or CS limit edit.

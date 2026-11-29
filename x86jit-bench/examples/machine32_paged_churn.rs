@@ -7,8 +7,10 @@
 //! 128 sets outrun the 64 retained paged identities), `wide:B:K` (B blocks
 //! under K CR3 values), `stores:B:S` and `datastores:B:S` (B blocks, a store
 //! every S to a data word beside the code or on a page without code,
-//! xj-to9.85) and `contexts:B:N` (B resident blocks, then N Segmented
-//! stamps in turn, more than the retained and retired ones). Prints host
+//! xj-to9.85), `contexts:B:N` (B resident blocks, then N ES data segments
+//! in turn, N Segmented stamps before xj-to9.104), and
+//! `seg16:T` and `v86seg:T` (16-bit code at CPL 3 or in V86 that loads DS
+//! and ES from T pairs at distinct bases each iteration, xj-to9.104). Prints host
 //! instructions per retired guest instruction and, with `--features
 //! test-hooks`, the relift diagnostics and lifts per thousand retired.
 use std::time::Instant;
@@ -50,6 +52,8 @@ enum Variant {
     Contexts(u32, u32),
     // `os16`: ring 0, V86 and 16-bit CPL 3 in each iteration.
     Os16,
+    // `seg16:T` / `v86seg:T`: T DS and ES pairs, CPL 3 or V86.
+    Segments(u32, bool),
 }
 
 fn variant(arg: Option<&str>) -> Variant {
@@ -75,6 +79,12 @@ fn variant(arg: Option<&str>) -> Variant {
     if let Some(rest) = arg.strip_prefix("contexts:") {
         let (b, n) = numbers(rest);
         return Variant::Contexts(b, n);
+    }
+    if let Some(rest) = arg.strip_prefix("seg16:") {
+        return Variant::Segments(rest.parse().unwrap(), false);
+    }
+    if let Some(rest) = arg.strip_prefix("v86seg:") {
+        return Variant::Segments(rest.parse().unwrap(), true);
     }
     match arg {
         "rotate" => Variant::Churn(paged_churn::ROTATE),
@@ -111,6 +121,7 @@ fn main() {
             }
             Variant::Churn(rotate) => paged_churn::setup_with(model, n, rotate),
             Variant::Os16 => paged_churn::setup_os16(model, n),
+            Variant::Segments(tuples, v86) => paged_churn::setup_segments(model, n, tuples, v86),
         };
         #[cfg(feature = "test-hooks")]
         {
@@ -142,6 +153,9 @@ fn main() {
             }
             Variant::Contexts(blocks, _) => {
                 assert_eq!(retired, paged_churn::expected_retired_contexts(n, blocks));
+            }
+            Variant::Segments(_, v86) => {
+                assert_eq!(retired, paged_churn::expected_retired_segments(n, v86));
             }
             Variant::Os16 => {
                 let mut word = [0; 4];

@@ -23,7 +23,7 @@ use std::cell::Cell;
 const MAX_BLOCKS: usize = 16384;
 const MAX_BLOCK_BYTES: usize = 32 << 20;
 const MAX_CONTEXTS: usize = 64;
-// Evicted complete stamps whose ids (and proofs) are kept for their return
+// Evicted interned stamps whose ids (and proofs) are kept for their return
 // (`State::evict_context`). A stamp is about 200 bytes: the two maps hold
 // at most 4,160, about 1 MB per vCPU with the retired order, beside the
 // proof map's 32 MiB.
@@ -61,7 +61,7 @@ impl super::diag::DiagKey for Key {
     }
 }
 
-// A complete stamp's proofs leave together when a full retired map forgets
+// An interned stamp's proofs leave together when a full retired map forgets
 // it (`State::evict_context`): its id is their group. A Flat32 identity's id
 // (`LegacyContextStamp::reduced_word`, bit 63 set) is never forgotten.
 impl super::proof_map::ProofKey for Key {
@@ -162,6 +162,12 @@ pub(super) struct State {
     // the bound's sweep (`Vcpu::set_paged_proof_bound_for_test`).
     #[cfg(feature = "test-hooks")]
     test_bound: Option<usize>,
+    // The complete stamp and its baked data segments for paged Segmented
+    // and Checked states, as before xj-to9.104: the reference of the
+    // live-segment identity's lockstep witnesses
+    // (`Vcpu::set_complete_paged_identity_for_test`).
+    #[cfg(feature = "test-hooks")]
+    test_complete: bool,
 }
 
 struct LaneSlot {
@@ -351,9 +357,12 @@ impl State {
             // test build checks that none was missed.
             #[cfg(any(test, debug_assertions))]
             assert!(
-                self.stamp
-                    .as_ref()
-                    .is_some_and(|s| s.is_paged_identity(cpu, model, class)),
+                self.stamp.as_ref().is_some_and(|s| s.is_paged_identity(
+                    cpu,
+                    model,
+                    class,
+                    self.live(cpu, class)
+                )),
                 "a stamped field changed at an unchanged selection serial"
             );
             #[cfg(test)]
@@ -373,6 +382,29 @@ impl State {
         self.reconcile_generation();
     }
 
+    /// Whether the paged proofs' identity of `class` here is the
+    /// live-segment one (`LegacyContextStamp::live_segments`, xj-to9.104),
+    /// whose lift bakes only the CS cache (`baked`).
+    #[inline(always)]
+    fn live(&self, cpu: &CpuState, class: crate::SegmentClass) -> bool {
+        #[cfg(feature = "test-hooks")]
+        if self.test_complete {
+            return false;
+        }
+        LegacyContextStamp::live_segments(cpu, class)
+    }
+
+    /// The segments whose caches a lift of `class` here may bake
+    /// (`flat32::specialize_segments`): the ones its identity names, CS and
+    /// SS under the live-segment identity.
+    fn baked(&self, cpu: &CpuState, class: crate::SegmentClass) -> u8 {
+        if self.live(cpu, class) {
+            (1 << SegmentId::Cs as u8) | (1 << SegmentId::Ss as u8)
+        } else {
+            u8::MAX
+        }
+    }
+
     // The identity of `cpu` as `class` (`LegacyContextStamp::is_paged_identity`):
     // the last one, a recent one or a retained one, compared where it is
     // kept (`quick` first for a complete stamp), or a new one.
@@ -387,8 +419,9 @@ impl State {
             self.reconcile_flat32(cpu, model);
             return;
         }
-        if LegacyContextStamp::reduced(cpu, class) {
-            self.reconcile_reduced(cpu, model, class);
+        let live = self.live(cpu, class);
+        if live || LegacyContextStamp::reduced(cpu, class) {
+            self.reconcile_reduced(cpu, model, class, live.then_some(complete));
             return;
         }
         if let Some(complete) = complete {
@@ -465,42 +498,89 @@ impl State {
         self.quick = 0;
     }
 
-    // `reconcile_identity` of another reduced class (an unpaged Segmented
-    // state, which only the reference entries resolve here): the reduced
-    // identity is compared with the last and the recent ones before it is
-    // built. Its
+    // `reconcile_identity` of a paged Segmented or Checked state, whose
+    // identity is the live-segment one (`live`, xj-to9.104), or of another
+    // reduced class (an unpaged Segmented or Checked state, which only the
+    // reference entries resolve here): the identity is compared with the
+    // last and the recent ones before it is built, then interned. Its
     // `quick` word is zero, which no complete comparison reads alone
-    // (`matches_paged` rejects a reduced stamp by its class tag).
+    // (`matches_paged` rejects a reduced stamp by its class tag). The two
+    // kinds never meet: a live-segment identity names CR0.PG set, an
+    // unpaged reduced one clear.
+    //
+    // `live` holds, for a live-segment identity, the dispatcher's identity
+    // id when its complete stamp is the live state's
+    // (`Execution::paging_selection`), or `Some(None)` without one; it is
+    // `None` for the other reduced classes. The live-segment identity is a function of the complete
+    // stamp, the class included (`legacy::derive_context` reads only stamped
+    // fields), so a recent entry recorded for that id is it, unread, as for
+    // a complete identity (xj-to9.59). Several complete stamps share one
+    // live-segment identity; the entry records the last one compared.
     fn reconcile_reduced(
         &mut self,
         cpu: &CpuState,
         model: LegacyCpuModel,
         class: crate::SegmentClass,
+        live: Option<Option<u64>>,
     ) {
-        if self
-            .stamp
-            .as_ref()
-            .is_some_and(|s| s.is_reduced_identity(cpu, model, class))
-        {
+        if let Some(Some(complete)) = live {
+            // The class tag too: the shortcut never answers for another class.
+            let tag = 1 + class as u32;
+            if let Some(slot) = self.recent.iter().position(|r| {
+                r.as_ref()
+                    .is_some_and(|r| r.complete == complete && r.stamp.state.cr2 == tag)
+            }) {
+                let entry = self.recent[slot].as_mut().unwrap();
+                debug_assert!(entry.stamp.is_live_identity(cpu, model, class));
+                if self.context_id != entry.id || self.stamp.is_none() {
+                    self.uses += 1;
+                    entry.used = self.uses;
+                    self.context_id = entry.id;
+                    self.stamp = Some(entry.stamp);
+                    self.quick = entry.quick;
+                }
+                return;
+            }
+        }
+        let complete = live.flatten().unwrap_or(u64::MAX);
+        let is = |s: &LegacyContextStamp| {
+            if live.is_some() {
+                s.is_live_identity(cpu, model, class)
+            } else {
+                s.is_reduced_identity(cpu, model, class)
+            }
+        };
+        if self.stamp.as_ref().is_some_and(is) {
+            if complete != u64::MAX {
+                let id = self.context_id;
+                if let Some(entry) = self.recent.iter_mut().flatten().find(|r| r.id == id) {
+                    entry.complete = complete;
+                }
+            }
             return;
         }
         self.uses += 1;
-        if let Some(slot) = self.recent.iter().position(|r| {
-            r.as_ref()
-                .is_some_and(|r| r.stamp.is_reduced_identity(cpu, model, class))
-        }) {
+        if let Some(slot) = self
+            .recent
+            .iter()
+            .position(|r| r.as_ref().is_some_and(|r| is(&r.stamp)))
+        {
             let entry = self.recent[slot].as_mut().unwrap();
             entry.used = self.uses;
+            if complete != u64::MAX {
+                entry.complete = complete;
+            }
             self.context_id = entry.id;
             self.stamp = Some(entry.stamp);
             self.quick = entry.quick;
             return;
         }
-        self.intern(
-            LegacyContextStamp::reduced_identity(cpu, model, class),
-            0,
-            u64::MAX,
-        );
+        let stamp = if live.is_some() {
+            LegacyContextStamp::live_identity(cpu, model, class)
+        } else {
+            LegacyContextStamp::reduced_identity(cpu, model, class)
+        };
+        self.intern(stamp, 0, complete);
     }
 
     // Selects `stamp`, which no recent entry holds: its retained id, or a new
@@ -514,10 +594,11 @@ impl State {
             // recently used identity, as the dispatcher's retained contexts
             // do (`Execution::enter_context`), keeping its id and proofs
             // (`evict_context`).
-            // A complete (Segmented, Checked or V86) stamp names CR3, so a
-            // guest with many address spaces keeps one per CR3 (xj-to9.70);
-            // a reduced one does not, and its proofs are keyed by the frame
-            // their code is fetched from (`Key::bus`), whatever the CR3.
+            // A complete stamp (an unpaged reference entry's, or the
+            // lockstep reference's) names CR3, so a guest with many address
+            // spaces keeps one per CR3 (xj-to9.70); a reduced or
+            // live-segment one does not, and its proofs are keyed by the
+            // frame their code is fetched from (`Key::bus`), whatever the CR3.
             if self.contexts.len() == MAX_CONTEXTS {
                 self.evict_context();
             }
@@ -593,7 +674,7 @@ impl State {
     // full `retired` forgets its least recently used stamp, and only that
     // stamp's proofs leave with it: no stamp can name its id again. The
     // recent entries' uses are the latest; the map records the rest. Once
-    // `retired` is full, each new complete stamp forgets the first of
+    // `retired` is full, each new interned stamp forgets the first of
     // `retired_by_use` and walks the forgotten id's proofs
     // (`ProofMap::remove_group`, xj-to9.85): no scan of the proofs or the
     // retired stamps. Each selection takes the next use, so uses are
@@ -797,6 +878,7 @@ impl State {
             // The generation the lift's translations hold at: a lift whose
             // walks replace a fetched entry revalidates on its first hit.
             let validated = self.tlb.get_mut().generation;
+            let baked = self.baked(cpu, context.segment_class);
             let (ir, sources, pages) = lift(
                 vm,
                 cpu,
@@ -805,6 +887,7 @@ impl State {
                 &walk_wrote,
                 &self.tlb,
                 ordinary,
+                baked,
                 &mut live,
             )
             .map_err(|mut exit| {
@@ -969,6 +1052,8 @@ fn lift(
     walk_wrote: &Cell<bool>,
     tlb: &std::cell::RefCell<crate::interp::legacy::paging::Tlb>,
     blocks: bool,
+    // The segments whose caches the identity names (`State::baked`).
+    baked: u8,
     live: &mut super::live::Plan,
 ) -> Result<Lifted, Exit> {
     let mut cursor = cpu.clone();
@@ -1016,7 +1101,7 @@ fn lift(
                     .ok_or_else(|| direct_refusal(&cursor, error))
             }
         };
-        let loads = super::flat32::specialize_segments(&mut instruction, cpu, reloaded);
+        let loads = super::flat32::specialize_segments(&mut instruction, cpu, reloaded, baked);
         let ordinary = blocks
             && ordinary_context(context)
             && crate::interp::legacy::flat32_ordinary(&instruction);
@@ -1796,6 +1881,20 @@ impl Vcpu {
             .legacy_execution
             .get_or_insert_with(|| Box::new(super::Execution::new()));
         paging_state(&mut execution.paging).test_bound = Some(blocks);
+    }
+
+    /// Key the paged proofs of paged Segmented and Checked states (V86
+    /// among them) by the complete stamp and bake their data segments, as
+    /// before xj-to9.104, instead of the live-segment identity: the
+    /// reference machine of the identity's lockstep witnesses. Diagnostics
+    /// only; set it before the first run.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn set_complete_paged_identity_for_test(&mut self, complete: bool) {
+        let execution = self
+            .legacy_execution
+            .get_or_insert_with(|| Box::new(super::Execution::new()));
+        paging_state(&mut execution.paging).test_complete = complete;
     }
 
     /// The paged proofs' weight in bytes now (`flat32::weight` and their
@@ -2709,9 +2808,13 @@ mod tests {
     // maps the code to the same frame share the identity and the proof; CR3
     // to a directory that maps it to another frame (equal bytes), and
     // CR0.WP, share the identity but not the proof, whose key names the
-    // frame and CR0; CR0.AM, the A20 line, the CPL, CS.D and a DS base split it.
-    // The paged Segmented and Checked classes (V86 among them) keep the
-    // complete stamp, less CR0.MP, EM and TS.
+    // frame and CR0; CR0.AM, the A20 line, the CPL, CS.D, SS.B and a DS or
+    // SS base split it. The paged Segmented and Checked classes (V86 among
+    // them) take the live-segment identity (xj-to9.104): the same edits but
+    // one share it, and so do a DS base and the FS cache, which their lifts
+    // check live, and for Checked an SS base and limit; the whole CS cache
+    // is named, so its G and A bits split it, and for Segmented, whose lift
+    // bakes SS, the whole SS cache.
     #[test]
     fn a_paged_identity_names_only_what_its_lift_reads() {
         type Edit = fn(&mut CpuState);
@@ -2816,23 +2919,34 @@ mod tests {
                 (state.context_id, ir)
             };
             let (id, ir) = at(&mut state, &mut cpu.cpu);
-            let complete = class != crate::SegmentClass::Flat32;
+            let live = class != crate::SegmentClass::Flat32;
+            let ss_b: Edit = |c| c.legacy.segments[SegmentId::Ss as usize].attributes &= !0x4000;
             let segment_base: Edit = |c| c.legacy.segments[SegmentId::Ds as usize].base = 0x10;
+            let stack: Edit = |c| {
+                let ss = &mut c.legacy.segments[SegmentId::Ss as usize];
+                ss.base = 0x20;
+                ss.limit = 0xffff;
+            };
             let fs_cache: Edit = |c| c.legacy.segments[SegmentId::Fs as usize].limit = 0xfff;
             let cases = reused
                 .iter()
                 .map(|e| (e, 0))
                 .chain(rekeyed.iter().map(|e| (e, 1)))
-                .chain(split.iter().map(|e| (e, 2)))
-                .chain([(&segment_base, 2)]);
+                .chain(split.iter().chain([&ss_b]).map(|e| (e, 2)))
+                .chain([(&segment_base, 2), (&stack, 2)]);
             for (n, (edit, expected)) in cases.enumerate() {
                 cpu.cpu = initial.clone();
                 edit(&mut cpu.cpu);
-                // A complete stamp keeps every field but CR0.MP, EM and TS.
-                // A DS base other than zero is not Flat32
+                // A DS or SS cache that is not flat is not Flat32
                 // (`legacy::flat32_cache`): the state reselects Segmented,
-                // whose identity the class splits.
-                let expected = if complete && n != 6 { 2 } else { expected };
+                // whose identity the class splits. The live-segment
+                // identity reads both live, and names the CS cache whole.
+                let expected = match (live, n) {
+                    (true, 13) => 2,
+                    (true, 23) => 0,
+                    (true, 24) if class == crate::SegmentClass::Checked => 0,
+                    _ => expected,
+                };
                 let (edited, edited_ir) = at(&mut state, &mut cpu.cpu);
                 assert_eq!(edited == id, expected < 2, "{class:?} edit {n}");
                 assert_eq!(
@@ -2841,20 +2955,37 @@ mod tests {
                     "{class:?} edit {n}"
                 );
             }
-            // An FS cache change splits a complete stamp, not a Flat32 one.
+            // An FS cache change splits neither.
             cpu.cpu = initial.clone();
             fs_cache(&mut cpu.cpu);
             let (edited, _) = at(&mut state, &mut cpu.cpu);
-            assert_eq!(
-                edited == id,
-                class == crate::SegmentClass::Flat32,
-                "{class:?} FS"
-            );
+            assert_eq!(edited, id, "{class:?} FS");
+            // The complete stamp of the lockstep reference splits on every
+            // field but CR0.MP, EM and TS.
+            #[cfg(feature = "test-hooks")]
+            if live {
+                let mut state = State {
+                    test_complete: true,
+                    ..State::default()
+                };
+                cpu.cpu = initial.clone();
+                let (id, _) = at(&mut state, &mut cpu.cpu);
+                for (n, edit) in [reused[5], reused[6], segment_base, fs_cache]
+                    .into_iter()
+                    .enumerate()
+                {
+                    cpu.cpu = initial.clone();
+                    edit(&mut cpu.cpu);
+                    let (edited, _) = at(&mut state, &mut cpu.cpu);
+                    assert_eq!(edited == id, n == 1, "{class:?} complete edit {n}");
+                }
+            }
         }
     }
 
-    // xj-to9.75: more complete stamps than the context table and the retired
-    // map hold together (the Checked class, one data selector each) keep
+    // xj-to9.75: more stamps than the context table and the retired map
+    // hold together (the Checked class, one CS limit each: its live-segment
+    // identity names the CS cache, xj-to9.104) keep
     // both bounded. A full retired map forgets its least recently used
     // stamp with that stamp's proofs only, so every resident proof belongs
     // to a stamp that can still name it, and the proof map stays within its
@@ -2882,8 +3013,8 @@ mod tests {
         cpu.cpu.rip = 0x1000;
         let mut state = State::default();
         let exit = AtomicU64::new(0);
-        let mut at = |state: &mut State, ds: u16| {
-            cpu.cpu.ds = ds;
+        let mut at = |state: &mut State, k: u16| {
+            cpu.cpu.legacy.segments[0].limit = u32::MAX - u32::from(k);
             let context = MachineContext {
                 segment_class: crate::SegmentClass::Checked,
                 ..derive_legacy_context(model.legacy_model(), &cpu.cpu).unwrap()
@@ -2904,8 +3035,8 @@ mod tests {
         };
         const STAMPS: u16 = (MAX_CONTEXTS + MAX_RETIRED + 200) as u16;
         let mut ids = vec![at(&mut state, 0)];
-        for ds in 1..STAMPS {
-            ids.push(at(&mut state, ds));
+        for k in 1..STAMPS {
+            ids.push(at(&mut state, k));
             assert!(state.contexts.len() <= MAX_CONTEXTS);
             assert!(state.retired.len() <= MAX_RETIRED);
             assert_eq!(state.retired_by_use.len(), state.retired.len());

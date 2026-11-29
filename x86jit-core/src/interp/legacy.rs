@@ -5687,6 +5687,17 @@ where
                             *bytes,
                             *access,
                         )?
+                    } else if PAGED && context.segment_class != crate::SegmentClass::Flat32 {
+                        // The paged live-segment identity (xj-to9.104): every
+                        // data and stack operand of a Segmented block is this
+                        // check of the live cache.
+                        let offset = read_val(*offset, temps);
+                        match legacy::expand_up_access(cpu, *segment, offset, *bytes, *access) {
+                            Some(linear) => linear,
+                            None => {
+                                segment_access(cpu, context, *segment, offset, *bytes, *access)?
+                            }
+                        }
                     } else {
                         segment_access(
                             cpu,

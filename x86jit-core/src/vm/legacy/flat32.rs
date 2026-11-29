@@ -351,7 +351,7 @@ fn lift(
             Ok(ir) => ir,
             Err(error) => return block.ok_or_else(|| direct_refusal(cpu, error)),
         };
-        let loads = specialize_segments(&mut instruction, cpu, reloaded);
+        let loads = specialize_segments(&mut instruction, cpu, reloaded, u8::MAX);
         let ordinary = ordinary(&instruction, context);
         if !ordinary || ip + u64::from(instruction.guest_len) > page_end {
             if let Some(block) = block.take() {
@@ -390,9 +390,13 @@ fn lift(
 /// than data-segment loads remain singleton Checked instructions. `reloaded`
 /// holds the segments an earlier instruction of the same block loads: their
 /// later operands keep the live Checked access, which reads the cache that
-/// load installed, never the entry stamp's proof (spec.md §17.10).
+/// load installed, never the entry stamp's proof (spec.md §17.10). Only the
+/// segments in `baked`, whose caches the proof's identity names, are
+/// specialized: a paged Segmented identity names the CS and SS caches
+/// alone (xj-to9.104), so its DS, ES, FS and GS operands keep the live
+/// access.
 /// Returns `reloaded` extended by this instruction's own loads.
-pub(super) fn specialize_segments(ir: &mut IrBlock, cpu: &CpuState, reloaded: u8) -> u8 {
+pub(super) fn specialize_segments(ir: &mut IrBlock, cpu: &CpuState, reloaded: u8, baked: u8) -> u8 {
     let loads = ir.ops.iter().fold(reloaded, |mask, op| match op {
         IrOp::Legacy(op) => crate::interp::legacy::data_segment_load(op)
             .map_or(mask, |segment| mask | (1 << segment as u8)),
@@ -413,7 +417,7 @@ pub(super) fn specialize_segments(ir: &mut IrBlock, cpu: &CpuState, reloaded: u8
             access,
         }) = *op
         {
-            if reloaded & (1 << segment as u8) != 0 {
+            if (reloaded | !baked) & (1 << segment as u8) != 0 {
                 continue;
             }
             *op = IrOp::Legacy(crate::legacy::LegacyOp::SegmentedAddress {

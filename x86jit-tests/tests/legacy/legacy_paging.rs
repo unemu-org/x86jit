@@ -1324,9 +1324,9 @@ fn paged_user_code_page_made_supervisor_faults_cpl3_fetch_after_invlpg() {
 #[test]
 fn paged_context_table_evicts_the_least_recent_identity_and_keeps_its_proofs() {
     // Paging design §3.5 bounded retention (xj-to9.70, xj-to9.75): more
-    // paged context stamps than the 64 retained (here a data selector per
-    // stamp of the Checked reference entry, which keeps the complete stamp,
-    // as a guest's processes bring their own) evict the least recently used
+    // paged context stamps than the 64 retained (here a CS limit per stamp
+    // of the Checked reference entry, whose live-segment identity names the
+    // CS cache, xj-to9.104) evict the least recently used
     // identity from the table; the hot identity keeps its proof. An evicted
     // stamp keeps its id and its proofs: when it returns it lifts nothing,
     // so an equal stamp never forks its keys.
@@ -1337,15 +1337,15 @@ fn paged_context_table_evicts_the_least_recent_identity_and_keeps_its_proofs() {
             .unwrap(); // MOV AL,11h
         f.vm.write_bytes(u64::from(CODE_FRAME) + 0x600, &[0x90])
             .unwrap(); // NOP
-        let hot = f.cpu.cpu.ds;
+        let hot = f.cpu.cpu.legacy.segments[0].limit;
         f.fetch_at(0x400).unwrap();
         let start = f.cpu.paging_cache_for_test().2;
         const COLD: u64 = 200;
         for i in 0..COLD {
-            f.cpu.cpu.ds = 0x100 + 8 * i as u16;
+            f.cpu.cpu.legacy.segments[0].limit = 0x10_0000 + i as u32;
             f.fetch_at(0x600).unwrap();
             if i % 8 == 7 {
-                f.cpu.cpu.ds = hot;
+                f.cpu.cpu.legacy.segments[0].limit = hot;
                 let before = f.cpu.paging_cache_for_test().2;
                 f.fetch_at(0x400).unwrap();
                 assert_eq!(
@@ -1360,7 +1360,7 @@ fn paged_context_table_evicts_the_least_recent_identity_and_keeps_its_proofs() {
         // The first cold identities were evicted long ago; their proofs
         // and ids remain.
         for i in 0..8 {
-            f.cpu.cpu.ds = 0x100 + 8 * i as u16;
+            f.cpu.cpu.legacy.segments[0].limit = 0x10_0000 + i;
             f.fetch_at(0x600).unwrap();
         }
         assert_eq!(f.cpu.paging_cache_for_test().2, start + COLD);
@@ -4910,8 +4910,11 @@ fn arpl_readonly_page_faults_only_when_raising_rpl() {
 fn tlb_context_edits_keep_stale_translations_and_reuse_prior_blocks() {
     // Paging design §3.2; SDM Vol 3A §5.10.2.3: segment/CPL/flags
     // edits select different proofs without expiring cached translations.
+    // The paged Checked identity names the CS cache and the CPL, not the
+    // DS cache, the selectors or IOPL, which the instruction reads live
+    // (xj-to9.104): those edits keep the proof.
     for model in MODELS {
-        for edit in 0..5 {
+        for edit in 0..6 {
             let mut f = Fixture::new(model, true, 0);
             f.code_mapping(0, CODE_FRAME);
             f.vm.write_bytes(u64::from(CODE_FRAME) + 0x400, &f.code(false, OFFSET))
@@ -4933,14 +4936,15 @@ fn tlb_context_edits_keep_stale_translations_and_reuse_prior_blocks() {
                 }
                 3 => f.cpu.cpu.rflags_system ^= 0x3000,
                 4 => f.cpu.cpu.legacy.cr0 ^= 8, // TS is not a walk input.
+                5 => f.cpu.cpu.legacy.segments[0].limit -= 1,
                 _ => unreachable!(),
             }
             f.fetch_at(0x400).unwrap();
             assert_eq!(f.cpu.cpu.gpr[0], 0x11);
             let changed = f.cpu.paging_cache_for_test();
-            if edit == 4 {
-                // Nor is it part of the paged proof identity (xj-to9.70).
-                assert_eq!(changed, before);
+            if matches!(edit, 0 | 1 | 3 | 4) {
+                // Nor is TS part of the paged proof identity (xj-to9.70).
+                assert_eq!(changed, before, "edit {edit}");
             } else {
                 assert_eq!(changed, (before.0, before.1 + 1, before.2 + 1));
             }
@@ -5089,7 +5093,7 @@ fn tlb_cpl_denial_handler_repairs_pte_and_iret_retries_fetch() {
 
 #[test]
 fn paged_context_capacity_is_bounded_without_expiring_translations() {
-    // xj-to9.75: 4,400 stamps (one data selector each) pass through the 64
+    // xj-to9.75: 4,400 stamps (one CS limit each) pass through the 64
     // retained identities and the 4,096 retired ones without a TLB
     // generation advance. A full retired map forgets a stamp with its
     // proofs, so the stamps held bound the proofs (one each here, below the
@@ -5104,20 +5108,21 @@ fn paged_context_capacity_is_bounded_without_expiring_translations() {
             .unwrap();
         f.fetch_at(0x400).unwrap();
         let generation = f.cpu.paging_cache_for_test().0;
-        for selector in 1..STAMPS {
-            f.cpu.cpu.ds = selector;
+        let limit = |k: u16| u32::MAX - u32::from(k);
+        for k in 1..STAMPS {
+            f.cpu.cpu.legacy.segments[0].limit = limit(k);
             f.fetch_at(0x400).unwrap();
             let proof = f.cpu.paging_cache_for_test();
             assert_eq!(proof.0, generation);
-            assert!(proof.1 <= 64 + 4096, "{} proofs at {selector}", proof.1);
+            assert!(proof.1 <= 64 + 4096, "{} proofs at {k}", proof.1);
         }
         let lifts = f.cpu.paging_cache_for_test().2;
         assert_eq!(lifts, u64::from(STAMPS));
         // Evicted from the table 100 stamps ago, still retired.
-        f.cpu.cpu.ds = STAMPS - 100;
+        f.cpu.cpu.legacy.segments[0].limit = limit(STAMPS - 100);
         f.fetch_at(0x400).unwrap();
         assert_eq!(f.cpu.paging_cache_for_test().2, lifts);
-        f.cpu.cpu.ds = 0;
+        f.cpu.cpu.legacy.segments[0].limit = limit(0);
         f.fetch_at(0x400).unwrap();
         assert_eq!(f.cpu.paging_cache_for_test().2, lifts + 1);
     }

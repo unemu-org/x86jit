@@ -266,11 +266,13 @@ impl LegacyContextStamp {
     /// generation advance (`paging::pages_hold`), so no translation fact
     /// rests on a field this identity leaves out. A kernel whose 16-bit and
     /// V86 transitions reload DS, ES, FS and GS while the same flat code
-    /// runs keeps that code's proofs. A paged Segmented identity could be
-    /// reduced by the same argument, but keeps the whole stamp: its complete
-    /// identities carry the derived context and the dispatcher's identity id
+    /// runs keeps that code's proofs. The dispatcher's identity of a paged
+    /// Segmented state keeps the whole stamp: its complete identities carry
+    /// the derived context and the dispatcher's identity id
     /// (`Execution::reselect_recent`, `paging_selection`, xj-to9.59), which
-    /// paged far calls and segment reloads lean on.
+    /// paged far calls and segment reloads lean on. The paged proofs of a
+    /// paged Segmented or Checked state are keyed by the live-segment
+    /// identity instead (`live_segments`, xj-to9.104).
     ///
     /// Unpaged Checked identities (big real, unpaged V86, the reset fetch
     /// and other real or protected states outside Direct and Segmented) are
@@ -285,7 +287,7 @@ impl LegacyContextStamp {
     ///
     /// This: whether `class` at this state takes such a reduced identity
     /// (`reduced_identity`); otherwise (Direct, and paged Segmented, Checked
-    /// and V86) the identity is the whole stamp. The dispatcher also selects
+    /// and V86) the dispatcher's identity is the whole stamp. The dispatcher also selects
     /// the Checked class for the one-instruction blocks of a Direct state (a
     /// page that self-modifying code rewrites); such a state keeps the whole
     /// stamp, as before, and so its one-instruction blocks.
@@ -297,6 +299,76 @@ impl LegacyContextStamp {
             crate::SegmentClass::Checked => cpu.legacy.cr0 & (1 << 31) == 0 && !direct_shaped(cpu),
             _ => false,
         }
+    }
+
+    /// Whether the paged proofs' identity of `class` at this paged state is
+    /// the live-segment identity (`live_identity`, xj-to9.104): a paged
+    /// Segmented or Checked state, V86 among them. The dispatcher's identity
+    /// of such a state stays the whole stamp (`reduced`), with the context
+    /// it keeps for it (`Execution::reselect_recent`); only the paging
+    /// state, which keys the paged proofs, takes this one.
+    ///
+    /// A paged Segmented or Checked lift reads what an unpaged Checked one
+    /// reads (`reduced`): the code bytes through the CS cache, the CPL (the
+    /// U/S check of each fetch) and A20, the `MachineContext` (the model,
+    /// CR0.PE and PG, EFLAGS.VM, the CPL, the class, CS.D and SS.B), CR0.AM
+    /// and the model profile; the page walk of each fetch is covered by the
+    /// proof key's frame and CR0 and by the revalidation of its code pages
+    /// (`paging::Key`, `paging::pages_hold`), as for paged Flat32. A
+    /// Segmented lift also bakes the caches its identity names, CS and SS
+    /// (`flat32::specialize_segments`): every DS, ES, FS and GS operand is a
+    /// live `Address` check of the live cache (`legacy::access`), as is
+    /// every operand of a Checked lift (`legacy::virtual8086_access` in
+    /// V86). Selectors, descriptor tables, TR, IOPL, NT and CR3 are read
+    /// live by the helpers that use them, as in the unpaged reductions. A
+    /// 16-bit application whose module calls reload DS and ES, and a V86
+    /// program that reloads its paragraphs, keep one identity per code and
+    /// stack segment, and its proofs.
+    #[inline(always)]
+    fn live_segments(cpu: &CpuState, class: crate::SegmentClass) -> bool {
+        cpu.legacy.cr0 & (1 << 31) != 0
+            && matches!(
+                class,
+                crate::SegmentClass::Segmented | crate::SegmentClass::Checked
+            )
+    }
+
+    /// The live-segment identity of `class` (`live_segments`): the unpaged
+    /// Checked identity's fields (`reduced_identity`) under `class`'s tag,
+    /// with the whole SS cache for Segmented, whose lift bakes it.
+    fn live_identity(cpu: &CpuState, model: LegacyCpuModel, class: crate::SegmentClass) -> Self {
+        let mut stamp = Self::reduced_identity(cpu, model, crate::SegmentClass::Checked);
+        stamp.state.cr2 = 1 + class as u32;
+        if class == crate::SegmentClass::Segmented {
+            stamp.state.segments[3] = cpu.legacy.segments[3];
+        }
+        stamp
+    }
+
+    /// Whether this stamp is the `live_identity` of `class` at the live
+    /// state, read without building it.
+    #[inline(always)]
+    fn is_live_identity(
+        &self,
+        cpu: &CpuState,
+        model: LegacyCpuModel,
+        class: crate::SegmentClass,
+    ) -> bool {
+        let (s, l) = (&self.state, &cpu.legacy);
+        self.model == model
+            && s.cr2 == 1 + class as u32
+            && s.cr0 == l.cr0 & REDUCED_IDENTITY_CR0
+            && s.cpl == l.cpl
+            && s.a20_enabled == l.a20_enabled
+            && s.reset_fetch == l.reset_fetch
+            && s.reserved == l.reserved
+            && s.segments[0] == l.segments[0]
+            && if class == crate::SegmentClass::Segmented {
+                s.segments[3] == l.segments[3]
+            } else {
+                s.segments[3].attributes == l.segments[3].attributes & 0x4000
+            }
+            && self.system_flags == cpu.rflags_system & CHECKED_IDENTITY_FLAGS
     }
 
     /// The identity of a `reduced` class.
@@ -429,16 +501,22 @@ impl LegacyContextStamp {
     }
 
     /// Whether this stamp is the paged proofs' identity of `cpu` as `class`
-    /// (xj-to9.75): the `reduced_identity` of a reduced class, else the
-    /// `new_paged` stamp.
+    /// (xj-to9.75): the `live_identity` of a paged Segmented or Checked
+    /// state (xj-to9.104), the `reduced_identity` of a reduced class, else
+    /// the `new_paged` stamp.
+    /// `live` is whether the paging state takes the live-segment identity
+    /// here (`paging::State::live`).
     #[inline(always)]
     fn is_paged_identity(
         &self,
         cpu: &CpuState,
         model: LegacyCpuModel,
         class: crate::SegmentClass,
+        live: bool,
     ) -> bool {
-        if Self::reduced(cpu, class) {
+        if live {
+            self.is_live_identity(cpu, model, class)
+        } else if Self::reduced(cpu, class) {
             self.is_reduced_identity(cpu, model, class)
         } else {
             self.matches_paged(cpu, model)

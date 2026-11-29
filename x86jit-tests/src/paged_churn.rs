@@ -568,11 +568,12 @@ pub fn expected_retired_stores(iterations: u32, blocks: u32, stride: u32) -> u64
 /// The context variant (xj-to9.85): `blocks` flat ring-0 blocks run once
 /// (resident proofs), then a loop that loads ES with the next of `stamps`
 /// byte-granular data segments at distinct bases (selector 18h + 8 k),
-/// runs two blocks in that Segmented state and reloads the flat ES. Each
-/// iteration's paged identity is a complete stamp that names ES, so more
-/// stamps than the 64 retained and 4,096 retired ones evict a retained
-/// identity and forget a retired one, with its proofs, every iteration.
-/// GDT at 400000h.
+/// runs two blocks in that Segmented state and reloads the flat ES. Before
+/// xj-to9.104 each iteration's paged identity was a complete stamp that
+/// named ES, so more stamps than the 64 retained and 4,096 retired ones
+/// evicted a retained identity and forgot a retired one, with its proofs,
+/// every iteration; the live-segment identity of the Segmented state does
+/// not name ES, and the loop runs under one. GDT at 400000h.
 pub fn setup_contexts(model: CpuModel, iterations: u32, blocks: u32, stamps: u32) -> (Vm, Vcpu) {
     use iced_x86::code_asm::*;
     assert!((1..=8189).contains(&stamps));
@@ -876,5 +877,395 @@ pub fn setup_os16(model: CpuModel, iterations: u32) -> (Vm, Vcpu) {
     }
     vm.write_bytes(0x7008, &iterations.to_le_bytes()).unwrap();
     cpu.cpu.rip = u64::from(RING0);
+    (vm, cpu)
+}
+
+// The layout `setup_segments` and `setup_segment_faults` share, beyond
+// `setup_with`'s: ring-0 entry at 12000h, the INT 30h handler (HLT) at
+// 31800h, the #GP and #SS handlers at 32000h and 32800h, the GDT at 200000h,
+// the code segments at 60000h and 68000h, the pair table at 70000h, the
+// stack segment at A0000h, and the data segments at 300000h + 100h k
+// (protected) or paragraph 8000h + 10h k (V86).
+const SEG_RING0: u32 = 0x12000;
+const SEG_HALT: u32 = 0x31800;
+const SEG_GP: u32 = 0x32000;
+const SEG_SS: u32 = 0x32800;
+const SEG_GDT: u32 = 0x20_0000;
+const SEG_CODE: u32 = 0x6_0000;
+const SEG_FAR: u32 = 0x6_8000;
+const SEG_TABLE: u32 = 0x7_0000;
+const SEG_STACK: u32 = 0xa_0000;
+const SEG_DATA: u32 = 0x30_0000;
+/// The #GP and #SS counts of `setup_segment_faults`, a dword each.
+pub const FAULT_COUNTERS: u64 = 0x6008;
+
+/// The code and far selectors, the stack and table selectors, and data
+/// selector `k`, protected (CPL 3, GDT entries 5-8 and 16 + k) or V86
+/// (paragraphs).
+fn segment_selectors(v86: bool) -> (u32, u32, u32, u32) {
+    if v86 {
+        (SEG_CODE >> 4, SEG_FAR >> 4, SEG_STACK >> 4, SEG_TABLE >> 4)
+    } else {
+        (0x2b, 0x33, 0x3b, 0x43)
+    }
+}
+
+fn segment_data(k: u32, v86: bool) -> u32 {
+    if v86 {
+        0x8000 + 0x10 * k
+    } else {
+        ((16 + k) << 3) | 3
+    }
+}
+
+/// A DPL-3 16-bit data descriptor at `base` with byte-granular `limit` and
+/// access byte `access` (SDM Vol 3A §3.4.5), and B from `big`.
+fn data_descriptor(base: u32, limit: u32, access: u8, big: bool) -> u64 {
+    let base = u64::from(base);
+    u64::from(limit & 0xffff)
+        | ((base & 0xff_ffff) << 16)
+        | (u64::from(access) << 40)
+        | (u64::from((limit >> 16) & 0xf) << 48)
+        | (u64::from(big) << 54)
+        | ((base >> 24) << 56)
+}
+
+/// The machine of the segment programs: `setup_with`'s, with the shared
+/// GDT and its data descriptors `data` (entries 16 + k), the pair `table`,
+/// the 16-bit `code` and `far` segments, the INT 30h gate and, with
+/// `faults`, the #GP and #SS handlers, which skip the faulting instruction
+/// by the length its code put in DL. The ring-0 entry IRETs to the code
+/// segment at offset 0 with `eflags`, in V86 with DS and ES the first pair.
+#[allow(clippy::too_many_arguments)]
+fn segment_machine(
+    model: CpuModel,
+    v86: bool,
+    eflags: u32,
+    data: &[u64],
+    table: &[u8],
+    code: &[u8],
+    far: &[u8],
+    faults: bool,
+) -> (Vm, Vcpu) {
+    use iced_x86::code_asm::*;
+    let (vm, mut cpu) = setup_with(model, 1, FIXED);
+    let (code_selector, _, stack, table_selector) = segment_selectors(v86);
+    // Ring 0: IRETD to the 16-bit code (SDM Vol 2A IRET, Operation).
+    let mut a = CodeAssembler::new(32).unwrap();
+    if v86 {
+        let first = |at: usize| u32::from(u16::from_le_bytes([table[at], table[at + 1]]));
+        a.push(0).unwrap(); // GS
+        a.push(table_selector).unwrap(); // FS
+        a.push(first(0)).unwrap(); // DS
+        a.push(first(2)).unwrap(); // ES
+    }
+    a.push(stack).unwrap(); // SS
+    a.push(0xfff0).unwrap(); // SP
+    a.push(eflags).unwrap();
+    a.push(code_selector).unwrap(); // CS
+    a.push(0).unwrap(); // IP
+    a.iretd().unwrap();
+    let ring0 = a.assemble(u64::from(SEG_RING0)).unwrap();
+    let mut a = CodeAssembler::new(32).unwrap();
+    a.hlt().unwrap();
+    let halt = a.assemble(u64::from(SEG_HALT)).unwrap();
+    for (at, bytes) in [
+        (SEG_RING0, &ring0),
+        (SEG_HALT, &halt),
+        (SEG_CODE, &code.to_vec()),
+        (SEG_FAR, &far.to_vec()),
+    ] {
+        vm.write_bytes(u64::from(at), bytes).unwrap();
+    }
+    vm.write_bytes(u64::from(SEG_TABLE), table).unwrap();
+    let gate = |vector: u64, handler: u32, dpl3: bool| {
+        let gate = u64::from(handler & 0xffff)
+            | (8 << 16)
+            | (if dpl3 { 0xee00 } else { 0x8e00 } << 32)
+            | (u64::from(handler >> 16) << 48);
+        vm.write_bytes(0x800 + vector * 8, &gate.to_le_bytes())
+            .unwrap();
+    };
+    // IDT vector 30h: a 32-bit interrupt gate, DPL 3, to 8:HLT.
+    gate(0x30, SEG_HALT, true);
+    if faults {
+        // The error code, then EIP (SDM Vol 3A §7.12.1, Figure 7-4; Vol 3B
+        // §20.3.1.1, Figure 20-4 from V86): add DL to the saved EIP, count
+        // the fault through the ring-0 SS, drop the error code and return.
+        for (k, (vector, handler)) in [(13u64, SEG_GP), (12, SEG_SS)].into_iter().enumerate() {
+            let mut a = CodeAssembler::new(32).unwrap();
+            a.push(eax).unwrap();
+            a.movzx(eax, dl).unwrap();
+            a.add(dword_ptr(esp + 8), eax).unwrap();
+            a.inc(dword_ptr(FAULT_COUNTERS as u32 + 4 * k as u32).ss())
+                .unwrap();
+            a.pop(eax).unwrap();
+            a.add(esp, 4).unwrap();
+            a.iretd().unwrap();
+            let bytes = a.assemble(u64::from(handler)).unwrap();
+            vm.write_bytes(u64::from(handler), &bytes).unwrap();
+            gate(vector, handler, false);
+        }
+    }
+    // GDT (SDM Vol 3A §3.4.5): 8 flat ring-0 code, 10h flat data, 20h the
+    // busy TSS at 5000h, 2Bh and 33h DPL-3 16-bit code at 60000h and
+    // 68000h, 3Bh and 43h DPL-3 16-bit data at A0000h and 70000h (limit
+    // FFFFh), and `data` from entry 16.
+    let mut gdt = vec![0u8; 8 * (16 + data.len())];
+    let mut put = |index: usize, descriptor: u64| {
+        gdt[8 * index..8 * index + 8].copy_from_slice(&descriptor.to_le_bytes());
+    };
+    put(1, 0x00cf_9b00_0000_ffff);
+    put(2, 0x00cf_9300_0000_ffff);
+    put(4, 0x0000_8b00_5000_0067);
+    put(5, 0x0000_fa06_0000_ffff);
+    put(6, 0x0000_fa06_8000_ffff);
+    put(7, data_descriptor(SEG_STACK, 0xffff, 0xf2, false));
+    put(8, data_descriptor(SEG_TABLE, 0xffff, 0xf2, false));
+    for (k, &descriptor) in data.iter().enumerate() {
+        put(16 + k, descriptor);
+    }
+    vm.write_bytes(u64::from(SEG_GDT), &gdt).unwrap();
+    cpu.cpu.legacy.gdtr.base = SEG_GDT;
+    cpu.cpu.legacy.gdtr.limit = (gdt.len() - 1) as u16;
+    cpu.cpu.rip = u64::from(SEG_RING0);
+    (vm, cpu)
+}
+
+/// The segment-reload variant (xj-to9.104): a paged loop of 16-bit code that
+/// loads DS and ES from a table of `tuples` pairs at the top of every
+/// iteration, as 16-bit protected-mode applications with many selectors
+/// (`v86` false: CPL 3, IOPL 0, a GDT of data segments at distinct bases)
+/// and V86 programs (`v86` true: IOPL 3, paragraphs at distinct bases) do.
+/// DS takes one of 64 values and ES one of `tuples / 64`, so the loop's code
+/// runs under `tuples` data segment pairs. Each iteration reads and writes
+/// through DS, ES and SS, calls a near routine with a BP frame and a far
+/// routine in a second code segment, and returns. INT 30h through a DPL-3
+/// gate ends the run at a ring-0 HLT.
+pub fn setup_segments(model: CpuModel, iterations: u32, tuples: u32, v86: bool) -> (Vm, Vcpu) {
+    use iced_x86::code_asm::*;
+    assert!(tuples.is_power_of_two() && (64..=16384).contains(&tuples));
+    let (_, far, _, table) = segment_selectors(v86);
+    let mut a = CodeAssembler::new(16).unwrap();
+    let mut top = a.create_label();
+    let mut near = a.create_label();
+    if !v86 {
+        a.mov(ax, table).unwrap();
+        a.mov(fs, ax).unwrap();
+    }
+    a.set_label(&mut top).unwrap();
+    a.mov(bx, di).unwrap();
+    a.and(bx, (tuples - 1) as i32).unwrap();
+    a.shl(bx, 2).unwrap();
+    a.mov(ax, word_ptr(bx).fs()).unwrap();
+    a.mov(ds, ax).unwrap();
+    a.mov(ax, word_ptr(bx + 2).fs()).unwrap();
+    a.mov(es, ax).unwrap();
+    a.mov(ax, word_ptr(0x10)).unwrap();
+    a.add(word_ptr(0x20).es(), ax).unwrap();
+    a.push(ax).unwrap();
+    a.call(near).unwrap();
+    // CALL FAR far:0 (9A iw iw).
+    a.db(&[0x9a, 0, 0, far as u8, (far >> 8) as u8]).unwrap();
+    a.add(sp, 2).unwrap();
+    a.dec(edi).unwrap();
+    a.jne(top).unwrap();
+    a.int(0x30).unwrap();
+    a.set_label(&mut near).unwrap();
+    a.push(bp).unwrap();
+    a.mov(bp, sp).unwrap();
+    a.mov(ax, word_ptr(bp + 4)).unwrap();
+    a.add(word_ptr(0x12), ax).unwrap();
+    a.mov(cx, word_ptr(0x22).es()).unwrap();
+    a.inc(word_ptr(0x14)).unwrap();
+    a.pop(bp).unwrap();
+    a.ret().unwrap();
+    let code = a.assemble(0).unwrap();
+    let far16 = far_routine();
+    // Entry i: DS data(i % 64), ES data(64 + i / 64).
+    let pairs: Vec<u8> = (0..tuples)
+        .flat_map(|i| [segment_data(i % 64, v86), segment_data(64 + i / 64, v86)])
+        .flat_map(|selector| (selector as u16).to_le_bytes())
+        .collect();
+    let data: Vec<u64> = if v86 {
+        Vec::new()
+    } else {
+        (0..64 + tuples / 64)
+            .map(|k| data_descriptor(SEG_DATA + 0x100 * k, 0xfff, 0xf2, false))
+            .collect()
+    };
+    // EFLAGS: VM and IOPL 3 for V86, else IOPL 0; IF clear.
+    let eflags = if v86 { 0x2_3002 } else { 0x2 };
+    let (vm, mut cpu) = segment_machine(model, v86, eflags, &data, &pairs, &code, &far16, false);
+    cpu.cpu.gpr[7] = u64::from(iterations);
+    (vm, cpu)
+}
+
+// The far routine of the segment programs: a BP frame, a parameter read,
+// an ES operand, a DS store, RETF.
+fn far_routine() -> Vec<u8> {
+    use iced_x86::code_asm::*;
+    let mut a = CodeAssembler::new(16).unwrap();
+    a.push(bp).unwrap();
+    a.mov(bp, sp).unwrap();
+    a.mov(ax, word_ptr(bp + 6)).unwrap();
+    a.add(ax, word_ptr(0x24).es()).unwrap();
+    a.mov(word_ptr(0x16), ax).unwrap();
+    a.pop(bp).unwrap();
+    a.retf().unwrap();
+    a.assemble(0).unwrap()
+}
+
+/// Guest instructions `setup_segments` retires: the entry (6 protected,
+/// with 2 more to load FS at CPL 3; 10 for V86), 30 per iteration (11 to
+/// load the pair and call, 8 in the near routine, the far CALL and 7 in its
+/// callee, ADD, DEC, JNZ), INT 30h and the HLT.
+pub fn expected_retired_segments(iterations: u32, v86: bool) -> u64 {
+    let entry = if v86 { 10 } else { 8 };
+    entry + 30 * u64::from(iterations) + 2
+}
+
+/// The fault variant of `setup_segments` (xj-to9.104), for the lockstep
+/// witnesses of the live-segment identity: an endless loop that loads DS,
+/// ES and, at CPL 3, SS from a table of 64 sets, then runs operands that
+/// fault under some of them, among them a word at offset FFFFh through DS
+/// and ES and a 32-bit (67h) offset of 12340h. At CPL 3 and IOPL 0 (`v86`
+/// false), DS limits of FFFh, 7Fh, FFFFFh and 1FFFFh, expand-down limits 1Fh
+/// and 8Fh with B clear and 1Fh with B set, and the null selector; ES
+/// limits of FFFh and 20h, expand-down 1Fh and 20h (B clear and set), and
+/// read-only segments under a read-modify-write; SS limits FFFFh and 7FFFh
+/// and expand-down FFFh and FFF0h, with B clear and set, under PUSH, POP and
+/// CALL at SP FFF0h (SDM Vol 3A §§3.4.2, 3.4.5.1, 6.3-6.4: #GP(0) and
+/// #SS(0)); and CLI (Vol 2A CLI: #GP(0) at CPL 3 above IOPL). In V86 at
+/// IOPL 0: an offset past FFFFh (SDM Vol 3B §20.1.1), CLI, PUSHF and INT 21h
+/// (§20.2.7), each #GP(0). The ring-0 handlers count each fault (`FAULT_COUNTERS`) and skip
+/// the instruction.
+pub fn setup_segment_faults(model: CpuModel, v86: bool) -> (Vm, Vcpu) {
+    use iced_x86::code_asm::*;
+    let (_, far, _, table) = segment_selectors(v86);
+    let mut a = CodeAssembler::new(16).unwrap();
+    // The instruction `bytes`, its length in DL for the handlers first.
+    let fault = |a: &mut CodeAssembler, bytes: &[u8]| {
+        a.mov(dl, bytes.len() as u32).unwrap();
+        a.db(bytes).unwrap();
+    };
+    let mut top = a.create_label();
+    let mut near = a.create_label();
+    if !v86 {
+        a.mov(ax, table).unwrap();
+        a.mov(fs, ax).unwrap();
+    }
+    a.set_label(&mut top).unwrap();
+    a.mov(bx, di).unwrap();
+    a.and(bx, 63).unwrap();
+    a.shl(bx, 3).unwrap();
+    a.mov(ax, word_ptr(bx).fs()).unwrap();
+    a.mov(ds, ax).unwrap();
+    a.mov(ax, word_ptr(bx + 2).fs()).unwrap();
+    a.mov(es, ax).unwrap();
+    if !v86 {
+        a.mov(ax, word_ptr(bx + 4).fs()).unwrap();
+        a.mov(ss, ax).unwrap();
+        a.mov(sp, 0xfff0u32).unwrap();
+    }
+    fault(&mut a, &[0xa1, 0x80, 0x00]); // MOV AX,[80h]
+    fault(&mut a, &[0x8b, 0x0e, 0x10, 0x00]); // MOV CX,[10h]
+    fault(&mut a, &[0x26, 0x01, 0x06, 0x20, 0x00]); // ADD ES:[20h],AX
+    fault(&mut a, &[0xfa]); // CLI
+                            // A word at offset FFFFh through DS and ES: past a 64 KiB bound, an
+                            // expand-down segment's with B clear among them, within one with B set
+                            // (SDM Vol 3A §3.4.5.1).
+    fault(&mut a, &[0xa1, 0xff, 0xff]); // MOV AX,[FFFFh]
+    fault(&mut a, &[0x26, 0xa1, 0xff, 0xff]); // MOV AX,ES:[FFFFh]
+                                              // A 32-bit offset (67h) above FFFFh in 16-bit code.
+    a.mov(ebx, 0x1_2340u32).unwrap();
+    fault(&mut a, &[0x67, 0x8b, 0x03]); // MOV AX,[EBX]
+    if v86 {
+        fault(&mut a, &[0x9c]); // PUSHF
+        fault(&mut a, &[0xcd, 0x21]); // INT 21h
+    }
+    fault(&mut a, &[0x50]); // PUSH AX
+    fault(&mut a, &[0x59]); // POP CX
+                            // CALL rel16 (E8 cw) and CALL FAR far:0 (9A iw iw).
+    a.mov(dl, 3u32).unwrap();
+    a.call(near).unwrap();
+    fault(&mut a, &[0x9a, 0, 0, far as u8, (far >> 8) as u8]);
+    a.dec(edi).unwrap();
+    a.jmp(top).unwrap();
+    a.set_label(&mut near).unwrap();
+    fault(&mut a, &[0xff, 0x06, 0x14, 0x00]); // INC WORD [14h]
+    a.ret().unwrap();
+    let code = a.assemble(0).unwrap();
+    assert_eq!(&code[code.len() - 7..code.len() - 4], &[0xb2, 0x04, 0xff]);
+    // The far routine's operands fault as the loop's do; its frame pushes
+    // fault on the stacks that refuse them, which skips the routine.
+    let mut a = CodeAssembler::new(16).unwrap();
+    fault(&mut a, &[0x55]); // PUSH BP
+    a.mov(bp, sp).unwrap();
+    fault(&mut a, &[0x26, 0x03, 0x06, 0x24, 0x00]); // ADD AX,ES:[24h]
+    fault(&mut a, &[0xa3, 0x16, 0x00]); // MOV [16h],AX
+    fault(&mut a, &[0x5d]); // POP BP
+    a.retf().unwrap();
+    let far16 = a.assemble(0).unwrap();
+    // Entry i (8 bytes): DS data(i), ES data(64 + (5i + 3) % 64), and at
+    // CPL 3 SS data(128 + i / 8).
+    let sets: Vec<u8> = (0..64)
+        .flat_map(|i| {
+            [
+                // A null DS at CPL 3 (SDM Vol 3A §3.4.2): a use is #GP(0).
+                if !v86 && i % 8 == 4 {
+                    0
+                } else {
+                    segment_data(i, v86)
+                },
+                segment_data(64 + (5 * i + 3) % 64, v86),
+                if v86 {
+                    0
+                } else {
+                    segment_data(128 + i / 8, v86)
+                },
+                0,
+            ]
+        })
+        .flat_map(|selector| (selector as u16).to_le_bytes())
+        .collect();
+    let data: Vec<u64> = if v86 {
+        Vec::new()
+    } else {
+        let at = |k: u32| SEG_DATA + 0x100 * k;
+        // Kind 4's entry is never loaded: its sets load the null selector.
+        let data_sets = (0..64).map(|k| match k % 8 {
+            0 | 4 => data_descriptor(at(k), 0xfff, 0xf2, false),
+            1 => data_descriptor(at(k), 0x7f, 0xf2, false),
+            2 => data_descriptor(at(k), 0x1f, 0xf6, false),
+            3 => data_descriptor(at(k), 0x8f, 0xf6, false),
+            5 => data_descriptor(at(k), 0x1f, 0xf6, true),
+            6 => data_descriptor(at(k), 0xf_ffff, 0xf2, false),
+            _ => data_descriptor(at(k), 0x1_ffff, 0xf2, true),
+        });
+        let extra_sets = (64..128).map(|k| match k % 8 {
+            0 | 7 => data_descriptor(at(k), 0xfff, 0xf2, false),
+            1 => data_descriptor(at(k), 0x20, 0xf2, false),
+            2 => data_descriptor(at(k), 0x1f, 0xf6, false),
+            3 => data_descriptor(at(k), 0x20, 0xf6, false),
+            4 => data_descriptor(at(k), 0xfff, 0xf0, false),
+            5 => data_descriptor(at(k), 0x1f, 0xf4, false),
+            _ => data_descriptor(at(k), 0x1f, 0xf6, true),
+        });
+        let stack_sets = (0..8).map(|k| {
+            let (limit, access) = [
+                (0xffff, 0xf2),
+                (0x7fff, 0xf2),
+                (0xfff, 0xf6),
+                (0xfff0, 0xf6),
+            ][k % 4];
+            data_descriptor(SEG_STACK, limit, access, k >= 4)
+        });
+        data_sets.chain(extra_sets).chain(stack_sets).collect()
+    };
+    // EFLAGS: VM for V86; IOPL 0; IF clear.
+    let eflags = if v86 { 0x2_0002 } else { 0x2 };
+    let (vm, mut cpu) = segment_machine(model, v86, eflags, &data, &sets, &code, &far16, true);
+    cpu.cpu.gpr[7] = 0x1_0000;
     (vm, cpu)
 }

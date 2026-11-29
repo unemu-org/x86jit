@@ -499,9 +499,10 @@ fn a_store_beside_a_page_of_code_drops_no_proof() {
 }
 
 /// The context variant (xj-to9.85, `paged_churn::setup_contexts`): 300
-/// resident flat blocks, then a loop through 100 Segmented stamps, one ES
-/// data segment each, twice. The stamps fit the retained and retired
-/// identities, so the second pass lifts nothing.
+/// resident flat blocks, then a loop through 100 ES data segments in a
+/// Segmented state, twice. The paged Segmented identity does not name ES
+/// (xj-to9.104), so the loop's Segmented blocks lift once, not once per
+/// segment, and the second pass lifts nothing.
 #[test]
 fn a_returning_segmented_stamp_keeps_its_proofs() {
     use x86jit_tests::paged_churn;
@@ -524,8 +525,11 @@ fn a_returning_segmented_stamp_keeps_its_proofs() {
         first
     };
     let once = lifts(STAMPS);
-    // Every stamp lifts its Segmented blocks.
-    assert!(once >= u64::from(BLOCKS + 2 * STAMPS), "{once}");
+    // The resident blocks, and the loop's blocks once.
+    assert!(
+        (u64::from(BLOCKS)..u64::from(BLOCKS + 16)).contains(&once),
+        "{once}"
+    );
     assert_eq!(lifts(2 * STAMPS), once);
 }
 

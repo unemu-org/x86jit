@@ -181,3 +181,4 @@ x86jit-tests::legacy machine_rep_strings::strings_equal_the_interpreter_at_every
 x86jit-tests::legacy machine_rep_strings::a_string_that_writes_code_ends_at_that_element
 x86jit-tests::legacy machine_rep_strings::a_short_string_stops_at_every_element_boundary
 x86jit-tests::legacy machine_rep_strings::rep_string_host_instructions_per_element
+x86jit-tests::legacy legacy_paged_segment_identity::paged_segment_faults_after_reloads_match_the_complete_identity
