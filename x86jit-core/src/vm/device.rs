@@ -356,6 +356,18 @@ impl Table {
             _ => false,
         }
     }
+    /// The MMIO registration serving the whole 1/2/4/8-byte transfer at
+    /// `address`, as `serves` decides it.
+    #[inline]
+    fn mmio_range(&self, address: u64, size: u8) -> Option<(u64, u64)> {
+        if !matches!(size, 1 | 2 | 4 | 8) {
+            return None;
+        }
+        let i = self.mmio.partition_point(|r| r.start <= address);
+        let r = self.mmio.get(i.checked_sub(1)?)?;
+        let end = address.checked_add(u64::from(size))?;
+        (end <= r.end).then_some((r.start, r.end))
+    }
     fn overlaps_mmio(&self, address: u64, len: usize) -> bool {
         let end = address.saturating_add(len as u64);
         self.mmio.iter().any(|r| address < r.end && r.start < end)
@@ -498,6 +510,9 @@ struct Effects {
     a20: Option<bool>,
     invalidate: bool,
     deadline: Option<DeviceDeadline>,
+    /// Whether the callback asked for any effect: unset, `none` holds
+    /// without reading the fields.
+    touched: bool,
 }
 impl Effects {
     fn new(deadline: Option<DeviceDeadline>) -> Self {
@@ -509,13 +524,18 @@ impl Effects {
             a20: None,
             invalidate: false,
             deadline,
+            touched: false,
         }
     }
     /// Whether committing these effects changes nothing the rest of a block
     /// depends on: no RAM write (code or data a later instruction reads), no
     /// INTR level change, NMI, host stop, A20 or paging request, and the same
     /// deadline (the block's step cap was computed from it).
+    #[inline(always)]
     fn none(&self, intr: bool, deadline: Option<DeviceDeadline>) -> bool {
+        if !self.touched {
+            return self.deadline == deadline;
+        }
         self.writes.is_empty()
             && self.intr.is_none_or(|level| level == intr)
             && !self.nmi
@@ -566,22 +586,28 @@ impl DeviceContext<'_> {
     }
     pub fn write_ram(&mut self, address: u64, bytes: &[u8]) -> Result<(), DeviceError> {
         self.check_ram(address, bytes.len())?;
+        self.fx.touched = true;
         self.fx.writes.push((address, bytes.to_vec()));
         Ok(())
     }
     pub fn set_intr(&mut self, asserted: bool) {
+        self.fx.touched = true;
         self.fx.intr = Some(asserted);
     }
     pub fn assert_nmi(&mut self) {
+        self.fx.touched = true;
         self.fx.nmi = true;
     }
     pub fn request_host_stop(&mut self) {
+        self.fx.touched = true;
         self.fx.stop = true;
     }
     pub fn set_a20_enabled(&mut self, enabled: bool) {
+        self.fx.touched = true;
         self.fx.a20 = Some(enabled);
     }
     pub fn invalidate_paging(&mut self) {
+        self.fx.touched = true;
         self.fx.invalidate = true;
     }
     /// Set a deadline or move the same coordinate earlier. Changing coordinates
@@ -592,6 +618,7 @@ impl DeviceContext<'_> {
             (DeviceDeadline::RetiredInstructions(a), DeviceDeadline::RetiredInstructions(b)) if b <= a)) {
             return Err(DeviceError::new(2));
         }
+        self.fx.touched = true;
         self.fx.deadline = Some(deadline);
         Ok(())
     }
@@ -964,11 +991,21 @@ impl Run<'_> {
 /// effect keep the stage-2 behavior.
 /// An IR block, an instruction IP in it and its `sole_access` result.
 type Verdict = (Arc<crate::ir::IrBlock>, u64, Option<u64>);
+/// Verdicts the hook keeps: a block that writes a device from several
+/// instructions (planar stores to consecutive bytes) finds each one's
+/// instead of scanning the block again at every transfer.
+const VERDICTS: usize = 4;
 pub(super) struct InBlock {
     run: std::cell::Cell<*mut Run<'static>>,
     ir: std::cell::Cell<*const Arc<crate::ir::IrBlock>>,
-    /// The last `sole_access` verdict, for an IR this entry keeps alive.
-    verdict: std::cell::RefCell<Option<Verdict>>,
+    /// The last `sole_access` verdicts, for IRs these entries keep alive,
+    /// replaced in turn from `next_verdict`.
+    verdicts: std::cell::RefCell<[Option<Verdict>; VERDICTS]>,
+    next_verdict: std::cell::Cell<usize>,
+    /// The MMIO registration the last served transfer fell in, start and
+    /// end. Registration changes need `&mut Vm`, so it holds for the whole
+    /// dispatch call the hook belongs to; empty until the first transfer.
+    served: std::cell::Cell<(u64, u64)>,
     vm: *const Vm,
     vcpu_id: u64,
     code_segment: std::cell::Cell<u16>,
@@ -1045,7 +1082,9 @@ impl InBlock {
         Self {
             run: std::cell::Cell::new(std::ptr::null_mut()),
             ir: std::cell::Cell::new(std::ptr::null()),
-            verdict: std::cell::RefCell::new(None),
+            verdicts: std::cell::RefCell::new([const { None }; VERDICTS]),
+            next_verdict: std::cell::Cell::new(0),
+            served: std::cell::Cell::new((0, 0)),
             vm,
             vcpu_id,
             code_segment: std::cell::Cell::new(0),
@@ -1126,6 +1165,23 @@ impl InBlock {
         self.ir.set(ir);
         self.retired.set(self.retired.get() + completed);
         self.steps.set(self.steps.get() + completed);
+    }
+    /// `sole_access(block, ip)`, from the kept verdicts when one names this
+    /// block and instruction. A kept block stays alive, so its address
+    /// names no other block.
+    #[inline]
+    fn sole_access(&self, block: &Arc<crate::ir::IrBlock>, ip: u64) -> Option<u64> {
+        let mut verdicts = self.verdicts.borrow_mut();
+        for (cached, at, completed) in verdicts.iter().flatten() {
+            if *at == ip && Arc::ptr_eq(cached, block) {
+                return *completed;
+            }
+        }
+        let completed = sole_access(block, ip);
+        let slot = self.next_verdict.get();
+        self.next_verdict.set((slot + 1) % VERDICTS);
+        verdicts[slot] = Some((block.clone(), ip, completed));
+        completed
     }
     #[inline(always)]
     pub fn disarm(&self) {
@@ -1288,11 +1344,43 @@ fn armed_for<'h>(
     if run.decided.is_some()
         || run.handler.is_none()
         || vm.devices().poisoned()
-        || !vm.device_table.serves(space, address, size)
+        || !hook.serves(vm, space, address, size)
     {
         return None;
     }
     Some((hook, run, vm, block))
+}
+impl InBlock {
+    /// `Table::serves`, first against the registration the last served
+    /// MMIO transfer fell in: a size outside 1/2/4/8 never matches it, as
+    /// the table's test refuses one.
+    #[inline(always)]
+    fn serves(&self, vm: &Vm, space: DeviceSpace, address: u64, size: u8) -> bool {
+        if space != DeviceSpace::Mmio {
+            return vm.device_table.serves(space, address, size);
+        }
+        let (start, end) = self.served.get();
+        if matches!(size, 1 | 2 | 4 | 8)
+            && start <= address
+            && address
+                .checked_add(u64::from(size))
+                .is_some_and(|e| e <= end)
+        {
+            return true;
+        }
+        self.serves_slow(vm, address, size)
+    }
+    #[cold]
+    #[inline(never)]
+    fn serves_slow(&self, vm: &Vm, address: u64, size: u8) -> bool {
+        match vm.device_table.mmio_range(address, size) {
+            Some(range) => {
+                self.served.set(range);
+                true
+            }
+            None => false,
+        }
+    }
 }
 /// Called by the walk's memory provider at a Trap-region miss. Returns the
 /// read value (zero for a write) when the walk continues; None issues the
@@ -1310,17 +1398,7 @@ pub(crate) fn in_block_access(
     linear: Option<u32>,
 ) -> Option<u64> {
     let (hook, run, vm, block) = armed(ir, address, size)?;
-    let completed = {
-        let mut verdict = hook.verdict.borrow_mut();
-        match &*verdict {
-            Some((cached, at, completed)) if Arc::ptr_eq(cached, block) && *at == ip => *completed,
-            _ => {
-                let completed = sole_access(block, ip);
-                *verdict = Some((block.clone(), ip, completed));
-                completed
-            }
-        }
-    }?;
+    let completed = hook.sole_access(block, ip)?;
     let position = DevicePosition {
         retired_instructions: hook.retired.get() + completed,
         steps: hook.steps.get() + completed,
@@ -1470,8 +1548,10 @@ pub(crate) fn in_pass_access(
 }
 /// Call the handler for an in-block transfer at `position`: Some answer when
 /// the walk continues past it, else None with the result kept for the
-/// handoff the walk issues next (`Run::decided`).
+/// handoff the walk issues next (`Run::decided`). Inlined into its three
+/// callers: a served transfer then pays one call frame, not two.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn serve(
     hook: &InBlock,
     run: &mut Run<'static>,
@@ -1526,12 +1606,23 @@ fn serve(
             return Some(if write { 0 } else { answer & mask });
         }
     }
+    keep(run, request, result, effects);
+    None
+}
+/// Keep a callback's result for the handoff the walk issues next.
+#[cold]
+#[inline(never)]
+fn keep(
+    run: &mut Run<'static>,
+    request: DeviceRequest,
+    result: std::thread::Result<DeviceResult>,
+    effects: Effects,
+) {
     run.decided = Some(Box::new(Decided {
         request,
         result,
         effects,
     }));
-    None
 }
 /// Counts and stop from the borrowed-device entry. Error evidence is owned by
 /// this result; ordinary StepRun/Exit values retain their existing drop paths.

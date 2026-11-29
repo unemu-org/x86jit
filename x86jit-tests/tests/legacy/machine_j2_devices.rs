@@ -29,10 +29,15 @@ const MMIO: u64 = 0x9000;
 /// `MMIO + 0x30` writes RAM at `DATA` (and every seventh time the code bytes
 /// at `effects`), and a read at `MMIO + 0x40` returns DeviceFault every
 /// fourth time.
+///
+/// With `same_intr`, every callback sets INTR to the level it already has
+/// (deasserted: no program here raises it otherwise), an effect request
+/// that changes nothing.
 #[derive(Default)]
 struct Recorder {
     requests: Vec<DeviceRequest>,
     effects: Option<u64>,
+    same_intr: bool,
 }
 
 /// The RAM a handler with effects writes.
@@ -41,8 +46,8 @@ const DATA: u64 = 0x6000;
 impl Recorder {
     fn with_effects(code_patch: u64) -> Self {
         Recorder {
-            requests: Vec::new(),
             effects: Some(code_patch),
+            ..Recorder::default()
         }
     }
 }
@@ -52,6 +57,9 @@ impl DeviceIo for Recorder {
         self.requests.push(request.clone());
         if request.address == MMIO + 0xf0 {
             return DeviceResult::Fallback;
+        }
+        if self.same_intr {
+            context.set_intr(false);
         }
         let value = request.address ^ request.position.retired_instructions;
         let Some(patch) = self.effects else {
@@ -103,6 +111,19 @@ fn paged(run: impl FnOnce()) {
     PAGED.with(|p| p.set(false));
 }
 
+thread_local! {
+    /// [`machine`] also registers [`MMIO`] + 100h..200h, adjacent to the
+    /// first registration.
+    static ADJACENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `run` with machines that register two adjacent MMIO ranges.
+fn adjacent(run: impl FnOnce()) {
+    ADJACENT.with(|p| p.set(true));
+    run();
+    ADJACENT.with(|p| p.set(false));
+}
+
 /// The linear page that [`paged`] machines map to the device frame.
 const ALIAS: u64 = 0x1a000;
 
@@ -122,6 +143,10 @@ fn machine(code: &[u8], subject: Subject) -> (Vm, Vcpu) {
     vm.set_exception_delivery(ExceptionDelivery::Outward);
     vm.register_device_range(DeviceRange::Mmio(MMIO..MMIO + 0x100))
         .unwrap();
+    if ADJACENT.with(std::cell::Cell::get) {
+        vm.register_device_range(DeviceRange::Mmio(MMIO + 0x100..MMIO + 0x200))
+            .unwrap();
+    }
     match subject {
         Subject::Interpreted => vm.set_machine_jit_for_test(MachineJitMode::Off),
         Subject::Forced => vm.set_machine_jit_for_test(MachineJitMode::Forced),
@@ -579,4 +604,155 @@ fn paged_device_accesses_equal_the_interpreter() {
             assert_eq!(u64::from(linear), expected, "{request:?}");
         }
     });
+}
+
+/// The forced subject run to HLT with `handler`, completing every MMIO
+/// exit: its counters and the exits it took.
+fn forced_run(code: &[u8], handler: &mut Recorder) -> (x86jit_core::MachineJitCounters, u64) {
+    let (vm, mut cpu) = machine(code, Subject::Forced);
+    let mut exits = 0;
+    loop {
+        let run = cpu
+            .run_steps_with_devices(&vm, 100_000, StepOptions::default(), Some(&mut *handler))
+            .unwrap();
+        match run.into_stop() {
+            StepStop::Exit(Exit::MmioRead { addr, .. }) => {
+                exits += 1;
+                cpu.complete_mmio_read(addr ^ 0x77);
+            }
+            StepStop::Exit(Exit::MmioWrite { .. }) => {
+                exits += 1;
+                cpu.complete_mmio_write();
+            }
+            StepStop::Exit(Exit::Hlt) => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    (cpu.machine_jit_counters_for_test(), exits)
+}
+
+/// `mov ebp, N; L:` six handled stores to `[9000h + 4k]` from six
+/// instructions of one block, with register work between them, then
+/// `dec ebp; jnz L; hlt`.
+fn six_stores(iterations: u32) -> Vec<u8> {
+    let mut a = CodeAssembler::new(32).unwrap();
+    let mut top = a.create_label();
+    a.mov(ebp, iterations).unwrap();
+    a.set_label(&mut top).unwrap();
+    for (k, reg) in [eax, ebx, ecx, edx, esi, edi].into_iter().enumerate() {
+        a.inc(reg).unwrap();
+        a.mov(dword_ptr(MMIO + 4 * k as u64), reg).unwrap();
+    }
+    a.dec(ebp).unwrap();
+    a.jne(top).unwrap();
+    a.hlt().unwrap();
+    a.assemble(0x1000).unwrap()
+}
+
+/// More served instructions in one block than the in-block hook keeps
+/// verdicts for (`vm::device::InBlock::sole_access`): the kept verdicts are
+/// replaced in turn, and every transfer still reports the interpreter's
+/// position, once, without leaving compiled code.
+#[test]
+fn more_served_instructions_in_a_block_than_kept_verdicts() {
+    let code = six_stores(40);
+    for subject in [Subject::Forced, Subject::Background] {
+        for budget in [1, 5, 13, 64, 100_000] {
+            lockstep(&code, subject, budget);
+        }
+    }
+    paged(|| {
+        for budget in [7, 100_000] {
+            lockstep(&code, Subject::Forced, budget);
+        }
+    });
+    let mut handler = Recorder::default();
+    let (c, exits) = forced_run(&code, &mut handler);
+    assert_eq!(exits, 0);
+    assert_eq!(c.helper_defers, 0, "{c:?}");
+    assert!(c.compiled_retired >= 40 * 12, "{c:?}");
+    assert_eq!(handler.requests.len(), 40 * 6, "one call per transfer");
+}
+
+/// `mov ebp, N; L: mov [9004h], ebx; mov [90FEh], ecx; mov ax, [90FFh];
+/// mov [9104h], edx; mov [9008h], esi;` register work, `dec ebp; jnz L;
+/// hlt`, with 9000h..9100h and 9100h..9200h registered: the second and
+/// third transfers straddle the two registrations.
+fn straddling(iterations: u32) -> Vec<u8> {
+    let mut a = CodeAssembler::new(32).unwrap();
+    let mut top = a.create_label();
+    a.mov(ebp, iterations).unwrap();
+    a.set_label(&mut top).unwrap();
+    a.mov(dword_ptr(MMIO + 4), ebx).unwrap();
+    a.mov(dword_ptr(MMIO + 0xfe), ecx).unwrap();
+    a.mov(ax, word_ptr(MMIO + 0xff)).unwrap();
+    a.add(ebx, eax).unwrap();
+    a.mov(dword_ptr(MMIO + 0x104), edx).unwrap();
+    a.mov(dword_ptr(MMIO + 8), esi).unwrap();
+    a.inc(ecx).unwrap();
+    a.add(edx, ecx).unwrap();
+    a.dec(ebp).unwrap();
+    a.jne(top).unwrap();
+    a.hlt().unwrap();
+    a.assemble(0x1000).unwrap()
+}
+
+/// A transfer that straddles two adjacent registrations, met right after a
+/// transfer that the first one served (whose range the hook keeps), is
+/// served by neither: it takes its ordinary exits exactly as interpreted,
+/// and the transfers inside either registration are still served.
+#[test]
+fn a_transfer_straddling_two_registrations_takes_its_exit() {
+    adjacent(|| {
+        let code = straddling(30);
+        for subject in [Subject::Forced, Subject::Background] {
+            for budget in [1, 3, 7, 64, 100_000] {
+                lockstep(&code, subject, budget);
+            }
+        }
+        paged(|| {
+            for budget in [7, 100_000] {
+                lockstep(&code, Subject::Forced, budget);
+            }
+        });
+        let mut handler = Recorder::default();
+        let (_, exits) = forced_run(&code, &mut handler);
+        assert!(exits >= 30 * 2, "{exits}");
+        assert!(
+            handler.requests.iter().all(|r| {
+                let end = r.address + u64::from(r.size);
+                end <= MMIO + 0x100 || r.address >= MMIO + 0x100
+            }),
+            "a straddling transfer reached the handler"
+        );
+        assert_eq!(
+            handler.requests.len(),
+            30 * 3,
+            "one call per served transfer"
+        );
+    });
+}
+
+/// A callback that sets INTR to the level it already has asks for an
+/// effect that changes nothing (`Effects::none`): every block continues past
+/// its transfers as with no request at all, and the transcript, state and
+/// RAM equal the interpreter's.
+#[test]
+fn setting_intr_to_its_level_keeps_the_block() {
+    let same = || Recorder {
+        same_intr: true,
+        ..Recorder::default()
+    };
+    let code = six_stores(40);
+    for subject in [Subject::Forced, Subject::Background] {
+        for budget in [1, 5, 13, 64, 100_000] {
+            lockstep_with(&code, subject, budget, same);
+            lockstep_with(&program(40), subject, budget, same);
+        }
+    }
+    let mut handler = same();
+    let (c, exits) = forced_run(&code, &mut handler);
+    assert_eq!(exits, 0);
+    assert_eq!(c.helper_defers, 0, "{c:?}");
+    assert_eq!(handler.requests.len(), 40 * 6, "one call per transfer");
 }

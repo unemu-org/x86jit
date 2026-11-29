@@ -17,6 +17,14 @@
 //! Unserved cells add an `exit-noreg` path, the same loop on a VM with no
 //! registered range, to compare the registry's cost against none.
 //! `allocs_exit` counts heap allocations per device transfer.
+//! EXIT_JIT=1 runs on the Cranelift backend with compiled Machine blocks,
+//! forced with `--features test-hooks` and from background tier-up without
+//! it, so flat32 and paged32 device stores and loads are served from
+//! compiled code (decision-30 §4); `planar4` stores four bytes to the
+//! device per iteration from one block.
+//! EXIT_RAM=1 points the loop's accesses at RAM instead (no transfer is
+//! made; `exits` still counts the loop's accesses), the baseline a served
+//! access's cost is the difference from.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use x86jit_core::{
@@ -69,12 +77,13 @@ fn host_instructions() -> u64 {
 const CODE: u64 = 0x10000;
 const DEVICE: u64 = 0xa000;
 const MODES: [&str; 4] = ["real16", "flat32", "paged32", "seg16"];
-const WORKS: [&str; 9] = [
+const WORKS: [&str; 10] = [
     "out",
     "in",
     "store",
     "load",
     "planar",
+    "planar4",
     "rmw",
     "rmw2",
     "unserved-out",
@@ -82,7 +91,26 @@ const WORKS: [&str; 9] = [
 ];
 
 fn setup(mode: &str, work: &str, interval: usize, register: bool) -> (Vm, Vcpu) {
-    let mut vm = Vm::new(VmConfig::flat(0x20000));
+    let mut vm = if std::env::var_os("EXIT_JIT").is_some() {
+        #[allow(unused_mut)]
+        let mut vm = Vm::with_backend(
+            VmConfig::flat(0x20000),
+            Box::new(x86jit_cranelift::JitBackend::with_opt_level(
+                x86jit_cranelift::OptLevel::Speed,
+            )),
+        );
+        #[cfg(feature = "test-hooks")]
+        vm.set_machine_jit_for_test(x86jit_core::MachineJitMode::Forced);
+        // The production configuration: background tier-up.
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            vm.set_tier_up_after(Some(50));
+            vm.set_tier_up_background(true);
+        }
+        vm
+    } else {
+        Vm::new(VmConfig::flat(0x20000))
+    };
     vm.set_cpu_model(match std::env::var("EXIT_MODEL").as_deref() {
         Ok("486") => CpuModel::I80486Dx,
         Ok("286") => CpuModel::I80286,
@@ -123,6 +151,14 @@ fn setup(mode: &str, work: &str, interval: usize, register: bool) -> (Vm, Vcpu) 
         "out" | "delivery" | "unserved-out" => code.extend([0xe6, 0x80]),
         "in" | "unserved-in" => code.extend([0xe4, 0x80]),
         "store" | "planar" => code.extend([0x88, if short { 0x04 } else { 0x06 }]),
+        // Four byte stores, [SI] to [SI+3], replace three fillers.
+        "planar4" => {
+            code.truncate(code.len() - 3);
+            code.extend([0x88, if short { 0x04 } else { 0x06 }]);
+            for d in 1..4 {
+                code.extend([0x88, if short { 0x44 } else { 0x46 }, d]);
+            }
+        }
         "rmw" => code.extend([0x08, if short { 0x04 } else { 0x06 }]),
         // A second site replaces the last filler.
         "rmw2" => {
@@ -168,7 +204,14 @@ fn setup(mode: &str, work: &str, interval: usize, register: bool) -> (Vm, Vcpu) 
             segment.unusable = 0;
         }
     }
-    cpu.set_reg(Reg::Rsi, DEVICE);
+    cpu.set_reg(
+        Reg::Rsi,
+        if std::env::var_os("EXIT_RAM").is_some() {
+            0x9000
+        } else {
+            DEVICE
+        },
+    );
     cpu.set_reg(Reg::Rsp, 0x8000);
     cpu.set_reg(Reg::Rax, 0x5a);
     (vm, cpu)
@@ -276,6 +319,13 @@ fn execute(
         }
     }
     counts.exits += device.transfers;
+    if std::env::var_os("EXIT_RAM").is_some()
+        && !matches!(work, "out" | "in" | "delivery")
+        && !work.starts_with("unserved")
+    {
+        assert_eq!(counts.exits, 0);
+        counts.exits = iterations * transfers(work);
+    }
     assert_eq!(counts.exits, iterations * transfers(work));
     counts
 }
@@ -307,6 +357,8 @@ fn main() {
                 let unserved = work.starts_with("unserved");
                 let intervals: &[usize] = if work == "planar" {
                     &[3, 4, 5]
+                } else if work == "planar4" {
+                    &[7, 10]
                 } else if work.starts_with("rmw") {
                     &[4, 10]
                 } else {
@@ -358,6 +410,13 @@ fn main() {
                             handler,
                         );
                         let seconds = start.elapsed().as_secs_f64();
+                        #[cfg(feature = "test-hooks")]
+                        if std::env::var_os("EXIT_COUNTERS").is_some() {
+                            eprintln!(
+                                "{mode}/{work}/{n}: {:?}",
+                                cpu.machine_jit_counters_for_test()
+                            );
+                        }
                         let host = host_instructions() - host;
                         let allocations = ALLOCATIONS.load(Ordering::Relaxed) - allocations;
                         let retired = cpu.retired_instructions() - retired;
@@ -386,7 +445,7 @@ fn main() {
 fn transfers(work: &str) -> u64 {
     if work == "rmw" {
         2
-    } else if work == "rmw2" {
+    } else if work == "rmw2" || work == "planar4" {
         4
     } else {
         1

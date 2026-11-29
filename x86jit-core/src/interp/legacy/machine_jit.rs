@@ -434,6 +434,9 @@ pub(crate) fn take_defer_cause(ir: &IrBlock, ordinal: u64, cpu: &CpuState) -> u8
 pub(crate) enum Access {
     /// The access completed; a read's value.
     Done(u64),
+    /// A device served in process completed it; a read's value. The page
+    /// is not RAM or ROM, so the helper fills no view slot for it.
+    Served(u64),
     /// Nothing happened: the interpreter re-executes the instruction.
     Defer,
 }
@@ -498,7 +501,7 @@ pub(crate) fn access(
                 store.unwrap_or(0),
                 linear,
             ) {
-                return Access::Done(value);
+                return Access::Served(value);
             }
         }
         note_cause(|| CAUSE_DEVICE);

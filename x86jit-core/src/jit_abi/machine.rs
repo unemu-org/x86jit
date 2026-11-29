@@ -441,6 +441,10 @@ pub unsafe extern "C" fn machine_load(
             fill(ctx, cpu, memory, mask, routed, addr, size);
             ACCESS_DONE
         }
+        crate::interp::legacy::machine_jit::Access::Served(value) => {
+            ctx.machine_value = value;
+            ACCESS_DONE
+        }
         crate::interp::legacy::machine_jit::Access::Defer => ACCESS_DEFER,
     }
 }
@@ -480,15 +484,23 @@ pub unsafe extern "C" fn machine_store(
     ) {
         crate::interp::legacy::machine_jit::Access::Done(_) => {
             fill(ctx, cpu, memory, mask, routed, addr, size);
-            // SAFETY: never null; a Machine run points it at its exit word.
-            let word = unsafe { &*(ctx.dispatch_word_ptr as *const AtomicU64) };
-            if word.load(Ordering::Relaxed) != 0 {
-                ACCESS_STOP
-            } else {
-                ACCESS_DONE
-            }
+            stop_or_done(ctx)
         }
+        crate::interp::legacy::machine_jit::Access::Served(_) => stop_or_done(ctx),
         crate::interp::legacy::machine_jit::Access::Defer => ACCESS_DEFER,
+    }
+}
+
+/// A completed store: [`ACCESS_STOP`] when the vCPU's dispatch word is set,
+/// else [`ACCESS_DONE`].
+#[inline(always)]
+fn stop_or_done(ctx: &MemCtx) -> u64 {
+    // SAFETY: never null; a Machine run points it at its exit word.
+    let word = unsafe { &*(ctx.dispatch_word_ptr as *const AtomicU64) };
+    if word.load(Ordering::Relaxed) != 0 {
+        ACCESS_STOP
+    } else {
+        ACCESS_DONE
     }
 }
 
@@ -812,6 +824,7 @@ fn element(
                 fill(ctx, cpu, memory, mask, routed, si, size);
                 value
             }
+            Access::Served(_) => return served_element(),
             Access::Defer => return Element::Defer,
         }
     };
@@ -836,8 +849,18 @@ fn element(
             fill(ctx, cpu, memory, mask, routed, di, size);
             Element::Done
         }
+        Access::Served(_) => served_element(),
         Access::Defer => Element::Defer,
     }
+}
+
+/// A string element's access never takes the in-block device path
+/// (`devices` false), so no device serves it here: a device page defers
+/// the element and the interpreter's re-execution issues the exit.
+#[cold]
+fn served_element() -> Element {
+    debug_assert!(false, "a string element was served in process");
+    Element::Defer
 }
 
 /// The elements of `cpu`'s string from its current one that lie in pages
