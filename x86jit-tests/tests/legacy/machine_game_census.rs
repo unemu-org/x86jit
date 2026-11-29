@@ -307,6 +307,17 @@ fn print_classes(cpu: &Vcpu) {
     }
 }
 
+/// The segment census (decision-34 §10, J5-0): the E2 segment-class turns
+/// by regime, class, walk and size, the segments ordinary blocks address,
+/// the block starts' cache fan-out, and the VM's lifts by class.
+pub(crate) fn print_segment_census(vm: &Vm, cpu: &Vcpu) {
+    let Some(census) = cpu.segment_census_for_test() else {
+        return;
+    };
+    let lifts = vm.relift_diagnostics(false).segment_lifts;
+    print!("{}", census.report(cpu.retired_instructions(), &lifts));
+}
+
 /// Run the subject `a` and the interpreted reference `b` in lockstep to HLT,
 /// asserting INTR every `tick` steps, and compare every call, the device
 /// transcripts and RAM.
@@ -390,6 +401,7 @@ fn a_flat_game_loop_runs_compiled_and_its_refusals_are_counted() {
     let (avm, mut a) = machine(true);
     let (bvm, mut b) = machine(false);
     a.enable_class_census_for_test();
+    a.enable_segment_census_for_test();
     let host = lockstep(&avm, &mut a, &bvm, &mut b, TICK);
     println!(
         "host instructions per step {:.1}",
@@ -402,6 +414,7 @@ fn a_flat_game_loop_runs_compiled_and_its_refusals_are_counted() {
     let c = a.machine_jit_counters_for_test();
     print_census(&c, a.retired_instructions());
     print_classes(&a);
+    print_segment_census(&avm, &a);
     assert!(c.compiled > 0, "{c:?}");
     assert!(c.compiled_retired > 0, "{c:?}");
     assert_eq!(

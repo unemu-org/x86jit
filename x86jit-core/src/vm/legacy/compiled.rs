@@ -13,6 +13,13 @@ use crate::jit_abi::{
 
 use crate::jit_abi::machine::HELPER_DEFER;
 
+#[cfg(any(test, feature = "test-hooks"))]
+mod segment_census;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use segment_census::SegmentCensus;
+#[cfg(feature = "test-hooks")]
+pub use segment_census::{SegmentRow, SegmentStart};
+
 /// Which compiled Machine units a VM admits (decision-29 §9). `Off` is the only
 /// value production code can hold; the others are set by
 /// `Vm::set_machine_jit_for_test` or, with `test-hooks`, the
@@ -843,6 +850,8 @@ pub(super) struct Compiling {
     cold: Option<Box<ColdCensus>>,
     #[cfg(any(test, feature = "test-hooks"))]
     classes: Option<Box<ClassCensus>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    segments: Option<Box<SegmentCensus>>,
     /// A compiled IN or OUT of a port served in process was refused for
     /// want of the run's in-block hook (`system_admitted`): runs create it
     /// from now on.
@@ -866,6 +875,8 @@ impl Default for Compiling {
             cold: None,
             #[cfg(any(test, feature = "test-hooks"))]
             classes: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            segments: None,
             ports_wanted: false,
         }
     }
@@ -1320,6 +1331,31 @@ impl Vcpu {
             .and_then(|c| c.classes.as_deref().cloned())
     }
 
+    /// Test-only: record [`SegmentCensus`] (decision-34 §10, J5-0) on this
+    /// vCPU from its next turn on.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn enable_segment_census_for_test(&mut self) {
+        if let Some(execution) = self.legacy_execution.as_mut() {
+            execution
+                .machine_jit
+                .compiling
+                .get_or_insert_with(Box::default)
+                .segments
+                .get_or_insert_with(Box::default);
+        }
+    }
+
+    /// Test-only: the segment census, if it was enabled.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn segment_census_for_test(&self) -> Option<SegmentCensus> {
+        self.legacy_execution
+            .as_ref()
+            .and_then(|e| e.machine_jit.compiling.as_deref())
+            .and_then(|c| c.segments.as_deref().cloned())
+    }
+
     /// Test-only: an interpreted walk that followed a census entry retired
     /// `retired` instructions; charge them to the entry's row.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1350,6 +1386,9 @@ impl Vcpu {
             if let Some(key) = classes.pending.take() {
                 classes.classes.entry(key).or_default().1 += retired;
             }
+        }
+        if let Some(segments) = state.segments.as_deref_mut() {
+            segments.retired(retired);
         }
     }
 
@@ -1423,6 +1462,16 @@ impl Vcpu {
                 tally_refusal(state, reason);
                 if matches!(reason, REFUSE_WALK_STRING | REFUSE_WALK_PORT | REFUSE_WALK) {
                     tally_class(state, reason, || walk_class(ir, paged));
+                }
+                if reason == REFUSE_SEGMENT_CLASS && state.segments.is_some() {
+                    segment_census::tally_segment(
+                        state,
+                        &self.cpu,
+                        ir,
+                        walk,
+                        context,
+                        boundary.one_step,
+                    );
                 }
             }
             return None;

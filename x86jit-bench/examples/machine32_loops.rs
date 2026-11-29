@@ -22,6 +22,9 @@
 //! pages, with a CR3 load every MACHINE32_CR3_INTERVAL iterations (default
 //! 1000), on the CPL-0 paged32 paths only.
 //! Decision-33: MACHINE32_SPARSE=1 runs the -bg paths on a 4 GiB sparse span.
+//! Decision-34 §10 (J5-0): MACHINE32_SEGMENT_CENSUS=1 (`--features
+//! test-hooks`) runs every Machine path with the background tier-up at
+//! T1 = 50 and prints the segment census of the measured span on stderr.
 //! MACHINE32_DELIVERY_LOG=1 enables the vCPU's delivery log (64 entries), as
 //! an embedder's harness may (the sliced workloads disable it each slice).
 use std::sync::Arc;
@@ -105,6 +108,11 @@ fn cr3_interval() -> u64 {
 /// map every page as the first does (`setup`).
 const CR3_SECOND: u32 = 0x1c000;
 
+/// Decision-34 §10 (J5-0): the segment census is on (test-hooks only).
+fn segment_census() -> bool {
+    cfg!(feature = "test-hooks") && std::env::var("MACHINE32_SEGMENT_CENSUS").as_deref() == Ok("1")
+}
+
 fn farcall_interval() -> u64 {
     let n = std::env::var("MACHINE32_FAR_INTERVAL").map_or(25, |s| s.parse().unwrap());
     assert!((5..=100).contains(&n));
@@ -187,7 +195,10 @@ fn setup(path: &str, work: &str) -> (Vm, x86jit_core::Vcpu) {
         #[cfg(feature = "test-hooks")]
         vm.set_machine_jit_for_test(x86jit_core::MachineJitMode::Forced);
         vm
-    } else if path.ends_with("-bg") || path == "machine-protected32-bg-nochain" {
+    } else if path.ends_with("-bg")
+        || path == "machine-protected32-bg-nochain"
+        || (path.starts_with("machine") && segment_census())
+    {
         let backend = Box::new(JitBackend::with_opt_level(OptLevel::Speed));
         // Decision-33: a 4 GiB sparse span with only the workload's RAM
         // committed.
@@ -532,6 +543,11 @@ fn main() {
                 x86jit_core::Vcpu::take_machine_counters_for_test();
                 #[cfg(feature = "test-hooks")]
                 let chain_before = cpu.machine_jit_counters_for_test();
+                #[cfg(feature = "test-hooks")]
+                if segment_census() {
+                    cpu.enable_segment_census_for_test();
+                    vm.relift_diagnostics(true);
+                }
                 let host_before = instructions();
                 let start = Instant::now();
                 execute(&vm, &mut cpu, real, n, sliced, cr3);
@@ -546,6 +562,13 @@ fn main() {
                         .map(|c| (c * 1000) as f64 / retired.max(1) as f64),
                     cpu.take_proof_bytes_for_test()
                 );
+                #[cfg(feature = "test-hooks")]
+                if let Some(census) = cpu.segment_census_for_test().filter(|_| segment_census()) {
+                    eprint!(
+                        "{work} {path} {}",
+                        census.report(retired, &vm.relift_diagnostics(false).segment_lifts)
+                    );
+                }
                 // Decision-31 §8: chained transfers and chain ends per 1000 retired.
                 #[cfg(feature = "test-hooks")]
                 {

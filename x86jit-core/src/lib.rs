@@ -258,7 +258,7 @@ pub use vm::{
 pub use vm::{ChainEdgeAction, MachineJitCounters, MachineJitMode};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub use vm::{ColdCensus, ColdKey, ColdKeyStats};
+pub use vm::{ColdCensus, ColdKey, ColdKeyStats, SegmentCensus, SegmentRow, SegmentStart};
 #[cfg(feature = "test-hooks")]
 pub use vm::{
     GapKind, LiveDemotion, LiveFieldStats, LiveRefusal, ProbeFailure, ProofClass, RefusalRecord,

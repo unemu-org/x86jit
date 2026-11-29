@@ -32,7 +32,7 @@ pub(crate) fn paging_generation() -> u64 {
 
 pub use compiled::{ChainEdgeAction, MachineJitCounters, MachineJitMode};
 #[cfg(feature = "test-hooks")]
-pub use compiled::{ColdCensus, ColdKey, ColdKeyStats};
+pub use compiled::{ColdCensus, ColdKey, ColdKeyStats, SegmentCensus, SegmentRow, SegmentStart};
 use nmi::External;
 pub(super) use nmi::{NMI_BLOCKED, NMI_REMEMBERED};
 
@@ -1605,6 +1605,8 @@ impl Execution {
             }
         }
         probe!(LIFTS);
+        #[cfg(feature = "test-hooks")]
+        vm.live_fields.diag.segment_lift(&context);
         let ir = crate::lift::legacy::instruction_for_profile(
             &bytes,
             cpu.rip as u32,

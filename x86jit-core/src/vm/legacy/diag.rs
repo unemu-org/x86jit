@@ -538,7 +538,18 @@ pub(crate) struct Diag {
     keys: Mutex<Keys>,
     tlb: [AtomicU64; TLB_ADVANCES],
     revalidated: [AtomicU64; 2],
+    /// Every Machine lift (the `lifts` cost probe's sites, the Checked and
+    /// Direct one-instruction cache included) by segment class and paging.
+    segment_lifts: [[AtomicU64; 2]; 4],
 }
+
+/// The segment classes in [`ReliftDiagnostics::segment_lifts`]' order.
+const SEGMENT_CLASSES: [crate::SegmentClass; 4] = [
+    crate::SegmentClass::Direct,
+    crate::SegmentClass::Checked,
+    crate::SegmentClass::Flat32,
+    crate::SegmentClass::Segmented,
+];
 
 fn push<T>(ring: &Mutex<VecDeque<T>>, item: T) {
     let mut ring = ring.lock().unwrap();
@@ -566,6 +577,14 @@ pub(crate) fn text(bytes: &[u8], ip: u32, bits: u8) -> (usize, String) {
 impl Diag {
     pub(crate) fn lift(&self, class: ProofClass, cause: ReliftCause) {
         self.lifts[class as usize][cause.index()].fetch_add(1, Relaxed);
+    }
+    /// A Machine lift under `context` (decision-34 §10, J5-0).
+    pub(crate) fn segment_lift(&self, context: &crate::legacy::MachineContext) {
+        let class = SEGMENT_CLASSES
+            .iter()
+            .position(|&c| c == context.segment_class)
+            .unwrap();
+        self.segment_lifts[class][usize::from(context.paging_enabled)].fetch_add(1, Relaxed);
     }
     pub(crate) fn uncached(&self, class: ProofClass) {
         self.uncached[class as usize].fetch_add(1, Relaxed);
@@ -647,8 +666,18 @@ impl Diag {
             }
         }
         let live = self.live.each_ref().map(read);
+        let mut segment_lifts = Vec::new();
+        for (class, counters) in SEGMENT_CLASSES.iter().zip(&self.segment_lifts) {
+            for (paged, counter) in counters.iter().enumerate() {
+                let n = read(counter);
+                if n != 0 {
+                    segment_lifts.push((*class, paged == 1, n));
+                }
+            }
+        }
         ReliftDiagnostics {
             lifts,
+            segment_lifts,
             uncached: self.uncached.each_ref().map(read),
             live: LiveFieldStats {
                 calls: live[Live::Calls as usize],
@@ -767,6 +796,10 @@ pub struct ReliftDiagnostics {
     /// Proof lifts (each lift attempt) by class and cause; nonzero only.
     /// Their sum is the `lifts` cost-probe counter of the vCPUs' threads.
     pub lifts: Vec<(ProofClass, ReliftCause, u64)>,
+    /// Every Machine lift by segment class and paging (decision-34 §10,
+    /// J5-0): the proof lifts of `lifts` and the Checked and Direct
+    /// one-instruction cache's; nonzero only.
+    pub segment_lifts: Vec<(crate::SegmentClass, bool, u64)>,
     /// Lifts executed once without a proof (source not publishable), by
     /// [`ProofClass`] index.
     pub uncached: [u64; 3],
@@ -817,6 +850,10 @@ impl fmt::Display for ReliftDiagnostics {
         writeln!(f, "relift diagnostics: {} lifts", self.total(None))?;
         for (class, cause, n) in &self.lifts {
             writeln!(f, "  lifts {class:?} {cause:?}: {n}")?;
+        }
+        for (class, paged, n) in &self.segment_lifts {
+            let paged = if *paged { " paged" } else { "" };
+            writeln!(f, "  machine lifts {class:?}{paged}: {n}")?;
         }
         for class in ProofClass::ALL {
             if self.uncached[class as usize] != 0 {

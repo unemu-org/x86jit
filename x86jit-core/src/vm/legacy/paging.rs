@@ -780,6 +780,8 @@ impl State {
             }
             probe!(LIFTS);
             #[cfg(feature = "test-hooks")]
+            vm.live_fields.diag.segment_lift(&context);
+            #[cfg(feature = "test-hooks")]
             self.blocks.record_lift(
                 vm,
                 super::diag::ProofClass::Paged,

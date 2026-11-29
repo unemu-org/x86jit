@@ -31,7 +31,7 @@ pub(crate) use legacy::paging_generation;
 pub use legacy::{ChainEdgeAction, MachineJitCounters, MachineJitMode};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
-pub use legacy::{ColdCensus, ColdKey, ColdKeyStats};
+pub use legacy::{ColdCensus, ColdKey, ColdKeyStats, SegmentCensus, SegmentRow, SegmentStart};
 mod nec;
 use crate::legacy::{ExecutionProfile, LegacyCpuModel};
 use crate::lift::{

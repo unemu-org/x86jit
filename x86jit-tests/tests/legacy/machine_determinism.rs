@@ -885,6 +885,7 @@ fn run_with(
     let (bvm, mut b) = build(Subject::Mode(MachineJitMode::Off));
     let (avm, mut a) = build(subject);
     a.enable_class_census_for_test();
+    a.enable_segment_census_for_test();
     let devices = DEVICES.with(std::cell::Cell::get);
     let (mut subject_device, mut reference_device) = (Device::default(), Device::default());
     let mut next_tick = period;
@@ -993,6 +994,7 @@ fn run_with(
             println!("  class {row} / {class}: {turns} turns, {retired} retired");
         }
     }
+    super::machine_game_census::print_segment_census(&avm, &a);
     c
 }
 
