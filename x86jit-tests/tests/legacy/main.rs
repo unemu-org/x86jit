@@ -71,6 +71,7 @@ mod legacy_x87_bcd;
 mod machine_after_demo;
 mod machine_determinism;
 mod machine_flag_elision;
+mod machine_flag_reuse;
 mod machine_game_census;
 mod machine_j1_lockstep;
 mod machine_j2_devices;

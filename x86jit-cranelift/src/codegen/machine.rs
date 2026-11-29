@@ -467,10 +467,11 @@ impl Translator<'_, '_> {
                 fallthrough,
                 ..
             } => {
-                let c = self.eval_cond(*cond);
+                let (c, inverted) = self.eval_cond_polarity(*cond);
                 let tk = self.builder.create_block();
                 let fl = self.builder.create_block();
-                self.builder.ins().brif(c, tk, &[], fl, &[]);
+                let (then, other) = if inverted { (fl, tk) } else { (tk, fl) };
+                self.builder.ins().brif(c, then, &[], other, &[]);
                 self.builder.seal_block(tk);
                 self.builder.seal_block(fl);
                 self.builder.switch_to_block(tk);
@@ -1025,9 +1026,8 @@ mod tests {
         }
     }
 
-    /// Stores of CF and OF to `CpuState` outside cold blocks: what the
-    /// block's hot path materializes.
-    fn hot_flag_stores(elision: bool) -> (usize, usize) {
+    /// The block above, translated as a compiled Machine block.
+    fn machine_function(elision: bool, ir: &IrBlock) -> ir::Function {
         let isa = cranelift_native::builder()
             .unwrap()
             .finish(settings::Flags::new(settings::builder()))
@@ -1062,7 +1062,7 @@ mod tests {
         let offsets = cpu_offsets();
         translate_machine_block(
             &mut builder,
-            &block(),
+            ir,
             &offsets,
             &mut alloc,
             helpers,
@@ -1070,6 +1070,14 @@ mod tests {
             abi::access_config(u32::MAX, false, 0),
         );
         builder.finalize(isa.frontend_config());
+        func
+    }
+
+    /// Stores of CF and OF to `CpuState` outside cold blocks: what the
+    /// block's hot path materializes.
+    fn hot_flag_stores(elision: bool) -> (usize, usize) {
+        let func = machine_function(elision, &block());
+        let offsets = cpu_offsets();
         let entry = func.layout.entry_block().unwrap();
         let cpu = func.dfg.block_params(entry)[0];
         let mut stores = (0, 0);
@@ -1107,5 +1115,148 @@ mod tests {
         assert_eq!(hot_flag_stores(false), (1, 2));
         // With it, only DEC's OF and ADD's live CF do.
         assert_eq!(hot_flag_stores(true), (1, 1));
+    }
+
+    /// Hot-path loads of the flag byte at `offset` from `CpuState`.
+    fn hot_flag_loads(func: &ir::Function, offset: i32) -> Vec<ir::Inst> {
+        let entry = func.layout.entry_block().unwrap();
+        let cpu = func.dfg.block_params(entry)[0];
+        let mut loads = Vec::new();
+        for block in func.layout.blocks() {
+            if func.layout.is_cold(block) {
+                continue;
+            }
+            for inst in func.layout.block_insts(block) {
+                if let InstructionData::Load {
+                    opcode: Opcode::Load,
+                    arg,
+                    offset: at,
+                    ..
+                } = func.dfg.insts[inst]
+                {
+                    if arg == cpu && i32::from(at) == offset {
+                        loads.push(inst);
+                    }
+                }
+            }
+        }
+        loads
+    }
+
+    /// xj-to9.97: the JNZ tests the ZF that DEC computed in the same block
+    /// as an SSA value: no hot-path load of ZF from `CpuState` is left, the
+    /// entry seed nothing reads included.
+    #[test]
+    fn jcc_reuses_the_zf_its_block_computed() {
+        let func = machine_function(true, &block());
+        assert!(hot_flag_loads(&func, cpu_offsets().zf).is_empty());
+    }
+
+    /// `DEC EDI` (every flag but CF, SDM Vol 2A DEC, Flags Affected); `JB`:
+    /// the branch reads the CF the block entered with.
+    fn entry_carry_block() -> IrBlock {
+        let ops = vec![
+            IrOp::InsnStart { guest_addr: 0x1000 },
+            IrOp::ReadReg {
+                dst: 0,
+                reg: Reg::Rdi,
+            },
+            IrOp::Sub {
+                dst: 1,
+                a: Val::Temp(0),
+                b: Val::Imm(1),
+                size: 4,
+                set_flags: FlagMask::ALL_BUT_CF,
+            },
+            IrOp::WriteReg {
+                reg: Reg::Rdi,
+                src: Val::Temp(1),
+                size: 4,
+            },
+            IrOp::InsnStart { guest_addr: 0x1001 },
+            IrOp::Branch {
+                cond: Cond::Below,
+                taken: 0x1000,
+                fallthrough: 0x1003,
+            },
+        ];
+        IrBlock {
+            ops,
+            guest_start: 0x1000,
+            temp_count: 2,
+            guest_len: 3,
+            icount: 2,
+            ..block()
+        }
+    }
+
+    /// xj-to9.97: the seed of a flag read from block entry is a plain load
+    /// of `CpuState` (not `readonly`, which would let Cranelift place it
+    /// after the block's flag stores), and after Cranelift's optimization it
+    /// still precedes every store to the flag bytes. The unused seeds are
+    /// gone.
+    #[test]
+    fn entry_flag_seeds_stay_before_flag_stores() {
+        let offsets = cpu_offsets();
+        let func = machine_function(true, &entry_carry_block());
+        let flags = [
+            offsets.cf,
+            offsets.pf_src,
+            offsets.af_src,
+            offsets.zf,
+            offsets.sf,
+            offsets.of,
+        ];
+        let seeds: Vec<_> = flags
+            .iter()
+            .map(|&offset| hot_flag_loads(&func, offset).len())
+            .collect();
+        assert_eq!(seeds, [1, 0, 0, 0, 0, 0], "only CF is read from entry");
+        let isa = cranelift_native::builder()
+            .unwrap()
+            .finish(settings::Flags::new({
+                let mut b = settings::builder();
+                b.set("opt_level", "speed").unwrap();
+                b
+            }))
+            .unwrap();
+        let mut ctx = cranelift::codegen::Context::for_function(func);
+        ctx.optimize(&*isa, &mut Default::default()).unwrap();
+        let func = &ctx.func;
+        let cpu = func.dfg.block_params(func.layout.entry_block().unwrap())[0];
+        let mut stored = false;
+        let mut seen = 0;
+        // Layout order follows the hot path from the entry; a seed must come
+        // before the first flag store and carry neither `readonly` nor
+        // `can_move`.
+        for block in func.layout.blocks() {
+            if func.layout.is_cold(block) {
+                continue;
+            }
+            for inst in func.layout.block_insts(block) {
+                match func.dfg.insts[inst] {
+                    InstructionData::Load {
+                        opcode: Opcode::Load,
+                        arg,
+                        offset,
+                        flags: mem,
+                    } if arg == cpu && flags.contains(&i32::from(offset)) => {
+                        let mem = func.dfg.mem_flags[mem];
+                        assert!(!mem.readonly() && !mem.can_move());
+                        assert!(!stored, "a flag seed after a flag store");
+                        seen += 1;
+                    }
+                    InstructionData::Store {
+                        opcode: Opcode::Store,
+                        args,
+                        offset,
+                        ..
+                    } if args[1] == cpu && flags.contains(&i32::from(offset)) => stored = true,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(seen, 1);
+        assert!(stored);
     }
 }

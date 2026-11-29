@@ -15,7 +15,7 @@ mod fence_tests;
 #[cfg(test)]
 mod trap_tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 mod machine;
 pub use machine::translate_machine_block;
@@ -414,9 +414,12 @@ fn translate_block_for_target(
         alignment_tail: None,
         alignment_recoveries: Vec::new(),
         machine: None,
+        flag_values: None,
+        flag_seeds: Vec::new(),
     };
     if let Some(config) = machine {
         t.machine = Some(machine::MachineLowering::new(&mut *t.builder, config, ir));
+        t.seed_flag_values();
     }
 
     if helpers.mxcsr_mode != 0
@@ -467,7 +470,32 @@ fn translate_block_for_target(
     t.emit_exit_tails();
     t.builder.seal_all_blocks();
     t.gpr_sync.remove_clean_stores(t.builder.func);
+    remove_unused_flag_seeds(t.builder.func, &t.flag_seeds);
     t.guest_rips.into_boxed_slice()
+}
+
+/// Remove the `flag_values` entry loads whose value nothing reads, instruction
+/// or branch argument: a load stays in the code even when unused, and most
+/// blocks read few of the six flags from their entry.
+fn remove_unused_flag_seeds(func: &mut ir::Function, seeds: &[ir::Inst]) {
+    if seeds.is_empty() {
+        return;
+    }
+    let mut used = HashSet::new();
+    for block in func.layout.blocks() {
+        for inst in func.layout.block_insts(block) {
+            used.extend(
+                func.dfg
+                    .inst_values(inst)
+                    .map(|value| func.dfg.resolve_aliases(value)),
+            );
+        }
+    }
+    for &seed in seeds {
+        if !used.contains(&func.dfg.first_result(seed)) {
+            func.layout.remove_inst(seed);
+        }
+    }
 }
 
 /// Translate a **superblock region** (§12 M5-T3) into one function: its sub-blocks
@@ -539,6 +567,8 @@ pub fn translate_region(
         alignment_tail: None,
         alignment_recoveries: Vec::new(),
         machine: None,
+        flag_values: None,
+        flag_seeds: Vec::new(),
     };
 
     if helpers.mxcsr_mode != 0
@@ -750,6 +780,19 @@ struct Translator<'a, 'b> {
     /// Decision-29: the Machine lowering of a compiled Machine block, `None`
     /// for Application code.
     machine: Option<machine::MachineLowering>,
+    /// xj-to9.97, Machine blocks only: the current value of each of the six
+    /// status-flag bytes in `CpuState` (CF, PF source, AF source, ZF, SF, OF)
+    /// as an SSA Variable, so a condition (Jcc, SETcc, CMOVcc, LOOPE, the
+    /// ADC/SBB carry-in) reuses the value its block computed instead of
+    /// reloading the byte. Defined from `CpuState` at function entry and by
+    /// every inline store of a flag byte. It mirrors the bytes exactly, so a
+    /// pending (omitted) flag reads the same stale byte the load did. A helper
+    /// that may write the bytes ends the mirror (`None`): every later read
+    /// loads `CpuState` again.
+    flag_values: Option<[Variable; 6]>,
+    /// The entry loads that define `flag_values`; the unused ones are removed
+    /// once the function is complete (`remove_unused_flag_seeds`).
+    flag_seeds: Vec<ir::Inst>,
 }
 
 impl Translator<'_, '_> {
@@ -3277,6 +3320,23 @@ impl Translator<'_, '_> {
         }
     }
 
+    /// `cond` as a value and whether it must be inverted: a branch takes the
+    /// other edge instead of computing the negation (xj-to9.97).
+    pub(crate) fn eval_cond_polarity(&mut self, cond: Cond) -> (Value, bool) {
+        let positive = match cond {
+            Cond::Ne => Cond::Eq,
+            Cond::AboveEq => Cond::Below,
+            Cond::Above => Cond::BelowEq,
+            Cond::NoSign => Cond::Sign,
+            Cond::NoOverflow => Cond::Overflow,
+            Cond::NoParity => Cond::Parity,
+            // ZF = 0 and SF = OF is the negation of LessEq, one op shorter.
+            Cond::Greater => Cond::LessEq,
+            _ => return (self.eval_cond(cond), false),
+        };
+        (self.eval_cond(positive), true)
+    }
+
     pub(crate) fn eval_cond(&mut self, cond: Cond) -> Value {
         let f = |t: &mut Self, off: i32| t.load_flag(off);
         match cond {
@@ -4164,6 +4224,9 @@ impl Translator<'_, '_> {
         let mut args = args.to_vec();
         args.push(enabled);
         let call = self.builder.ins().call_indirect(sig, callee, &args);
+        if !self.helper_keeps_flags(addr) {
+            self.flag_values = None;
+        }
         if bracket {
             self.switch_fp_changed(self.helpers.fp_control);
         }
@@ -5355,9 +5418,48 @@ impl Translator<'_, '_> {
     }
 
     pub(crate) fn load_flag(&mut self, off: i32) -> Value {
+        if let Some(vars) = self.flag_values {
+            if let Some(i) = self.flag_offsets().iter().position(|&offset| offset == off) {
+                return self.builder.use_var(vars[i]);
+            }
+        }
+        self.load_flag_byte(off)
+    }
+
+    fn load_flag_byte(&mut self, off: i32) -> Value {
         self.builder
             .ins()
             .load(types::I8, MemFlagsData::trusted(), self.cpu, off)
+    }
+
+    /// The Machine helpers that write none of the six status-flag bytes:
+    /// the checked load, store and store notice, port I/O and the PUSHF
+    /// image (`jit_abi::machine`). Any other helper, POPF's among them, may
+    /// write them and ends `flag_values`.
+    fn helper_keeps_flags(&self, addr: u64) -> bool {
+        let h = &self.helpers;
+        [
+            h.machine_load.1,
+            h.machine_store.1,
+            h.machine_note.1,
+            h.machine_port.1,
+            h.machine_pushf.1,
+        ]
+        .contains(&addr)
+    }
+
+    /// Start `flag_values` at a Machine function's entry with plain loads of
+    /// the six bytes, recorded so that the unused ones can be removed when the
+    /// function is complete.
+    fn seed_flag_values(&mut self) {
+        let vars = [(); 6].map(|()| self.builder.declare_var(types::I8));
+        for (var, off) in vars.into_iter().zip(self.flag_offsets()) {
+            let byte = self.load_flag_byte(off);
+            let load = self.builder.func.dfg.value_def(byte).unwrap_inst();
+            self.flag_seeds.push(load);
+            self.builder.def_var(var, byte);
+        }
+        self.flag_values = Some(vars);
     }
 
     pub(crate) fn load_flag_u64(&mut self, off: i32) -> Value {
@@ -5383,6 +5485,14 @@ impl Translator<'_, '_> {
                 .builder
                 .ins()
                 .store(MemFlagsData::trusted(), v, self.cpu, off);
+            if let Some(vars) = self.flag_values {
+                let byte = if self.builder.func.dfg.value_type(v) == types::I8 {
+                    v
+                } else {
+                    self.load_flag_byte(off)
+                };
+                self.builder.def_var(vars[i], byte);
+            }
             self.gpr_sync
                 .store(self.builder.current_block().unwrap(), 16 + i, inst);
             return;
