@@ -1232,7 +1232,7 @@ fn direct_addresses(ops: &mut Vec<IrOp>, tg: &mut TempGen, context: MachineConte
 // Scalar RMW lowering computes its result before the store. Recompute only the
 // flag image after that store succeeds, so a scalar needs no rollback
 // snapshot (spec.md §16, fault atomicity).
-pub(super) fn defer_store_flags(ops: &mut Vec<IrOp>, tg: &mut TempGen) {
+pub(crate) fn defer_store_flags(ops: &mut Vec<IrOp>, tg: &mut TempGen) {
     let Some(store) = ops.iter().rposition(|op| matches!(op, IrOp::Store { .. })) else {
         return;
     };

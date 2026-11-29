@@ -841,6 +841,12 @@ pub(super) struct Compiling {
     /// The epoch the shadow return ring's continuation slots belong to: a new
     /// epoch discards them (decision-31 §5), as Application's `fast_clear`.
     ring_epoch: u64,
+    /// The CS base the ring's frames were pushed under (decision-34, J5d):
+    /// a frame names an IP, which names the same code only in the same code
+    /// segment. CS changes only between compiled turns (every instruction
+    /// that loads it is interpreted), so a turn under another base empties
+    /// the ring. Flat32's base is zero.
+    ring_base: u32,
     /// Test-only: the census row this turn went to, for its walk's retired
     /// count (`Vcpu::census_retired`): a refusal index, or `REFUSALS` plus a
     /// no-unit index.
@@ -856,7 +862,16 @@ pub(super) struct Compiling {
     /// want of the run's in-block hook (`system_admitted`): runs create it
     /// from now on.
     ports_wanted: bool,
+    /// Kept suffixes of real-mode Direct blocks (`direct_suffix`).
+    suffixes: Box<[Option<DirectSuffix>]>,
 }
+
+/// A kept suffix (`Compiling::direct_suffix`): its block, held weakly, the
+/// ordinal it starts at, and the suffix block.
+type DirectSuffix = (std::sync::Weak<IrBlock>, u64, Arc<IrBlock>);
+
+/// Entries of `Compiling::suffixes`.
+const DIRECT_SUFFIXES: usize = 16;
 
 impl Default for Compiling {
     fn default() -> Self {
@@ -869,6 +884,7 @@ impl Default for Compiling {
             mapping: None,
             fill: None,
             ring_epoch: 0,
+            ring_base: 0,
             #[cfg(any(test, feature = "test-hooks"))]
             row: None,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -878,11 +894,49 @@ impl Default for Compiling {
             #[cfg(any(test, feature = "test-hooks"))]
             segments: None,
             ports_wanted: false,
+            suffixes: (0..DIRECT_SUFFIXES).map(|_| None).collect(),
         }
     }
 }
 
 impl Compiling {
+    /// The suffix of the real-mode Direct block `ir` from its instruction
+    /// `c` (decision-34, J5d): its ops from that instruction's marker, the
+    /// block's own temporaries (each instruction defines the temporaries it
+    /// reads), its walk marker and context. Kept per block and ordinal, so
+    /// a block that defers at the same instruction on every turn builds it
+    /// once. A kept entry holds its block weakly, so the address it names
+    /// is not reused while it is kept.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn direct_suffix(&mut self, ir: &Arc<IrBlock>, c: u64) -> Arc<IrBlock> {
+        let index = (memo_index(ir) ^ c as usize) % DIRECT_SUFFIXES;
+        if let Some((block, at, suffix)) = &self.suffixes[index] {
+            if *at == c
+                && std::ptr::eq(block.as_ptr(), Arc::as_ptr(ir))
+                && block.strong_count() != 0
+            {
+                return suffix.clone();
+            }
+        }
+        let from = machine_jit::instruction_op(ir, c);
+        let IrOp::InsnStart { guest_addr } = ir.ops[from] else {
+            unreachable!("an instruction marker");
+        };
+        let suffix = Arc::new(IrBlock {
+            ops: ir.ops[from..].to_vec(),
+            guest_start: guest_addr,
+            guest_len: (ir.guest_start + u64::from(ir.guest_len) - guest_addr) as u32,
+            icount: ir.icount - c as u32,
+            temp_count: ir.temp_count,
+            mode: ir.mode,
+            legacy_context: ir.legacy_context,
+            link_exit: ir.link_exit,
+        });
+        self.suffixes[index] = Some((Arc::downgrade(ir), c, suffix.clone()));
+        suffix
+    }
+
     /// A drained code write dropped compiled units while this vCPU ran the
     /// code page `page` (decision-27 §2.5).
     #[cold]
@@ -1031,29 +1085,40 @@ pub(super) fn admits(vm: &Vm) -> bool {
         && !vm.backend.code_space_exhausted()
 }
 
-/// The bus address of a Flat32 block (decision-30 §2, decision-32 §4): its
-/// EIP through the model's bus mask and A20 with paging off; with paging on,
-/// through the TLB entry its fetch used, which a held paged proof keeps
-/// (`paging::State::holds`, the TLB token). `None` if the TLB holds none.
+/// The linear address of the instruction at `eip` in the code segment:
+/// the CS base plus the offset, mod 2^32 (SDM Vol 3A §3.4.3). Flat32's base
+/// is zero; a real-mode Direct block's is CS << 4 (80386 PRM §14.1 p. 14-1),
+/// and its blocks name IPs (`IrBlock::guest_start`).
+#[inline(always)]
+fn code_linear(cpu: &CpuState, eip: u64) -> u64 {
+    let base = cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize].base;
+    (u64::from(base) + eip) & 0xffff_ffff
+}
+
+/// The bus address of a block (decision-30 §2, decision-32 §4, decision-34
+/// §4): its linear start (`code_linear`) through the model's bus mask and
+/// A20 with paging off; with paging on, through the TLB entry its fetch
+/// used, which a held paged proof keeps (`paging::State::holds`, the TLB
+/// token). `None` if the TLB holds none.
 fn block_bus(
     cpu: &CpuState,
     paging: Option<&super::paging::State>,
     context: MachineContext,
     ir: &IrBlock,
 ) -> Option<u64> {
-    let eip = ir.guest_start & 0xffff_ffff;
+    let linear = code_linear(cpu, ir.guest_start & 0xffff_ffff);
     if !context.paging_enabled {
         return Some(
             crate::legacy::physical_span(
                 cpu,
                 crate::legacy::physical_mask(context.generation),
-                eip,
+                linear,
                 1,
             )
             .0,
         );
     }
-    crate::interp::legacy::paging::fetched_bus(cpu, &paging?.tlb.borrow(), eip as u32)
+    crate::interp::legacy::paging::fetched_bus(cpu, &paging?.tlb.borrow(), linear as u32)
 }
 
 /// Decision-32 §2: a paged block may enter a compiled unit when its bytes
@@ -1067,10 +1132,16 @@ fn paged_entry(paging: Option<&super::paging::State>, ir: &Arc<IrBlock>) -> bool
         && paging.is_some_and(|state| state.idle() && state.holds(ir))
 }
 
-/// The compiled identity of a Flat32 block (decision-27 §1, decision-30 §2):
-/// everything its lift and lowering read besides its bytes, and the extent
-/// of those bytes. The instruction that ended a block is not among its
-/// sources, so a later lift at the same address may run further.
+/// The compiled identity of a block (decision-27 §1, decision-30 §2,
+/// decision-34 §4): everything its lift and lowering read besides its
+/// bytes, and the extent of those bytes. The instruction that ended a block
+/// is not among its sources, so a later lift at the same address may run
+/// further. A real-mode Direct block's lift reads CS (its fetches and IP
+/// arithmetic, checked against the FFFFh limit of the reset-style cache the
+/// class proves), the regime, CS.D = 0 and SS.B = 0 (the class), A20 and
+/// the model; its data segments are read live. The bus address, IP and A20
+/// determine the CS base already (a base is below 100000h, so two bases
+/// never alias under the A20 mask), and the key names the cache as well.
 fn machine_key(
     ir: &IrBlock,
     physical: u64,
@@ -1086,6 +1157,12 @@ fn machine_key(
         mxcsr_mode: cpu.mxcsr & crate::jit_abi::fp::MODE_MASK,
         guest_len: ir.guest_len,
         icount: ir.icount,
+        code_segment: if context.segment_class == crate::SegmentClass::Flat32 {
+            (0, 0, 0)
+        } else {
+            let cs = &cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize];
+            (cs.base, cs.limit, cs.attributes)
+        },
     }
 }
 
@@ -1243,7 +1320,7 @@ impl Vcpu {
     #[inline(never)]
     pub(super) fn note_machine_code_drop(&mut self, paging_enabled: bool, physical_mask: u32) {
         let execution = self.legacy_execution.as_mut().unwrap();
-        let eip = self.cpu.rip & 0xffff_ffff;
+        let eip = code_linear(&self.cpu, self.cpu.rip & 0xffff_ffff);
         let fetched = if paging_enabled {
             execution.paging.as_deref().and_then(|state| {
                 crate::interp::legacy::paging::fetched_bus(
@@ -1440,14 +1517,19 @@ impl Vcpu {
                 hook,
                 execution.machine_jit.compiling.as_deref_mut(),
             );
-        if !(context.segment_class == crate::SegmentClass::Flat32
-            && (cpl == 0 || cpl == 3)
-            && (singleton
-                || if paged {
-                    matches!(walk, BlockWalk::Paged)
-                } else {
-                    matches!(walk, BlockWalk::Direct)
-                }))
+        // Decision-34 §2 (J5d): a real-mode Direct block on the 80386 or the
+        // Intel486, its ordinary walk the Shared one (`direct_block`). Real
+        // mode is CPL 0 and unpaged (SDM Vol 3A §§2.5, 9.1.1).
+        let direct = matches!(walk, BlockWalk::Shared) && machine_jit::direct_block(ir);
+        if !(direct
+            || context.segment_class == crate::SegmentClass::Flat32
+                && (cpl == 0 || cpl == 3)
+                && (singleton
+                    || if paged {
+                        matches!(walk, BlockWalk::Paged)
+                    } else {
+                        matches!(walk, BlockWalk::Direct)
+                    }))
         {
             #[cfg(any(test, feature = "test-hooks"))]
             {
@@ -1593,7 +1675,7 @@ impl Vcpu {
                 // modes.
                 // Its prefix walk is the ordinary one: singletons outside
                 // it run interpreted (`system_singleton`).
-                if paged || cpl != 0 || singleton {
+                if paged || cpl != 0 || singleton || direct {
                     return None;
                 }
                 let runs = slot.runs;
@@ -1610,8 +1692,13 @@ impl Vcpu {
                 return Some(result);
             }
         }
+        // A Direct block comes from the code cache, resolved this turn after
+        // the dispatcher drained its code writes (`resolve_direct`): it holds
+        // the bytes as of the cache's generation now.
         let generation = if paged {
             execution.paging.as_deref().unwrap().proof_generation()
+        } else if direct {
+            vm.cache.proof_generation()
         } else {
             execution.flat32.generation()
         };
@@ -1641,6 +1728,7 @@ impl Vcpu {
             memo,
             tlb,
             ring_epoch,
+            ring_base,
             fill: next_fill,
             #[cfg(any(test, feature = "test-hooks"))]
                 row: census_row,
@@ -1775,6 +1863,11 @@ impl Vcpu {
         if *ring_epoch != epoch {
             tlb.ring.sp = 0;
             *ring_epoch = epoch;
+        }
+        let code_base = self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize].base;
+        if *ring_base != code_base {
+            tlb.ring.sp = 0;
+            *ring_base = code_base;
         }
         let lifetime = lifetime.as_deref().expect("a Machine run lifetime");
         // The hot path's counters exist for the witnesses only.
@@ -2206,6 +2299,11 @@ impl Vcpu {
             },
             "a DEFER leaves RIP at its instruction"
         );
+        // Decision-34 (J5d): a real-mode Direct block's rest takes the walk
+        // its block takes interpreted, the Shared one.
+        if machine_jit::direct_block(ir) {
+            return self.deferred_direct::<ROUTED, ORDER>(vm, ir, c, remaining, exit_word);
+        }
         // A device transfer the suffix serves in its pass is counted from c.
         if c != 0 {
             crate::vm::device::advance_armed(c);
@@ -2281,6 +2379,110 @@ impl Vcpu {
             steps: c + suffix.steps,
             retired: c + suffix.retired,
             ..suffix
+        }
+    }
+
+    /// `RET_MACHINE_DEFER` at ordinal `c` of a real-mode Direct block
+    /// (decision-34, J5d): the Shared walk of its instructions from `c`, in
+    /// this turn, as `execute_block` walks the whole block. The walk starts
+    /// at a block's first op, so from `c` > 0 it walks the block's suffix
+    /// (`direct_suffix`), a block of the same instructions whose armed
+    /// in-block hook counts from `c`. Nothing the compiled prefix completed
+    /// arms a shadow or takes an event (E3: none was pending at entry), so
+    /// the walk starts with none.
+    #[cold]
+    #[inline(never)]
+    fn deferred_direct<const ROUTED: bool, const ORDER: u8>(
+        &mut self,
+        vm: &Vm,
+        ir: &Arc<IrBlock>,
+        c: u64,
+        remaining: u64,
+        exit_word: &AtomicU64,
+    ) -> Progress {
+        let suffix = if c == 0 {
+            ir.clone()
+        } else {
+            let suffix = self
+                .legacy_execution
+                .as_mut()
+                .unwrap()
+                .machine_jit
+                .compiling
+                .as_deref_mut()
+                .expect("a compiling run")
+                .direct_suffix(ir, c);
+            crate::vm::device::rebase_armed(&suffix, c);
+            suffix
+        };
+        self.want_direct_port(vm, &suffix);
+        let progress = crate::interp::legacy::execute_shared::<ROUTED, ORDER, false, true>(
+            &suffix,
+            &mut self.cpu,
+            &vm.mem,
+            &mut self.interp_scratch,
+            remaining - c,
+            exit_word,
+            false,
+            0,
+            false,
+            self.nmi_state & NMI_BLOCKED != 0,
+        );
+        if c != 0 {
+            crate::vm::device::rebase_armed(ir, 0);
+        }
+        let counters = self
+            .legacy_execution
+            .as_mut()
+            .unwrap()
+            .machine_jit
+            .counters();
+        counters.compiled_retired += c;
+        counters.defers_at_zero += u64::from(c == 0);
+        counters.suffix[machine_jit::suffix_kind(&progress)] += 1;
+        Progress {
+            steps: c + progress.steps,
+            retired: c + progress.retired,
+            ..progress
+        }
+    }
+
+    /// A deferred Direct instruction that is an IN or OUT of a port served
+    /// in process, in a run without the in-block hook: runs create it from
+    /// now on (`Compiling::ports_wanted`), as `singleton_admitted` asks.
+    fn want_direct_port(&mut self, vm: &Vm, suffix: &IrBlock) {
+        let port = suffix
+            .ops
+            .iter()
+            .skip(1)
+            .take_while(|op| !matches!(op, IrOp::InsnStart { .. }));
+        let Some((port, size)) = port
+            .filter_map(|op| match op {
+                IrOp::PortIo { port, size, .. } => Some((*port, *size)),
+                _ => None,
+            })
+            .next()
+        else {
+            return;
+        };
+        let port = match port {
+            crate::ir::Val::Imm(port) => port & 0xffff,
+            crate::ir::Val::Temp(_) => self.cpu.gpr[2] & 0xffff,
+        };
+        if vm
+            .device_table
+            .serves(crate::vm::device::DeviceSpace::Port, port, size)
+        {
+            if let Some(state) = self
+                .legacy_execution
+                .as_mut()
+                .unwrap()
+                .machine_jit
+                .compiling
+                .as_deref_mut()
+            {
+                state.ports_wanted = true;
+            }
         }
     }
 

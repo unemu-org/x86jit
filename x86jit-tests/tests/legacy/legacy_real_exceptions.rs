@@ -3,6 +3,8 @@
 //! I386 PRM §§14.1, 14.3, 14.6, Table 14-1 pp. 14-1, 14-3–5
 //! (page images checked): IVT entries, FLAGS/CS/IP, IF/TF clearing,
 //! no error code, faulting IP for faults and next IP for INTO.
+#[path = "../support/machine_forced.rs"]
+mod machine_forced;
 use x86jit_core::{
     fault::{ErrorCode, FaultClass},
     CpuGeneration, CpuModel, CpuState, ExceptionDelivery, Exit, Prot, RegionKind, SegmentId,
@@ -33,7 +35,10 @@ fn setup(
     ip: u16,
     vector: u8,
 ) -> (Vm, Vcpu) {
-    let mut vm = Vm::new(VmConfig::flat(0x200000));
+    let mut vm = Vm::with_backend(
+        VmConfig::flat(0x200000),
+        machine_forced::backend(Box::new(x86jit_core::InterpreterBackend)),
+    );
     vm.set_cpu_model(match generation {
         CpuGeneration::I286 => CpuModel::I80286,
         _ => CpuModel::I80386,

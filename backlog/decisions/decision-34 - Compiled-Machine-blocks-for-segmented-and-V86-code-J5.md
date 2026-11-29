@@ -384,3 +384,95 @@ real-mode variants of the J2-J4 cases, plus:
 - Revisit if J5-0 shows E2's multi-instruction share below about 30 % of its retired (then Q8
   and the far-transfer bead come first), if the J5a cells miss their gates by more than 2×, or if
   a 16-bit workload shows units forked by CS.
+
+## Implementation notes (2026-11-29, J5d, proposed record diff)
+
+Recorded while implementing J5d (bead xj-to9.102) before J5a-c, so §4's `code_segment` and the
+CS-aware return ring land here first. None changes an answered question.
+
+1. **What E2 admits (§2).** A real-mode Direct block whose walk is the Shared one (the
+   multi-instruction walk `resolve_direct` lifts, marked by its `SharedWalk` op), on the 80386
+   and the Intel486 (generation I386), whose first instruction the lowering completes: a block
+   that would defer at its entry on every turn is never compiled (`machine_jit::direct_block`).
+   Real mode is CPL 0 and unpaged. The one-instruction Direct-walk blocks stay interpreted:
+   A20 off with a selector above F000h (the masked-bus lift), pages that self-modifying code
+   rewrote (`smc_pages`), and instructions outside the shared set. So do the 80286 and the
+   twenty-bit models, big real and every other Checked real-mode state: their lifts end blocks
+   in near `Transfer`/`Return` ops and checked LOOP targets that J5a's near-transfer lowering
+   would have to complete first, so they are not "the same machinery" (a follow-up bead,
+   beside Q8).
+2. **The key and the bus address (§4).** `MachineBlockKey::code_segment` (base, limit,
+   attributes) is appended; Flat32 keys carry zeros. A Direct block names its reset-style CS
+   cache. A Direct block's `guest_start` is its IP, so its bus address is formed from the CS
+   base plus the IP before the A20 and bus masks (`code_linear`, SDM Vol 3A §3.4.3); Flat32's
+   base is zero. That one address is the key's `physical_pc`, the unit's source span (the code
+   tag a store to those bytes meets), the memo slot's bus for chain fills and the demotion
+   page. The rest of what the real-mode lift reads is keyed: regime, class (which proves
+   CS.D = 0, SS.B = 0 and every cache in reset form), A20 and the model. Given the bus address,
+   the IP and A20 determine the CS base (a base is below 100000h, so two bases never alias
+   under the A20 mask); `code_segment` names it as well, and on its own keeps two code
+   segments with the same IP and extent apart.
+3. **Address formation (§3).** The Direct lift already forms every operand: the gate
+   (`SegLimitCheck`, the model-constant FFFFh limit) and selector << 4 + offset, the offset
+   masked to 16 bits by the lift; the stack through `DirectStackAddress`. Compiled code defers
+   when offset + size exceeds 10000h (the interpreter raises #GP or #SS, 80386 PRM §14.6 Table
+   14-1), reads every selector live, and sends the linear address through J2's identity view,
+   whose fill applies A20 and the model's bus mask (`physical_span`); the view's `reconcile`
+   empties it when A20 changes. The fused stack headers and the walk marker lower to nothing
+   (the ops they stand for follow them). The compact LOOP/LOOPE/LOOPNE/JCXZ (`LoopCx`) shares
+   the Flat32 LOOP lowering with a CX count; a LOOP whose constant target lies past FFFFh holds
+   the CS limit check and stays interpreted.
+4. **Segment loads (§5) are not compiled in J5d.** A load is a shared helper op
+   (`lift::legacy::shared_helper`), so a block holding one, like a block holding a far
+   transfer, PUSHF/POPF, ENTER/LEAVE or BOUND, gets no walk marker and takes the ordinary
+   Direct walk (`execute_instructions`), which J5d does not admit. That walk reports a context
+   change at the block's end after an in-block load (`reload_continues`), so admitting it needs
+   §5's `BOUNDARY_CONTEXT` at every exit after a load, a deferred suffix included: J5b's
+   machinery, for a follow-up bead. A first cut lowered DS/ES/FS/GS loads inline; review found
+   no admitted block can hold one, and it was removed.
+5. **Flag order.** The Shared lift does not move an instruction's flag writes past its store,
+   as every one-instruction Machine lift does (`defer_store_flags`), so a read-modify-write
+   would commit before its fallible store. The unit is compiled from a copy with that move
+   applied per instruction (`direct_unit_ir`); the interpreter keeps its IR and restores the
+   flags of a faulting instruction itself. Both leave the same state.
+6. **The DEFER suffix.** The Shared walk starts at a block's first op, so a defer at ordinal
+   c > 0 walks a suffix block of the remaining instructions (the same ops, temporaries and
+   walk marker), kept per block and ordinal in a 16-entry per-vCPU table so a block that
+   defers at the same instruction every turn builds it once. The armed in-block hook is
+   rebased to it (`device::rebase_armed`), so device transfers report the positions the whole
+   block's walk reports.
+7. **The return ring.** A ring frame names an IP, which names the same code only in the same
+   code segment. CS changes only between compiled turns (every CS load is interpreted), so a
+   turn under another CS base empties the ring; Flat32's base is always zero.
+8. **IN and OUT** lower inside a Direct block (no IOPL test in real mode, SDM Vol 2A IN,
+   "Real-Address Mode Exceptions") through `in_block_port`, which already counts the
+   instructions before the port. A deferred port that a device serves in process asks for the
+   run's hook (`ports_wanted`), as `singleton_admitted` does.
+9. **What stays interpreted:** blocks on the ordinary Direct walk (note 4), and in admitted
+   blocks (an unconditional defer at the instruction) STI, string instructions, INT n, HLT,
+   locked operands (XCHG with memory), CR moves and every mode switch. CLI lowers.
+10. **Measured** (`machine32_loops` `machine-real16-bg`, release, macOS arm64, host
+    instructions per step, register / memory / callret): 21.0 / 37.0 / 64.2, steady over three
+    rounds of 2 M iterations (a first round, which tiers up, 38-51 / 37.0 / 64.2). Gate 40 /
+    71 / 131 (from 285 / 365 / 496). The Flat32 `-bg` cells moved by -1 to -2 % (paged32-bg
+    19.21 / 32.21 / 65.02 to 18.81 / 31.80 / 63.81); interpreted `machine-real16` +0.1 to
+    +0.25 %. `real16_loops`: the 80286 and 80386 paths within ±0.3 %; the twenty-bit paths
+    +0.6 % (ip-boundary-64), +0.4 % (smc-next-64) and -1.0 % (smc-rmw-64), and
+    application-real16 +0.4 to +0.5 %, a path no changed code reaches, so code layout: J5d
+    adds nothing to any Real16 or twenty-bit turn (the compiled path is reached only from the
+    Machine dispatcher's compiling runs).
+11. **Witnesses.** `machine_real_mode` (new): every program in lockstep with the interpreter
+    on the 80386 and the Intel486, A20 on and off, Forced, Delayed(1), Delayed(3) and
+    background T1 = 1, budgets 1, 2, 7, 64 and 1000 and every first budget 0-9, chains off;
+    the stack-wrap sweep at SP 0-5, FFFDh-FFFFh; SMC stops; the 80286 and 8086 compile
+    nothing; a routine on another page rewritten by a store between calls (CS = 100h), and
+    one IP in two code segments. `legacy_real*` and `legacy_a20` honour `X86JIT_TEST_MACHINE_JIT=forced` through
+    `support/machine_forced.rs` and pass; most of their witnesses run one or a few steps per
+    call, below a block's instruction count (E4), so few of them enter a unit: under forced,
+    `legacy_real` 3 of 58 tests (63 units), `legacy_real_sp_wrap` 1 of 14, `legacy_a20`,
+    `legacy_real_parity` and `legacy_real_exceptions` none (`X86JIT_TEST_MACHINE_COVERAGE`).
+    The real-mode compiled coverage is `machine_real_mode`'s.
+12. **J5-0 census, the game guest** (`machine_game_census`, after J5d): E2 is 3,240 turns and
+    9,345 retired (0.6 % of the run); big real (Checked) is 98.1 % of it and Direct real mode
+    none, so J5d compiles none of the guest's real-mode piece. Its 2-4-instruction big-real
+    blocks are the follow-up of note 1.

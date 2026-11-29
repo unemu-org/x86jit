@@ -73,6 +73,106 @@ pub(crate) fn lowered_op(op: &IrOp) -> bool {
     }
 }
 
+/// An op a compiled Machine block of a real-mode Direct context lowers
+/// (decision-34 §3, J5d), besides the Flat32 set of [`lowered_op`]: the
+/// Direct data gate (`SegLimitCheck`, the model-constant FFFFh limit of
+/// `segment_access`'s Direct arm; 80386 PRM §14.1 p. 14-1), the stack
+/// gate and address (`DirectStackAddress`, SS.B = 0; 80386 PRM §17.1.3),
+/// the fused stack headers and the walk marker, which stand for nothing a
+/// compiled block executes, the compact LOOP/JCXZ form, CLI, and IN and
+/// OUT (no IOPL test in real mode, SDM Vol 2A IN, "Real-Address Mode
+/// Exceptions"). The Flat32 FS/GS check and Flat32 address never occur in
+/// a Direct lift; a LOOP whose constant target lies past FFFFh holds the CS
+/// limit check (`check_target`) and stays interpreted. A segment load is a
+/// shared helper op (`lift::legacy::shared_helper`), so a block holding one
+/// takes the ordinary Direct walk, not the Shared one (`direct_block`).
+pub(crate) fn direct_op(op: &IrOp) -> bool {
+    match op {
+        IrOp::SegLimitCheck { .. } | IrOp::LoopCx { .. } | IrOp::SetIf { value: false } => true,
+        IrOp::PortIo { size, .. } => matches!(size, 1 | 2 | 4),
+        IrOp::Legacy(
+            L::DirectStackAddress { .. } | L::FusedPush { .. } | L::FusedPop { .. } | L::SharedWalk,
+        ) => true,
+        IrOp::Legacy(
+            L::Loop {
+                check_target: true, ..
+            }
+            | L::Address { .. }
+            | L::Flat32Address { .. }
+            | L::I486Gate,
+        ) => false,
+        _ => lowered_op(op),
+    }
+}
+
+/// Whether a block is a real-mode Direct block a compiled Machine block may
+/// run (decision-34 §2, J5d): the ordinary multi-instruction walk of a
+/// Direct context (`BlockWalk::Shared`, whose block ends in the walk
+/// marker) on the 80386 or the Intel486, whose first instruction the
+/// lowering completes. The 80286 and the twenty-bit models stay
+/// interpreted (decision-23 §8, decision-27 §6).
+#[inline]
+pub(crate) fn direct_block(ir: &IrBlock) -> bool {
+    ir.legacy_context.is_some_and(|c| {
+        c.segment_class == crate::SegmentClass::Direct
+            && c.regime == crate::MachineRegime::Real
+            && c.generation == crate::CpuGeneration::I386
+    }) && matches!(ir.ops.last(), Some(IrOp::Legacy(L::SharedWalk)))
+        && {
+            // A unit whose first instruction it does not complete would
+            // defer at its entry on every turn.
+            let ops = match ir.ops.first() {
+                Some(IrOp::InsnStart { .. }) => &ir.ops[1..],
+                _ => &ir.ops[..],
+            };
+            let end = ops
+                .iter()
+                .position(|op| matches!(op, IrOp::InsnStart { .. }))
+                .unwrap_or(ops.len());
+            lowered_direct_instruction(&ops[..end])
+        }
+}
+
+/// The IR a compiled unit of the real-mode Direct block `ir` lowers: each
+/// instruction with its flag writes moved past its store, as every
+/// one-instruction Machine lift has them (`lift::legacy::defer_store_flags`,
+/// spec.md §16 fault atomicity), so that a read-modify-write holds no
+/// commit before its fallible store (decision-30 §3). The Shared walk
+/// interprets the block's own IR, which keeps the lift's order and restores
+/// the flags of an instruction that faults (`entry_flags`); both leave the
+/// same state.
+pub(crate) fn direct_unit_ir(ir: &IrBlock) -> IrBlock {
+    let mut tg = crate::ir::TempGen::starting_at(ir.temp_count);
+    let mut ops = Vec::with_capacity(ir.ops.len() + 8);
+    let mut rest = &ir.ops[..];
+    while !rest.is_empty() {
+        let end = rest[1..]
+            .iter()
+            .position(|op| matches!(op, IrOp::InsnStart { .. }))
+            .map_or(rest.len(), |at| at + 1);
+        let (insn, tail) = rest.split_at(end);
+        let (head, body) = match insn.first() {
+            Some(op @ IrOp::InsnStart { .. }) => (Some(op), &insn[1..]),
+            _ => (None, insn),
+        };
+        ops.extend(head.cloned());
+        let mut body = body.to_vec();
+        crate::lift::legacy::defer_store_flags(&mut body, &mut tg);
+        ops.append(&mut body);
+        rest = tail;
+    }
+    IrBlock {
+        ops,
+        temp_count: tg.count(),
+        guest_start: ir.guest_start,
+        guest_len: ir.guest_len,
+        icount: ir.icount,
+        mode: ir.mode,
+        legacy_context: ir.legacy_context,
+        link_exit: ir.link_exit,
+    }
+}
+
 /// An op a compiled Machine block lowers only as the one instruction of a
 /// singleton block outside the ordinary walk (`system_singleton`, xj-to9.79):
 /// the IOPL test of CLI, STI, IN and OUT, read live (decision-30 §7); CLI and
@@ -280,12 +380,14 @@ fn fallible(op: &IrOp) -> bool {
         IrOp::Load { .. }
             | IrOp::Store { .. }
             | IrOp::Div { .. }
+            | IrOp::SegLimitCheck { .. }
             | IrOp::Legacy(
                 L::Flat32Address { .. }
                     | L::Address { .. }
                     | L::I486Gate
                     | L::Privileged { .. }
                     | L::Flags { .. }
+                    | L::DirectStackAddress { .. }
             )
             | IrOp::PortIo { .. }
     ) || string_op(op)
@@ -303,6 +405,7 @@ fn commits(op: &IrOp) -> bool {
         | IrOp::Sext { .. }
         | IrOp::GetCond { .. }
         | IrOp::Bswap { .. }
+        | IrOp::SegLimitCheck { .. }
         | IrOp::Legacy(
             L::Flat32Address { .. }
             | L::Address { .. }
@@ -310,7 +413,11 @@ fn commits(op: &IrOp) -> bool {
             | L::Checkpoint
             | L::LiveField { .. }
             | L::ReadSelector { .. }
-            | L::Privileged { .. },
+            | L::Privileged { .. }
+            | L::DirectStackAddress { .. }
+            | L::FusedPush { .. }
+            | L::FusedPop { .. }
+            | L::SharedWalk,
         ) => false,
         IrOp::Add { set_flags, .. }
         | IrOp::Adc { set_flags, .. }
@@ -339,10 +446,20 @@ fn commits(op: &IrOp) -> bool {
 /// the interpreter re-executes it, so its `Checkpoint`, if any, is not
 /// needed by the compiled code.
 pub(crate) fn lowered_instruction(ops: &[IrOp]) -> bool {
+    lowered_instruction_with(ops, |op| lowered_op(op) || system_op(op) || string_op(op))
+}
+
+/// [`lowered_instruction`] for an instruction of a real-mode Direct block
+/// (`direct_block`): its ops are [`direct_op`]s, under the same rule.
+pub(crate) fn lowered_direct_instruction(ops: &[IrOp]) -> bool {
+    lowered_instruction_with(ops, direct_op)
+}
+
+fn lowered_instruction_with(ops: &[IrOp], lowered: impl Fn(&IrOp) -> bool) -> bool {
     let mut committed = false;
     let mut stored = false;
     for op in ops {
-        if !(lowered_op(op) || system_op(op) || string_op(op)) || (committed && fallible(op)) {
+        if !lowered(op) || (committed && fallible(op)) {
             return false;
         }
         if matches!(op, IrOp::Store { .. }) {

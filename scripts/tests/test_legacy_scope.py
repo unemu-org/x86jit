@@ -85,6 +85,9 @@ REVIEWED_ENTRY_POINTS = {
     "x86jit-core/src/vm/legacy/compiled.rs": {
         "interp::legacy::Progress", "interp::legacy::execute_instructions",
         "interp::legacy::machine_jit", "interp::legacy::paging",
+        # Decision-34 (J5d): a compiled real-mode Direct unit's deferred
+        # rest takes the Shared walk of its Machine block.
+        "interp::legacy::execute_shared",
     },
     # Device callback witnesses explicitly select Machine catalogue entries.
     "x86jit-core/src/vm/device/tests.rs": {"model::CpuModel"},

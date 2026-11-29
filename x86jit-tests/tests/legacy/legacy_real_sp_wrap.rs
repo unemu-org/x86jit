@@ -15,6 +15,8 @@
 //! The frozen Real16 alias keeps the whole-frame checks (decision-23 §6;
 //! `legacy_u3_review`). The 8086 family has no shutdown and no limit: its
 //! offsets wrap modulo 64K (8086 Family UM §2.3 p. 2-12).
+#[path = "../support/machine_forced.rs"]
+mod machine_forced;
 use x86jit_core::{
     CpuModel, CpuState, ExceptionDelivery, Exit, Knowledge, Prot, RegionKind, SegmentId,
     StepOptions, StepStop, Vcpu, Vm, VmConfig,
@@ -76,7 +78,10 @@ fn real_with(
     delivery: ExceptionDelivery,
     device: Option<u64>,
 ) -> (Vm, Vcpu) {
-    let mut vm = Vm::new(VmConfig::flat(MEMORY));
+    let mut vm = Vm::with_backend(
+        VmConfig::flat(MEMORY),
+        machine_forced::backend(Box::new(x86jit_core::InterpreterBackend)),
+    );
     vm.set_cpu_model(model);
     vm.set_exception_delivery(delivery);
     match device {

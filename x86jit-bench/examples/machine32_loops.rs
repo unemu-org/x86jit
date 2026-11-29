@@ -58,7 +58,7 @@ fn instructions() -> u64 {
     0
 }
 
-const PATHS: [&str; 21] = [
+const PATHS: [&str; 22] = [
     "machine-real16",
     "machine-protected32",
     "machine-paged32",
@@ -87,6 +87,8 @@ const PATHS: [&str; 21] = [
     // Decision-32 (J3+J4): paged Flat32 at CPL 0 and CPL 3, background T1 = 50.
     "machine-paged32-bg",
     "machine-paged32-cpl3-bg",
+    // Decision-34 (J5d): real-mode Direct blocks, background T1 = 50.
+    "machine-real16-bg",
 ];
 const WORKS: [&str; 7] = [
     "register",
@@ -219,7 +221,7 @@ fn setup(path: &str, work: &str) -> (Vm, x86jit_core::Vcpu) {
     };
     vm.set_cpu_mode(CpuMode::Compat32);
     let machine = path.starts_with("machine");
-    let real = path == "machine-real16";
+    let real = path.starts_with("machine-real16");
     let seg16 = path.contains("protected16") || path.contains("paged16");
     let seg32 = path.contains("32seg");
     let v86 = path == "machine-paged-v86";
@@ -525,11 +527,11 @@ fn main() {
                     || (base_work == "cr3switch"
                         && (!path.starts_with("machine-paged32") || path.contains("-cpl3")))
                     || (base_work == "farcall"
-                        && (!path.starts_with("machine") || path == "machine-real16"))
+                        && (!path.starts_with("machine") || path.starts_with("machine-real16")))
                 {
                     continue;
                 }
-                let real = path == "machine-real16" || seg16 || v86;
+                let real = path.starts_with("machine-real16") || seg16 || v86;
                 let (vm, mut cpu) = setup(path, work);
                 let cr3 = base_work == "cr3switch";
                 execute(&vm, &mut cpu, real, 10000, sliced, cr3);

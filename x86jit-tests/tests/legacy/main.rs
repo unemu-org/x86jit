@@ -77,6 +77,7 @@ mod machine_j1_lockstep;
 mod machine_j2_devices;
 mod machine_j2b_chains;
 mod machine_j34_paged;
+mod machine_real_mode;
 mod machine_rep_strings;
 mod machine_sparse;
 mod machine_system_ops;

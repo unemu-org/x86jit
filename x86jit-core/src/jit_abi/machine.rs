@@ -328,6 +328,24 @@ pub fn lowered_instruction(ops: &[IrOp]) -> bool {
     crate::interp::legacy::machine_jit::lowered_instruction(ops)
 }
 
+/// [`lowered_instruction`] for an instruction of a real-mode Direct block
+/// (decision-34 §3, J5d; [`direct_block`]).
+pub fn lowered_direct_instruction(ops: &[IrOp]) -> bool {
+    crate::interp::legacy::machine_jit::lowered_direct_instruction(ops)
+}
+
+/// Whether a Machine block is a real-mode Direct block (decision-34 §2,
+/// J5d), whose instructions [`lowered_direct_instruction`] classifies.
+pub fn direct_block(ir: &crate::ir::IrBlock) -> bool {
+    crate::interp::legacy::machine_jit::direct_block(ir)
+}
+
+/// The IR a compiled unit of a real-mode Direct block lowers (decision-34,
+/// J5d): the block with each instruction's flag writes after its store.
+pub fn direct_unit_ir(ir: &crate::ir::IrBlock) -> crate::ir::IrBlock {
+    crate::interp::legacy::machine_jit::direct_unit_ir(ir)
+}
+
 /// How a Machine block's last instruction transfers (decision-31 §3), for
 /// its lowering: a near CALL pushes the shadow return ring, a near RET
 /// predicts through it. The ring only gates a chain, so this bears on cost.

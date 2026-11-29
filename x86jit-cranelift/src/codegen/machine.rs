@@ -40,6 +40,9 @@ pub(crate) struct MachineLowering {
     /// The view's read and write tag offsets for the unit's CPL
     /// (decision-32 §3): its key names the CPL, so the U/S check is free.
     tags: (i32, i32),
+    /// A real-mode Direct block (decision-34 §3, J5d): its instructions are
+    /// classified by `lowered_direct_instruction`.
+    direct: bool,
 }
 
 impl MachineLowering {
@@ -55,6 +58,7 @@ impl MachineLowering {
             stored: false,
             exit: abi::machine_exit(ir),
             tags: abi::tag_offsets(ir.legacy_context.map_or(0, |c| c.cpl)),
+            direct: abi::direct_block(ir),
         }
     }
 }
@@ -118,7 +122,12 @@ impl Translator<'_, '_> {
             .iter()
             .position(|op| matches!(op, IrOp::InsnStart { .. }))
             .unwrap_or(body.len());
-        if abi::lowered_instruction(&body[..end]) {
+        let lowered = if self.machine.as_ref().unwrap().direct {
+            abi::lowered_direct_instruction(&body[..end])
+        } else {
+            abi::lowered_instruction(&body[..end])
+        };
+        if lowered {
             return false;
         }
         self.emit_insn_start(&guest_addr);
@@ -400,46 +409,57 @@ impl Translator<'_, '_> {
                 next,
                 ..
             }) => {
-                use x86jit_core::ir::LoopKind;
-                let width = *count_bits / 8;
-                let mask = if width == 2 { 0xffff } else { 0xffff_ffff };
-                let ecx = self.read_gpr(1);
-                let count = self.builder.ins().band_imm_s(ecx, mask);
-                let take = if matches!(kind, LoopKind::Jcxz) {
-                    self.builder.ins().icmp_imm_s(IntCC::Equal, count, 0)
-                } else {
-                    let less = self.builder.ins().iadd_imm_s(count, -1);
-                    let less = self.builder.ins().band_imm_s(less, mask);
-                    let more = self.builder.ins().icmp_imm_s(IntCC::NotEqual, less, 0);
-                    let take = match kind {
-                        LoopKind::Loope => {
-                            let zf = self.eval_cond(Cond::Eq);
-                            self.builder.ins().band(more, zf)
-                        }
-                        LoopKind::Loopne => {
-                            let nz = self.eval_cond(Cond::Ne);
-                            self.builder.ins().band(more, nz)
-                        }
-                        _ => more,
-                    };
-                    self.write_gpr(1, less, width);
-                    take
-                };
-                let tk = self.builder.create_block();
-                let fl = self.builder.create_block();
-                self.builder.ins().brif(take, tk, &[], fl, &[]);
-                self.builder.seal_block(tk);
-                self.builder.seal_block(fl);
-                self.builder.switch_to_block(tk);
-                let target = self.iconst(u64::from(*taken));
-                self.store_cpu(self.offsets.rip, target);
-                self.machine_chain();
-                self.builder.switch_to_block(fl);
-                let target = self.iconst(u64::from(*next));
-                self.store_cpu(self.offsets.rip, target);
-                self.machine_chain();
+                self.machine_loop(*kind, *count_bits / 8, u64::from(*taken), u64::from(*next));
                 Some(true)
             }
+            // The compact real-mode LOOP, LOOPE, LOOPNE and JCXZ of a Direct
+            // block (`lift::legacy`): CX counts, and the lift proved the
+            // target inside the FFFFh CS limit, so it cannot fault (80386 PRM
+            // §17 LOOP/LOOPcc; the interpreter's `exec_loop_cx`).
+            IrOp::LoopCx {
+                kind,
+                taken,
+                fallthrough,
+            } => {
+                self.machine_loop(*kind, 2, *taken & 0xffff, *fallthrough);
+                Some(true)
+            }
+            // Decision-34 §3 (J5d): the Direct data gate, the model-constant
+            // FFFFh limit of a real-mode operand (`interp::legacy`'s Direct
+            // `segment_access` arm; 80386 PRM §14.1 p. 14-1, §14.6 Table
+            // 14-1). The whole operand must end at or below FFFFh; otherwise
+            // the instruction defers and the interpreter raises #GP or #SS.
+            IrOp::SegLimitCheck { offset, size, .. } => {
+                let offset = self.val(*offset);
+                self.machine_direct_gate(offset, *size);
+                Some(false)
+            }
+            // The real-mode SS:SP operand (`interp::legacy::
+            // direct_stack_address`): the whole-operand gate, then the
+            // selector-derived linear address, SS read live (80386 PRM
+            // §17.1.3: SS.B = 0 selects SP).
+            IrOp::Legacy(LegacyOp::DirectStackAddress {
+                dst, offset, bytes, ..
+            }) => {
+                let offset = self.val(*offset);
+                self.machine_direct_gate(offset, *bytes);
+                let ss = self.builder.ins().uload16(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    self.cpu,
+                    std::mem::offset_of!(x86jit_core::CpuState, ss) as i32,
+                );
+                let base = self.builder.ins().ishl_imm_s(ss, 4);
+                let linear = self.builder.ins().iadd(base, offset);
+                self.set(*dst, linear);
+                Some(false)
+            }
+            // The fused stack headers stand for the ops that follow them,
+            // which this lowering translates; the walk marker is the
+            // interpreter's.
+            IrOp::Legacy(
+                LegacyOp::FusedPush { .. } | LegacyOp::FusedPop { .. } | LegacyOp::SharedWalk,
+            ) => Some(false),
             // A near transfer in a Flat32 context: the 32-bit target, whose CS
             // limit check cannot fail (`interp::legacy::target`). It ends the
             // block. A direct target chains (decision-31 §3); a near CALL
@@ -600,6 +620,62 @@ impl Translator<'_, '_> {
             }
             _ => None,
         }
+    }
+
+    /// LOOP, LOOPE, LOOPNE or JECXZ/JCXZ with a `width`-byte count (CX or
+    /// ECX), as the interpreter's `execute_loop`: the count and the branch.
+    /// Each target is a static exit.
+    fn machine_loop(&mut self, kind: x86jit_core::ir::LoopKind, width: u8, taken: u64, next: u64) {
+        use x86jit_core::ir::LoopKind;
+        let mask = if width == 2 { 0xffff } else { 0xffff_ffff };
+        let ecx = self.read_gpr(1);
+        let count = self.builder.ins().band_imm_s(ecx, mask);
+        let take = if matches!(kind, LoopKind::Jcxz) {
+            self.builder.ins().icmp_imm_s(IntCC::Equal, count, 0)
+        } else {
+            let less = self.builder.ins().iadd_imm_s(count, -1);
+            let less = self.builder.ins().band_imm_s(less, mask);
+            let more = self.builder.ins().icmp_imm_s(IntCC::NotEqual, less, 0);
+            let take = match kind {
+                LoopKind::Loope => {
+                    let zf = self.eval_cond(Cond::Eq);
+                    self.builder.ins().band(more, zf)
+                }
+                LoopKind::Loopne => {
+                    let nz = self.eval_cond(Cond::Ne);
+                    self.builder.ins().band(more, nz)
+                }
+                _ => more,
+            };
+            self.write_gpr(1, less, width);
+            take
+        };
+        let tk = self.builder.create_block();
+        let fl = self.builder.create_block();
+        self.builder.ins().brif(take, tk, &[], fl, &[]);
+        self.builder.seal_block(tk);
+        self.builder.seal_block(fl);
+        self.builder.switch_to_block(tk);
+        let target = self.iconst(taken);
+        self.store_cpu(self.offsets.rip, target);
+        self.machine_chain();
+        self.builder.switch_to_block(fl);
+        let target = self.iconst(next);
+        self.store_cpu(self.offsets.rip, target);
+        self.machine_chain();
+    }
+
+    /// The real-mode whole-operand gate of `size` bytes at `offset`
+    /// (`interp::legacy::direct_stack_address`, the Direct
+    /// `segment_access` arm): an operand past FFFFh defers before any
+    /// effect, and the interpreter raises the fault.
+    fn machine_direct_gate(&mut self, offset: Value, size: u8) {
+        let last = 0x1_0000 - i64::from(size.max(1));
+        let deferred = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThan, offset, last);
+        self.machine_defer_if(deferred);
     }
 
     /// A run-time `RET_MACHINE_BOUNDARY` after the block's one instruction,

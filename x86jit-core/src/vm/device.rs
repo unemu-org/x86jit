@@ -1506,6 +1506,25 @@ pub(crate) fn advance_armed(completed: u64) {
     hook.retired.set(hook.retired.get() + completed);
     hook.steps.set(hook.steps.get() + completed);
 }
+/// A compiled real-mode Direct unit deferred at ordinal `completed` of the
+/// block the hook is armed for (decision-34, J5d): the Shared walk of the
+/// rest walks `ir`, a block of the remaining instructions, so the hook
+/// follows it from there, as a chained block's hook does (`InBlock::advance`).
+/// `ir` must stay where it is until the next rebase or `disarm`.
+#[cold]
+#[inline(never)]
+pub(crate) fn rebase_armed(ir: &Arc<crate::ir::IrBlock>, completed: u64) {
+    if PUBLISHED.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let hook = IN_BLOCK.with(|slot| slot.get());
+    if hook.is_null() {
+        return;
+    }
+    // SAFETY: as `advance_armed`.
+    let hook = unsafe { &*hook };
+    hook.advance(ir, completed);
+}
 /// Called by an unpaged block pass (`interp::legacy::BlockPass`) at the MMIO
 /// handoff of a whole Load or Store operand of the instruction at `ip`,
 /// which the pass has `steps` steps and `retired` retired instructions into

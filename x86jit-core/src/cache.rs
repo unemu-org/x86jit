@@ -82,6 +82,10 @@ pub(crate) struct MachineBlockKey {
     /// runs further (xj-to9.80); the extent keeps that lift from entering it.
     pub(crate) guest_len: u32,
     pub(crate) icount: u32,
+    /// The CS cache the lift read (decision-34 §4): base, limit and
+    /// attributes. Zero for Flat32, whose class implies it; a real-mode
+    /// Direct block names its reset-style cache (base = CS << 4).
+    pub(crate) code_segment: (u32, u32, u16),
 }
 
 /// A compiled entry address and its allocation generation.

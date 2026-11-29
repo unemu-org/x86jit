@@ -1,6 +1,8 @@
 //! Physical A20 witnesses: SDM Vol 3A §11.7.13.4 (physical bit 20),
 //! Vol 3B §§23.1.1, 25.33.1 (real-address wrap); 80386 PRM §14.7 item 18;
 //! I286 PRM Appendix C item 16. Decision-22 applies the board gate to I286/I386.
+#[path = "../support/machine_forced.rs"]
+mod machine_forced;
 #[path = "../support/model_api.rs"]
 mod model_api;
 use x86jit_core::{
@@ -23,7 +25,10 @@ impl Backend for NoBackend {
     }
 }
 fn setup(generation: CpuGeneration, code: &[u8], selectors: [u16; 6]) -> (Vm, Vcpu) {
-    let mut vm = Vm::with_backend(VmConfig::flat(0x400000), Box::new(NoBackend));
+    let mut vm = Vm::with_backend(
+        VmConfig::flat(0x400000),
+        machine_forced::backend(Box::new(NoBackend)),
+    );
     model_api::select(
         &mut vm,
         LegacyCpuModel {
@@ -1166,7 +1171,10 @@ fn port_exit_can_toggle_line_and_reset_preserves_it() {
 
 #[test]
 fn application_real16_ignores_the_legacy_line_for_fetch_data_string_and_stack() {
-    let mut vm = Vm::new(VmConfig::flat(0x200000));
+    let mut vm = Vm::with_backend(
+        VmConfig::flat(0x200000),
+        machine_forced::backend(Box::new(x86jit_core::InterpreterBackend)),
+    );
     vm.set_cpu_mode(CpuMode::Real16);
     vm.map(0, 0x200000, Prot::RWX, RegionKind::Ram).unwrap();
     vm.write_bytes(0, b"\x11\x22\x33\x44").unwrap();
@@ -1196,7 +1204,10 @@ fn application_real16_ignores_the_legacy_line_for_fetch_data_string_and_stack() 
 #[test]
 fn application_long64_and_compat32_ignore_the_line() {
     for mode in [CpuMode::Long64, CpuMode::Compat32] {
-        let mut vm = Vm::new(VmConfig::flat(0x200000));
+        let mut vm = Vm::with_backend(
+            VmConfig::flat(0x200000),
+            machine_forced::backend(Box::new(x86jit_core::InterpreterBackend)),
+        );
         vm.set_cpu_mode(mode);
         vm.map(0, 0x200000, Prot::RWX, RegionKind::Ram).unwrap();
         vm.write_bytes(0x100000, b"\xbb\x20\x00\x10\x00\x8b\x03\xf4")

@@ -1,5 +1,7 @@
 //! Legacy I386 real-address witnesses. Expected values are derived from the
 //! cited manuals; no emulator supplies instruction semantics.
+#[path = "../support/machine_forced.rs"]
+mod machine_forced;
 #[path = "../support/model_api.rs"]
 mod model_api;
 #[path = "../support/port_block.rs"]
@@ -30,7 +32,10 @@ fn setup(code: &[u8]) -> (Vm, Vcpu) {
     setup_model(code, CpuGeneration::I386)
 }
 fn setup_model(code: &[u8], generation: CpuGeneration) -> (Vm, Vcpu) {
-    let mut vm = Vm::with_backend(VmConfig::flat(0x40000), Box::new(NoBackend));
+    let mut vm = Vm::with_backend(
+        VmConfig::flat(0x40000),
+        machine_forced::backend(Box::new(NoBackend)),
+    );
     vm.map(0, 0x40000, Prot::RWX, RegionKind::Ram).unwrap();
     model_api::select(
         &mut vm,
@@ -1421,7 +1426,10 @@ fn accepted_irq_unmapped_retry_finishes_delivery_with_if_cleared() {
 
 #[test]
 fn application_real16_delivery_ignores_all_legacy_table_and_control_storage() {
-    let mut vm = Vm::with_backend(VmConfig::flat(0x40000), Box::new(NoBackend));
+    let mut vm = Vm::with_backend(
+        VmConfig::flat(0x40000),
+        machine_forced::backend(Box::new(NoBackend)),
+    );
     vm.set_cpu_mode(CpuMode::Real16);
     vm.map(0, 0x40000, Prot::RWX, RegionKind::Ram).unwrap();
     vm.write_bytes(0x1000, b"\xcd\x20").unwrap();
@@ -1452,7 +1460,10 @@ fn application_real16_ir_matches_frozen_parent_snapshots() {
         ("fs", &b"\x64\x8b\x07\xf4"[..]),
         ("int", &b"\xcd\x20"[..]),
     ] {
-        let mut vm = Vm::with_backend(VmConfig::flat(0x100000), Box::new(NoBackend));
+        let mut vm = Vm::with_backend(
+            VmConfig::flat(0x100000),
+            machine_forced::backend(Box::new(NoBackend)),
+        );
         vm.set_cpu_mode(CpuMode::Real16);
         vm.map(0, 0x100000, Prot::RWX, RegionKind::Ram).unwrap();
         vm.write_bytes(0x1000, code).unwrap();

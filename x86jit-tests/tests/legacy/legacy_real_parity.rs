@@ -1,4 +1,6 @@
 //! Application Real16 versus legacy real execution, using the coverage probe corpus.
+#[path = "../support/machine_forced.rs"]
+mod machine_forced;
 #[path = "../support/model_api.rs"]
 mod model_api;
 use iced_x86::{Code, CpuidFeature as F};
@@ -60,7 +62,10 @@ fn random(seed: &mut u64) -> u64 {
     *seed
 }
 fn setup(bytes: &[u8], generation: Option<CpuGeneration>, seed: u64) -> (Vm, Vcpu) {
-    let mut vm = Vm::with_backend(VmConfig::flat(0x20000), Box::new(Interpreter));
+    let mut vm = Vm::with_backend(
+        VmConfig::flat(0x20000),
+        machine_forced::backend(Box::new(Interpreter)),
+    );
     for page in (0..0x20000).step_by(0x1000) {
         vm.map(page, 0x1000, Prot::RWX, RegionKind::Ram).unwrap();
     }
@@ -973,7 +978,10 @@ fn application_real16_forms_have_legacy_parity() {
 }
 
 fn legacy_fixture(code: &[u8], generation: CpuGeneration) -> (Vm, Vcpu) {
-    let mut vm = Vm::with_backend(VmConfig::flat(0x220000), Box::new(Interpreter));
+    let mut vm = Vm::with_backend(
+        VmConfig::flat(0x220000),
+        machine_forced::backend(Box::new(Interpreter)),
+    );
     model_api::select(
         &mut vm,
         LegacyCpuModel {
@@ -1695,9 +1703,12 @@ fn linear_edge_fixture(code: &[u8], a20: bool) -> (Vm, Vcpu) {
             protect: None,
         }
     };
-    let mut vm =
-        Vm::with_backend_host_ram(VmConfig::reserved(len as u64), Box::new(Interpreter), ram)
-            .unwrap();
+    let mut vm = Vm::with_backend_host_ram(
+        VmConfig::reserved(len as u64),
+        machine_forced::backend(Box::new(Interpreter)),
+        ram,
+    )
+    .unwrap();
     model_api::select(
         &mut vm,
         LegacyCpuModel {
@@ -2127,7 +2138,10 @@ fn alias_flags_image_uses_286_and_machine_images_follow_the_model() {
 fn alias_far_frame_uses_selector_base_without_a20_or_retained_caches() {
     // 80286 PRM §5.1 pp. 5-1–5-2: a real segment base is selector << 4.
     // Decision-23 §6: the compatibility alias ignores A20 and retained caches.
-    let mut vm = Vm::with_backend(VmConfig::flat(0x110000), Box::new(Interpreter));
+    let mut vm = Vm::with_backend(
+        VmConfig::flat(0x110000),
+        machine_forced::backend(Box::new(Interpreter)),
+    );
     vm.set_cpu_mode(CpuMode::Real16);
     vm.map(0, 0x110000, Prot::RWX, RegionKind::Ram).unwrap();
     vm.write_bytes(0x1000, b"\x9a\x00\x20\x00\x10").unwrap();
@@ -2165,7 +2179,10 @@ fn alias_far_frame_uses_selector_base_without_a20_or_retained_caches() {
 fn alias_flag_stack_write_invalidates_decoded_successors() {
     // SDM Vol 2B §4.3 PUSHF: the image is 0002h with all writable flags clear.
     // Preserve the existing VM SMC guard when the stack overwrites later code.
-    let mut vm = Vm::with_backend(VmConfig::flat(0x10000), Box::new(Interpreter));
+    let mut vm = Vm::with_backend(
+        VmConfig::flat(0x10000),
+        machine_forced::backend(Box::new(Interpreter)),
+    );
     vm.set_cpu_mode(CpuMode::Real16);
     vm.map(0, 0x10000, Prot::RWX, RegionKind::Ram).unwrap();
     vm.write_bytes(0x1000, b"\x9c\x40\x40\xf4").unwrap();
