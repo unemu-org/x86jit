@@ -1,0 +1,386 @@
+---
+id: decision-34
+title: 'Compiled Machine blocks for segmented and V86 code (J5)'
+date: '2026-11-29'
+status: accepted
+---
+
+Proposed 2026-11-29 for bead xj-to9.5, J5, the last stage of decision-23 §8 and of decision-27's
+amendment of 2026-11-26 (§6). It builds on decision-29 (J1), decision-30 (J2), decision-31
+(J2b), decision-32 (J3+J4) and decision-33 (sparse), at ca9120b1. It changes three accepted
+texts, and each change is also a question below: decision-27 amendment §1's key-table row
+"Segment bases and limits beyond the class: entry check (J5)" (Q1, Q2), decision-27 amendment
+§6's J5 row, whose done-when was "a measured workload needs it" (Q10), and decision-32 §6's
+FS/GS `Address` lowering, which J5 widens (Q3). Everything else in decisions 20, 23 and 27-33
+stands. No code changes with this record. The embedder numbers are the maintainer's
+(ac33c6b8/ca9120b1, JIT on). The census rows in the Context were MEASURED with a throwaway
+probe on ca9120b1 that was not kept (§10, J5-0, specifies it). Every cost in §11 is ASSUMED unless it says
+MEASURED.
+
+# Compiled Machine blocks for segmented and V86 code (J5)
+
+Decider: maintainer (2026-11-29), accepting every recommended answer (Q1-Q12).
+
+## Context
+
+J1-J4 compile one class: Flat32, protected, CPL 0 or 3, paged or not, through the ordinary
+walk, plus the CLI, STI, IN, OUT, PUSHF, POPF and MOVS/STOS/LODS singletons of xj-to9.79 and
+xj-to9.76. E2 (`vm/legacy/compiled.rs:1404`) refuses every other segment class before any
+other entry test. In the embedder that refusal is now the largest interpreted block:
+
+| Embedder workload (JIT on) | Compiled share | E2 "segment class" turns | E2 retired | Retired per turn |
+|---|---:|---:|---:|---:|
+| A protected-mode operating system booting | 50.3 % | 152 M | 208.5 M | 1.37 |
+| A flat protected-mode game: its DOS-extender loader and real-mode calls before graphics | | 109 M | 231.6 M | 2.12 |
+
+The JIT's paged phase runs at 18 M steps/s against the interpreter's 9.5 M.
+
+**The turn shape bounds what compilation can reach.** If x of the boot's 152 M E2 turns retire
+at most one instruction and every other turn retires at least two, then
+x + 2·(152 − x) ≤ 208.5, so x ≥ 95.5 M. At least 63 % of those turns are one-instruction
+turns, and they retire at least 46 % of E2's instructions: singletons (far transfers, INT, IRET,
+segment loads that end a block, IOPL-sensitive instructions), one-step turns, or blocks of a
+class whose lift takes one instruction (Checked, below). Compiling ordinary blocks reaches at
+most the other 54 %, and the turn count barely moves. The game's 2.12 gives no such bound.
+So J5 starts with a census (J5-0, §10) and treats one-instruction turns as part of its scope.
+
+### What the interpreter does with non-flat code (ca9120b1)
+
+| Piece | Where | What it means for compiled code |
+|---|---|---|
+| Classes | `legacy::derive_context` `legacy.rs:261-409` | **Direct**: real mode with every cache in its reset-style form (base = selector << 4, limit FFFFh, 93h/9Bh). **Flat32**. **Segmented**: protected, 286 or 386, CS a code segment, every other cache unusable or a present code or data descriptor. **Checked**: everything else, which includes big real (a real-mode cache kept from protected mode) and **V86** (`virtual8086_context` `:461`) |
+| Segmented lift | `flat32::specialize_segments` `vm/legacy/flat32.rs:369` | Each `Address` becomes `SegmentedAddress` with a `SegmentAccessProof` (lower, upper, base) baked from the cache at lift (`legacy.rs:1713-1757`). A segment the block reloads keeps a live `Address` for its later operands |
+| Live check | `legacy::access` `legacy.rs:1655-1709`; `virtual8086_access` `:517` | Type, whole-operand limit, expand-down with the B bound, unusable. V86: offset + size − 1 ≤ FFFFh, linear = (selector << 4) + offset |
+| Checked blocks | `vm/legacy.rs:548` ("Checked one-instruction blocks") | Unpaged V86 and big real lift **one instruction per block** |
+| Walks | `BlockWalk` `interp/legacy.rs:2913` | Unpaged Segmented: `Direct` (the ordinary walk); paged Flat32, Segmented and V86: `Paged`; Direct real mode: `Shared`; far transfers, INT, IRET, CLI/STI/PUSHF/POPF in V86: `Protected` singletons |
+| Ordinary ops | `flat32_ordinary_op` `interp/legacy.rs:2793` | `Address`, `SegmentedAddress`, near `Transfer`/`Return`, `Loop`, `ReadSelector`, and DS/ES/FS/GS loads (`data_segment_load` `:2876`). An SS load ends the block |
+| Segment load | `load_segment` `interp/legacy.rs:1604`; `reload_virtual8086` | Descriptor fetch, checks, accessed bit (`accessed`), cache load; `context_changed` |
+| Identity | `LegacyContextStamp::reduced` `vm/legacy.rs:279` | Unpaged Segmented: reduced, but naming all six caches. Paged Segmented, Checked and V86: the complete stamp (selectors, tables, every cache). 9e6ed378 found the complete stamp forking 1.34 M keys in the boot, up to 1,417 at one address, while 16-bit and V86 transitions reloaded data segments |
+
+### Census of the E2 refusals (MEASURED, synthetic guests)
+
+A probe in the E2 refusal path (test-hooks class census) tallied each refused turn by regime,
+class, operand size, PG, CPL, walk, instruction count, and whether each segment that the block's
+address ops name has a nonzero base. It also counted the distinct segment-cache tuples (and
+base tuples) seen at each block start. Release build, I80386 unless noted:
+
+| Guest | E2 turns / retired | Shape |
+|---|---|---|
+| `machine32_loops segmix`, protected16, paged16-cpl3, paged-v86 and protected32seg alike (20,000 iterations) | 120,000 / 500,000 (4.2) | 4 ordinary blocks per iteration (1, 2, 11 and 9 instructions), 460,000 retired (92 %); far CALL and RETF singletons 40,000 (8 %), a third of the turns. The DS and ES loads sit inside the 11-instruction ordinary block. Every addressed segment (CS, DS, ES, SS) has a nonzero base |
+| `farseg`, protected16 and paged-v86 | 100,000 / 160,000 (1.6) | Loads inside 2-4-instruction blocks; far CALL and RETF singletons are 40 % of the turns |
+| `memory`, protected16 | one 5-instruction block, DS nonzero | |
+| `memory`, `callret`, real16 | Direct class, `Shared` walk, 5-15 and 2-4 instructions | |
+| Determinism guest (`machine_determinism`, I80486Dx, Background(50)) | 144,345 / 225,360 (1.56) | Paged V86 at IOPL 3: CLI, STI, PUSHF and POPF singletons 64,000 turns (44 %); one-instruction or one-step ordinary turns 48,000; multi-instruction ordinary blocks 32,000 turns and about 112,000 retired; INT 80 turns; paged Segmented CS.D = 1 code about 230 turns |
+| Flat-game census guest (`machine_game_census`) | 9,285 / 9,345 (1.01) | 98 % real-mode code in the **Checked** class (FS and GS keep their protected-mode caches), one instruction per block. The 16-bit protected piece is about 120 turns |
+
+At every block start, the synthetic guests ran under one base tuple (the game's 16-bit piece
+saw two cache tuples at one address, with equal bases). That says nothing about a 16-bit
+operating system whose shared code runs under many data segments. 9e6ed378's 1,417 stamps at
+one address are the warning that such fan-out exists in the boot.
+
+### Interpreted cost of the cells J5 targets (performance.md, ceiling study 2, MEASURED)
+
+Host instructions per guest step, register / memory / callret / farcall / segmix / farseg:
+`machine-protected16` 418 / 558 / 1025 / 560 / 946 / 1762; `machine-protected32seg` 418 / 558 /
+1025 / 563 / 951 / 1778; `machine-paged16-cpl3` 592 / 878 / 1465 / 824 / 1458 / 2531;
+`machine-paged-v86` 592 / 892 / 1491 / 725 / 1321 / 2089; `machine-real16` 285 / 365 / 496. J3+J4
+compiled Flat32 with chaining: `machine-paged32-bg` 19.8 / 35.4 / 65.6 (decision-32 notes). An
+unchained compiled turn costs about 500 (decision-31: 532 / 484 / 503).
+
+## Decision
+
+### 1. Principle
+
+J5 adds no segmentation semantics. Compiled code completes an operand inline only where the
+interpreter's own check (`legacy::access`, `SegmentAccessProof`, `virtual8086_access`) passes. Every
+failure DEFERs at its instruction's start, and the interpreter re-executes the instruction and
+raises #GP(0) or #SS(0) with its error code and evidence. The DEFER is exact for the reason J1
+gives (decision-29), under decision-30 §3's compiled-fallibility rule: an instruction that holds
+a check after its first commit is not lowered. Segmented code compiles to linear addresses. Those
+enter the same probe and view as Flat32 (decision-32 §3), so paging, A/D, #PF, A20, SMC tags and
+in-process devices are unchanged.
+
+### 2. What J5 admits and what it leaves interpreted
+
+| Admitted (by stage, §10) | Stays interpreted |
+|---|---|
+| Segmented ordinary blocks, unpaged and paged, CS.D 0 or 1, CPL 0 or 3 (J5a) | CPL 1 and 2, as decision-32 Q5 |
+| DS, ES, FS and GS loads inside those blocks, through a helper (J5b) | SS loads (they end the block and arm the shadow; SDM Vol 3A §7.8.3 p. 7-8) |
+| Paged V86 ordinary blocks; the CLI, STI, PUSHF and POPF singletons at IOPL 3 (J5c) | Far CALL, JMP, RET, IRET, INT n, INTO, BOUND, gates, task switches, LOADALL, ARPL/LAR/LSL/VERR/VERW, descriptor-table instructions: singletons, as in J3+J4 |
+| Real-mode Direct blocks on the 386 and 486 (J5d, conditional) | V86 IN, OUT, INS and OUTS: V86 always consults the TSS I/O permission bit map and never IOPL (SDM Vol 3B §23.2.8.1 p. 23-11; 80386 PRM §15.5.1 p. 15-9) |
+| | Every 80286 context (decision-23 §8; decision-27 §6) |
+| | Checked one-instruction blocks: unpaged V86 and big real (Q8) |
+| | VME, VIF and VIP: no catalogued model has CR4 (deferred.md, "Remaining V86"). V86 INT n is either the IDT delivery of method 1 (IOPL = 3) or #GP to the monitor (IOPL < 3) (SDM Vol 3B §§23.3.3-23.3.3.2 pp. 23-16-18) |
+
+E2 becomes: the class is Flat32, or Segmented with the regime Protected (J5a), or Checked with
+the regime V86 and the walk `Paged` (J5c), or Direct with the regime Real (J5d); CPL 0 or 3; and
+the model is not an 80286. The rest of E1-E10 is unchanged.
+
+### 3. How compiled code forms a linear address
+
+- **Data segments (DS, ES, FS, GS, SS) are read live** (Q1). The lowering of `SegmentedAddress`
+  and of `Address` is one rule: it loads the segment's cache from `CpuState` (base and limit in
+  one 64-bit load, attributes and the unusable marker in one 32-bit load) and computes
+  `legacy::access`'s passing set (`legacy.rs:1663-1690`), the cached-rights subset of SDM Vol 3A
+  §6.3 pp. 6-4-6-5 and 80386 PRM §§6.3.1.1-6.3.1.2 pp. 6-3-6-5:
+  - unusable → DEFER;
+  - type: a read needs a data segment or a readable code segment, a write a writable data
+    segment. CS-override reads of execute/read code are common in 16-bit code (SDM Vol 3A
+    §3.4.5.1 p. 3-13);
+  - limit: expand-up `offset + size − 1 ≤ limit`; expand-down (data, E set)
+    `offset > limit` and `offset + size − 1 ≤ (B ? FFFFFFFFh : FFFFh)`;
+  - linear = (base + offset) mod 2^32.
+
+  The baked `SegmentAccessProof` of a data segment is ignored by compiled code. It equals the
+  live rule whenever the proof holds, and the lowering is then independent of which identity
+  lifted the IR. That is what lets one unit serve every data segment (§4). The cost is about 8
+  host instructions per access over a baked check (§11).
+- **CS is baked from the key** (Q2). Branch-target `Execute` checks and CS-override operands
+  use the IR's CS proof (`check_target`) as constants: two compares against immediates and an
+  add.
+- **16-bit wrap is already in the IR.** Effective addresses with a 16-bit address size, SP
+  arithmetic with SS.B = 0 (`stack_offset`, `lift/legacy.rs:1387`) and IP arithmetic are masked
+  to FFFFh by the lift, and 16-bit register writes merge. The check therefore sees the wrapped
+  offset: a word at FFFFh in a 64 KiB segment fails the limit, and the interpreter raises the
+  fault.
+- **4 GiB wrap.** A sum that wraps past 2^32 crosses a page, and the probe DEFERs, as decision-32
+  §6 says for FS/GS.
+- **V86** (J5c): linear = (selector << 4) + offset, the selector read live, with the
+  `virtual8086_access` limit (80386 PRM §15.1.2 p. 15-2). The V86 caches hold the same base in
+  their fixed form (`virtual8086_context` refuses any other), so the generic rule and the V86
+  rule agree. J5c still lowers the V86 form so that it is the interpreter's function, op for op.
+- **Real mode** (J5d): base = selector << 4 and the model-constant FFFFh gate of
+  `segment_access`'s Direct arm (`interp/legacy.rs:432-445`; 80386 PRM §14.1 p. 14-1; SDM Vol 3B
+  §23.1.1 p. 23-2), with the A20 mask in the key, as J2 bakes it.
+- **Paging and A20** are untouched. The linear address enters J2's identity fill (PG = 0,
+  A20 and the bus mask in the key and the view's `reconcile`) or the TLB view (PG = 1,
+  decision-32 §3). An implicit supervisor access never happens in an admitted op, except the
+  J5b load helper's descriptor read (§5).
+
+### 4. Identity: what is keyed, what is checked at entry, what is read live
+
+| Input | Compiled key | Entry check | Read live | Why |
+|---|:-:|:-:|:-:|---|
+| Regime (V86 included), class, CS.D, SS.B, address width, CPL, PG, A20, CR0.AM | ✓ | | | Existing `key_flags` bits (`compiled.rs:1083`); they select decoding and lowering |
+| **CS cache** (base, limit, attributes) | ✓ (new, appended) | | | A lift input: the lift checks its fetches against CS, and `specialize_segments` bakes the CS cache into every near-branch target check (`check_target`, `lift/legacy.rs:1476`). Zero for Flat32, whose class implies it |
+| DS, ES, FS, GS, SS caches | | | ✓ | §3. They change at every module call in 16-bit code; keying them would fork units the way 9e6ed378's stamps forked proofs |
+| Selectors | | | ✓ | Read by `ReadSelector`; in V86 and real mode they are the base |
+| IOPL, VM's IOPL tests, GDTR, LDTR | | | ✓ | Singleton entry (`system_entry`) and the J5b helper read them |
+| Code translation | | ✓ (E10, via the proof or link) | | Unchanged from decision-32 |
+| The interpreter's identity (stamp, context id) | | | | Private. It guards the proof that holds the unit's pointer, and a valid proof means the live caches equal the lift's. The compiled key does not name it |
+
+`MachineBlockKey` (`cache.rs:71`) gains `code_segment: (u32 base, u32 limit, u16 attributes)`.
+Flat32 keys carry zeros, so every J2-J4 unit keeps its key. The reduced and complete identities of
+the interpreter do not change in J5 (Q12). A relift under a new identity gets a fresh memo
+slot, which looks the Machine map up once (decision-32 Q7, implementation note 8). Because the
+key does not name data segments, it finds the unit that the same code compiled under another
+DS, and enters it without compiling. So the compiled tier adds no fan-out to the interpreter's,
+and its compile cost follows distinct code, not distinct segment tuples.
+
+### 5. Segment loads inside a block
+
+- **J5a: DEFER at the load**, as J2-J4 do for Flat32 data-segment loads. The interpreter
+  performs the load and runs the rest of the block. This is exact and costs the remainder at
+  interpreted speed.
+- **J5b: a load helper for DS, ES, FS and GS** (Q4). In protected mode the helper runs the
+  interpreter's `load_segment` checks in a mode that cannot have an effect before it commits:
+  - a null selector loads an unusable cache;
+  - otherwise the descriptor's 8 bytes must be readable without a walk: the GDT or LDT limit
+    passes, and with PG = 1 the descriptor's linear page hits the vCPU's `Tlb` with supervisor
+    read rights (it is an implicit supervisor access), in RAM or ROM;
+  - the type, RPL/DPL and present checks pass (the interpreter's own: SDM Vol 2B §4.3 MOV,
+    Vol 3A §§6.3, 6.6, 6.7; 80386 PRM §17 MOV pp. 17-109-110, as `load_segment` cites them);
+  - `accessed` has nothing to write: A is already set (SDM Vol 3A §3.4.5.1 p. 3-13).
+
+  When all of that holds, the helper writes the selector and the expanded cache and returns.
+  Otherwise it DEFERs at the load's start, having written nothing, and the interpreter raises
+  #GP(selector), #NP(selector) or #PF, or sets A. A guest that edits a descriptor after the load
+  keeps the old cache in both tiers (SDM Vol 3A §3.4.3 p. 3-8).
+- **V86 and real-mode loads are inline** (J5c, J5d): the selector, and base = selector << 4.
+  They cannot fault.
+- **The block continues after a load.** Later operands of that segment were lifted as live
+  `Address` ops, and the data segments are live anyway. The block returns with
+  `RET_MACHINE_BOUNDARY | BOUNDARY_CONTEXT` (xj-to9.79's POPF path). The dispatcher then re-derives
+  the context and the identity before the next turn, and the chain ends (§7). A load cannot
+  change the class: a loaded data descriptor is present with S set, so a Segmented state stays
+  Segmented (`legacy.rs:373-390`).
+
+### 6. Far transfers, interrupts and IOPL-sensitive instructions
+
+Far CALL, JMP and RET, IRET, INT n, gates and task switches stay interpreted singletons in J5
+(Q5). They end blocks today, change CS (and so the unit's key), and carry most of the fault
+surface. In `segmix` they are 2 of 6 turns per iteration and, by the farcall cell, about 3,550
+host instructions per pair unpaged and 5,800 paged at CPL 3. That is the largest item left
+after J5b (§11). A compiled far transfer is a later bead, and its census row is in J5-0.
+
+V86 at IOPL 3 (J5c): CLI, STI, PUSHF and POPF are IOPL-sensitive in V86 (SDM Vol 3B §23.2.7
+p. 23-10; 80386 PRM §15.4 p. 15-8). They become compiled singletons exactly as xj-to9.79 admits
+them, extended to a 16-bit stack with SS read live. `system_entry`'s CPL ≤ IOPL test, read live,
+is the V86 rule when CPL = 3. POPF's flag load is the interpreter's `privilege::load_flags`
+with its V86 rule, and on the 486 the alignment gate precedes the stack access at CPL 3
+(decision-32 §6). At IOPL < 3 the singleton is refused and the
+interpreter raises the #GP to the monitor.
+
+### 7. Chaining
+
+Decision-31's chains apply unchanged inside a code segment:
+
+- **Same-CS edges chain.** The edge key (`edge_key`, `compiled.rs:1100`) keeps comparing the
+  flags and, with PG set, the linear page and bus frame. CS cannot change inside a chain, because
+  every CS-changing instruction is an interpreted singleton that returns to the dispatcher. The
+  target unit's key therefore names the same CS cache as the source's: the slot was filled from a
+  turn under the source's CS.
+- **Segment loads end chains** (BOUNDARY_CONTEXT, §5), so the dispatcher's identity is never
+  stale when it next resolves. The data-segment lowering does not depend on the identity, so this
+  is a bookkeeping rule, not a correctness one.
+- **SS loads, the STI and MOV SS shadows, and V86 POPF and STI** end turns as they do today
+  (decision-31 chain-end reasons).
+
+### 8. Determinism invariants
+
+These carry over from J1-J4 and are checked by the same lockstep (state including every segment
+cache and selector, RAM, retired counts, `StepRun`, the delivery log, `Tlb::entries_for_test`):
+
+1. A compiled turn equals the interpreted walk of the same block: the same state, the same steps
+   and the same fault ordinal. Every segment fault is raised by the interpreter after a DEFER.
+2. Compiled code writes a segment cache only in the J5b helper, V86 and real-mode loads, each
+   followed by BOUNDARY_CONTEXT. It never changes CS, CPL, IOPL, VM, CR0 or CR3.
+3. Compiled code reads data-segment caches live and never relies on a proof's baked data bounds.
+   Its only baked segment fact is the CS cache in its key.
+4. An access that the live rule refuses, or that wraps past 4 GiB, or that misses the view,
+   DEFERs before its instruction's first effect (decision-30 §3's fallibility rule).
+5. No unit is entered by an 80286 context or at CPL 1-2, or from a Checked one-instruction
+   block.
+
+### 9. Code that changes (for planning)
+
+| Place | Change | Stage |
+|---|---|---|
+| `vm/legacy/compiled.rs:1404-1428` (E2), `key_flags`, `machine_key` | The admitted classes of §2; `code_segment` in the key; the E2 census rows of J5-0 | J5-0, J5a-d |
+| `cache.rs:71` `MachineBlockKey` | `code_segment`, appended | J5a |
+| `interp/legacy/machine_jit.rs:12-74` `lowered_op`, `:102` `system_singleton` | `SegmentedAddress`, `Address` with `Execute` on CS, near `Transfer`/`Return` with a baked CS check, `LoadSegment` (J5b, through the helper), the V86 and Direct forms, and V86 singletons | J5a-d |
+| `x86jit-cranelift/src/codegen/machine.rs:236` | The live rule of §3 (decision-32's FS/GS lowering, widened to expand-down, code reads and SS), the baked CS check, the V86 and real-mode forms | J5a, c, d |
+| `interp/legacy.rs:1604` `load_segment`; `jit_abi/machine.rs` | A no-effect probe form of the load and its helper entry | J5b |
+| `x86jit-bench/examples/machine32_loops.rs` | `-bg` variants of `machine-protected16`, `-paged16-cpl3`, `-protected32seg`, `-paged-v86` and `-real16` | J5a |
+| `x86jit-tests/tests/legacy/machine_j5_segmented.rs` (new) | The lockstep witnesses of §12 | J5a-d |
+
+### 10. Stages and done-when
+
+| Stage | Content | Done when |
+|---|---|---|
+| **J5-0** | The census, test-hooks only, in the library's guests and in the embedder's test-hooks copy (boot and game). E2 turns and retired by regime, class, CS.D, PG, CPL, walk (ordinary or singleton, and the singleton's instruction class), instruction count (1, 2-4, 5-15, 16+), one-step turns; the nonzero-base segments a block addresses; distinct CS caches and distinct data-cache tuples per block start | Recorded in this record's implementation notes. It decides whether J5d and Q8's interpreter bead run, and orders J5b against J5c by their retired share |
+| **J5a** | Segmented ordinary blocks, unpaged and paged, CPL 0 and 3, 386 and 486; data segments live, CS keyed; segment loads DEFER | The witnesses of §12 for J5a pass in every mode on both hosts, with compiled-retired > 0 at CPL 0 and 3, paged and unpaged. `machine32_loops` `-bg` `protected16`, `paged16-cpl3` and `protected32seg` register / memory / callret are ≤ 40 / 71 / 131 (2× J3+J4's measured cells). No Flat32 or Application cell is past the two-profile perf gate |
+| **J5b** | The DS/ES/FS/GS load helper; BOUNDARY_CONTEXT | `segmix`: protected16 ≤ 400, paged16-cpl3 ≤ 600 (from 946 and 1458). `farseg` and the load witnesses pass. The DEFER census shows load DEFERs only for the causes of §5 |
+| **J5c** | Paged V86 ordinary blocks; inline V86 loads; the CLI, STI, PUSHF and POPF singletons at IOPL 3 | `machine-paged-v86-bg` register / memory / callret ≤ 40 / 71 / 131, `segmix` ≤ 400 (from 1321). The determinism guest's V86 singletons are compiled at IOPL 3 and refused at IOPL 0 (`v86gp` unchanged within the perf gate) |
+| **J5d** (if J5-0 shows real mode ≥ 10 % of the embedder's interpreted retired) | Direct real-mode blocks on the 386 and 486: `DirectStackAddress`, the fused push and the Direct data gate; inline real-mode loads | `machine-real16-bg` ≤ 40 / 71 / 131 (from 285 / 365 / 496). The `legacy_real*` and `legacy_a20` witnesses pass forced compiled |
+
+After each stage, the embedder census (as decision-32 §8; a target, not a gate) records E2 turns
+and retired, compiled-retired by class, and host instructions per retired instruction for the
+boot and the game.
+
+### 11. Expected costs (ASSUMED)
+
+- **J5a cells.** Per step: J3+J4's measured cost, plus a·8 for the live check (a = accesses per
+  step: 0 / 0.4 / 0.4), plus about 2 per near branch for the baked CS check. The estimates are
+  register 20-25, memory 38-50 and callret 70-90, inside the gates. On `memory` against
+  `machine-protected16` that is 11-15×.
+- **`segmix` after J5b, protected16, per iteration of 25 retired:** compiled body (21
+  instructions) about 250; two loads through the helper 300-600; the far pair interpreted 3,550;
+  about four compiled turns at 500, 2,000. Total 6,100-6,400, or 245-255 per step (946 today,
+  3.7-3.9×). Paged16-cpl3: the far pair is 5,800, total about 8,900, or 355 per step (1458 today,
+  4.1×). The far pair is then 55-65 % of the cost: hence §6's later bead.
+- **Live versus baked data checks** cost about 8 host instructions per access: 2-4 per step on
+  these loops, against 3,550 per far pair. Keying data caches instead would save those and
+  fork units per data segment (Q1).
+- **The boot.** Compiling ordinary blocks reaches at most 54 % of E2's retired instructions, by
+  the bound in the Context. Unless the census shows otherwise, J5 moves that workload by less
+  than its loops suggest, and J5-0 is what replaces this sentence with numbers.
+
+### 12. Witnesses
+
+**Modes:** decision-30 §10's five (interpreter only; Forced; Delayed(1), Delayed(3); background
+at T1 = 1, 3, 50; Scripted, which stays in the J2 class per decision-32 implementation note 10),
+on x86-64 and ARM64, I80386 and I80486Dx. **Lockstep** gains Segmented, V86 and (J5d)
+real-mode variants of the J2-J4 cases, plus:
+
+- **a fault at every ordinal** for each segment cause: limit with sizes 1, 2 and 4 at
+  `limit − size + 1 … limit + 1`; expand-down with B = 0 and 1 around `limit + 1` and the upper
+  bound; a write to read-only data and to code; a read of execute-only code; a null DS or ES;
+  #SS on push and pop at SP = 0, 1 and FFFFh and an SS limit below FFFFh; a word at FFFFh; IP
+  wrap at FFFFh. Each for a load, a store, a push, a pop, a near CALL and a RET, with the error
+  code compared;
+- **segment loads** (J5b): DS/ES/FS/GS from the GDT and the LDT, a null selector, #GP(selector)
+  for every type and privilege failure, #NP, an A bit clear (DEFER, then the interpreter's write),
+  a descriptor page absent from the TLB, at CPL 3 with a supervisor-only descriptor page, and a
+  descriptor edited after the load (both tiers keep the stale cache);
+- **shared code under many data segments**: one routine called with 64 DS values. Units: one;
+  compiles: one; results equal;
+- **CS**: the same bytes reached through two code descriptors with different limits get two
+  units, and a CS-override table read;
+- **V86** (J5c): IOPL 0 and 3 for CLI, STI, PUSHF, POPF and INT n; IN and OUT with bit-map hits
+  and misses (interpreted); paged V86 with A/D and #PF at every ordinal;
+- **existing witnesses forced compiled**: `legacy_seg16`, `legacy_seg32`,
+  `legacy_segment_blocks`, `legacy_census_386` (seg16 and seg32 forms, CPL 0 and 3),
+  `legacy_string16` segmented, `legacy_ldt`, `legacy_privilege`, `legacy_v86`,
+  `legacy_v86_round_trip`, `legacy_io_bitmap`, `link_witness`'s Segmented setups,
+  `machine_determinism` and `machine_game_census`. `legacy_seg286` and `legacy_i286*` must show
+  compiled-retired = 0.
+
+## Options considered
+
+| Choice | Options | Recommendation |
+|---|---|---|
+| Data-segment bases and limits | (a) live from the cache; (b) baked from the proof, every used cache in the key, plus an identity id in every chain edge; (c) base live, limit baked | **(a)**. One unit per code, chains independent of DS, about 8 host instructions per access. (b) forks units per data segment and needs per-edge identity compares; (c) still forks on limits |
+| CS | (a) in the key; (b) live like the rest | **(a)**. It is a lift input (the fetch checks and the baked target checks), and a unit's CS never changes |
+| Segment loads in blocks | (a) DEFER; (b) helper with no-effect checks; (c) end blocks at loads in the lift | **(a)** in J5a, **(b)** in J5b. (c) changes the interpreter's block shape |
+| Far transfers | (a) interpreted singletons; (b) compiled exits through a helper | **(a)** in J5; (b) after J5-0 |
+| V86 | (a) paged V86 ordinary blocks with the J5a lowering; (b) also unpaged V86 | **(a)**. Unpaged V86 lifts one instruction per block (Q8) |
+| Real mode | (a) J5d gated on the census; (b) part of J5a; (c) never | **(a)** |
+
+## Risks
+
+- **One-instruction turns dominate.** By the Context's bound this is likely in the boot, and the
+  synthetic guests show it (44 % singletons in the determinism guest, 98 % Checked in the game
+  guest). Then J5a-c move the boot by less than their loops. Mitigation: J5-0 first, and Q8.
+- **The live rule drifts from `legacy::access`.** A missed case (expand-down B, the unusable
+  marker, a code-segment read) is a wrong result. Mitigation: one lowering derived line by line
+  from `legacy::access`; the fault-at-every-ordinal sweep; all caches in the lockstep compare.
+- **The load helper drifts from `load_segment`.** Mitigation: the helper is `load_segment` with
+  an effect gate, not a second implementation, and its every refusal is a DEFER.
+- **Interpreter relifts under the complete stamp** (paged Segmented, V86) stay as costly as
+  today: each new stamp relifts its blocks before the memo's one-time lookup finds the unit.
+  Mitigation: J5-0 counts relifts per million steps by class; Q12.
+- **16-bit wrap.** It lives in the IR, and compiled code inherits it. Mitigation: the SP, IP and
+  offset wrap witnesses at every ordinal.
+- **The key grows by 10 bytes** and stays crate-private. The Application `BlockKey`, its hash
+  stream and the frozen ABI do not change.
+
+## Maintainer questions
+
+| # | Question | Options | Recommendation |
+|---|---|---|---|
+| Q1 | Read data-segment caches (DS, ES, FS, GS, SS) live in compiled code, ignoring the IR's baked data proofs? Amends decision-27 amendment §1's "entry check (J5)" row | (a) live; (b) baked and keyed; (c) base live, limit keyed | **(a)**. One unit per code, no edge identity, about 2-4 host instructions per step |
+| Q2 | Put the CS cache in `MachineBlockKey` (zero for Flat32)? | (a) in the key; (b) entry check against the live CS; (c) live like data | **(a)** |
+| Q3 | Widen decision-32 §6's FS/GS lowering to the whole `legacy::access` rule (expand-down with B, readable code, SS) for every class? | (a) the whole rule; (b) keep the expand-up-data subset and DEFER the rest | **(a)**. CS-override table reads are routine in 16-bit code, and expand-down stacks DEFER on every access under (b) |
+| Q4 | In-block DS/ES/FS/GS loads: DEFER in J5a, then a no-effect helper in J5b that completes only from an existing translation with A set? | (a) as proposed; (b) DEFER always; (c) the helper may walk and set A | **(a)**. (c) duplicates the interpreter's A-bit and #PF order |
+| Q5 | Far CALL, JMP and RET, IRET, INT, gates and task switches stay interpreted singletons in J5? | (a) yes, a later bead from the census; (b) compiled exits in J5b | **(a)** |
+| Q6 | Admit CPL 0 and 3 only? | (a) yes; (b) all CPLs | **(a)**, as decision-32 Q5 |
+| Q7 | Exclude every 80286 context? | (a) yes; (b) admit the 286 Segmented class | **(a)**. Decision-23 §8 and decision-27 §6 keep the 286 interpreted, and its 24-bit bus, LOADALL and MSW rules have their own witnesses |
+| Q8 | Unpaged V86 and big real lift one instruction per block (Checked), so compiling cannot help them. Open an interpreter bead for multi-instruction blocks in those states (proofs keyed by their caches, as Segmented's are), decided by J5-0? | (a) a separate bead, gated on the census; (b) part of J5; (c) no | **(a)**. It changes the interpreter's identity (decision-20 territory), and the game guest shows its shape |
+| Q9 | Real-mode Direct blocks (J5d): only if J5-0 shows ≥ 10 % of the embedder's interpreted retired in real mode? | (a) gated; (b) unconditional; (c) out of J5 | **(a)** |
+| Q10 | Replace decision-27 §6's J5 done-when ("a measured workload needs it") with §10's per-stage gates, and the embedder census as a target, not a gate? | (a) as proposed; (b) a retired-share gate on the embedder | **(a)**, as decision-32 Q10 |
+| Q11 | Stage order J5-0 → J5a → J5b → J5c (→ J5d), with J5c before J5b if the census puts V86 ahead? | (a) census-ordered; (b) fixed a, b, c | **(a)** |
+| Q12 | Reduce the paged Segmented and V86 interpreter identities to what their lifts read, as 9e6ed378 did for paged Flat32? | (a) a separate bead from J5-0's relift census; (b) part of J5a | **(a)**. J5 is correct without it, and the identity rules are the interpreter's |
+
+## Consequences
+
+- 16-bit and 16:32 protected code, paged V86, and conditionally real mode compile through the
+  same probe, view and chains as Flat32. The interpreter stays the reference for every
+  segmentation fault, every descriptor load it does not complete, and every far transfer.
+- `MachineBlockKey` gains the CS cache. The codegen's segment check becomes one lowering for
+  every class. `load_segment` gains a no-effect probe form (J5b).
+- What is left after J5 is named and counted: far transfers, Checked one-instruction states
+  (Q8), V86 port I/O, and complete-stamp relifts (Q12).
+- Revisit if J5-0 shows E2's multi-instruction share below about 30 % of its retired (then Q8
+  and the far-transfer bead come first), if the J5a cells miss their gates by more than 2×, or if
+  a 16-bit workload shows units forked by CS.
