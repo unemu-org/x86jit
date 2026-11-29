@@ -2267,9 +2267,9 @@ const CENSUS: &[Form] = &[
 /// stage-2 handoff (in-block path disabled): stops, steps, state, RAM,
 /// device-effect order, the delivery log, and stage 2's exact requests
 /// (positions, unit start, IP). Scalar, read-modify-write and stack-operand
-/// forms complete in the pass; BOUND, locked, string and split forms keep the
-/// handoff, as paged and V86 code do. Real-mode code runs the shared walk and,
-/// for its Direct blocks, the pass.
+/// forms complete in the pass, in unpaged V86 blocks too (xj-to9.103); BOUND,
+/// locked, string and split forms keep the handoff, as paged code does.
+/// Real-mode code runs the shared walk and, for its Direct blocks, the pass.
 #[test]
 fn in_pass_census_equals_exit_and_stage_two() {
     for (model, mode) in [
@@ -2283,12 +2283,13 @@ fn in_pass_census_equals_exit_and_stage_two() {
         // locked forms), the block pass.
         (CpuModel::I80286, 0),
         (CpuModel::I80386, 0),
-        // Paged and V86 code keep the handoff.
+        // Paged code keeps the handoff; unpaged V86 blocks complete their
+        // transfers in the pass (xj-to9.103).
         (CpuModel::I80386, 2),
         (CpuModel::I80486Dx, 2),
         (CpuModel::I80386, 5),
     ] {
-        let unpaged = matches!(mode, 1 | 3 | 4);
+        let unpaged = matches!(mode, 1 | 3 | 4 | 5);
         let mut real_passes = 0;
         for form in CENSUS {
             // The 80286 has no BT or double-shift forms (two-byte opcodes).

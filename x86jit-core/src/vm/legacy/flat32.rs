@@ -1,5 +1,29 @@
-//! Interpreted unpaged Flat32 and Segmented blocks (decision-27; spec.md §17.10).
+//! Interpreted unpaged Flat32, Segmented and Checked blocks (decision-27;
+//! spec.md §17.10; xj-to9.103 for Checked).
 use super::*;
+
+/// The walk of a block of `context`'s class: Flat32 and Segmented as
+/// decision-27 chose it, Checked by its own ordinary rule
+/// (`BlockWalk::for_checked`).
+#[inline(always)]
+fn walk(ir: &IrBlock, context: MachineContext) -> BlockWalk {
+    if context.segment_class == crate::SegmentClass::Checked {
+        BlockWalk::for_checked(ir)
+    } else {
+        BlockWalk::for_flat32(ir)
+    }
+}
+
+/// Whether `ir`, one instruction lifted for `context`, may continue an
+/// ordinary block.
+#[inline(always)]
+fn ordinary(ir: &IrBlock, context: MachineContext) -> bool {
+    if context.segment_class == crate::SegmentClass::Checked {
+        crate::interp::legacy::checked_ordinary(ir)
+    } else {
+        crate::interp::legacy::flat32_ordinary(ir)
+    }
+}
 
 impl Execution {
     #[cold]
@@ -188,10 +212,10 @@ impl State {
                 // Dropping the source releases its temporary tags. Refetch
                 // after this instruction rather than trusting a stale successor.
                 let ir = retry_instruction(&ir, cpu.rip);
-                let walk = BlockWalk::for_flat32(&ir);
+                let walk = walk(&ir, context);
                 return Ok((ir, walk));
             }
-            let walk = BlockWalk::for_flat32(&ir);
+            let walk = walk(&ir, context);
             #[cfg(test)]
             vm.after_source_read();
             vm.handle_smc(exit_word);
@@ -328,7 +352,7 @@ fn lift(
             Err(error) => return block.ok_or_else(|| direct_refusal(cpu, error)),
         };
         let loads = specialize_segments(&mut instruction, cpu, reloaded);
-        let ordinary = crate::interp::legacy::flat32_ordinary(&instruction);
+        let ordinary = ordinary(&instruction, context);
         if !ordinary || ip + u64::from(instruction.guest_len) > page_end {
             if let Some(block) = block.take() {
                 return Ok(block);

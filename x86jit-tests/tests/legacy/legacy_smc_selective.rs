@@ -168,16 +168,12 @@ fn a_store_into_one_block_keeps_its_neighbours_proved() {
         // of its three starts, all four rewritten by the iteration's stores
         // (B's later starts reach its own patched immediate), and re-lifts
         // them. Block C is lifted once and then proved; dropping every proof
-        // on each store would re-lift it every iteration too.
-        // Real mode keeps a rewritten page's instructions as singletons
-        // checked against their bytes: only the two patched ones re-lift.
-        if path == Path::Real {
-            assert_eq!(blocks, 11 * N + 1, "{what}");
-            assert!(lifts <= 2 * N + 10, "{what}");
-        } else {
-            assert_eq!(blocks, 5 * N + 1, "{what}");
-            assert!(lifts <= 4 * N + 2, "{what}");
-        }
+        // on each store would re-lift it every iteration too. The real-mode
+        // path runs in the Checked class (its ES, SS, FS and GS caches do not
+        // match their selectors), whose proofs are multi-instruction blocks
+        // too (xj-to9.103).
+        assert_eq!(blocks, 5 * N + 1, "{what}");
+        assert!(lifts <= 4 * N + 2, "{what}");
         assert!(proofs >= N - 1, "{what}");
     }
 }

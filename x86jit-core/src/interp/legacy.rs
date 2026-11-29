@@ -2790,6 +2790,24 @@ pub(crate) fn flat32_ordinary(ir: &IrBlock) -> bool {
     })
 }
 
+/// The ordinary walk of an unpaged Checked block (xj-to9.103): the
+/// `flat32_ordinary` ops, and IN and OUT with the I/O permission test of
+/// the protected and V86 regimes. The test reads IOPL, the TR cache and the
+/// TSS bitmap live (`privilege::check`, 80386 PRM §8.3.2 pp. 8-5–6; SDM
+/// Vol 1 §20.5.2 pp. 20-4–5) and faults before any effect, and the port
+/// transfer ends the walk unless a device served in process completes it
+/// in place (`BlockPass::port`). INS and OUTS lower to a string op, which
+/// stays a singleton.
+pub(crate) fn checked_ordinary(ir: &IrBlock) -> bool {
+    ir.ops.iter().all(|op| match op {
+        IrOp::Legacy(L::Privileged {
+            kind: legacy::PrivilegeCheck::IoPort { .. },
+        }) => true,
+        IrOp::Legacy(op) => flat32_ordinary_op(op),
+        _ => supported(op),
+    })
+}
+
 /// A legacy op the ordinary Flat32 walk runs (`flat32_ordinary`).
 pub(crate) fn flat32_ordinary_op(op: &L) -> bool {
     matches!(
@@ -2930,6 +2948,21 @@ impl BlockWalk {
         }
     }
 
+    /// The walk of an unpaged Checked block that `vm::legacy::flat32` lifted
+    /// (xj-to9.103): the unpaged pass when the walk is ordinary, which runs a
+    /// V86 block with the V86 segment rules (`execute_instructions_from`),
+    /// else the walk the one-instruction Checked block of the same
+    /// instruction takes.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn for_checked(ir: &IrBlock) -> Self {
+        if checked_ordinary(ir) {
+            Self::Direct
+        } else {
+            Self::for_ir::<true>(ir)
+        }
+    }
+
     pub(crate) fn for_ir<const SYSTEM: bool>(ir: &IrBlock) -> Self {
         if SYSTEM
             && ir
@@ -3012,13 +3045,80 @@ pub(crate) fn execute_instructions_from<const ROUTED: bool, const ORDER: u8>(
     task_switch: &mut tasks::SwitchState,
     from: usize,
 ) -> Progress {
+    // xj-to9.103: an ordinary unpaged V86 block (`BlockWalk::for_checked`).
+    if ir
+        .legacy_context
+        .is_some_and(|c| c.regime == legacy::MachineRegime::Virtual8086)
+    {
+        return execute_virtual8086_instructions::<ROUTED, ORDER>(
+            ir,
+            cpu,
+            memory,
+            scratch,
+            limit,
+            exit_word,
+            task_switch,
+            from,
+        );
+    }
+    pass_from::<ROUTED, ORDER, false>(
+        ir,
+        cpu,
+        memory,
+        scratch,
+        limit,
+        exit_word,
+        task_switch,
+        from,
+    )
+}
+
+/// [`execute_instructions_from`] of an ordinary unpaged V86 block: the
+/// unpaged pass with the V86 segment rules.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn execute_virtual8086_instructions<const ROUTED: bool, const ORDER: u8>(
+    ir: &IrBlock,
+    cpu: &mut CpuState,
+    memory: &Memory,
+    scratch: &mut impl ScratchBuffer,
+    limit: u64,
+    exit_word: &std::sync::atomic::AtomicU64,
+    task_switch: &mut tasks::SwitchState,
+    from: usize,
+) -> Progress {
+    pass_from::<ROUTED, ORDER, true>(
+        ir,
+        cpu,
+        memory,
+        scratch,
+        limit,
+        exit_word,
+        task_switch,
+        from,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn pass_from<const ROUTED: bool, const ORDER: u8, const V86: bool>(
+    ir: &IrBlock,
+    cpu: &mut CpuState,
+    memory: &Memory,
+    scratch: &mut impl ScratchBuffer,
+    limit: u64,
+    exit_word: &std::sync::atomic::AtomicU64,
+    task_switch: &mut tasks::SwitchState,
+    from: usize,
+) -> Progress {
     debug_assert!(task_switch.context().is_none(), "Direct task continuation");
     #[cfg(debug_assertions)]
     debug_assert!(ir.verify_temp_defs().is_ok(), "{:?}", ir.verify_temp_defs());
     let context = ir.legacy_context.expect("Direct context");
     let temps = scratch.reused(ir.temp_count as usize);
     let mask = legacy::physical_mask(context.generation);
-    let mut pass = BlockPass::<ROUTED, ORDER, false, false>::new(
+    let mut pass = BlockPass::<ROUTED, ORDER, false, V86>::new(
         ir,
         &[],
         context,
@@ -3571,6 +3671,57 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
         }
     }
 
+    /// An IN or OUT of an unpaged Checked walk that issued its `Exit::PortIo`
+    /// before the walk's last instruction and its last step (xj-to9.103).
+    /// When the armed hook's handler serves the port in process and its
+    /// callback has no effect (`vm::device::in_pass_port`), the pass does
+    /// what the handoff's completion does (`Vcpu::complete_port_in`): an IN's
+    /// answer goes to AL, AX or EAX, an OUT needs none, and the walk goes on
+    /// at the next instruction, which is where the dispatcher's next turn
+    /// would start. The transfer is its instruction's last effect: the I/O
+    /// permission test ran before it, and `exec_port_io` left RIP past the
+    /// instruction. Otherwise the exit stands, and a callback result is kept
+    /// for its handoff, which the dispatcher settles without calling the
+    /// handler again. Returns whether the transfer completed in place.
+    #[cold]
+    #[inline(never)]
+    fn port(&mut self, cpu: &mut CpuState) -> bool {
+        let Some(Exit::PortIo {
+            port,
+            size,
+            dir,
+            value,
+        }) = self.outcome.exit
+        else {
+            return false;
+        };
+        if !crate::vm::device::published() {
+            return false;
+        }
+        let write = dir == PortDir::Out;
+        debug_assert!(self.outcome.retired, "an IN or OUT retires at its exit");
+        // The counts before this instruction, which retired and took a step.
+        let Some(answer) = crate::vm::device::in_pass_port(
+            self.ir,
+            self.view.guest_start,
+            self.steps - 1,
+            self.retired - 1,
+            write,
+            port,
+            size,
+            value,
+        ) else {
+            return false;
+        };
+        if !write {
+            debug_assert_eq!(cpu.pending_port_in, Some(size));
+            cpu.pending_port_in = None;
+            cpu.write_gpr(0, answer, size);
+        }
+        self.outcome.exit = None;
+        true
+    }
+
     /// `execute_instruction`'s exit for an instruction that failed in the walk.
     #[cold]
     #[inline(never)]
@@ -3701,13 +3852,13 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
     #[inline(always)]
     fn commit(&mut self, cpu: &mut CpuState) -> Flow {
         debug_assert!(self.end != 0, "a located instruction");
-        let outcome = &mut self.outcome;
         self.steps += 1;
-        self.retired += u64::from(outcome.retired);
+        self.retired += u64::from(self.outcome.retired);
         if cpu.mmio_retry_active {
             cpu.finish_mmio_retry(None);
         }
         let last = self.end == self.ir.ops.len();
+        let outcome = &mut self.outcome;
         // One load for every event of another thread or of this instruction:
         // a host request, an NMI edge, and a code write, whose notice
         // (`DISPATCH_DIRTY`, `DISPATCH_CHILD_DIRTY`) every writer sets in
@@ -3738,12 +3889,25 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
             }
             return Flow::Next(self.end);
         }
-        let stop = (outcome.retired && last)
+        let mut stop = (outcome.retired && last)
             || self.steps == self.limit
             || outcome.exit.is_some()
             || outcome.arm_sti
             || outcome.arm_ss != 0
             || polled();
+        // Only an unpaged Checked block holds a port transfer before its last
+        // instruction (`checked_ordinary`); every other walk ends with one.
+        // A transfer completed in place (`port`) leaves the stop to the poll.
+        if stop
+            && outcome.exit.is_some()
+            && !last
+            && self.steps < self.limit
+            && self.context.segment_class == crate::SegmentClass::Checked
+            && self.port(cpu)
+        {
+            stop = self.exit_word.load(std::sync::atomic::Ordering::Relaxed) != 0;
+        }
+        let outcome = &mut self.outcome;
         if outcome.context_changed {
             // An in-block data-segment load leaves the block running when
             // nothing else ends it (`reload_continues`); the dispatcher

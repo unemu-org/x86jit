@@ -272,14 +272,29 @@ impl LegacyContextStamp {
     /// (`Execution::reselect_recent`, `paging_selection`, xj-to9.59), which
     /// paged far calls and segment reloads lean on.
     ///
+    /// Unpaged Checked identities (big real, unpaged V86, the reset fetch
+    /// and other real or protected states outside Direct and Segmented) are
+    /// reduced too (xj-to9.103). A Checked lift addresses every data and
+    /// stack operand through a live `Address` op of the live cache
+    /// (`legacy::access`, `legacy::virtual8086_access`); `specialize_segments`
+    /// bakes no cache of that class. Besides the inputs above it reads the CS
+    /// cache whole (base, limit and rights for each fetched byte, D for the
+    /// decode), SS.B (`stack_address_bits`) and EFLAGS.VM (the regime), which
+    /// this identity names; the DS, ES, FS and GS caches and the selectors
+    /// are read live, so a firmware routine that reloads ES keeps its proofs.
+    ///
     /// This: whether `class` at this state takes such a reduced identity
-    /// (`reduced_identity`); otherwise (Direct, Checked and so V86, and
-    /// paged Segmented) the identity is the whole stamp.
+    /// (`reduced_identity`); otherwise (Direct, and paged Segmented, Checked
+    /// and V86) the identity is the whole stamp. The dispatcher also selects
+    /// the Checked class for the one-instruction blocks of a Direct state (a
+    /// page that self-modifying code rewrites); such a state keeps the whole
+    /// stamp, as before, and so its one-instruction blocks.
     #[inline(always)]
     fn reduced(cpu: &CpuState, class: crate::SegmentClass) -> bool {
         match class {
             crate::SegmentClass::Flat32 => true,
             crate::SegmentClass::Segmented => cpu.legacy.cr0 & (1 << 31) == 0,
+            crate::SegmentClass::Checked => cpu.legacy.cr0 & (1 << 31) == 0 && !direct_shaped(cpu),
             _ => false,
         }
     }
@@ -296,18 +311,25 @@ impl LegacyContextStamp {
             reserved: l.reserved,
             ..Default::default()
         };
-        if class == crate::SegmentClass::Segmented {
-            state.segments = l.segments;
-        } else {
-            for (cache, live) in state.segments[..4].iter_mut().zip(&l.segments) {
-                cache.attributes = live.attributes & 0x4000;
+        let mut system_flags = 0;
+        match class {
+            crate::SegmentClass::Segmented => state.segments = l.segments,
+            crate::SegmentClass::Checked => {
+                state.segments[0] = l.segments[0];
+                state.segments[3].attributes = l.segments[3].attributes & 0x4000;
+                system_flags = cpu.rflags_system & CHECKED_IDENTITY_FLAGS;
+            }
+            _ => {
+                for (cache, live) in state.segments[..4].iter_mut().zip(&l.segments) {
+                    cache.attributes = live.attributes & 0x4000;
+                }
             }
         }
         Self {
             model,
             state,
             selectors: [0; 6],
-            system_flags: 0,
+            system_flags,
         }
     }
 
@@ -357,13 +379,17 @@ impl LegacyContextStamp {
             && s.a20_enabled == l.a20_enabled
             && s.reset_fetch == l.reset_fetch
             && s.reserved == l.reserved
-            && if class == crate::SegmentClass::Segmented {
-                s.segments == l.segments
-            } else {
-                s.segments[..4]
+            && match class {
+                crate::SegmentClass::Segmented => s.segments == l.segments,
+                crate::SegmentClass::Checked => {
+                    s.segments[0] == l.segments[0]
+                        && s.segments[3].attributes == l.segments[3].attributes & 0x4000
+                        && self.system_flags == cpu.rflags_system & CHECKED_IDENTITY_FLAGS
+                }
+                _ => s.segments[..4]
                     .iter()
                     .zip(&l.segments)
-                    .all(|(c, live)| c.attributes == live.attributes & 0x4000)
+                    .all(|(c, live)| c.attributes == live.attributes & 0x4000),
             }
     }
 
@@ -529,6 +555,38 @@ fn flat32_segments(cpu: &CpuState) -> bool {
 /// CR0 as the paged identity names it: every bit but MP, EM and TS
 /// (`LegacyContextStamp::new_paged`).
 const PAGED_IDENTITY_CR0: u32 = !0xe;
+/// Whether `cpu` is a Direct state (`legacy::derive_context`): CR0.PE clear,
+/// no reset fetch, and every cache the one a real-mode load of its selector
+/// makes. No Checked state is one.
+#[cold]
+#[inline(never)]
+fn direct_shaped(cpu: &CpuState) -> bool {
+    let l = &cpu.legacy;
+    l.cr0 & 1 == 0
+        && l.reset_fetch == 0
+        && l.segments
+            .iter()
+            .zip([cpu.cs, cpu.ds, cpu.es, cpu.ss, cpu.fs, cpu.gs])
+            .enumerate()
+            .all(|(i, (cache, selector))| {
+                *cache
+                    == crate::legacy::SegmentCache {
+                        base: u32::from(selector) << 4,
+                        limit: 0xffff,
+                        attributes: if i == SegmentId::Cs as usize {
+                            0x9b
+                        } else {
+                            0x93
+                        },
+                        ..Default::default()
+                    }
+            })
+}
+
+/// EFLAGS as an unpaged Checked identity names it: VM (bit 17), which
+/// selects the V86 regime (SDM Vol 3B §§23.2.1, 23.2.4 pp. 23-6–8; 80386 PRM
+/// §§15.1–15.2 pp. 15-1–4).
+const CHECKED_IDENTITY_FLAGS: u64 = 1 << 17;
 /// CR0 as a reduced identity names it (`LegacyContextStamp::reduced_identity`):
 /// PE (bit 0), AM (bit 18, `lift::legacy::alignment_mask`) and PG (bit 31,
 /// `MachineContext::paging_enabled`), the bits a lift reads (SDM Vol 3A §2.5).
@@ -717,6 +775,38 @@ fn double_fault(generation: CpuGeneration, first: EventSource, second: EventSour
 /// after a unit (spec.md §17.10), so a guest that retires instructions never
 /// reaches it. Only the delivery path reads or writes the count.
 const DELIVERY_STALL_LIMIT: u32 = 1024;
+
+/// The IP of the IN or OUT whose `Exit::PortIo` ended a walk of the unpaged
+/// Checked block `ir` with RIP at `rip`: the instruction that ends there
+/// (`exec_port_io` leaves RIP past it). INS and OUTS, which hold RIP, are
+/// never in such a block (`checked_ordinary`).
+#[cold]
+#[inline(never)]
+fn checked_port_ip(ir: &IrBlock, rip: u64) -> u64 {
+    let mut start = ir.guest_start;
+    for op in &ir.ops {
+        if let IrOp::InsnStart { guest_addr } = op {
+            if *guest_addr == rip && *guest_addr != ir.guest_start {
+                return start;
+            }
+            start = *guest_addr;
+        }
+    }
+    start
+}
+
+/// Whether unpaged Checked states lift multi-instruction blocks (xj-to9.103;
+/// the test-only one-instruction reference, `Vm::set_checked_blocks_for_test`).
+#[inline(always)]
+fn checked_blocks(vm: &Vm) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    return !vm.checked_single;
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    {
+        let _ = vm;
+        true
+    }
+}
 
 /// Whether a block can set IF before its last instruction
 /// (`device::sets_if_before_last`), for a stop-when-ready run's cap. The
@@ -971,6 +1061,9 @@ pub(super) struct Execution {
     validated: Option<(LegacyContextStamp, MachineContext, u64)>,
     // The validated stamp covers every selector and the effective A20 line.
     validated_direct_bus: bool,
+    /// The selected identity is an unpaged Checked one
+    /// (`LegacyContextStamp::reduced`), kept by `sync_class` (xj-to9.103).
+    checked_reduced: bool,
     contexts: EngineMap<LegacyContextStamp, RetainedContext>,
     blocks: EngineMap<LegacyBlockKey, Block>,
     instruction_retry: Option<InstructionRetry>,
@@ -1052,6 +1145,7 @@ impl Execution {
             stamp: None,
             validated: None,
             validated_direct_bus: false,
+            checked_reduced: false,
             contexts: EngineMap::default(),
             recent: Box::default(),
             blocks: EngineMap::default(),
@@ -1169,6 +1263,7 @@ impl Execution {
         self.next_context_id = 0;
         self.recent.slots = [None; RECENT_CONTEXTS];
         self.stamp = None;
+        self.checked_reduced = false;
         self.validated = None;
     }
     #[cold]
@@ -1179,9 +1274,56 @@ impl Execution {
             paging.invalidate();
         }
     }
+    /// An ordinary turn under an unpaged Checked identity (xj-to9.103): its
+    /// multi-instruction proof, lifted as Segmented's are (`resolve_flat32`).
+    /// None for a turn that keeps the one-instruction blocks: a retry, a
+    /// task continuation, the test-only reference, or a turn the dispatcher
+    /// resolves with another class. Out of line, and reached only under such
+    /// an identity (`checked_reduced`), so Direct, Flat32 and Segmented turns
+    /// run none of it.
+    #[cold]
+    #[inline(never)]
+    fn resolve_checked<const KIND: u8>(
+        &mut self,
+        vm: &Vm,
+        cpu: &CpuState,
+        model: LegacyCpuModel,
+        context: MachineContext,
+        exit_word: &AtomicU64,
+    ) -> Option<Result<(Arc<IrBlock>, BlockWalk), Exit>> {
+        (KIND == MACHINE_DISPATCH
+            && context.segment_class == crate::SegmentClass::Checked
+            && self.checked_turn(vm))
+        .then(|| self.resolve_flat32(vm, cpu, model, context, exit_word))
+    }
+    /// Whether a turn resolved with the Checked class lifts a
+    /// multi-instruction proof (xj-to9.103): the selected identity is an
+    /// unpaged Checked one (`LegacyContextStamp::reduced`), and no
+    /// instruction retry or task continuation is open.
+    #[inline(always)]
+    fn checked_turn(&self, vm: &Vm) -> bool {
+        debug_assert_eq!(
+            self.checked_reduced,
+            self.stamp
+                .as_ref()
+                .is_some_and(|s| s.state.cr2 == 1 + crate::SegmentClass::Checked as u32)
+        );
+        self.checked_reduced
+            && self.instruction_retry.is_none()
+            && self.task_switch.context().is_none()
+            && checked_blocks(vm)
+    }
+    /// Test-only: select the complete stamp of `cpu` as a Checked identity,
+    /// as `sync_class` did for every Checked state before xj-to9.103: the
+    /// retained-context table of decision-20, whatever the state's class.
+    /// An unpaged Checked state's own identity is reduced
+    /// (`LegacyContextStamp::reduced`).
     #[cfg(test)]
     fn sync(&mut self, cpu: &CpuState, model: LegacyCpuModel, force: bool) {
-        self.sync_class(cpu, model, force, crate::SegmentClass::Checked);
+        self.context_dirty();
+        self.select_complete(cpu, model, force, crate::SegmentClass::Checked);
+        self.checked_reduced = false;
+        self.recent.complete = Some((self.recent.selection, self.context_id));
     }
     /// A write of a stamped field outside a block walk, or a state the
     /// engine did not watch (a run entry): advance the selection serial, so
@@ -1212,8 +1354,10 @@ impl Execution {
         if LegacyContextStamp::reduced(cpu, class) {
             self.recent.complete = None;
             self.select_reduced(cpu, model, force, class);
+            self.checked_reduced = class == crate::SegmentClass::Checked;
         } else {
             self.select_complete(cpu, model, force, class);
+            self.checked_reduced = false;
             let complete = !matches!(
                 class,
                 crate::SegmentClass::Direct | crate::SegmentClass::Flat32
@@ -1508,6 +1652,7 @@ impl Execution {
             self.stamp = Some(self.recent.slots[slot].as_ref().unwrap().stamp);
             self.recent.quick = quick;
         }
+        self.checked_reduced = false;
         self.recent.complete = Some((self.recent.selection, self.context_id));
         context
     }
@@ -1542,6 +1687,12 @@ impl Execution {
         context: MachineContext,
         _exit_word: &AtomicU64,
     ) -> Result<(Arc<IrBlock>, BlockWalk), Exit> {
+        // xj-to9.103: a turn under an unpaged Checked identity, out of line.
+        if self.checked_reduced {
+            if let Some(found) = self.resolve_checked::<KIND>(vm, cpu, model, context, _exit_word) {
+                return found;
+            }
+        }
         #[cfg(feature = "test-hooks")]
         diag::drain_contexts(&vm.live_fields.diag);
         if self.task_switch.context().is_some() {
@@ -2713,8 +2864,13 @@ impl Vcpu {
                     // flat (`derive_context`). A Flat32 walk continues past
                     // a data-segment load only while it does
                     // (`reload_continues`); checked here as well, not
-                    // assumed of the walk.
-                    stamp.is_reduced_identity(&self.cpu, model, class)
+                    // assumed of the walk. A Checked identity names neither
+                    // the data caches nor the selectors that decide between
+                    // Checked, Direct and Segmented (`derive_context`): a
+                    // Checked walk that reloaded a data segment derives the
+                    // class again.
+                    class != crate::SegmentClass::Checked
+                        && stamp.is_reduced_identity(&self.cpu, model, class)
                         && (class != crate::SegmentClass::Flat32 || flat32_segments(&self.cpu))
                 } else {
                     stamp.is_identity_of(&self.cpu, model)
@@ -3841,11 +3997,21 @@ impl Vcpu {
         // compiling run a compiled IN or OUT can (`device::in_block_port`).
         // A run without devices holds an empty slot that has no drop.
         let port_hook = KIND == MACHINE_DISPATCH && DEVICES && ctx.ret_stack != 0;
+        // xj-to9.103: and an ordinary Checked walk an IN or OUT
+        // (`BlockPass::port`), once one has wanted it (`device::Cpu::checked_ports`),
+        // in a run that starts in an unpaged Checked context: a run that
+        // starts paged, or Flat32, Segmented or Direct, keeps the hook
+        // the other terms ask for, however long after the firmware it runs.
+        let checked_ports = KIND == MACHINE_DISPATCH && DEVICES && vm.device_table.has_ports();
         let in_block = super::device::InBlockSlot::<DEVICES>::new(|| {
             (devices.handler.is_some()
                 && (vm.device_table.has_mmio()
-                    || (port_hook && vm.device_table.has_ports() && self.machine_ports_wanted())))
-            .then(|| super::device::InBlock::new(vm, self.device_cpu().id))
+                    || (port_hook && vm.device_table.has_ports() && self.machine_ports_wanted())
+                    || (checked_ports
+                        && self.device_cpu().checked_ports
+                        && context.segment_class == crate::SegmentClass::Checked
+                        && !context.paging_enabled)))
+                .then(|| super::device::InBlock::new(vm, self.device_cpu().id))
         });
         let _in_block_scope = in_block.get().map(super::device::InBlock::publish);
         // Interpreted walks complete MMIO transfers in place; a hook made for
@@ -4511,7 +4677,14 @@ impl Vcpu {
                     // keeps it queued there. Were one queued here, a handoff
                     // with no retry open would apply it before re-executing,
                     // which a walk going on would not.
-                    let hook = hook.filter(|_| walk_hook);
+                    // xj-to9.103: an ordinary Checked walk completes port
+                    // transfers in place as well (`BlockPass::port`).
+                    let checked_walk = checked_ports
+                        && matches!(walk, BlockWalk::Direct)
+                        && ir
+                            .legacy_context
+                            .is_some_and(|c| c.segment_class == crate::SegmentClass::Checked);
+                    let hook = hook.filter(|_| walk_hook || checked_walk);
                     if DEVICES && matches!(walk, BlockWalk::Shared | BlockWalk::Direct) {
                         if let Some(hook) = hook {
                             let execution = self.legacy_execution.as_ref().unwrap();
@@ -4556,9 +4729,22 @@ impl Vcpu {
                         o.as_ref()
                             .is_ok_and(|o| matches!(o.exit, Some(Exit::PortIo { .. })))
                     });
-                    // Port operations terminate their IR block. INS holds its
-                    // IP until the store; a non-final OUTS element also holds it.
-                    let port_ip = if port {
+                    // Port operations terminate their IR block, but in an
+                    // unpaged Checked block, whose IN or OUT can end a walk
+                    // before its last instruction (xj-to9.103,
+                    // `checked_port_ip`). INS holds its IP until the store; a
+                    // non-final OUTS element also holds it.
+                    let checked_port = port
+                        && ir.icount > 1
+                        && ir.legacy_context.is_some_and(|c| {
+                            c.segment_class == crate::SegmentClass::Checked && !c.paging_enabled
+                        });
+                    if checked_port && checked_ports && in_block.get().is_none() {
+                        self.device_cpu_mut().checked_ports = true;
+                    }
+                    let port_ip = if checked_port {
+                        checked_port_ip(&ir, self.cpu.rip)
+                    } else if port {
                         ir.ops
                             .iter()
                             .rev()
@@ -4824,6 +5010,7 @@ impl Vcpu {
                                         context.segment_class,
                                         crate::SegmentClass::Flat32
                                             | crate::SegmentClass::Segmented
+                                            | crate::SegmentClass::Checked
                                     )) {
                                 self.legacy_execution
                                     .as_mut()
@@ -6185,8 +6372,11 @@ mod tests {
 
     #[test]
     fn v86_boundary_restores_reuse_retained_checked_contexts() {
-        // V86 design §4.1/Q3: full canonical images form checked contexts;
-        // completed run boundaries retain IR, while context edits isolate it.
+        // V86 design §4.1/Q3: completed run boundaries retain IR, while edits
+        // of what the identity names isolate it. The one-instruction Checked
+        // walk (`Vm::set_checked_blocks_for_test`), whose blocks this reads;
+        // the identity is the reduced unpaged Checked one (xj-to9.103), so a
+        // data-segment edit shares it and an A20 edit does not.
         for model in [
             crate::CpuModel::I80386,
             crate::CpuModel::I80486Dx,
@@ -6194,6 +6384,7 @@ mod tests {
         ] {
             let mut vm = Vm::new(VmConfig::flat(0x10000));
             vm.set_cpu_model(model);
+            vm.set_checked_blocks_for_test(false);
             vm.map(0, 0x10000, Prot::RWX, RegionKind::Ram).unwrap();
             vm.write_bytes(0x1000, &[0xeb, 0xfe]).unwrap();
             let mut cpu = vm.new_vcpu();
@@ -6220,6 +6411,10 @@ mod tests {
             }
             cpu.cpu.ds = 0x100;
             cpu.cpu.legacy.segments[SegmentId::Ds as usize].base = 0x1000;
+            let run = cpu.run_steps(&vm, 1, StepOptions::default()).unwrap();
+            assert_eq!(run.steps(), 1, "{:?}", run.stop());
+            assert_eq!(cpu.legacy_execution.as_ref().unwrap().lifts, 1);
+            cpu.cpu.legacy.a20_enabled = 0;
             let run = cpu.run_steps(&vm, 1, StepOptions::default()).unwrap();
             assert_eq!(run.steps(), 1, "{:?}", run.stop());
             assert_eq!(cpu.legacy_execution.as_ref().unwrap().lifts, 2);
@@ -6856,7 +7051,9 @@ mod tests {
 
     #[test]
     fn checked_a20_toggles_reuse_only_the_matching_retained_blocks() {
-        let (vm, mut cpu) = a20_loop();
+        let (mut vm, mut cpu) = a20_loop();
+        // The one-instruction Checked walk, whose blocks this reads.
+        vm.set_checked_blocks_for_test(false);
         cpu.cpu.legacy.segments[SegmentId::Ds as usize].limit = 0xfffe;
         let mut originals = Vec::new();
         for enabled in [true, false, true, false] {
@@ -7398,10 +7595,15 @@ mod tests {
             cpu.cpu.rip = 0x1000;
             cpu.cpu.legacy.cr0 = cr0;
             cpu.cpu.gpr[0] = eax;
+            vm.set_checked_blocks_for_test(false);
+            // The identity the dispatcher selects for the state's class.
+            let class = derive_legacy_context(model, &cpu.cpu)
+                .unwrap()
+                .segment_class;
             cpu.legacy_execution
                 .as_mut()
                 .unwrap()
-                .sync(&cpu.cpu, model, false);
+                .sync_class(&cpu.cpu, model, false, class);
             let before = cpu.legacy_execution.as_ref().unwrap().context_epoch;
             let run = cpu.run_steps(&vm, 1, StepOptions::default()).unwrap();
             assert_eq!(run.steps(), 1, "{code:02x?}: {:?}", run.stop());
@@ -7479,6 +7681,9 @@ mod tests {
         let count = MAX_CHECKED_BLOCKS + MAX_CHECKED_BLOCKS / 2;
         let mut vm = Vm::new(VmConfig::flat(0x10000));
         vm.set_cpu_model(crate::CpuModel::I80386);
+        // The one-instruction Checked walk, which retries, task
+        // continuations and SMC-retained Direct pages keep (xj-to9.103).
+        vm.set_checked_blocks_for_test(false);
         vm.map(0, 0x10000, Prot::RWX, RegionKind::Ram).unwrap();
         // INC AX, `count` times, then JMP $.
         let mut code = vec![0x40; count];
@@ -7501,12 +7706,16 @@ mod tests {
     }
 
     #[test]
-    fn ldtr_and_tr_hidden_changes_isolate_retained_instruction_blocks() {
-        // Decisions 18 §3 and 20: the full system-register cache participates,
-        // even when its visible selector stays unchanged. Returning reuses IR.
+    fn ldtr_and_tr_hidden_changes_share_unpaged_checked_instruction_blocks() {
+        // Decisions 18 §3 and 20 named the full system-register caches in a
+        // Checked identity; the unpaged Checked identity is reduced
+        // (xj-to9.103): no lift reads LDTR or TR, which the helpers that use
+        // them read live, so each edit keeps the identity and its IR. The
+        // one-instruction Checked walk, whose blocks this reads.
         for model in [crate::CpuModel::I80286, crate::CpuModel::I80386] {
             let mut vm = Vm::new(VmConfig::flat(0x10000));
             vm.set_cpu_model(model);
+            vm.set_checked_blocks_for_test(false);
             vm.map(0, 0x10000, Prot::RWX, RegionKind::Ram).unwrap();
             vm.write_bytes(0x1000, b"\xeb\xfe").unwrap();
             let mut cpu = vm.new_vcpu();
@@ -7537,14 +7746,14 @@ mod tests {
                 let run = cpu.run_steps(&vm, 1, StepOptions::default()).unwrap();
                 assert_eq!(run.steps(), 1);
                 let execution = cpu.legacy_execution.as_ref().unwrap();
-                assert_ne!(execution.context_id, id);
+                assert_eq!(execution.context_id, id);
                 let block = execution
                     .blocks
                     .iter()
                     .find(|(key, _)| key.context_id == execution.context_id)
                     .unwrap()
                     .1;
-                assert!(!Arc::ptr_eq(&original, &block.ir));
+                assert!(Arc::ptr_eq(&original, &block.ir));
                 cpu.cpu.legacy = initial;
                 let run = cpu.run_steps(&vm, 1, StepOptions::default()).unwrap();
                 assert_eq!(run.steps(), 1);
@@ -7558,7 +7767,7 @@ mod tests {
                     .1;
                 assert!(Arc::ptr_eq(&original, &block.ir));
             }
-            assert_eq!(cpu.legacy_execution.as_ref().unwrap().lifts, 9);
+            assert_eq!(cpu.legacy_execution.as_ref().unwrap().lifts, 1);
         }
     }
 
@@ -7594,13 +7803,18 @@ mod tests {
 
     #[test]
     fn pe_transitions_reuse_both_regimes_without_relifting_or_flushing_other_contexts() {
-        let (vm, mut cpu) = pe_transition_loop();
+        let (mut vm, mut cpu) = pe_transition_loop();
+        // The one-instruction Checked walk, whose blocks this reads.
+        vm.set_checked_blocks_for_test(false);
         // Exercise the retained Checked cache, independently of Segmented admission.
         cpu.cpu.legacy.segments[SegmentId::Gs as usize].attributes &= !0x80;
         let warm = cpu.run_steps(&vm, 6, StepOptions::default()).unwrap();
         assert_eq!(warm.steps(), 6, "{:?}", warm.stop());
         let execution = cpu.legacy_execution.as_ref().unwrap();
-        assert_eq!(execution.contexts.len(), 4);
+        // The reduced unpaged Checked identity (xj-to9.103) names CR0.PE and
+        // the CS cache, which the GDT's code descriptor leaves as the real
+        // one, and not the CS selector: two identities, not four.
+        assert_eq!(execution.contexts.len(), 2);
         assert_eq!(execution.blocks.len(), 6);
         assert_eq!(execution.lifts, 6);
         let blocks: Vec<_> = execution
@@ -7615,7 +7829,7 @@ mod tests {
         }
         let execution = cpu.legacy_execution.as_ref().unwrap();
         assert!(execution.context_epoch > before_epoch);
-        assert_eq!(execution.contexts.len(), 4);
+        assert_eq!(execution.contexts.len(), 2);
         assert_eq!(execution.blocks.len(), 6);
         assert_eq!(execution.lifts, 6);
         for (key, ir) in blocks {
@@ -7625,7 +7839,9 @@ mod tests {
 
     #[test]
     fn direct_protected_round_trips_reuse_both_cache_namespaces() {
-        let (vm, mut cpu) = pe_transition_loop();
+        let (mut vm, mut cpu) = pe_transition_loop();
+        // The one-instruction Checked walk, whose blocks this reads.
+        vm.set_checked_blocks_for_test(false);
         cpu.cpu.legacy.segments[SegmentId::Ds as usize].attributes = 0x93;
         let warm = cpu.run_steps(&vm, 6, StepOptions::default()).unwrap();
         assert_eq!(warm.steps(), 6, "{:?}", warm.stop());

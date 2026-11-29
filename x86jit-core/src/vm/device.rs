@@ -222,6 +222,12 @@ pub(super) struct Cpu {
     pub published: bool,
     pub intr: bool,
     pub invalidate: bool,
+    /// An ordinary unpaged Checked walk handed off a port transfer in a run
+    /// with ports and a handler but no in-block hook: runs create the hook
+    /// from now on, so such walks complete those transfers in place
+    /// (`interp::legacy::BlockPass::port`, xj-to9.103), as
+    /// `Compiling::ports_wanted` asks for it for compiled ports.
+    pub checked_ports: bool,
 }
 /// Marks a vCPU as executing for `Registry::quiescent` for one run. It owns a
 /// reference to the registration because the run borrows the vCPU mutably.
@@ -1546,9 +1552,65 @@ pub(crate) fn in_pass_access(
     }
     answer
 }
+/// Called by an unpaged Checked block pass (`interp::legacy::BlockPass::port`,
+/// xj-to9.103) at the `Exit::PortIo` of an IN or OUT at `ip` of the armed
+/// walk of `ir`, which has `steps` steps and `retired` retired instructions
+/// before it in the walk. Returns the read value (zero for OUT) when the walk
+/// continues as the handoff and its completion would leave it; None issues
+/// the handoff, with any callback result kept for it. The request names the
+/// positions the handoff reports: the IN or OUT retires at its exit, so the
+/// request's position counts it and its unit starts before it, as for a
+/// compiled port (`in_block_port`).
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn in_pass_port(
+    ir: &crate::ir::IrBlock,
+    ip: u64,
+    steps: u64,
+    retired: u64,
+    write: bool,
+    port: u16,
+    size: u8,
+    value: u64,
+) -> Option<u64> {
+    let (hook, run, vm, _) = armed_for(
+        DeviceSpace::Port,
+        std::ptr::from_ref(ir),
+        u64::from(port),
+        size,
+    )?;
+    let unit_start = DevicePosition {
+        retired_instructions: hook.retired.get() + retired,
+        steps: hook.steps.get() + steps,
+    };
+    let position = DevicePosition {
+        retired_instructions: unit_start.retired_instructions + 1,
+        steps: unit_start.steps + 1,
+    };
+    let answer = serve(
+        hook,
+        run,
+        vm,
+        ip,
+        DeviceSpace::Port,
+        position,
+        unit_start,
+        write,
+        u64::from(port),
+        size,
+        value,
+        None,
+    );
+    #[cfg(test)]
+    if answer.is_some() {
+        IN_PASS_TEST.with(|t| t.set(t.get() + 1));
+    }
+    answer
+}
 /// Call the handler for an in-block transfer at `position`: Some answer when
 /// the walk continues past it, else None with the result kept for the
-/// handoff the walk issues next (`Run::decided`). Inlined into its three
+/// handoff the walk issues next (`Run::decided`). Inlined into its four
 /// callers: a served transfer then pays one call frame, not two.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]

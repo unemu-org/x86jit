@@ -402,3 +402,202 @@ reach. Witnesses:
 - `a_kernel_under_many_address_spaces_lifts_each_block_once` runs 512 blocks under 8
   directories and 5000 blocks under one: each block is lifted once and none by the
   bound.
+
+## Amendment: multi-instruction blocks for unpaged Checked states (2026-11-29, accepted)
+
+Status: **accepted** by the maintainer on 2026-11-29 for bead xj-to9.103 (decision-34 Q8). It amends, for unpaged Checked states, item 2 of the amendment of 2026-11-27 ("Paged
+contexts, V86 and the Checked class keep the complete stamp") and the one-instruction
+Checked blocks of the Decision above. Paged states, Direct, Flat32 and Segmented are
+unchanged.
+
+**Problem.** The J5-0 census of an embedder's protected-mode operating system boot found
+big real mode (the Checked class, unpaged) at 42.5 % of the interpreted segment-class
+retired instructions (88.6 M), almost all of them one-instruction turns, and 4,038 Checked
+lifts per million steps. The hot code is a firmware timer read of about 25 instructions
+(an OUT to port 43h, two INs from port 40h, ES loaded twice from CX, RETD), called from a
+udelay-style busy wait (CALL, SUB, TEST, SETG, RET, TEST, JNE, PAUSE, JMP). Each of its
+instructions was a turn: the Checked class lifted one instruction per block, and IN and
+OUT end a block. Unpaged V86 has the same shape.
+
+**Rule.**
+
+1. **Identity.** An unpaged Checked context identity (CR0.PG clear: big real mode, the
+   reset fetch, other real-mode states outside Direct, protected states outside Segmented,
+   and unpaged V86) is a reduced identity. It names:
+   - the model;
+   - CR0.PE, CR0.AM and CR0.PG;
+   - the CPL;
+   - A20, the reset-fetch state and the NEC state;
+   - EFLAGS.VM;
+   - the whole CS cache (base, limit, attributes and the engine markers);
+   - SS.B;
+   - the class.
+
+   It does not name the selectors, the DS, ES, FS and GS caches, the rest of the SS cache,
+   GDTR, IDTR, LDTR, TR, CR3, IOPL, NT or the other CR0 and EFLAGS bits
+   (`LegacyContextStamp::reduced`, `CHECKED_IDENTITY_FLAGS`). Paged Checked and paged V86
+   states keep the complete stamp, and so does a Direct state whose one-instruction blocks
+   the dispatcher resolves through the Checked class (a page that self-modifying code
+   rewrites, `direct_shaped`).
+2. **Blocks.** An ordinary turn of such a state resolves through the unpaged proof map,
+   with the lift Segmented uses (`flat32::lift`): up to 32 instructions inside one linear
+   page, ending after an instruction whose flow is not sequential. An instruction that is
+   not ordinary (rule 3) is a block of its own.
+   Each proof is registered on its physical sources as Flat32 and Segmented proofs are,
+   and shares their bound (8192 proofs or 32 MiB). An instruction retry, a task
+   continuation and a Direct page that self-modifying code rewrites keep the
+   one-instruction Checked blocks, checked against their bytes at every entry
+   (`Execution::resolve`, `checked_turn`). The resolver reaches the multi-instruction
+   path out of line, and only under an unpaged Checked identity (`checked_reduced`, which
+   `sync_class` keeps), so Direct, Flat32 and Segmented turns run none of it; an
+   ordinary V86 block takes the `Direct` walk, whose pass applies the V86 segment rules
+   by the block's regime (`execute_instructions_from`).
+3. **Ordinary instructions** (`interp::legacy::checked_ordinary`) are those of the
+   Flat32 and Segmented walk (`flat32_ordinary`), and IN and OUT with the I/O permission
+   test of the protected and V86 regimes. A block therefore ends at a far transfer, an
+   interrupt, IRET, a CS or SS load, a control-register or descriptor-table write, a
+   string instruction, an IOPL-tested instruction of the protected and V86 regimes, a
+   mode change, and wherever a Flat32 or Segmented block ends.
+4. **Data-segment loads.** A DS, ES, FS or GS load never ends the block, whatever value it
+   loads (`reload_continues`): every later operand of the block, of the reloaded segment
+   or another, is a live check of the live cache. `MOV ES,CX` with the value ES already
+   holds leaves the state unchanged. With another value the identity is still unchanged,
+   since it does not name ES, but the class can change: real mode becomes Direct when the
+   reload makes every cache match its selector, and a protected state can become
+   Segmented. The dispatcher therefore derives the context again where a block that
+   reloaded a segment ends, and after a handoff in a Checked walk it always derives it
+   again instead of comparing the identity (`reselect_after_handoff`).
+5. **Port I/O inside the block.** An IN or OUT of an ordinary unpaged Checked walk
+   that a device serves in process completes inside the walk (`BlockPass::port`,
+   `vm::device::in_pass_port`) when all of these hold:
+   - it is neither the walk's last instruction nor its last step;
+   - the run's in-block hook is armed for this walk (`InBlock::arm`: no transfer, retry,
+     event continuation or A20 change open);
+   - the handler returns Handled with no effect (`Effects::none`).
+
+   The request carries the positions the handoff reports: the IN or OUT retires at its
+   exit, so the request counts it, and its unit starts before it. Its IP is the IN's or
+   OUT's own, and its CS is the walk's. An IN's answer goes to AL, AX or EAX as
+   `Vcpu::complete_port_in` writes it, and the walk goes on at the next instruction.
+   Otherwise the exit stands, and a result the handler already gave is kept for the
+   handoff (`Run::decided`), so the handler is called once per transfer. A handoff from
+   the middle of a block names its own IN or OUT (`checked_port_ip`). A vCPU whose
+   Checked walk handed off such a port asks for the hook from its next run on
+   (`device::Cpu::checked_ports`), as compiled ports do (`Compiling::ports_wanted`), for
+   the runs that start in an unpaged Checked context: a paged operating system that
+   runs long after the firmware creates no hook for it.
+
+**Why it is exact.**
+
+- **The lift reads nothing more.** A lift is a pure function of the code bytes, the IP,
+  the `MachineContext`, the model profile and CR0.AM, and its fetch reads the CS cache
+  and A20 through the model's bus mask. The context is derived from the model, CR0.PE and
+  PG, EFLAGS.VM, the CPL, the reset fetch, CS.D, SS.B and the class, all named here.
+  `specialize_segments` bakes caches only into Segmented IR: every Checked data and stack
+  operand is a live `Address` check (`legacy::access`, or `legacy::virtual8086_access` in
+  V86), which reads the live cache.
+- **Live reads.** Selectors (`ReadSelector`), descriptor-table reads and writes, segment
+  loads, the I/O permission bitmap through TR (`privilege::check`; SDM Vol 1 §20.5.2
+  pp. 20-4–5; 80386 PRM §8.3.2 pp. 8-5–6), the IOPL tests, CR3 and CR0.TS run in live
+  helpers, as in the unpaged reduction of 2026-11-27.
+- **The class** is part of the identity and is derived from the live state at every
+  reselection (rule 4).
+- **Code writes.** A proof's bytes are guarded by its source registration. A store into a
+  registered page sets the dispatch word, which the walk polls at every instruction
+  boundary, so no stale successor runs. The one-instruction blocks compared their bytes
+  at each entry instead.
+- **Faults and MMIO retries.** Each instruction of the walk keeps its own commit point,
+  as in Flat32 and Segmented blocks. An MMIO handoff from inside a multi-instruction
+  Checked block retries a one-instruction slice of it, as Segmented blocks do.
+- **In-block ports.** The transfer is its instruction's last effect: the I/O permission
+  test runs before it, and RIP is already past the instruction. A served callback with no
+  effect changes nothing a later instruction or the dispatcher between turns reads: no
+  RAM, INTR level, NMI, host stop, A20, paging request or deadline. The walk's step cap,
+  computed from the deadline and the INTR state, still holds. A trap flag, a shadow or an
+  open delivery makes the turn one step, where the walk's last step keeps the handoff.
+
+**Measured.** `x86jit-bench/examples/machine_checked_timer.rs` reproduces the hot loop.
+The timer routine reads a PIT-like counter, served in process, from the busy wait, in big
+real mode and in unpaged V86 (IOPL 0, the TSS bitmap permitting the ports). Each sample
+is 2 M steps after a warm-up of 200,000, release, AArch64 Darwin, median of 3. Turns
+per retired instruction are the dispatcher's block count (`test-hooks`):
+
+| Path | Model | Turns per instruction, before / after | Host instructions per step, before / after |
+|---|---|---:|---:|
+| big real | 80386 | 1.000 / 0.210 | 2,201 / 797 |
+| big real | i486DX | 1.000 / 0.210 | 2,201 / 797 |
+| unpaged V86 | 80386 | 1.000 / 0.210 | 2,275 / 818 |
+| unpaged V86 | i486DX | 1.000 / 0.210 | 2,276 / 818 |
+
+The routine's three port transfers per call (0.092 per retired instruction) are still each
+one handler call. The warm loop lifts nothing either way.
+
+Cells this change should not move, `real16_loops` against c560a856 (all 16 workloads ×
+9 paths, 2 processes of 3 rounds per side, release and `perf` profile): every `legacy-*`
+cell is within ±0.3 % in `perf` (the largest `smc-next-1` and `smc-next-64` on the 286
+and 386, +0.11 to +0.14 %) and in release. Single processes of the SMC workloads of the
+twenty-bit paths vary by about ±1.3 % between runs on both sides (`smc-rmw-64`); measured
+again on its own, `smc-rmw-64` on `machine-i8086` is +0.05 % (release). `machine32_loops`
+(1 M iterations, against 75de2d45): `machine-real16` and `machine-paged-v86` within
+±0.2 % (release).
+
+The first landing candidate missed the CI two-profile gate on Linux arm64 (`smc-next-64`
+on the 286 and 386, +0.7 % release and +0.6 % `perf`; `call-ret` +1.1 % `perf`). The
+causes, found by reverting one part at a time on `perf`:
+- a sixth `BlockWalk` variant for V86 blocks (+1.0 % on `call-ret` and
+  `ip-boundary-64`), now the `Direct` walk with the regime test in its pass;
+- a class test in the dispatcher's turn (+0.33 % on `smc-next-64`), now one flag test in
+  `Execution::resolve`.
+
+The hook rule 5 asks for is created only for runs that start in an unpaged Checked
+context. `machine_checked_timer paged-after` warms the big-real loop and then runs a paged
+Flat32 register loop on the same vCPU in calls of 64 steps, with the port handler
+attached. It costs 721.8 host instructions per step at c560a856, 727.5 when every later
+run created the hook, and 725.3 with this rule (release, 80386 and i486DX alike).
+
+**Consequence.** States that differ only in fields a Checked lift never reads share a
+namespace. Examples are a firmware routine that reloads ES, a real-mode interrupt
+vector table moved through IDTR, and a V86 monitor that edits TR. Checked turns of ordinary
+code run several instructions, and served ports no longer end them. Retained Checked
+proofs count against the unpaged proof map's bound, beside Flat32 and Segmented ones.
+
+**Witnesses.**
+
+- `legacy_checked_blocks::checked_timer_loop_matches_the_one_instruction_lift` and
+  `checked_device_outcomes_match_the_one_instruction_lift` (386 and 486, big real and
+  unpaged V86) run each program on two machines, the one-instruction blocks with every
+  port handed off (`Vm::set_checked_blocks_for_test(false)`) against the blocks. The
+  budgets are 1, 2, 3, 7, 13, 64, 997 and 100,000 steps, and mixed schedules. After every
+  call they compare the step result, the steps, the registers, the retired count, the
+  RAM and the device transcript (every request with its positions, unit start, IP and CS).
+  The device outcomes are served, Fallback, DeviceFault, a RAM write, a code write into
+  the running block and INTR changes; MMIO reads and writes, rotating ES values, a store
+  into a later immediate of the same block, STI/CLI windows, an INT 21h and IRET round
+  trip and an IN the V86 bitmap denies run between the ports. The device outcomes also
+  run in V86 at IOPL 0, where STI, CLI and INT 21h are #GP after earlier instructions of
+  their block committed. At 100,000 steps the timer loop takes less than a third of the
+  reference's turns.
+- Three more programs lockstep the same way:
+  - `checked_firmware_mode_switches_and_device_effects_match_the_one_instruction_lift`
+    (386 and 486, big real). Each iteration enters unreal mode: CR0.PE set, a far JMP,
+    an FS load, PE cleared, a far JMP back. It then runs SMSW and LMSW, an INT 21h round
+    trip, the PIT-like ports, and a port whose handler changes A20 and sets a deadline.
+    Another port raises NMI and asks the host to stop. A load through FS above 1 MiB
+    reads what A20 selects.
+  - `checked_loadall_style_80286_state_matches_the_one_instruction_lift`: an 80286 in
+    real mode whose DS cache base is not its selector times 16.
+  - `checked_protected_state_above_iopl_matches_the_one_instruction_lift` (386 and 486):
+    16-bit protected code at CPL 3 and IOPL 0, Checked by a not-present GS cache. It has
+    ports the TSS bitmap permits, ES and FS loaded from the GDT inside a block, MMIO, and
+    a denied IN, CLI and INT 21h, each #GP after committed instructions of its block.
+- `a_checked_identity_reuses_its_proofs_exactly` lifts under one state and runs under
+  another, against a vCPU that only ran the second. Data caches and selectors, IDTR for a
+  real-mode INT, SIDT and SGDT, the V86 bitmap through TR, IOPL for a V86 CLI, and a V86
+  ES reload reuse the proof. A20, SS.B and CS.D lift again.
+- The decision-20 witnesses of the one-instruction Checked blocks run that walk through
+  the test-only switch. Their identity expectations follow rule 1: LDTR, TR and the CS
+  selector no longer separate unpaged Checked namespaces, and the PE transition loop
+  retains two identities, not four. The unpaged-block-pass census
+  (`in_pass_census_equals_exit_and_stage_two`) completes MMIO transfers in unpaged V86
+  blocks too. `legacy_smc_selective` counts its real-mode loop, which is a Checked state,
+  as the multi-instruction proofs it now lifts.

@@ -180,6 +180,9 @@ REVIEWED_ENTRY_POINTS = {
         # the lifter's in-block segment-load mask (xj-to9.18) too.
         "interp::legacy::flat32_ordinary", "interp::legacy::data_segment_load",
         "model::CpuModel", "model::decode",
+        # The unpaged Checked proof lift's ordinary rule (xj-to9.103), reached
+        # only from Machine after deriving a Checked context.
+        "interp::legacy::checked_ordinary",
         # CR0.AM for the Machine Flat32 and Segmented proof lift.
         "lift::legacy::alignment_mask",
     },
