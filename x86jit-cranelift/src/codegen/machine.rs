@@ -763,8 +763,11 @@ impl Translator<'_, '_> {
     }
 
     /// A load through the view, the helper on a miss or a page-crossing access.
+    ///
+    /// Omitted flags stay omitted (xj-to9.93): neither path exposes EFLAGS
+    /// but through an exit, which recovers them. The access cannot host-fault
+    /// (`Translator::host_fault_sync`), and its helper reads none of the six.
     fn machine_inline_load(&mut self, addr: Value, size: u8, config: u64) -> Value {
-        self.sync_guest_fault_state();
         let tag = self.machine.as_ref().unwrap().tags.0;
         let (entry, ok) = self.machine_probe(addr, size, tag);
         let fast = self.builder.create_block();
@@ -796,8 +799,9 @@ impl Translator<'_, '_> {
     /// A store through the view, then the store barrier: the frame's live
     /// code-tag bit, or any watched page, calls `machine_note`, whose status
     /// may stop the block after this instruction. The helper on a miss.
+    /// Omitted flags stay omitted, as for a load; the barrier's
+    /// `machine_note` reads none of the six either.
     fn machine_inline_store(&mut self, addr: Value, value: Value, size: u8, config: u64) -> Value {
-        self.sync_guest_fault_state();
         let tag = self.machine.as_ref().unwrap().tags.1;
         let (entry, ok) = self.machine_probe(addr, size, tag);
         let fast = self.builder.create_block();
@@ -891,5 +895,217 @@ impl Translator<'_, '_> {
                 .ins()
                 .uload16(types::I64, MemFlagsData::trusted(), self.cpu, offset);
         self.set(dst, value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cranelift::codegen::ir::{InstructionData, Opcode, Signature};
+    use cranelift::codegen::settings;
+    use x86jit_core::ir::{FlagMask, MemOrder, MemoryAccess, Temp};
+    use x86jit_core::jit_abi::cpu_offsets;
+    use x86jit_core::legacy::{CpuGeneration, MachineContext, MachineRegime, SegmentId};
+    use x86jit_core::{AccessKind, CpuMode, IrBlock, SegmentClass};
+
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// The Flat32 Machine lift (`lift::legacy`) of `ADD EAX,1; MOV EDX,[ESI];
+    /// MOV [ESI],EAX; DEC EDI; JNZ`: ADD's OF, SF, ZF, AF and PF are dead
+    /// (DEC writes them before the JNZ reads ZF), its CF is live out (DEC
+    /// leaves CF, SDM Vol 2A DEC, Flags Affected), and a load and a store,
+    /// each behind its Flat32Address check, stand between them.
+    fn block() -> IrBlock {
+        let mut ops = Vec::new();
+        let mut next: Temp = 0;
+        let mut temp = || {
+            next += 1;
+            next - 1
+        };
+        let fault = MemoryAccess::new(4, false, false);
+        let start = |ops: &mut Vec<IrOp>, at| ops.push(IrOp::InsnStart { guest_addr: at });
+        let read = |ops: &mut Vec<IrOp>, dst, reg| ops.push(IrOp::ReadReg { dst, reg });
+        let write = |ops: &mut Vec<IrOp>, reg, src| {
+            ops.push(IrOp::WriteReg {
+                reg,
+                src: Val::Temp(src),
+                size: 4,
+            })
+        };
+        let address = |ops: &mut Vec<IrOp>, offset, dst, access| {
+            ops.push(IrOp::And {
+                dst: offset,
+                a: Val::Temp(offset - 1),
+                b: Val::Imm(0xffff_ffff),
+                size: 8,
+                set_flags: FlagMask::NONE,
+            });
+            ops.push(IrOp::Legacy(LegacyOp::Flat32Address {
+                dst,
+                segment: SegmentId::Ds,
+                offset: Val::Temp(offset),
+                bytes: 4,
+                access,
+            }));
+        };
+        // ADD EAX,1
+        start(&mut ops, 0x1000);
+        let (a, sum) = (temp(), temp());
+        read(&mut ops, a, Reg::Rax);
+        ops.push(IrOp::Add {
+            dst: sum,
+            a: Val::Temp(a),
+            b: Val::Imm(1),
+            size: 4,
+            set_flags: FlagMask::ALL,
+        });
+        write(&mut ops, Reg::Rax, sum);
+        // MOV EDX,[ESI]
+        start(&mut ops, 0x1003);
+        let (si, offset, linear, value) = (temp(), temp(), temp(), temp());
+        read(&mut ops, si, Reg::Rsi);
+        address(&mut ops, offset, linear, AccessKind::Read);
+        ops.push(IrOp::Load {
+            fault,
+            dst: value,
+            addr: Val::Temp(linear),
+            size: 4,
+        });
+        write(&mut ops, Reg::Rdx, value);
+        // MOV [ESI],EAX
+        start(&mut ops, 0x1005);
+        let (ax, si, offset, linear) = (temp(), temp(), temp(), temp());
+        read(&mut ops, ax, Reg::Rax);
+        read(&mut ops, si, Reg::Rsi);
+        address(&mut ops, offset, linear, AccessKind::Write);
+        ops.push(IrOp::Store {
+            fault,
+            addr: Val::Temp(linear),
+            src: Val::Temp(ax),
+            size: 4,
+            order: MemOrder::None,
+        });
+        // DEC EDI
+        start(&mut ops, 0x1007);
+        let (di, less) = (temp(), temp());
+        read(&mut ops, di, Reg::Rdi);
+        ops.push(IrOp::Sub {
+            dst: less,
+            a: Val::Temp(di),
+            b: Val::Imm(1),
+            size: 4,
+            set_flags: FlagMask::ALL_BUT_CF,
+        });
+        write(&mut ops, Reg::Rdi, less);
+        // JNZ
+        start(&mut ops, 0x1008);
+        ops.push(IrOp::Branch {
+            cond: Cond::Ne,
+            taken: 0x1000,
+            fallthrough: 0x100a,
+        });
+        IrBlock {
+            ops,
+            guest_start: 0x1000,
+            temp_count: next,
+            guest_len: 10,
+            icount: 5,
+            mode: CpuMode::Compat32,
+            legacy_context: Some(MachineContext {
+                segment_class: SegmentClass::Flat32,
+                generation: CpuGeneration::I386,
+                regime: MachineRegime::Protected,
+                default_operand_bits: 32,
+                default_address_bits: 32,
+                stack_address_bits: 32,
+                cpl: 0,
+                paging_enabled: false,
+            }),
+            link_exit: true,
+        }
+    }
+
+    /// Stores of CF and OF to `CpuState` outside cold blocks: what the
+    /// block's hot path materializes.
+    fn hot_flag_stores(elision: bool) -> (usize, usize) {
+        let isa = cranelift_native::builder()
+            .unwrap()
+            .finish(settings::Flags::new(settings::builder()))
+            .unwrap();
+        let mut func = ir::Function::new();
+        func.signature = Signature::new(isa.default_call_conv());
+        func.signature.params.push(AbiParam::new(types::I64));
+        func.signature.params.push(AbiParam::new(types::I64));
+        func.signature.returns.push(AbiParam::new(types::I64));
+        let mut context = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut func, &mut context);
+        let counter = &COUNTER as *const _ as u64;
+        let mut sig = |params: usize, ret: bool| {
+            let mut sig = Signature::new(isa.default_call_conv());
+            sig.params
+                .extend(std::iter::repeat_n(AbiParam::new(types::I64), params));
+            if ret {
+                sig.returns.push(AbiParam::new(types::I64));
+            }
+            builder.import_signature(sig)
+        };
+        let (six, seven, five, four) = (sig(6, true), sig(7, true), sig(5, true), sig(4, false));
+        let mut helpers = Helpers::all_dummy(&mut || (six, 0, counter), (four, 0, counter));
+        helpers.flag_elision = elision;
+        helpers.machine_store = (seven, 0, counter, HelperFp::IntegerOnly);
+        helpers.machine_note = (five, 0, counter, HelperFp::IntegerOnly);
+        let mut slot = 0;
+        let mut alloc = || {
+            slot += 8;
+            slot
+        };
+        let offsets = cpu_offsets();
+        translate_machine_block(
+            &mut builder,
+            &block(),
+            &offsets,
+            &mut alloc,
+            helpers,
+            MemConsistency::Fast,
+            abi::access_config(u32::MAX, false, 0),
+        );
+        builder.finalize(isa.frontend_config());
+        let entry = func.layout.entry_block().unwrap();
+        let cpu = func.dfg.block_params(entry)[0];
+        let mut stores = (0, 0);
+        for block in func.layout.blocks() {
+            if func.layout.is_cold(block) {
+                continue;
+            }
+            for inst in func.layout.block_insts(block) {
+                if let InstructionData::Store {
+                    opcode: Opcode::Store,
+                    args,
+                    offset,
+                    ..
+                } = func.dfg.insts[inst]
+                {
+                    if args[1] != cpu {
+                        continue;
+                    }
+                    let offset = i32::from(offset);
+                    stores.0 += usize::from(offset == offsets.cf);
+                    stores.1 += usize::from(offset == offsets.of);
+                }
+            }
+        }
+        stores
+    }
+
+    /// xj-to9.93: a compiled Machine block computes no dead flag on its hot
+    /// path. Elision crosses the Flat32Address checks, the inline load and
+    /// the inline store, which leave ADD's dead flags to the cold exits that
+    /// recover them; the live CF is still stored once.
+    #[test]
+    fn dead_flags_are_not_computed_across_machine_accesses() {
+        // Without elision, ADD's and DEC's OF both reach CpuState.
+        assert_eq!(hot_flag_stores(false), (1, 2));
+        // With it, only DEC's OF and ADD's live CF do.
+        assert_eq!(hot_flag_stores(true), (1, 1));
     }
 }

@@ -771,7 +771,6 @@ impl Translator<'_, '_> {
         if stores_left == 0 {
             return;
         }
-        self.recover_flags();
         let conditional = instruction.iter().any(|op| {
             matches!(
                 op,
@@ -785,6 +784,12 @@ impl Translator<'_, '_> {
                     | IrOp::DoubleShift { set_flags, .. } if !set_flags.is_none()
             )
         });
+        // A conditional writer seeds its Variables from `CpuState` below. An
+        // Application store may host-fault, which exposes `CpuState`; a
+        // Machine store cannot (`host_fault_sync`), and its exits recover.
+        if conditional || self.machine.is_none() {
+            self.recover_flags();
+        }
         let mut vars = [Variable::new(0); 6];
         for (i, off) in self.flag_offsets().into_iter().enumerate() {
             let var = self.builder.declare_var(types::I8);
@@ -3720,7 +3725,7 @@ impl Translator<'_, '_> {
     /// On aarch64 AcqRel/FullTso emit LDR followed by a full DMB ISH;
     /// Fast and x86 hosts use a plain load.
     pub(crate) fn gload(&mut self, ty: Type, host: Value, off: i32) -> Value {
-        self.sync_guest_fault_state();
+        self.host_fault_sync();
         let v = if ty == types::I128 && cfg!(target_arch = "x86_64") {
             let flags = guest_mem_flags(GuestAccessKind::Read, 8);
             let lo = self.builder.ins().load(types::I64, flags, host, off);
@@ -3740,7 +3745,7 @@ impl Translator<'_, '_> {
     /// On aarch64 AcqRel emits DMB ISH then STR; FullTso emits STR then
     /// DMB ISH, with no leading fence. Fast and x86 hosts use a plain store.
     pub(crate) fn gstore(&mut self, val: Value, host: Value, off: i32) {
-        self.sync_guest_fault_state();
+        self.host_fault_sync();
         let ty = self.builder.func.dfg.value_type(val);
         let arm = self.aarch64;
         if arm && self.consistency == MemConsistency::AcqRel {
@@ -4025,6 +4030,18 @@ impl Translator<'_, '_> {
             self.sync_gprs();
         }
         self.recover_flags();
+    }
+
+    /// `sync_guest_fault_state` before an inline guest access, which only an
+    /// Application access needs. A compiled Machine access never host-faults
+    /// (decision-33: a unit is admitted only on memory that does not recover
+    /// host faults, and every inline host byte lies in a mapped, committed
+    /// region, `compiled::admits`), so it leaves its omitted flags to the
+    /// exits, each of which recovers them (`exit`, xj-to9.93).
+    fn host_fault_sync(&mut self) {
+        if self.machine.is_none() {
+            self.sync_guest_fault_state();
+        }
     }
 
     /// Reload the GPRs from `CpuState` after a helper that wrote them (cpuid, x87,

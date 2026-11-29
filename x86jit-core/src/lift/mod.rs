@@ -1506,6 +1506,62 @@ mod tests {
     }
 
     #[test]
+    fn machine_flag_reader_masks() {
+        // xj-to9.93: SDM Vol 2A LOOP/LOOPcc, Operation; Vol 2B PUSHF and
+        // POPF, Operation; Vol 2A CMPS, Vol 2B SCAS and REP, Operation.
+        use crate::legacy::{LegacyOp as L, SegmentId};
+        let legacy = |op| op_reads(&IrOp::Legacy(op));
+        let lp = |kind| L::Loop {
+            kind,
+            count_bits: 32,
+            check_target: false,
+            taken: 0,
+            next: 0,
+        };
+        assert_eq!(legacy(lp(LoopKind::Loope)), F_ZF);
+        assert_eq!(legacy(lp(LoopKind::Loopne)), F_ZF);
+        assert_eq!(legacy(lp(LoopKind::Loop)), 0);
+        assert_eq!(legacy(lp(LoopKind::Jcxz)), 0);
+        for pop in [false, true] {
+            assert_eq!(legacy(L::Flags { size: 4, pop }), FlagMask::ALL.0);
+        }
+        let string = |kind| L::String {
+            kind,
+            elem: 4,
+            rep: RepKind::Rep,
+            address_bits: 32,
+            source: SegmentId::Ds,
+        };
+        assert_eq!(legacy(string(StrOp::Cmps)), FlagMask::ALL.0);
+        assert_eq!(legacy(string(StrOp::Scas)), FlagMask::ALL.0);
+        assert_eq!(legacy(string(StrOp::Movs)), 0);
+        // The checks and fields a compiled Machine access stands behind.
+        let address = L::Flat32Address {
+            dst: 0,
+            segment: SegmentId::Ds,
+            offset: Val::Imm(0),
+            bytes: 4,
+            access: crate::AccessKind::Read,
+        };
+        for op in [
+            address,
+            L::Checkpoint,
+            L::I486Gate,
+            L::LiveField {
+                dst: 0,
+                bus: 0,
+                bytes: 4,
+                extend: 0,
+            },
+            L::Privileged {
+                kind: crate::legacy::PrivilegeCheck::Iopl,
+            },
+        ] {
+            assert_eq!(legacy(op), 0);
+        }
+    }
+
+    #[test]
     fn random_flag_elision_barrier_masks() {
         // SDM Vol 2B RDRAND/RDSEED, Flags Affected: full status-flag writer.
         // Our helper barrier conservatively keeps all earlier flags materialized,
@@ -2048,6 +2104,129 @@ pub(crate) fn cond_reads(cond: Cond) -> u8 {
     }
 }
 
+/// The flag inputs of a Machine-profile op (xj-to9.93), under `op_reads`'s
+/// rule: the CF/PF/AF/ZF/SF/OF the op reads on a path that stays in compiled
+/// code, or ALL for an op whose execution writes them outside
+/// `Translator::store_flag` (a helper or the interpreter), so that no omitted
+/// recipe survives it. Every flag image a fault, a defer or a device exit
+/// exposes leaves compiled code through an exit, and every exit recovers the
+/// omitted flags (`Translator::exit`): a check that only faults reads nothing.
+/// IF, TF, AC, NT and IOPL live in `rflags_system`, outside the six. Enumerate
+/// every op so adding one requires reviewing its flag inputs. Only the ops the
+/// Machine lowering compiles make a read set load-bearing; an ALL on an op
+/// that always ends translation with a defer (INT, IRET, LAR/LSL, CMPS/SCAS
+/// and the like) costs precision, not correctness.
+fn legacy_reads(op: &crate::legacy::LegacyOp) -> u8 {
+    use crate::ir::{LoopKind, StrOp};
+    use crate::legacy::LegacyOp as L;
+    const ALL: u8 = FlagMask::ALL.0;
+    match op {
+        // SDM Vol 2A LOOP/LOOPcc, Operation: LOOPE and LOOPNE test ZF; LOOP
+        // and JECXZ test only the count.
+        L::Loop { kind, .. } => match kind {
+            LoopKind::Loope | LoopKind::Loopne => F_ZF,
+            LoopKind::Loop | LoopKind::Jcxz => 0,
+        },
+        // SDM Vol 2B PUSHF/PUSHFD, Operation: the image holds every flag.
+        // POPF (Vol 2B POPF, Operation) and IRET (Vol 2A IRET, Operation)
+        // load them from the stack in a helper.
+        L::Flags { .. } | L::Iret { .. } => ALL,
+        // SDM Vol 2A INT n/INTO, Operation: the delivery pushes EFLAGS; INTO
+        // tests OF. The twenty-bit deliveries push the FLAGS image the same
+        // way (8086 Family UM §2.6 pp. 2-24-28; NEC UM pp. 12-169-170), the
+        // divide interrupt's included, and FlagsImage is PUSHF's image.
+        L::Interrupt { .. }
+        | L::Interrupt20 { .. }
+        | L::CheckIndex20 { .. }
+        | L::Brkem20 { .. }
+        | L::DivideTrap { .. }
+        | L::FlagsImage { .. } => ALL,
+        // Helper writers of the six: the PSW loads, LAR/LSL/VERR/VERW and
+        // ARPL's ZF (SDM Vol 2A LAR, LSL; Vol 2B VERR/VERW; Vol 2A ARPL),
+        // LOADALL's image, the NEC string, bit-field and locked forms.
+        L::LoadFlagsWord { .. }
+        | L::Reti20 { .. }
+        | L::PopPsw20 { .. }
+        | L::QueryDescriptor { .. }
+        | L::AdjustRpl { .. }
+        | L::Loadall
+        | L::BcdString20 { .. }
+        | L::BitField20 { .. }
+        | L::LockedRmw20 { .. } => ALL,
+        // SDM Vol 3A §8.3: a task switch saves EFLAGS into the old TSS and
+        // loads the new task's; a far transfer through a task gate or TSS and
+        // an IRET with NT set switch tasks.
+        L::Transfer { cs: Some(_), .. } | L::CheckTaskReturn => ALL,
+        L::Transfer { cs: None, .. } => 0,
+        // SDM Vol 2A CMPS, Vol 2B SCAS: they write the six, and REPE/REPNE
+        // test ZF (Vol 2B REP, Operation); NEC REPC/REPNC test CY (NEC UM
+        // p. 12-14). MOVS, STOS, LODS, INS and OUTS read none.
+        L::String { kind, .. } => match kind {
+            StrOp::Cmps | StrOp::Scas => ALL,
+            _ => 0,
+        },
+        L::WrappedString { kind, mode, .. } => {
+            if matches!(kind, StrOp::Cmps | StrOp::Scas) || mode.carry() {
+                ALL
+            } else {
+                0
+            }
+        }
+        // A coprocessor escape runs in a helper, as `X87` does.
+        L::Coprocessor { .. } | L::Coprocessor20 { .. } | L::Fpo2Escape20 { .. } => ALL,
+        // Address formation, segment and descriptor-table loads, stack
+        // transfers, system-register moves, privilege and alignment gates:
+        // their faults leave through an exit. CPUID, INVD/WBINVD, INVLPG,
+        // PUSHA/POPA, ENTER/LEAVE and RET leave the six unchanged (SDM Vol 2A
+        // CPUID, ENTER, INVD, INVLPG, LEAVE; Vol 2B PUSHA, POPA, RET, WBINVD).
+        // For MOV to/from CR and DR, SDM Vol 2B MOV (Control/Debug Registers),
+        // Flags Affected, leaves the six undefined; the engine's policy is to
+        // leave them unchanged (interp/legacy.rs), so these ops read none.
+        L::I486Gate
+        | L::I486Cpuid { .. }
+        | L::I486Invalidate
+        | L::SharedWalk
+        | L::Checkpoint
+        | L::LiveField { .. }
+        | L::Address { .. }
+        | L::Flat32Address { .. }
+        | L::SegmentedAddress { .. }
+        | L::ReadSelector { .. }
+        | L::LoadSegment { .. }
+        | L::Push { .. }
+        | L::Pop { .. }
+        | L::AdjustStack { .. }
+        | L::All { .. }
+        | L::Return { .. }
+        | L::Enter { .. }
+        | L::Leave { .. }
+        | L::Table { .. }
+        | L::ReadControl { .. }
+        | L::WriteControl { .. }
+        | L::ReadDebugTest { .. }
+        | L::WriteDebugTest { .. }
+        | L::LoadMsw { .. }
+        | L::ClearTs
+        | L::ReadSystemSegment { .. }
+        | L::LoadSystemSegment { .. }
+        | L::Bound { .. }
+        | L::Refuse { .. }
+        | L::CoprocessorOverrun { .. }
+        | L::DirectStackAddress { .. }
+        | L::FusedPush { .. }
+        | L::FusedPop { .. }
+        | L::FusedPush20 { .. }
+        | L::FusedPop20 { .. }
+        | L::WrappedLoad { .. }
+        | L::WrappedStore { .. }
+        | L::InhibitIrq20
+        | L::HoldExternal20
+        | L::Privileged { .. }
+        | L::LockedTransfer
+        | L::InvalidatePage { .. } => 0,
+    }
+}
+
 /// Flags consumed as data, plus conservative barriers for helpers and flag writers
 /// whose recovery cannot use the straight-line ALU recipe. Enumerate every op so
 /// adding an IR operation requires reviewing its flag inputs and fault behaviour.
@@ -2057,7 +2236,7 @@ pub(crate) fn cond_reads(cond: Cond) -> u8 {
 pub(crate) fn op_reads(op: &IrOp) -> u8 {
     use IrOp::*;
     match op {
-        Legacy(_) => 0b11_1111,
+        Legacy(op) => legacy_reads(op),
         // SDM Vol 1 Appendix A Table A-2: Jcc/SETcc/CMOVcc test condition flags.
         Branch { cond, .. } | GetCond { cond, .. } => cond_reads(*cond),
         // SDM Vol 1 Appendix A Table A-2: ADC/SBB test CF.

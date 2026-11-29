@@ -260,7 +260,7 @@ plan_legacy() {
     add_corpus_fetch
     commands+=(
         "SS286_REQUIRED=1 $shell_prefix cargo nextest run --profile fast --locked --workspace --features x86jit-tests/unicorn --no-fail-fast$test_args -E '${filter# | }'"
-        "$shell_prefix cargo nextest run --profile fast --locked -p x86jit-core -p x86jit-tests --features x86jit-tests/unicorn --no-fail-fast --lib"
+        "$shell_prefix cargo nextest run --profile fast --locked -p x86jit-core -p x86jit-cranelift -p x86jit-tests --features x86jit-tests/unicorn --no-fail-fast --lib"
         'bash scripts/ci-gate.sh cross aarch64-unknown-linux-gnu'
         'bash scripts/ci-gate.sh cross x86_64-unknown-linux-gnu'
     )

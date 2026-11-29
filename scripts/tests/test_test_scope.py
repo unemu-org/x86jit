@@ -393,7 +393,8 @@ class Plans(unittest.TestCase):
         for name in ("jit", "differential", "differential32", "fuzz", "mt", "corpus"):
             self.assertNotIn(name, modules | whole)
         self.assertIn("nix develop --no-update-lock-file --command cargo nextest run "
-                      "--profile fast --locked -p x86jit-core -p x86jit-tests --features x86jit-tests/unicorn "
+                      "--profile fast --locked -p x86jit-core -p x86jit-cranelift -p x86jit-tests "
+                      "--features x86jit-tests/unicorn "
                       "--no-fail-fast --lib", plan)
         for target in ("aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"):
             self.assertIn(f"bash scripts/ci-gate.sh cross {target}", plan)
