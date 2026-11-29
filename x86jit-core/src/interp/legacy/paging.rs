@@ -327,6 +327,14 @@ fn lane_proof<const ROUTED: bool, const ORDER: u8>(
         } else {
             AccessKind::Read
         };
+        let held = cell.borrow().entries[Tlb::index(linear as u32)].is_some_and(|e| {
+            e.page == page
+                && permitted(cpu, kind, privilege, e.rights)
+                && (!write || e.translation.pte & DIRTY != 0)
+        });
+        if !held && walk_faults(cpu, mem, linear as u32, kind, privilege) {
+            return None;
+        }
         {
             let tlb = &mut *cell.borrow_mut();
             let index = Tlb::index(linear as u32);
@@ -372,6 +380,33 @@ fn lane_proof<const ROUTED: bool, const ORDER: u8>(
         write,
         supervisor,
     })
+}
+
+/// Whether the walk of `linear` for `access` at `privilege` would fault: a
+/// table entry not present, or rights that refuse the access (the tests of
+/// `translate_linear`). A lane takes such an access as a miss before it
+/// walks, without making the fault, whose exit carries boxed metadata: the
+/// transaction path then makes it, once. The table reads have no effect.
+fn walk_faults<const ROUTED: bool, const ORDER: u8>(
+    cpu: &mut CpuState,
+    mem: &impl LegacyMemory<ROUTED, ORDER>,
+    linear: u32,
+    access: AccessKind,
+    privilege: Privilege,
+) -> bool {
+    // 80386 PRM §5.2, Figs. 5-8–10 pp. 5-7–9: two levels, 4 KiB frames.
+    let pde_address = (cpu.legacy.cr3 & FRAME) + 4 * (linear >> 22);
+    let Ok(pde) = table_read(cpu, mem, linear, pde_address, PagingWalkLevel::Directory) else {
+        return true;
+    };
+    if pde & PRESENT == 0 {
+        return true;
+    }
+    let pte_address = (pde & FRAME) + 4 * ((linear >> 12) & 0x3ff);
+    let Ok(pte) = table_read(cpu, mem, linear, pte_address, PagingWalkLevel::Table) else {
+        return true;
+    };
+    pte & PRESENT == 0 || !permitted(cpu, access, privilege, pde & pte)
 }
 
 /// The stop of a strict lane's unproved access; never leaves the lane.
@@ -2089,53 +2124,132 @@ pub(crate) struct Transaction {
     inputs: Option<Box<CpuState>>,
     task_phase: Option<(tasks::Stage, usize, usize)>,
     pending_mmio_linear: Option<u32>,
+    /// The preview's copy of the walk's temporaries (`execute_with_retry`).
+    preview_temps: Vec<u64>,
 }
 
 std::thread_local! {
-    /// The buffers of the last transaction this thread completed
-    /// (`Transaction::recycle`), emptied, for the next one.
-    static SPARE_TRANSACTION: Cell<Option<Transaction>> = const { Cell::new(None) };
+    /// The last transaction this thread completed (`Attempt::recycle`),
+    /// emptied in place, for the next instruction: its box moves, never the
+    /// transaction.
+    static SPARE_TRANSACTION: Cell<Option<Box<std::cell::RefCell<Transaction>>>> =
+        const { Cell::new(None) };
 }
 
-impl Transaction {
-    /// A new transaction over the mapping `mapping_identity`, still preparing:
-    /// the default, with the emptied buffers of the last one this thread
-    /// completed, so a steady stream of instructions allocates none.
-    fn begin(mapping_identity: std::sync::Arc<()>, device_dummy: bool) -> Self {
-        Self {
-            mapping_identity: Some(mapping_identity),
-            preparing: true,
-            device_dummy,
-            ..SPARE_TRANSACTION.take().unwrap_or_default()
+/// The transaction of one attempt of an instruction or a delivery: the
+/// retained one it resumes, or for a new one the thread's spare, so that a
+/// steady stream of instructions allocates nothing and moves only a box.
+/// An attempt lives in one call's frame; the retained transaction moves in
+/// once, unboxed, so that resuming one allocates nothing either.
+#[allow(clippy::large_enum_variant)]
+enum Attempt {
+    New(Box<std::cell::RefCell<Transaction>>),
+    Resumed(std::cell::RefCell<Transaction>),
+}
+
+impl std::ops::Deref for Attempt {
+    type Target = std::cell::RefCell<Transaction>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::New(tx) => tx,
+            Self::Resumed(tx) => tx,
+        }
+    }
+}
+
+impl Attempt {
+    /// `retained`, or a new transaction, still preparing (the spare is
+    /// emptied when it is kept, `recycle`).
+    #[inline(always)]
+    fn begin(retained: Option<Transaction>, device_dummy: bool) -> Self {
+        match retained {
+            Some(tx) => Self::Resumed(std::cell::RefCell::new(tx)),
+            None => {
+                let mut tx = SPARE_TRANSACTION.take().unwrap_or_default();
+                let fresh = tx.get_mut();
+                fresh.preparing = true;
+                fresh.device_dummy = device_dummy;
+                Self::New(tx)
+            }
         }
     }
 
-    /// Keep a completed transaction's buffers, emptied, for the next `begin`.
+    /// Keep a completed attempt's buffers, emptied, for the next `begin`.
+    #[inline(always)]
     fn recycle(self) {
+        let mut spare = match self {
+            Self::New(tx) => tx,
+            // A resumed transaction's buffers replace the spare's, which its
+            // retention left empty (`retain`).
+            Self::Resumed(tx) => match SPARE_TRANSACTION.take() {
+                Some(mut spare) => {
+                    *spare.get_mut() = tx.into_inner();
+                    spare
+                }
+                None => Box::new(tx),
+            },
+        };
+        spare.get_mut().clear();
+        SPARE_TRANSACTION.set(Some(spare));
+    }
+
+    /// The transaction to retain for the instruction's retry, over the
+    /// mapping of `memory`. Only `&mut Memory` replaces the mapping, so it
+    /// is the one this attempt began over.
+    #[cold]
+    fn retain(self, memory: &Memory) -> Transaction {
+        let mut tx = match self {
+            Self::New(mut boxed) => {
+                let tx = std::mem::take(boxed.get_mut());
+                SPARE_TRANSACTION.set(Some(boxed));
+                tx
+            }
+            Self::Resumed(tx) => tx.into_inner(),
+        };
+        if tx.mapping_identity.is_none() {
+            tx.mapping_identity = Some(memory.mapping_identity());
+        }
+        tx
+    }
+}
+
+impl Transaction {
+    /// Empty every buffer in place and reset the rest, as `default` would.
+    fn clear(&mut self) {
         let Self {
-            mut plans,
-            mut spans,
-            mut overlay,
-            mut reads,
-            mut prepared_reads,
-            mut writes,
-            ..
-        } = self;
-        plans.clear();
-        spans.clear();
-        overlay.clear();
-        reads.clear();
-        prepared_reads.clear();
-        writes.clear();
-        SPARE_TRANSACTION.set(Some(Self {
+            mapping_identity,
             plans,
             spans,
             overlay,
+            preparing,
+            device_dummy,
+            frame_reads,
             reads,
             prepared_reads,
             writes,
-            ..Self::default()
-        }));
+            read_cursor,
+            write_cursor,
+            inputs,
+            task_phase,
+            pending_mmio_linear,
+            preview_temps: _,
+        } = self;
+        *mapping_identity = None;
+        plans.clear();
+        spans.clear();
+        overlay.clear();
+        *preparing = false;
+        *device_dummy = false;
+        *frame_reads = false;
+        reads.clear();
+        prepared_reads.clear();
+        writes.clear();
+        *read_cursor = 0;
+        *write_cursor = 0;
+        *inputs = None;
+        *task_phase = None;
+        *pending_mmio_linear = None;
     }
 
     /// The spans of the plan at `at` in `plans`.
@@ -2170,7 +2284,9 @@ impl Transaction {
     }
 
     pub(crate) fn matches_memory(&self, memory: &Memory) -> bool {
-        same_arc(&self.mapping_identity, &Some(memory.mapping_identity()))
+        self.mapping_identity
+            .as_ref()
+            .is_some_and(|identity| memory.is_mapping_identity(identity))
     }
 
     pub(crate) fn pending_mmio_linear_address(&self) -> Option<u32> {
@@ -2314,29 +2430,18 @@ fn finish_plan<const ROUTED: bool, const ORDER: u8>(
     Ok(!dirtied)
 }
 
-/// Temporaries kept on the stack (`with_preview_temps`, `with_zeroed_temps`);
-/// more go on the heap. A block numbers its temporaries per instruction and
-/// keeps the largest count.
+/// Temporaries kept on the stack (`with_zeroed_temps`); more go on the
+/// heap. A block numbers its temporaries per instruction and keeps the
+/// largest count.
 const INLINE_TEMPS: usize = 64;
 
-/// Run `f` on a copy of the walk's temporaries, which a preview must leave
-/// as they were.
-#[inline(always)]
-fn with_preview_temps<R>(temps: &[u64], f: impl FnOnce(&mut [u64]) -> R) -> R {
-    if temps.len() <= INLINE_TEMPS {
-        let mut copy = [0; INLINE_TEMPS];
-        let copy = &mut copy[..temps.len()];
-        copy.copy_from_slice(temps);
-        f(copy)
-    } else {
-        f(&mut temps.to_vec())
-    }
-}
-
-/// Run `f` on `count` zeroed temporaries.
+/// Run `f` on `count` zeroed temporaries, zeroing no more than a singleton
+/// block of a few temporaries needs.
 #[inline(always)]
 fn with_zeroed_temps<R>(count: usize, f: impl FnOnce(&mut [u64]) -> R) -> R {
-    if count <= INLINE_TEMPS {
+    if count <= 16 {
+        f(&mut [0; 16][..count])
+    } else if count <= INLINE_TEMPS {
         f(&mut [0; INLINE_TEMPS][..count])
     } else {
         f(&mut vec![0; count])
@@ -2411,10 +2516,10 @@ where
             cpu,
             task_switch,
         );
-        let tx = std::cell::RefCell::new(retained.unwrap_or_else(|| {
-            Transaction::begin(
-                original.raw().mapping_identity(),
-                ir.ops.iter().all(|op| match op {
+        let tx = Attempt::begin(
+            retained,
+            !resuming
+                && ir.ops.iter().all(|op| match op {
                     IrOp::Legacy(op) => matches!(
                         op,
                         L::Checkpoint
@@ -2441,8 +2546,7 @@ where
                     IrOp::Jump { .. } | IrOp::Branch { .. } => false,
                     _ => true,
                 }),
-            )
-        }));
+        );
         {
             let mut tx = tx.borrow_mut();
             // Task continuations resume their saved phase; ordinary instructions
@@ -2464,6 +2568,10 @@ where
         mem.writes = original.writes;
         mem.paging.transaction = Some(&tx);
         mem.paging.tlb = original.tlb();
+        // The instruction's state before it runs: the preview's rollback
+        // image, and the commit's, which that rollback restores. Taken once,
+        // in place.
+        let before_commit = Destinations::of(cpu, groups);
         if !resuming || tx.borrow().preparing {
             if resuming {
                 tx.borrow_mut().prepared_reads.clear();
@@ -2473,7 +2581,7 @@ where
             // back from its images: only the groups its ops write and the
             // ledger change (`Groups::written`), so restoring both is the
             // copy it ran on.
-            let destinations = Destinations::of(cpu, groups);
+            let destinations = &before_commit;
             let ledger = Ledger::of(cpu, groups);
             #[cfg(debug_assertions)]
             let untouched = Untouched::of(cpu);
@@ -2488,21 +2596,25 @@ where
             };
             let guard = PreviewGuard {
                 cpu: &mut *cpu,
-                destinations: &destinations,
+                destinations,
                 ledger: &ledger,
             };
-            let preview = with_preview_temps(temps, |preview_temps| {
-                execute_instruction::<ROUTED, ORDER, true, V86>(
-                    block,
-                    ir,
-                    guard.cpu,
-                    &mem,
-                    preview_temps,
-                    context,
-                    &mut preview_tasks,
-                )
-            });
+            // The preview runs on a copy of the temporaries, kept in the
+            // transaction's buffer.
+            let mut preview_temps = std::mem::take(&mut tx.borrow_mut().preview_temps);
+            preview_temps.clear();
+            preview_temps.extend_from_slice(temps);
+            let preview = execute_instruction::<ROUTED, ORDER, true, V86>(
+                block,
+                ir,
+                guard.cpu,
+                &mem,
+                &mut preview_temps,
+                context,
+                &mut preview_tasks,
+            );
             std::mem::forget(guard);
+            tx.borrow_mut().preview_temps = preview_temps;
             #[cfg(debug_assertions)]
             untouched.check(cpu, groups);
             destinations.restore(cpu);
@@ -2510,13 +2622,13 @@ where
                 if tx.borrow().frame_reads && matches!(exit, Exit::MmioRead { .. }) {
                     retain_frame_answers(cpu, &ledger);
                     tx.borrow_mut().inputs = Some(Box::new(cpu.clone()));
-                    *retry = Some(tx.into_inner());
+                    *retry = Some(tx.retain(original.raw()));
                     return Err(exit);
                 }
                 ledger.restore(cpu);
                 if !preview_tasks.committed {
                     publish_cr2(cpu, &exit);
-                    tx.into_inner().recycle();
+                    tx.recycle();
                     return Err(exit);
                 }
                 // Hardware task switches have their own commit boundary. Replay the
@@ -2528,11 +2640,11 @@ where
             match finish_plan(cpu, &mem, &tx) {
                 Ok(true) => {}
                 Ok(false) => {
-                    tx.into_inner().recycle();
+                    tx.recycle();
                     continue;
                 }
                 Err(exit) => {
-                    tx.into_inner().recycle();
+                    tx.recycle();
                     return Err(exit);
                 }
             }
@@ -2540,7 +2652,11 @@ where
             tx.preparing = false;
             tx.read_cursor = 0;
         }
-        let before_commit = Destinations::of(cpu, groups);
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            before_commit == Destinations::of(cpu, groups),
+            "the commit's image is the preview's"
+        );
         #[cfg(debug_assertions)]
         let untouched = Untouched::of(cpu);
         let result = execute_instruction::<ROUTED, ORDER, true, V86>(
@@ -2562,9 +2678,9 @@ where
                     Exit::MmioRead { .. } | Exit::MmioWrite { .. } | Exit::UnmappedMemory { .. }
                 ) {
                     tx.borrow_mut().inputs = Some(Box::new(cpu.clone()));
-                    *retry = Some(tx.into_inner());
+                    *retry = Some(tx.retain(original.raw()));
                 } else {
-                    tx.into_inner().recycle();
+                    tx.recycle();
                 }
                 return Err(exit);
             }
@@ -2580,7 +2696,7 @@ where
                 restore_destinations(cpu, &before_commit);
             }
             tx.borrow_mut().inputs = Some(Box::new(cpu.clone()));
-            *retry = Some(tx.into_inner());
+            *retry = Some(tx.retain(original.raw()));
             return Err(exit);
         }
         cpu.rip = next_ip;
@@ -2603,7 +2719,7 @@ where
                 pending_mmio_linear: None,
             }
         });
-        tx.into_inner().recycle();
+        tx.recycle();
         return Ok((outcome, input));
     }
 }
@@ -3051,7 +3167,10 @@ fn op_writes(op: &IrOp) -> Groups {
         | IrOp::Lahf
         | IrOp::Sahf
         | IrOp::Bcd { .. }
-        | IrOp::Fence { .. } => Groups::CORE,
+        | IrOp::Fence { .. }
+        | IrOp::Hlt => Groups::CORE,
+        // IN keeps its pending input (`CpuState::pending_port_in`).
+        IrOp::PortIo { .. } => Groups::IO,
         IrOp::WriteReg { reg, .. } if reg.gpr_index().is_some() || *reg == Reg::Rip => Groups::CORE,
         IrOp::WriteReg { .. } => Groups::SEGMENTS,
         IrOp::X87 { .. } => Groups::X87,
@@ -3074,10 +3193,9 @@ fn op_writes(op: &IrOp) -> Groups {
             | L::FusedPush { .. }
             | L::FusedPop { .. }
             | L::Table { load: false, .. }
-            // A test that raises its fault, or nothing.
-            | L::Privileged {
-                kind: legacy::PrivilegeCheck::Cpl0 | legacy::PrivilegeCheck::Iopl,
-            }
+            // A test that raises its fault, or nothing; the I/O permission
+            // tests read the TSS and its bitmap only.
+            | L::Privileged { .. }
             | L::Coprocessor { .. }
             | L::Transfer { cs: None, .. }
             | L::Return { far: false, .. } => Groups::CORE,
@@ -3093,6 +3211,17 @@ fn op_writes(op: &IrOp) -> Groups {
             L::Iret { .. } | L::CheckTaskReturn => Groups::SEGMENTS
                 .with(Groups::LEDGER)
                 .with(Groups::NESTED_RETURN),
+            // MOV from CRn, DRn or TRn writes a temporary; INVLPG, INVD and
+            // WBINVD change only the TLB.
+            L::ReadControl { .. }
+            | L::ReadDebugTest { .. }
+            | L::InvalidatePage { .. }
+            | L::I486Invalidate => Groups::CORE,
+            // MOV to CR0 and CLTS write CR0 (`legacy::write_cr0`, which
+            // enters CPL 0 when PE changes, as for LMSW); MOV to CR3 and to
+            // a debug or test register write that register only.
+            L::WriteControl { .. } | L::ClearTs => Groups::CONTROL.with(Groups::SEGMENTS),
+            L::WriteDebugTest { .. } => Groups::CONTROL,
             L::Table { load: true, .. } => Groups::TABLES,
             L::LoadSystemSegment { .. } => Groups::TABLES.with(Groups::LEDGER),
             // LMSW writes CR0, and `legacy::write_cr0` enters CPL 0 when PE
@@ -3109,6 +3238,7 @@ fn op_writes(op: &IrOp) -> Groups {
 /// `CpuState` fields of its [`Groups`], outside the bus-handoff [`Ledger`].
 /// Fixed-size and allocation-free.
 #[derive(Clone, Copy)]
+#[cfg_attr(debug_assertions, derive(PartialEq))]
 pub(super) struct Destinations {
     core: Core,
     io: Option<Io>,
@@ -3121,14 +3251,31 @@ pub(super) struct Destinations {
 impl Destinations {
     #[inline(always)]
     pub(super) fn of(cpu: &CpuState, groups: Groups) -> Self {
-        Self {
+        // Each group is copied into its place, once.
+        let mut image = Self {
             core: Core::of(cpu),
-            io: groups.has(Groups::IO).then(|| Io::of(cpu)),
-            segments: groups.has(Groups::SEGMENTS).then(|| Segments::of(cpu)),
-            tables: groups.has(Groups::TABLES).then(|| Tables::of(cpu)),
-            control: groups.has(Groups::CONTROL).then(|| Control::of(cpu)),
-            x87: groups.has(Groups::X87).then(|| X87::of(cpu)),
+            io: None,
+            segments: None,
+            tables: None,
+            control: None,
+            x87: None,
+        };
+        if groups.has(Groups::IO) {
+            image.io = Some(Io::of(cpu));
         }
+        if groups.has(Groups::SEGMENTS) {
+            image.segments = Some(Segments::of(cpu));
+        }
+        if groups.has(Groups::TABLES) {
+            image.tables = Some(Tables::of(cpu));
+        }
+        if groups.has(Groups::CONTROL) {
+            image.control = Some(Control::of(cpu));
+        }
+        if groups.has(Groups::X87) {
+            image.x87 = Some(X87::of(cpu));
+        }
+        image
     }
 
     #[inline(always)]
@@ -3170,10 +3317,15 @@ pub(super) struct Ledger {
 impl Ledger {
     #[inline(always)]
     pub(super) fn of(cpu: &CpuState, groups: Groups) -> Self {
-        Self {
+        // The entries, 1 KiB, are copied into their place, once.
+        let mut image = Self {
             head: LedgerHead::of(cpu),
-            parts: groups.has(Groups::LEDGER).then(|| LedgerParts::of(cpu)),
+            parts: None,
+        };
+        if groups.has(Groups::LEDGER) {
+            image.parts = Some(LedgerParts::of(cpu));
         }
+        image
     }
 
     #[inline(always)]
@@ -3403,9 +3555,7 @@ pub(crate) fn deliver_interrupt<const ROUTED: bool, const ORDER: u8>(
         }
         let retained = retry.take();
         let resuming = retained.is_some();
-        let tx = std::cell::RefCell::new(
-            retained.unwrap_or_else(|| Transaction::begin(memory.mapping_identity(), false)),
-        );
+        let tx = Attempt::begin(retained, false);
         {
             let mut tx = tx.borrow_mut();
             // Task continuations resume their saved phase; ordinary instructions
@@ -3451,18 +3601,18 @@ pub(crate) fn deliver_interrupt<const ROUTED: bool, const ORDER: u8>(
             if let Err(exit) = preview {
                 if !preview_tasks.committed {
                     publish_cr2(cpu, &exit);
-                    tx.into_inner().recycle();
+                    tx.recycle();
                     return Err(exit);
                 }
             }
             match finish_plan(cpu, &mem, &tx) {
                 Ok(true) => {}
                 Ok(false) => {
-                    tx.into_inner().recycle();
+                    tx.recycle();
                     continue;
                 }
                 Err(exit) => {
-                    tx.into_inner().recycle();
+                    tx.recycle();
                     return Err(exit);
                 }
             }
@@ -3497,11 +3647,11 @@ pub(crate) fn deliver_interrupt<const ROUTED: bool, const ORDER: u8>(
                 Exit::MmioRead { .. } | Exit::MmioWrite { .. } | Exit::UnmappedMemory { .. }
             ) {
                 tx.borrow_mut().inputs = Some(Box::new(cpu.clone()));
-                *retry = Some(tx.into_inner());
+                *retry = Some(tx.retain(memory));
                 return result;
             }
         }
-        tx.into_inner().recycle();
+        tx.recycle();
         return result;
     }
 }
@@ -3755,8 +3905,6 @@ pub(crate) fn execute_retained<const ROUTED: bool, const ORDER: u8, const V86: b
     if let Some(result) = lane {
         return result.map(|outcome| (outcome, None));
     }
-    let mut mem = LegacyAccess::<ROUTED, ORDER, true>::new(memory, u32::MAX);
-    mem.paging.tlb = Some(tlb);
     let view = InstructionView {
         guest_start: ir.guest_start,
         guest_len: ir.guest_len,
@@ -3764,6 +3912,23 @@ pub(crate) fn execute_retained<const ROUTED: bool, const ORDER: u8, const V86: b
         proven: false,
     };
     with_zeroed_temps(ir.temp_count as usize, |scratch| {
+        if !iret && tlb_shape(&ir.ops) {
+            if let Some(result) = execute_tlb_fast::<ROUTED, ORDER, V86>(
+                ir,
+                &view,
+                cpu,
+                memory,
+                scratch,
+                context,
+                task_switch,
+                retry,
+                tlb,
+            ) {
+                return result.map(|outcome| (outcome, None));
+            }
+        }
+        let mut mem = LegacyAccess::<ROUTED, ORDER, true>::new(memory, u32::MAX);
+        mem.paging.tlb = Some(tlb);
         execute_with_retry::<ROUTED, ORDER, true, V86>(
             ir,
             &view,
@@ -3776,6 +3941,102 @@ pub(crate) fn execute_retained<const ROUTED: bool, const ORDER: u8, const V86: b
             retry,
         )
     })
+}
+
+/// An instruction of the `tlb_shape` without the operand transaction, once,
+/// when `tlb_lane` proves each access as it is made: the string elements,
+/// port handoffs and software interrupts that run on their own, and in the
+/// ordinary walk the segment-register loads from memory (POP Sreg, LDS,
+/// LES) and the `Fast` instructions whose operand page the TLB did not hold
+/// and that are `tlb_shape`s (one access, which the lane walks for). An
+/// interrupt takes the lane only through an interrupt or trap gate that the
+/// TLB already holds (`deliver_fast` names why a task gate does not): the
+/// gate is peeked at without a walk, so a refusal changes nothing, and read
+/// again inside the lane. A miss or an exit restores the inputs and returns None: the
+/// transaction path then runs the instruction, faults included.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_tlb_fast<const ROUTED: bool, const ORDER: u8, const V86: bool>(
+    block: &IrBlock,
+    view: &InstructionView<'_>,
+    cpu: &mut CpuState,
+    memory: &Memory,
+    temps: &mut [u64],
+    context: MachineContext,
+    task_switch: &mut tasks::SwitchState,
+    retry: &Option<Transaction>,
+    tlb: &std::cell::RefCell<Tlb>,
+) -> Option<Result<Outcome, Exit>> {
+    debug_assert!(tlb_shape(view.ops));
+    if !tlb_lane_admits(cpu, memory, task_switch, retry)
+        || cpu.pending_port_in.is_some()
+        || cpu.port_string_in.is_some()
+    {
+        return None;
+    }
+    let vector = view.ops.iter().find_map(|op| match op {
+        IrOp::Legacy(L::Interrupt { vector, .. }) => Some(*vector),
+        _ => None,
+    });
+    if let Some(vector) = vector {
+        // The gate type, bits 12:8 of its high doubleword (80386 PRM §9.5
+        // Fig. 9-3 p. 9-7): 6/7 and 14/15 are interrupt and trap gates.
+        let offset = u32::from(vector) * 8;
+        if offset + 7 > u32::from(cpu.legacy.idtr.limit) {
+            return None;
+        }
+        let high = cpu.legacy.idtr.base.wrapping_add(offset).wrapping_add(4);
+        let window = fast_window(
+            cpu,
+            memory,
+            &tlb.borrow(),
+            u64::from(high),
+            4,
+            AccessKind::Read,
+            Privilege::Supervisor,
+        )?;
+        let image = memory.read(window.bus, 4).ok()?;
+        if !matches!((image >> 8) & 0x17, 6 | 7) {
+            return None;
+        }
+    }
+    let result = tlb_lane::<ROUTED, ORDER, Outcome>(
+        cpu,
+        memory,
+        tlb,
+        task_switch,
+        false,
+        |cpu, mem, task_switch| {
+            // The test again, inside the lane on its reconciled TLB, as
+            // `deliver_fast` makes it: the gate's page is held, so the read
+            // walks nothing, and a gate another processor has since made a
+            // task gate is a miss.
+            if let Some(vector) = vector {
+                let high = cpu
+                    .legacy
+                    .idtr
+                    .base
+                    .wrapping_add(u32::from(vector) * 8)
+                    .wrapping_add(4);
+                let image = read(cpu, &mem.system(), u64::from(high), 4, AccessKind::Read)?;
+                if !matches!((image >> 8) & 0x17, 6 | 7) {
+                    return Err(fast_miss_exit(cpu));
+                }
+            }
+            execute_instruction::<ROUTED, ORDER, true, V86>(
+                block,
+                view,
+                cpu,
+                mem,
+                temps,
+                context,
+                task_switch,
+            )
+        },
+    )?;
+    count_fast_lane();
+    Some(result)
 }
 
 /// Effect proof for the RAM-free lane (decision-27 interpreter checkpoint).
@@ -4176,6 +4437,9 @@ fn tlb_lane<const ROUTED: bool, const ORDER: u8, T>(
     if !missed && result.is_ok() {
         return Some(result);
     }
+    // The lane restores registers, not RAM: nothing it runs may fail
+    // after its first store.
+    debug_assert!(!tlb.borrow().lane.stored, "a TLB lane failed after a store");
     (
         cpu.gpr,
         cpu.flags,
@@ -4501,6 +4765,10 @@ pub(crate) enum Class {
     /// translation, as the transaction's would (SDM Vol 3A §5.6.1; 80386 PRM
     /// §6.4.1 p. 6-20).
     Fast { write: bool, rmw: bool },
+    /// No operand window is known before the instruction runs, but its
+    /// accesses suit `tlb_lane` (`tlb_shape`): the lane proves each one as
+    /// it is made; a miss or an exit sends it to the transaction lane.
+    Tlb,
 }
 
 /// One instruction of a paged ordinary block, at its `InsnStart` index in the
@@ -4562,6 +4830,122 @@ pub(crate) fn lanes(ir: &IrBlock) -> std::sync::Arc<[Insn]> {
 
 /// The lane class of one instruction's ops (`Class`).
 pub(super) fn classify(ops: &[IrOp]) -> Class {
+    match classify_operand(ops) {
+        Class::Transaction if tlb_shape(ops) => Class::Tlb,
+        class => class,
+    }
+}
+
+/// Whether `tlb_lane` may run an instruction of `ops` in place of the operand
+/// transaction: every access that can miss precedes its first write. Loads,
+/// segment loads (descriptor reads; an accessed bit still to set misses,
+/// `probe_descriptor_cas`), privilege checks (the TSS I/O map), port
+/// handoffs and the reads of MOVS, LODS, CMPS and SCAS come first; then at
+/// most one write, a Store, one MOVS or STOS element, or an interrupt
+/// delivery through a gate (whose helper reads and probes its whole frame
+/// before its first store, `deliver_fast`), and after it only ops that
+/// cannot exit (`exitless`). The lane cannot undo RAM: a miss or an exit
+/// after a write cannot happen, so its replay on the transaction path finds
+/// memory as that path would.
+pub(super) fn tlb_shape(ops: &[IrOp]) -> bool {
+    let mut written = false;
+    for op in ops {
+        if written {
+            if !exitless(op) {
+                return false;
+            }
+            continue;
+        }
+        let (access, writes) = match op {
+            // Registers, flags and temporaries only; a divide error or a
+            // target check is an exit, which the lane does not keep.
+            IrOp::InsnStart { .. }
+            | IrOp::Fence { .. }
+            | IrOp::Div { .. }
+            | IrOp::LoopCx { .. }
+            | IrOp::SetIf { .. }
+            | IrOp::Bcd { .. }
+            | IrOp::Hlt
+            | IrOp::Legacy(L::Loop { .. } | L::AdjustStack { .. }) => (false, false),
+            op if prepares(op) || register_effect(op) => (false, false),
+            // POPF, POPA and LEAVE read their stack slots before they write
+            // registers or flags (`execute_op`).
+            IrOp::Load { .. }
+            | IrOp::Legacy(
+                L::LoadSegment { .. }
+                | L::Privileged { .. }
+                | L::Pop { .. }
+                | L::Leave { .. }
+                | L::Flags { pop: true, .. }
+                | L::All { pop: true, .. }
+                | L::String {
+                    kind: StrOp::Lods | StrOp::Cmps | StrOp::Scas,
+                    ..
+                },
+            ) => (true, false),
+            // A push probes every slot of its frame before its first store
+            // (`push_slots`), PUSHA's eight included.
+            IrOp::Store { .. }
+            | IrOp::PortIo { .. }
+            | IrOp::Legacy(
+                L::String {
+                    kind: StrOp::Movs | StrOp::Stos,
+                    ..
+                }
+                | L::Push { .. }
+                | L::Flags { pop: false, .. }
+                | L::All { pop: false, .. }
+                | L::Interrupt { .. },
+            ) => (true, true),
+            _ => return false,
+        };
+        debug_assert!(!written || !access);
+        written |= writes;
+    }
+    true
+}
+
+/// An op that writes registers, flags or temporaries only and cannot exit:
+/// no address check, target check, divide, live field or model gate.
+fn exitless(op: &IrOp) -> bool {
+    matches!(
+        op,
+        IrOp::InsnStart { .. }
+            | IrOp::Fence { .. }
+            | IrOp::ReadReg { .. }
+            | IrOp::WriteReg { .. }
+            | IrOp::ReadSelector { .. }
+            | IrOp::Add { .. }
+            | IrOp::Adc { .. }
+            | IrOp::Sub { .. }
+            | IrOp::Sbb { .. }
+            | IrOp::And { .. }
+            | IrOp::Or { .. }
+            | IrOp::Xor { .. }
+            | IrOp::Shl { .. }
+            | IrOp::Shr { .. }
+            | IrOp::Sar { .. }
+            | IrOp::Rol { .. }
+            | IrOp::Ror { .. }
+            | IrOp::Rcl { .. }
+            | IrOp::Rcr { .. }
+            | IrOp::DoubleShift { .. }
+            | IrOp::Sext { .. }
+            | IrOp::Mul { .. }
+            | IrOp::GetCond { .. }
+            | IrOp::BitScan { .. }
+            | IrOp::Bt { .. }
+            | IrOp::Bswap { .. }
+            | IrOp::SetCf { .. }
+            | IrOp::SetDf { .. }
+            | IrOp::SetIf { .. }
+            | IrOp::Lahf
+            | IrOp::Sahf
+            | IrOp::Legacy(L::Checkpoint | L::ReadSelector { .. } | L::AdjustStack { .. })
+    )
+}
+
+fn classify_operand(ops: &[IrOp]) -> Class {
     if register_lane(ops) {
         return Class::Registers;
     }
@@ -4904,7 +5288,7 @@ pub(super) fn ordinary_lane(
     }
     match class {
         Class::Registers => (Lane::Registers, None),
-        Class::Transaction => (Lane::Transaction, None),
+        Class::Transaction | Class::Tlb => (Lane::Transaction, None),
         _ if memory.host_fault_recovery() || cpu.mmio_retry_active => (Lane::Transaction, None),
         Class::Fast { rmw: true, .. } if fast_lanes_off() => (Lane::Transaction, None),
         Class::Fast { write, .. } => (Lane::Lazy { write }, None),
@@ -5196,7 +5580,27 @@ mod tests {
             ("jmp tss", &[0xea, 0, 0, 0, 0, 0x20, 0], Groups::ALL),
             ("iretd", &[0xcf], seg),
             ("int", &[0xcd, 0x30], Groups::ALL),
-            ("in", &[0xec], Groups::ALL),
+            ("in", &[0xec], Groups::IO),
+            ("out", &[0xee], Groups::IO),
+            ("hlt", &[0xf4], Groups::CORE),
+            ("mov r cr0", &[0x0f, 0x20, 0xc0], Groups::CORE),
+            (
+                "mov cr0 r",
+                &[0x0f, 0x22, 0xc0],
+                Groups::CONTROL.with(Groups::SEGMENTS),
+            ),
+            (
+                "mov cr3 r",
+                &[0x0f, 0x22, 0xd8],
+                Groups::CONTROL.with(Groups::SEGMENTS),
+            ),
+            (
+                "clts",
+                &[0x0f, 0x06],
+                Groups::CONTROL.with(Groups::SEGMENTS),
+            ),
+            ("mov r dr7", &[0x0f, 0x21, 0xf8], Groups::CORE),
+            ("mov dr0 r", &[0x0f, 0x23, 0xc0], Groups::CONTROL),
             ("insb", &[0x6c], Groups::ALL),
         ];
         let mut answered = cpu.clone();
@@ -5433,9 +5837,10 @@ mod tests {
                 rmw: true
             }
         );
-        // A Store elsewhere, or of another width, is a second operand.
-        assert_eq!(classify(&rmw(t0, 4)), Class::Transaction);
-        assert_eq!(classify(&rmw(t1, 2)), Class::Transaction);
+        // A Store elsewhere, or of another width, is a second operand: the
+        // TLB lane proves both, the read before the write.
+        assert_eq!(classify(&rmw(t0, 4)), Class::Tlb);
+        assert_eq!(classify(&rmw(t1, 2)), Class::Tlb);
         // A flag-setting op before the operand changes more than temporaries.
         assert_eq!(
             classify(&[
@@ -5445,7 +5850,7 @@ mod tests {
                 load(2, t1),
                 write(t2),
             ]),
-            Class::Transaction
+            Class::Tlb
         );
         // Two loads.
         assert_eq!(
@@ -5455,6 +5860,61 @@ mod tests {
                 load(1, t0),
                 load(2, t0),
                 write(t2),
+            ]),
+            Class::Tlb
+        );
+        // An access after a store could miss after a write: the transaction.
+        assert_eq!(
+            classify(&[
+                start(),
+                read(0, Reg::Rcx),
+                store(t0, t0, 4),
+                load(1, t0),
+                write(t1),
+            ]),
+            Class::Transaction
+        );
+        assert_eq!(
+            classify(&[
+                start(),
+                read(0, Reg::Rcx),
+                store(t0, t0, 4),
+                store(t0, t0, 2)
+            ]),
+            Class::Transaction
+        );
+        // After the write, only an op that cannot exit: the lane cannot
+        // undo RAM. A store then a target check is `Fast`, not a TLB shape.
+        assert!(tlb_shape(&[
+            start(),
+            read(0, Reg::Rcx),
+            store(t0, t0, 4),
+            write(t0)
+        ]));
+        assert!(!tlb_shape(&[
+            start(),
+            read(0, Reg::Rcx),
+            store(t0, t0, 4),
+            IrOp::Jump { target: t0 },
+        ]));
+        assert_eq!(
+            classify(&[
+                start(),
+                read(0, Reg::Rcx),
+                store(t0, t0, 4),
+                address(1, t0, SegmentId::Ds, 4, AccessKind::Read),
+            ]),
+            Class::Transaction
+        );
+        // An op of another helper (ENTER) has no TLB lane.
+        assert_eq!(
+            classify(&[
+                start(),
+                IrOp::Legacy(L::Enter {
+                    size: 2,
+                    alloc: 4,
+                    level: 0
+                }),
             ]),
             Class::Transaction
         );
@@ -5477,7 +5937,7 @@ mod tests {
             }
         );
         // A CS check of another value after the load is not the RET's.
-        assert_eq!(classify(&ret(t0)), Class::Transaction);
+        assert_eq!(classify(&ret(t0)), Class::Tlb);
         // MOV DS, AX, and MOV SS, AX, which ends an ordinary block.
         let mov = |segment, inhibit| {
             [
@@ -5491,7 +5951,7 @@ mod tests {
             ]
         };
         assert_eq!(classify(&mov(SegmentId::Ds, false)), Class::Segment);
-        assert_eq!(classify(&mov(SegmentId::Ss, true)), Class::Transaction);
+        assert_eq!(classify(&mov(SegmentId::Ss, true)), Class::Tlb);
     }
 
     #[test]

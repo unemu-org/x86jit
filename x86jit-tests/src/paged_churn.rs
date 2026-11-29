@@ -636,3 +636,245 @@ pub fn expected_retired_contexts(iterations: u32, blocks: u32) -> u64 {
 pub fn expected_retired_wide(iterations: u32, blocks: u32) -> u64 {
     (3 * u64::from(blocks) + 6) * u64::from(iterations) + 1
 }
+
+/// The mixed-mode variant (xj-to9.91): a paged ring-0 loop whose iterations
+/// cross the three regimes of a protected-mode operating system's
+/// V86-to-ring-3 phase. Ring 0 (Flat32) enters V86 by IRETD at IOPL 3; the
+/// V86 body does stack, flags, string, near-call and segment-arithmetic work and
+/// leaves by INT 21h through a DPL-3 interrupt gate (SDM Vol 3B §20.3.1.1);
+/// the ring-0 handler drops the V86 frame and IRETDs to 16-bit protected
+/// code at CPL 3 (Segmented), which runs stack (PUSHA, PUSHF, LEAVE, PUSH and
+/// POP of memory), CLI/STI, DIV, far CALL/RETF, string, LES,
+/// segment-reload and memory operations, an OUT and an IN (IOPL 3, so the
+/// ports reach the embedder as `Exit::PortIo`), and returns to ring 0 by INT
+/// 30h. Every page is user/writable; the loop's code and data fit the TLB.
+///
+/// Layout beyond `setup_with`'s: ring-0 code at 12000h, the V86 body at
+/// 21000h (CS 2100h, DS = ES = SS = 4000h), the handlers at 31000h (INT 21h)
+/// and 31800h (INT 30h), the 16-bit code segments 6Bh at 60000h and 73h at
+/// 68000h, data 7Bh at 70000h and 83h at 90000h, stack 8Bh at A0000h (all
+/// DPL 3, limit FFFFh, 16-bit).
+pub fn setup_os16(model: CpuModel, iterations: u32) -> (Vm, Vcpu) {
+    use iced_x86::code_asm::*;
+    const RING0: u32 = 0x12000;
+    const V86_CODE: u16 = 0x2100;
+    const FROM_V86: u32 = 0x31000;
+    const FROM_RING3: u32 = 0x31800;
+    const CODE16: u16 = 0x6b;
+    const FAR16: u16 = 0x73;
+    const DATA16: u16 = 0x7b;
+    const EXTRA16: u16 = 0x83;
+    const STACK16: u16 = 0x8b;
+    let (vm, mut cpu) = setup_with(model, iterations, FIXED);
+
+    // Ring 0: a little Flat32 work, then IRETD into V86 at IOPL 3.
+    let mut a = CodeAssembler::new(32).unwrap();
+    let mut top = a.create_label();
+    a.set_label(&mut top).unwrap();
+    a.push(ebx).unwrap();
+    a.add(ebp, dword_ptr(0x7000)).unwrap();
+    a.inc(dword_ptr(0x7004)).unwrap();
+    a.pop(ebx).unwrap();
+    a.pushfd().unwrap();
+    a.pushad().unwrap();
+    a.mov(eax, dword_ptr(0x7004)).unwrap();
+    a.xor(edx, edx).unwrap();
+    a.mov(ecx, 7u32).unwrap();
+    a.div(ecx).unwrap();
+    a.mov(dword_ptr(0x700c), edx).unwrap();
+    a.popad().unwrap();
+    a.popfd().unwrap();
+    a.push(0).unwrap(); // GS
+    a.push(0).unwrap(); // FS
+    a.push(u32::from(V86_DS)).unwrap(); // DS
+    a.push(u32::from(V86_DS)).unwrap(); // ES
+    a.push(u32::from(V86_DS)).unwrap(); // SS
+    a.push(0xfffe).unwrap(); // SP
+    a.push(0x2_3002).unwrap(); // EFLAGS: VM, IOPL 3, IF clear
+    a.push(u32::from(V86_CODE)).unwrap(); // CS
+    a.push(0).unwrap(); // IP
+    a.iretd().unwrap();
+    let ring0 = a.assemble(u64::from(RING0)).unwrap();
+    // INT 30h returns to the loop's tail: the iteration count is in RAM
+    // (7008h), as the 16-bit code uses every register.
+    let mut a = CodeAssembler::new(32).unwrap();
+    a.dec(dword_ptr(0x7008)).unwrap();
+    a.jne(u64::from(RING0)).unwrap();
+    a.hlt().unwrap();
+    let tail = RING0 + 0x800;
+    let tail_code = a.assemble(u64::from(tail)).unwrap();
+
+    // V86: memory, stack, a near call, segment arithmetic, string moves.
+    let mut a = CodeAssembler::new(16).unwrap();
+    let mut sub = a.create_label();
+    a.mov(ax, word_ptr(0x100)).unwrap();
+    a.add(ax, 3).unwrap();
+    a.mov(word_ptr(0x100), ax).unwrap();
+    a.push(ax).unwrap();
+    a.push(bx).unwrap();
+    a.pop(bx).unwrap();
+    a.pop(ax).unwrap();
+    a.call(sub).unwrap();
+    a.pushf().unwrap();
+    a.cli().unwrap();
+    a.sti().unwrap();
+    a.popf().unwrap();
+    a.mov(ax, ds).unwrap();
+    a.add(ax, 0x20).unwrap();
+    a.mov(es, ax).unwrap();
+    a.mov(si, 0x200).unwrap();
+    a.mov(di, 0x100).unwrap();
+    a.mov(cx, 4).unwrap();
+    a.cld().unwrap();
+    a.rep().movsw().unwrap();
+    a.lodsw().unwrap();
+    a.stosw().unwrap();
+    a.add(word_ptr(0x102), ax).unwrap();
+    a.int(0x21).unwrap();
+    a.set_label(&mut sub).unwrap();
+    a.inc(dx).unwrap();
+    a.mov(word_ptr(bp + 0x110), dx).unwrap();
+    a.ret().unwrap();
+    let v86 = a.assemble(0).unwrap();
+
+    // From V86: drop its frame (EIP, CS, EFLAGS, ESP, SS, ES, DS, FS, GS:
+    // SDM Vol 3B §20.3.1.1, Figure 20-4) and IRETD to CPL 3, 16-bit code.
+    let mut a = CodeAssembler::new(32).unwrap();
+    a.mov(eax, 0x10u32).unwrap();
+    a.mov(ds, eax).unwrap();
+    a.mov(es, eax).unwrap();
+    a.inc(dword_ptr(MONITOR_COUNTER as u32)).unwrap();
+    a.add(esp, 36).unwrap();
+    a.push(u32::from(STACK16)).unwrap(); // SS
+    a.push(0xfff0).unwrap(); // SP
+    a.push(0x3002).unwrap(); // EFLAGS: IOPL 3, IF clear
+    a.push(u32::from(CODE16)).unwrap(); // CS
+    a.push(0).unwrap(); // IP
+    a.iretd().unwrap();
+    let from_v86 = a.assemble(u64::from(FROM_V86)).unwrap();
+    // From CPL 3: drop EIP, CS, EFLAGS, ESP, SS and take the loop's tail.
+    let mut a = CodeAssembler::new(32).unwrap();
+    a.mov(eax, 0x10u32).unwrap();
+    a.mov(ds, eax).unwrap();
+    a.mov(es, eax).unwrap();
+    a.add(esp, 20).unwrap();
+    a.jmp(u64::from(tail)).unwrap();
+    let from_ring3 = a.assemble(u64::from(FROM_RING3)).unwrap();
+
+    // CPL 3, 16-bit protected (Segmented): the body of a 16-bit
+    // application or driver.
+    let mut a = CodeAssembler::new(16).unwrap();
+    let mut near = a.create_label();
+    a.mov(ax, DATA16 as u32).unwrap();
+    a.mov(ds, ax).unwrap();
+    a.mov(ax, EXTRA16 as u32).unwrap();
+    a.mov(es, ax).unwrap();
+    a.mov(ax, word_ptr(0x10)).unwrap();
+    a.add(ax, bx).unwrap();
+    a.mov(word_ptr(0x12), ax).unwrap();
+    a.inc(word_ptr(0x14)).unwrap();
+    a.push(ax).unwrap();
+    a.push(si).unwrap();
+    a.push(di).unwrap();
+    a.mov(bp, sp).unwrap();
+    a.mov(ax, word_ptr(bp + 2)).unwrap();
+    a.mov(word_ptr(bp + 4), ax).unwrap();
+    a.call(near).unwrap();
+    a.pushf().unwrap();
+    a.cli().unwrap();
+    a.sti().unwrap();
+    a.popf().unwrap();
+    a.pusha().unwrap();
+    a.mov(ax, word_ptr(0x14)).unwrap();
+    a.xor(dx, dx).unwrap();
+    a.mov(cx, 5).unwrap();
+    a.div(cx).unwrap();
+    a.mov(word_ptr(0x1c), dx).unwrap();
+    a.popa().unwrap();
+    a.push(word_ptr(0x10)).unwrap();
+    a.pop(word_ptr(0x1e)).unwrap();
+    // CALL FAR 73h:0 (9A iw iw).
+    a.db(&[0x9a, 0, 0, FAR16 as u8, 0]).unwrap();
+    a.pop(di).unwrap();
+    a.pop(si).unwrap();
+    a.pop(ax).unwrap();
+    a.mov(si, 0x100).unwrap();
+    a.mov(di, 0x200).unwrap();
+    a.mov(cx, 8).unwrap();
+    a.cld().unwrap();
+    a.rep().movsw().unwrap();
+    a.lodsw().unwrap();
+    a.stosw().unwrap();
+    a.mov(cx, 4).unwrap();
+    a.rep().stosw().unwrap();
+    a.push(ds).unwrap();
+    a.push(es).unwrap();
+    a.pop(ds).unwrap();
+    a.pop(es).unwrap();
+    a.les(di, dword_ptr(0x40)).unwrap();
+    a.out(0x80, al).unwrap();
+    a.in_(al, 0x81).unwrap();
+    a.add(word_ptr(di + 0x20).es(), ax).unwrap();
+    a.mov(ax, word_ptr(0x30).es()).unwrap();
+    a.xor(word_ptr(si), ax).unwrap();
+    a.int(0x30).unwrap();
+    a.set_label(&mut near).unwrap();
+    a.push(bp).unwrap();
+    a.mov(bp, sp).unwrap();
+    a.add(word_ptr(0x16), 1).unwrap();
+    a.mov(bx, word_ptr(0x18)).unwrap();
+    a.leave().unwrap();
+    a.ret().unwrap();
+    let code16 = a.assemble(0).unwrap();
+    // The far callee: a frame, a parameter read, RETF.
+    let mut a = CodeAssembler::new(16).unwrap();
+    a.push(bp).unwrap();
+    a.mov(bp, sp).unwrap();
+    a.mov(ax, word_ptr(bp + 6)).unwrap();
+    a.add(word_ptr(0x1a), ax).unwrap();
+    a.pop(bp).unwrap();
+    a.retf().unwrap();
+    let far16 = a.assemble(0).unwrap();
+
+    for (at, code) in [
+        (RING0, &ring0),
+        (tail, &tail_code),
+        (u32::from(V86_CODE) << 4, &v86),
+        (FROM_V86, &from_v86),
+        (FROM_RING3, &from_ring3),
+        (0x6_0000, &code16),
+        (0x6_8000, &far16),
+    ] {
+        vm.write_bytes(u64::from(at), code).unwrap();
+    }
+    // LES DI,[40h] loads 83h:0 (the extra segment, offset 0) under either
+    // data segment: DS and ES swap through the stack before it.
+    for base in [0x7_0040, 0x9_0040] {
+        vm.write_bytes(base, &[0, 0, EXTRA16 as u8, 0]).unwrap();
+    }
+    // GDT entries 13-17 (SDM Vol 3A §3.4.5): DPL-3 16-bit code at 60000h
+    // and 68000h, data at 70000h, 90000h and A0000h, limit FFFFh.
+    for (index, descriptor) in [
+        (13u64, 0x0000_fa06_0000_ffffu64),
+        (14, 0x0000_fa06_8000_ffff),
+        (15, 0x0000_f207_0000_ffff),
+        (16, 0x0000_f209_0000_ffff),
+        (17, 0x0000_f20a_0000_ffff),
+    ] {
+        vm.write_bytes(0x500 + 8 * index, &descriptor.to_le_bytes())
+            .unwrap();
+    }
+    cpu.cpu.legacy.gdtr.limit = 0x8f;
+    // IDT vectors 21h and 30h: 32-bit interrupt gates, DPL 3, to 8:handler.
+    for (vector, handler) in [(0x21u64, FROM_V86), (0x30, FROM_RING3)] {
+        let gate = u64::from(handler & 0xffff)
+            | (8 << 16)
+            | (0xee00 << 32)
+            | (u64::from(handler >> 16) << 48);
+        vm.write_bytes(0x800 + vector * 8, &gate.to_le_bytes())
+            .unwrap();
+    }
+    vm.write_bytes(0x7008, &iterations.to_le_bytes()).unwrap();
+    cpu.cpu.rip = u64::from(RING0);
+    (vm, cpu)
+}

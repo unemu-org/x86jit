@@ -3651,6 +3651,29 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
                 )
             }
             Lane::Transaction => {
+                // A `Tlb` instruction, or a `Fast` one whose operand the TLB
+                // did not hold (`abandon`): the TLB lane walks for it.
+                if let Some((tlb, _, insns)) = self.tlb {
+                    let class = insns[self.start].class;
+                    if class == paging::Class::Tlb
+                        || (matches!(class, paging::Class::Fast { .. })
+                            && paging::tlb_shape(view.ops))
+                    {
+                        if let Some(result) = paging::execute_tlb_fast::<ROUTED, ORDER, V86>(
+                            ir,
+                            view,
+                            cpu,
+                            self.memory,
+                            temps,
+                            context,
+                            self.task_switch,
+                            retry,
+                            tlb,
+                        ) {
+                            return result;
+                        }
+                    }
+                }
                 self.paged.as_mut().expect("paged walk").paging.fast_operand = None;
                 paging::execute_with_retry::<ROUTED, ORDER, true, V86>(
                     ir,

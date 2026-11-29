@@ -61,6 +61,7 @@ x86jit-tests::legacy legacy_census_386::flat32_checked_census_forms_are_equal
 x86jit-tests::legacy legacy_direct_parity::r5_string_families_match_over_ram_and_devices
 x86jit-tests::legacy legacy_i8086::a_locked_odd_word_inside_a_granule_is_atomic
 x86jit-tests::legacy legacy_i8086::every_locked_form_runs_as_its_unlocked_form_or_is_refused
+x86jit-tests::legacy legacy_lazy_lane::the_tlb_lane_runs_a_mixed_mode_loop_as_the_transaction_does
 x86jit-tests::legacy legacy_real_parity::application_real16_forms_have_legacy_parity
 x86jit-tests::legacy legacy_real_parity::application_real16_forms_have_legacy_parity_cpu_model
 x86jit-tests::memory locked_misaligned::machine_i80386::lock_add

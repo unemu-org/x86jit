@@ -48,6 +48,8 @@ enum Variant {
     Stores(u32, u32, paged_churn::Stores),
     // `contexts:B:N`: B resident blocks, N Segmented stamps in turn.
     Contexts(u32, u32),
+    // `os16`: ring 0, V86 and 16-bit CPL 3 in each iteration.
+    Os16,
 }
 
 fn variant(arg: Option<&str>) -> Variant {
@@ -77,6 +79,7 @@ fn variant(arg: Option<&str>) -> Variant {
     match arg {
         "rotate" => Variant::Churn(paged_churn::ROTATE),
         "rotate128" => Variant::Churn(paged_churn::ROTATE_MANY),
+        "os16" => Variant::Os16,
         _ => Variant::Churn(paged_churn::FIXED),
     }
 }
@@ -107,6 +110,7 @@ fn main() {
                 paged_churn::setup_contexts(model, n, blocks, stamps)
             }
             Variant::Churn(rotate) => paged_churn::setup_with(model, n, rotate),
+            Variant::Os16 => paged_churn::setup_os16(model, n),
         };
         #[cfg(feature = "test-hooks")]
         {
@@ -115,7 +119,13 @@ fn main() {
         }
         let host_before = instructions();
         let start = Instant::now();
-        let exit = cpu.run(&vm, None);
+        let mut exit = cpu.run(&vm, None);
+        while let Exit::PortIo { dir, .. } = exit {
+            if dir == x86jit_core::PortDir::In {
+                cpu.complete_port_in(0x5a);
+            }
+            exit = cpu.run(&vm, None);
+        }
         let seconds = start.elapsed().as_secs_f64();
         let host = instructions() - host_before;
         assert!(matches!(exit, Exit::Hlt), "{exit:?}");
@@ -132,6 +142,12 @@ fn main() {
             }
             Variant::Contexts(blocks, _) => {
                 assert_eq!(retired, paged_churn::expected_retired_contexts(n, blocks));
+            }
+            Variant::Os16 => {
+                let mut word = [0; 4];
+                vm.read_bytes(paged_churn::MONITOR_COUNTER, &mut word)
+                    .unwrap();
+                assert_eq!(u32::from_le_bytes(word), n);
             }
             Variant::Churn(rotate) => {
                 assert_eq!(retired, paged_churn::expected_retired_with(n, rotate));
