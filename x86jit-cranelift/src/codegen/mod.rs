@@ -131,6 +131,9 @@ pub struct Helpers {
     /// xj-to9.76: a Machine MOVS, STOS or LODS singleton
     /// (`jit_abi::machine::machine_string`).
     pub machine_string: Helper,
+    /// Decision-34 §5 (J5b): a Machine DS, ES, FS or GS load in protected
+    /// mode (`jit_abi::machine::machine_segment`).
+    pub machine_segment: Helper,
     pub cpuid: Helper,
     pub tsc: Helper,
     pub random: Helper,
@@ -251,6 +254,7 @@ impl Helpers {
             machine_pushf: mk(),
             machine_popf: mk(),
             machine_string: mk(),
+            machine_segment: mk(),
             cpuid: mk(),
             tsc: mk(),
             random: mk(),
@@ -459,9 +463,9 @@ fn translate_block_for_target(
         let end = t.iconst(t.guest_end);
         t.store_cpu(offsets.rip, end);
         if t.machine.is_some() {
-            // Decision-31 §3: a Machine fall-through chains to its static target.
-            let slot = (t.alloc_slot)();
-            t.chain_or_link(slot);
+            // Decision-31 §3: a Machine fall-through chains to its static
+            // target, or after a segment load ends its turn (decision-34 §5).
+            t.machine_fallthrough();
         } else {
             t.ret(RET_CONTINUE);
         }
@@ -5433,8 +5437,8 @@ impl Translator<'_, '_> {
     }
 
     /// The Machine helpers that write none of the six status-flag bytes:
-    /// the checked load, store and store notice, port I/O and the PUSHF
-    /// image (`jit_abi::machine`). Any other helper, POPF's among them, may
+    /// the checked load, store and store notice, port I/O, the PUSHF image
+    /// and the segment load (`jit_abi::machine`). Any other helper, POPF's among them, may
     /// write them and ends `flag_values`.
     fn helper_keeps_flags(&self, addr: u64) -> bool {
         let h = &self.helpers;
@@ -5444,6 +5448,7 @@ impl Translator<'_, '_> {
             h.machine_note.1,
             h.machine_port.1,
             h.machine_pushf.1,
+            h.machine_segment.1,
         ]
         .contains(&addr)
     }

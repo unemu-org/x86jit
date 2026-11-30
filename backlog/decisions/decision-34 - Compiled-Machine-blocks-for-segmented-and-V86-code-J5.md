@@ -725,3 +725,152 @@ question.
    to 6004h) a chained XCHG defers under a DS proof that holds while the only stale proof is a
    later MOV's ES one; unpaged the turn ends, paged (ES checked live) it walks on. It fails in
    lockstep when only the deferred instruction's proofs are tested.
+
+## Implementation notes (2026-11-30, J5b, proposed record diff)
+
+Recorded while implementing J5b (bead xj-to9.100), after J5d, J5e and J5a. It completes J5d note
+4's follow-up. None changes an answered question; note 7 reports a gate miss for the maintainer.
+
+1. **The protected-mode helper (§5).** `load_segment`'s checks are one function,
+   `interp::legacy::protected_load`, with the descriptor read and the refusal passed in: the
+   interpreter passes `descriptor` and `fault`, the helper (`machine_jit::segment_load`, entered
+   through `jit_abi::machine::machine_segment`) a read that needs no walk and a refusal that
+   writes nothing. The descriptor's doublewords are parsed by the interpreter's own
+   `descriptor_cache`. Unpaged, the read is J1's access of RAM or ROM (A20 and the bus mask
+   applied); paged, the page must hit the vCPU's `Tlb` (`paging::compiled_system_translation`:
+   an implicit supervisor read at any CPL, SDM Vol 3A §5.6.1 p. 5-33, so any entry grants it),
+   then its RAM or ROM frame. A page the helper read is filled into the compiled view, and later
+   reads probe the view's supervisor read tag first (the view is a subset of the TLB and of the
+   RAM and ROM regions, decision-32 §3). A doubleword across a page, a TLB miss, a device or a
+   hole, a selector outside its table, a failing type, RPL/DPL or present test, and A clear
+   (SDM Vol 3A §3.4.5.1 p. 3-13) defer at the load's start with nothing written. Otherwise the
+   helper writes the selector and the cache as `install` does. The helper also serves Flat32
+   blocks: there a DS or ES load must keep its cache flat (`legacy::flat32_cache`), because the
+   interpreted walk ends the block after one that does not (`reload_continues`) and the
+   lowering of later DS and ES operands assumes it; FS and GS loads keep the class.
+2. **Real mode and V86 (§5) are inline**: in a Direct block or a big-real Checked block,
+   `reload_real` on the 80386 (the selector, base = selector << 4, the unusable marker
+   cleared, the limit and attributes kept; SDM Vol 3B §23.1.1, decision-18 §1); in an unpaged
+   V86 block, `reload_virtual8086` (base = selector << 4, limit FFFFh, attributes 93h; SDM Vol
+   3B §23.2 p. 23-5, 80386 PRM §15.1.2 pp. 15-2-3). Later operands read the cache live: every
+   class already lowers its data operands from the live cache or selector (§3, J5a note 3,
+   J5d note 3, J5e note 3).
+3. **Real-mode blocks with loads compile (J5d note 4).** A Direct block that holds a shared
+   helper op (a segment load, a far transfer, PUSHF/POPF, ENTER/LEAVE) takes the ordinary
+   Direct walk (`execute_instructions`), and E2 now admits it there too
+   (`compiled::direct_admitted`), from the Direct resolver only: the masked-bus lift (A20 off
+   with a selector above F000h, not `raw_direct`) takes the same walk one instruction at a time
+   and stays interpreted. On that walk IN and OUT are not lowered (the ordinary walk ends at a
+   port exit; the Shared one serves the port in place), and a deferred rest takes the ordinary
+   walk from the instruction (`execute_suffix`), whose REP iterations are steps that retire
+   nothing. The unit is compiled from `direct_unit_ir` as on the Shared walk (J5d note 5).
+4. **Exits after a load (§§5, 7).** The interpreted walk reports a context change where a
+   block that loaded a segment ends (`BlockPass::commit`, `reloaded`), at a completion, a stop
+   or an outcome of the rest after a defer. The compiled block that lowered a load returns
+   `RET_MACHINE_BOUNDARY` with `BOUNDARY_CONTEXT` at every completion (a JMP, Jcc, LOOP, CALL,
+   RET, indirect jump or fall-through), so it never chains or fills a link. A STOP after a
+   completed load returns the walk result of the completed count with the context change, and a
+   DEFER after one marks the rest's outcome changed when it ends with one (a failing rest
+   reports none, as the whole walk's does); both are derived from the IR
+   (`machine_jit::loads_before`): every instruction before the ordinal completed. The
+   dispatcher then reselects the context and identity as after the interpreted walk. A load
+   that changes the class is handled exactly that way: a Segmented state that a DS load makes
+   Flat32, or a big-real Checked state whose DS reload makes every cache reset-style (Direct),
+   runs the rest of its block's ops as lifted, in both tiers, and the next turn derives the new
+   class. A Flat32 DS or ES load that leaves Flat32 defers (note 1).
+5. **What stays interpreted:** SS loads, far transfers, INT n, IRET, gates, task switches (as
+   before); a load whose helper defers (note 1); IN and OUT on the ordinary Direct walk; the
+   80286, CPL 1 and 2, and Scripted mode's J2 class. The defer census gains four causes, "load:
+   descriptor read", "load: fault", "load: accessed clear" and "load: leaves flat32": §5's.
+6. **Measured** (macOS arm64, host instructions per step, median of rounds 2-4; base
+   026918b6). New `machine32_loops` workload `segload`, the memory loop with `MOV DX,DS; MOV
+   DS,DX` at its top (one load in the hot block, 7 retired per iteration), `perf` profile, base
+   → J5b: `machine-real16-bg` 534.6 → 383.2, `machine-bigreal-bg` 717.1 → 306.6,
+   `machine-protected16-bg` 804.8 → 338.6, `machine-paged16-cpl3-bg` 998.3 → 322.2,
+   `machine-protected32seg-bg` 810.3 → 342.5 (interpreted, unchanged: 571.5, 638.2, 716.7,
+   914.4, 722.5). `segmix`: protected16-bg 805.1 → 557.0 (release 795.0 → 556.5),
+   paged16-cpl3-bg 965.3 → 599.5 (release 961.3 → 603.1), protected32seg-bg (release, before
+   the view read of note 1) 798.6 → 590.2. `farseg` (release, before the view read):
+   protected16-bg 1756 → 1631, paged16-cpl3-bg 2055 → 1773, protected32seg-bg 1771 → 1646.
+   Flat32 and real-mode `-bg` register / memory / callret: release +0.4 / +0.4 / +1.2
+   (protected32-bg 18.41 / 31.40 / 62.61 → 18.80 / 31.81 / 63.81, the same in paged32-bg and
+   real16-bg), `perf` −0.2 / −0.2 / −0.6 (18.80 / 31.80 / 63.80 → 18.60 / 31.60 / 63.21): the
+   two profiles disagree in sign, and moving the new E2 and STOP/DEFER code out of line or back
+   to the base's left the release cells where they are, so the release delta is the code
+   partition of the crate, as J5a note 5 found. A sample of `segload` on protected16-bg (before
+   the view read) put 22 % in the reselection (`sync_class`, `derive_legacy_context`), 10 % in
+   the next turn's resolve, 18 % in the helper's two descriptor reads through J1's access (the
+   view read removes most of it: 405 → 349), 6 % in the per-turn Segmented admission scan
+   (`segmented_admitted`, J5a) and the rest in the dispatcher's turn.
+7. **The gate (§10).** `segmix` protected16 ≤ 400 is missed (557) and paged16-cpl3 ≤ 600 is
+   met in the `perf` profile only (599.5; release 603.1). §11's estimate charged each compiled
+   turn about 500; a turn that ends with `BOUNDARY_CONTEXT` also pays the interpreter's forced
+   reselection, about 2,000 host instructions here, and the far pair stays interpreted (§6).
+   Three follow-ups, for the maintainer: a block whose loads all left their register as it was
+   (the same selector and cache: the common reload of the same data segment, and every load in
+   `segmix`) need not end its turn, a bookkeeping change to §5's "the block returns with
+   BOUNDARY_CONTEXT"; a reselection that, for a reduced identity whose class the load cannot
+   change, compares the caches instead of deriving the context again; compiled far transfers
+   (§6). **Amendment (maintainer, 2026-11-30):** the gate miss (557 / 599.5 against 400 / 600)
+   is accepted as land-then-optimise; the reselection cost is follow-up bead xj-to9.110.
+8. **Witnesses.** `machine_j5b_loads` (new): a loop of loads by MOV, POP, LFS, LES and LGS, from
+   the GDT and from an LDT whose descriptors lie in a supervisor-only page, across a page (a
+   doubleword over the boundary) and in a read-only user page, a null DS, a descriptor whose
+   A bit the program clears before each load, one it rewrites after loading it (both tiers keep
+   the loaded cache, SDM Vol 3A §3.4.3 p. 3-8), and at CPL 0 paged a CR3 reload every eighth
+   iteration (the descriptor pages miss), in 16-bit and 16:32 code, paged and unpaged, CPL 0
+   and 3, on the 80386 and the Intel486, Forced (chains on and off), Delayed(1), Delayed(3),
+   Scripted(7), background T1 = 1 and 3, budgets 1, 7 and 1000 and first budgets 0-3, in
+   lockstep with the interpreter; the Forced runs complete most loads compiled ("boundary"
+   chain ends) and defer only for §5's causes; #GP(selector) for a selector past the GDT and
+   the LDT limits, a system descriptor, execute-only code and DPL 0 named with RPL 3, #NP for a
+   segment not present, by MOV, POP and LES, after compiled instructions; one routine under 64
+   data segments loaded in the compiled caller; Flat32 FS, GS, DS and ES loads that keep the
+   class and a DS load that leaves it, then a Segmented block whose DS load makes the state
+   Flat32 again; and INT 80h from ring-3 Segmented code through a DPL-3 gate to a ring-0 flat
+   handler (the TSS's ring-0 stack) and IRETD back, paged and unpaged, 16-bit and 16:32, every
+   mode with chains on, at budgets 1-1000, each run reaching its HLT with both the CPL-3 blocks
+   and the handler compiled. `machine_real_mode`: a loads program in the J5d sweep (A20 on and
+   off, every mode and budget), its blocks compiled with no defer. `machine_big_real`: the same
+   loads in big real mode (with FS and GS unusable at entry too) and unpaged V86 in the J5e
+   sweep, no defer; a big-real state whose DS reload makes it Direct. Skipping the A-bit gate,
+   the Flat32 gate or the real-mode unusable reset fails them. `machine_j5_segmented`,
+   `machine_j34_paged` and the whole legacy suite pass, forced and scripted. Under forced,
+   `legacy_seg16` and `legacy_seg32` compare the state without the retry ledger's dead entries
+   (past `mmio_parts_len`, which the interpreter's descriptor reads leave and a compiled load
+   does not), and `legacy_segment_blocks`' warm-reload witness keeps its lift and reselection
+   counts but not its count of interpreted blocks, one of which now runs compiled.
+9. **On J5a notes 8 and 9 (rebased onto 661726f0).** A block that holds a lowered load never
+   returns `RET_CHAIN`, so it never starts or continues a chain, but it can be a chain's
+   target: a slot filled by a turn that entered it. When such a chained block defers after its
+   load, `stale_proofs` reads the rest's `SegmentedAddress` proofs against the caches as they
+   are after the load, which is exact: the lift baked no proof of a segment the block reloads
+   earlier (its later operands are live `Address` checks), and every other baked proof names
+   a cache the load left alone. A rest walked in the turn reports the load's context change
+   (note 4); a stale rest now ends the turn with it too (`chained_defer` returns the completed
+   count with `context_changed` where the block completed a load, as a STOP does). The J5a
+   chained-defer witnesses deferred at a POP DS, which now completes compiled; they defer at
+   a pair of XCHGs with the stack word instead (`locked_pair`: locked, so always deferred, and
+   a no-op), before the POP DS, so the stale rest still holds the stack proofs of the BP
+   operand, the POP DS and the RET, and their counters assert as before.
+   `a_chained_block_defers_after_a_compiled_segment_load` (new): a chained block loads DS
+   compiled, then defers at a locked XCHG, on one stack (walked in the turn) and after MOV SS
+   to another (the turn ends), with a later DS operand that an unpaged lift bakes; in
+   lockstep in every mode, unpaged and paged, CPL 0 and 3, on the 386 and the Intel486, both
+   kinds of chained DEFER met and the load compiled. With the context change dropped from
+   `chained_defer` the lockstep still holds (the next turn's resolve checks the identity
+   itself), so this part is bookkeeping kept equal to the interpreted walk, not a witnessed
+   correctness fix. 74858160's `real_mode_loader_mix_keeps_multi_instruction_turns` measured
+   the loader's interpreted turns at 1.5 retired each; its segment-load blocks now compile, and
+   what stays interpreted is the INT and far-transfer singletons (6,421 turns, 6,431 retired),
+   so it asserts instead that every one-instruction interpreted turn is such a singleton and
+   that compiled code retires more than four times what those turns do; a page stuck in the
+   one-instruction lowering fails both, and its Checked-walk assertion is unchanged.
+   Measured after the rebase (release, macOS arm64, host instructions per step, median of
+   rounds 2-4): note 9's `popds` (its POP DS now completes compiled) protected16-bg 421.1,
+   paged16-cpl3-bg 399.8, protected32seg-bg 425.2 (note 9: 775.6 / 1026.2 / 780.6); `segload`
+   389.8 / 318.5 / 351.5 / 330.2 / 355.2 (real16, bigreal, protected16, paged16-cpl3,
+   protected32seg); `segmix` 560.4 / 606.0 / 562.8; register / memory / callret protected32-bg
+   and paged32-bg 18.60 / 31.61 / 63.21, real16-bg 20.82 / 36.82 / 63.63, bigreal-bg 21.41 /
+   37.62 / 71.62, protected16-bg 21.41 / 39.82 / 70.64, paged16-cpl3-bg 21.43 / 39.63 / 70.43,
+   protected32seg-bg 19.20 / 37.60 / 68.41.

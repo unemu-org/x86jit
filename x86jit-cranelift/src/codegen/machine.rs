@@ -57,6 +57,16 @@ pub(crate) struct MachineLowering {
     /// proof, and a taken Jcc or checked LOOP target against the live CS
     /// limit.
     segmented: bool,
+    /// A Direct block on the Shared walk (its lift ends in the walk marker);
+    /// the ordinary Direct walk otherwise (J5b).
+    shared: bool,
+    /// A Flat32 block, whose DS and ES loads must stay flat (J5b).
+    flat: bool,
+    /// A DS, ES, FS or GS load has been lowered (decision-34 §5, J5b): every
+    /// completion of the block returns `RET_MACHINE_BOUNDARY` with
+    /// `BOUNDARY_CONTEXT`, as the interpreted walk reports the context
+    /// change where the block ends, and so ends any chain (§7).
+    loaded: bool,
 }
 
 impl MachineLowering {
@@ -78,6 +88,11 @@ impl MachineLowering {
                 .legacy_context
                 .is_some_and(|c| c.regime == x86jit_core::legacy::MachineRegime::Virtual8086),
             segmented: abi::segmented_block(ir),
+            shared: abi::shared_walk(ir),
+            flat: ir
+                .legacy_context
+                .is_some_and(|c| c.segment_class == x86jit_core::SegmentClass::Flat32),
+            loaded: false,
         }
     }
 }
@@ -143,7 +158,7 @@ impl Translator<'_, '_> {
             .unwrap_or(body.len());
         let machine = self.machine.as_ref().unwrap();
         let lowered = if machine.direct {
-            abi::lowered_direct_instruction(&body[..end])
+            abi::lowered_direct_instruction(&body[..end], machine.shared)
         } else if machine.checked {
             abi::lowered_checked_instruction(&body[..end], machine.v86)
         } else if machine.segmented {
@@ -381,6 +396,81 @@ impl Translator<'_, '_> {
                 self.set(*dst, linear);
                 Some(false)
             }
+            // Decision-34 §5 (J5b): a DS, ES, FS or GS load. In real mode
+            // (a Direct block, or a big-real Checked one) inline as
+            // `reload_real` loads it on the 80386: the selector, base =
+            // selector << 4 and the cache usable, the limit and attributes
+            // kept (SDM Vol 3B §23.1.1; decision-18 §1). In V86 inline as
+            // `reload_virtual8086`: base = selector << 4, limit FFFFh, a
+            // writable data segment (SDM Vol 3B §23.2 p. 23-5; 80386 PRM
+            // §15.1.2 pp. 15-2-3). In protected mode through the load
+            // helper, which defers having written nothing when it cannot
+            // complete the load without an effect (`machine_segment`).
+            // Later operands read the new cache live.
+            IrOp::Legacy(LegacyOp::LoadSegment { segment, value, .. }) => {
+                use x86jit_core::legacy::SegmentCache;
+                let selector = self.val(*value);
+                let selector = self.builder.ins().band_imm_s(selector, 0xffff);
+                let machine = self.machine.as_ref().unwrap();
+                let (real, v86) = (
+                    machine.direct || (machine.checked && !machine.v86),
+                    machine.checked && machine.v86,
+                );
+                if real || v86 {
+                    self.machine_store_selector(*segment, selector);
+                    let field = |f: usize| Self::machine_cache_field(*segment, f);
+                    let base = self.builder.ins().ishl_imm_s(selector, 4);
+                    self.builder.ins().istore32(
+                        MemFlagsData::trusted(),
+                        base,
+                        self.cpu,
+                        field(std::mem::offset_of!(SegmentCache, base)),
+                    );
+                    if v86 {
+                        let limit = self.iconst(0xffff);
+                        self.builder.ins().istore32(
+                            MemFlagsData::trusted(),
+                            limit,
+                            self.cpu,
+                            field(std::mem::offset_of!(SegmentCache, limit)),
+                        );
+                        // Attributes 93h; the unusable marker and the
+                        // reserved byte zero.
+                        let tag = self.iconst(0x93);
+                        self.builder.ins().istore32(
+                            MemFlagsData::trusted(),
+                            tag,
+                            self.cpu,
+                            field(std::mem::offset_of!(SegmentCache, attributes)),
+                        );
+                    } else {
+                        let clear = self.iconst(0);
+                        self.builder.ins().istore8(
+                            MemFlagsData::trusted(),
+                            clear,
+                            self.cpu,
+                            field(std::mem::offset_of!(SegmentCache, unusable)),
+                        );
+                    }
+                } else {
+                    let meta = *segment as u64 | if machine.flat { abi::SEGMENT_FLAT } else { 0 };
+                    let meta = self.iconst(meta);
+                    let config = self.iconst(config);
+                    let call = self.call_helper(
+                        self.helpers.machine_segment,
+                        &[self.cpu, self.mem, meta, selector, config],
+                    );
+                    let status = self.builder.inst_results(call)[0];
+                    let deferred = self.builder.ins().icmp_imm_s(
+                        IntCC::NotEqual,
+                        status,
+                        abi::ACCESS_DONE as i64,
+                    );
+                    self.machine_defer_if(deferred);
+                }
+                self.machine.as_mut().unwrap().loaded = true;
+                Some(false)
+            }
             // A live instruction field (decision-30 §5): one load of its bytes
             // from the bus address the fetch translated, where the op stands.
             IrOp::Legacy(LegacyOp::LiveField {
@@ -567,6 +657,7 @@ impl Translator<'_, '_> {
                 }
                 match (operand, exit) {
                     (Val::Imm(_), _) => self.machine_chain(),
+                    (_, _) if self.machine.as_ref().unwrap().loaded => self.machine_context_exit(),
                     (_, abi::MachineExit::Return) => self.emit_ret_predict(target),
                     _ => self.ret(RET_CONTINUE),
                 }
@@ -1143,10 +1234,30 @@ impl Translator<'_, '_> {
     }
 
     /// A static exit (decision-31 §2.1): RIP holds the target; chain through
-    /// a fresh link slot.
+    /// a fresh link slot. After a segment load, the context exit instead.
     fn machine_chain(&mut self) {
+        if self.machine.as_ref().unwrap().loaded {
+            self.machine_context_exit();
+            return;
+        }
         let slot = (self.alloc_slot)();
         self.chain_or_link(slot);
+    }
+
+    /// The block's fall-through exit: RIP holds its end (decision-31 §3).
+    pub(super) fn machine_fallthrough(&mut self) {
+        self.machine_chain();
+    }
+
+    /// Decision-34 §5 (J5b): the completion of a block that loaded a data
+    /// segment. RIP holds the successor; the block returns
+    /// `RET_MACHINE_BOUNDARY` with `BOUNDARY_CONTEXT`, and the dispatcher
+    /// derives the context and the identity again before the next turn, as
+    /// after the interpreted walk of the block (`BlockPass::commit`).
+    fn machine_context_exit(&mut self) {
+        let bits = self.iconst(abi::BOUNDARY_CONTEXT);
+        self.store_mem(std::mem::offset_of!(MemCtx, machine_ordinal) as i32, bits);
+        self.ret(RET_MACHINE_BOUNDARY);
     }
 
     /// The J1 load: the checked helper, a defer when it refuses.
@@ -1335,6 +1446,23 @@ impl Translator<'_, '_> {
         self.builder.seal_block(join);
         self.builder.switch_to_block(join);
         self.builder.block_params(join)[0]
+    }
+
+    /// Write `segment`'s selector register (the low 16 bits of `value`).
+    fn machine_store_selector(&mut self, segment: x86jit_core::legacy::SegmentId, value: Value) {
+        use x86jit_core::legacy::SegmentId;
+        use x86jit_core::CpuState;
+        let offset = match segment {
+            SegmentId::Cs => std::mem::offset_of!(CpuState, cs),
+            SegmentId::Ds => std::mem::offset_of!(CpuState, ds),
+            SegmentId::Es => std::mem::offset_of!(CpuState, es),
+            SegmentId::Ss => std::mem::offset_of!(CpuState, ss),
+            SegmentId::Fs => std::mem::offset_of!(CpuState, fs),
+            SegmentId::Gs => std::mem::offset_of!(CpuState, gs),
+        } as i32;
+        self.builder
+            .ins()
+            .istore16(MemFlagsData::trusted(), value, self.cpu, offset);
     }
 
     /// A selector register (ES, CS, SS, DS, FS, GS by `index`), read live.

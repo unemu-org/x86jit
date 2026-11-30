@@ -329,9 +329,16 @@ pub fn lowered_instruction(ops: &[IrOp]) -> bool {
 }
 
 /// [`lowered_instruction`] for an instruction of a real-mode Direct block
-/// (decision-34 §3, J5d; [`direct_block`]).
-pub fn lowered_direct_instruction(ops: &[IrOp]) -> bool {
-    crate::interp::legacy::machine_jit::lowered_direct_instruction(ops)
+/// (decision-34 §3, J5d; [`direct_block`]), on the Shared walk
+/// ([`shared_walk`]) or the ordinary one (J5b).
+pub fn lowered_direct_instruction(ops: &[IrOp], shared: bool) -> bool {
+    crate::interp::legacy::machine_jit::lowered_direct_instruction(ops, shared)
+}
+
+/// Whether a real-mode Direct block takes the Shared walk (its lift ends it
+/// in the walk marker) rather than the ordinary one.
+pub fn shared_walk(ir: &crate::ir::IrBlock) -> bool {
+    crate::interp::legacy::machine_jit::shared_walk(ir)
 }
 
 /// Whether a Machine block is a real-mode Direct block (decision-34 §2,
@@ -683,6 +690,96 @@ pub unsafe extern "C" fn machine_port(
             crate::interp::legacy::machine_jit::note_device_defer();
             ACCESS_DEFER
         }
+    }
+}
+
+/// [`machine_segment`]'s `meta`: a Flat32 block's load (bit 8), whose DS
+/// or ES must stay flat; the segment (`legacy::SegmentId`) in bits 0-7.
+pub const SEGMENT_FLAT: u64 = 1 << 8;
+
+/// Machine segment-load helper (decision-34 §5, J5b): the DS, ES, FS or GS
+/// load of protected-mode code to the selector `value`, as the interpreter
+/// performs it (`machine_jit::segment_load`), in a form that writes nothing
+/// unless it completes. [`ACCESS_DONE`] with the selector and cache
+/// written, else [`ACCESS_DEFER`]: the interpreter's re-execution raises the
+/// fault, walks or sets the accessed bit. With paging on, the descriptor is
+/// read only through the TLB the view was synced with at this entry.
+///
+/// # Safety
+/// As [`machine_load`]; `MemCtx::ret_stack` names the vCPU's view.
+pub unsafe extern "C" fn machine_segment(
+    cpu: *mut u8,
+    mem: *mut u8,
+    meta: u64,
+    value: u64,
+    config: u64,
+    _time_enabled: u64,
+) -> u64 {
+    use crate::legacy::SegmentId;
+    // SAFETY: the compiled-block ABI supplies these live, per-vCPU pointers.
+    let (cpu, ctx) = unsafe { (&mut *(cpu as *mut CpuState), &*(mem as *const MemCtx)) };
+    // SAFETY: `for_memory` retains the Memory for the whole compiled call.
+    let memory = unsafe { &*(ctx.mem_self as *const crate::Memory) };
+    let (mask, routed, order) = split(config);
+    let segment = match meta as u8 {
+        1 => SegmentId::Ds,
+        2 => SegmentId::Es,
+        4 => SegmentId::Fs,
+        _ => SegmentId::Gs,
+    };
+    let tlb = if cpu.legacy.cr0 & PAGING == 0 {
+        None
+    } else {
+        if ctx.ret_stack == 0 {
+            return ACCESS_DEFER;
+        }
+        // SAFETY: a Machine run points `ret_stack` at its vCPU's view, whose
+        // `sync` named the live TLB at this compiled entry.
+        let source = unsafe { (*(ctx.ret_stack as *const MachineTlb)).source };
+        if source == 0 {
+            return ACCESS_DEFER;
+        }
+        // SAFETY: as above; the paging state outlives the compiled call.
+        Some(unsafe { &*(source as *const PagedTlb) })
+    };
+    // A descriptor page the view holds is read from it: the view is a
+    // subset of the TLB and of the RAM and ROM regions (decision-32 §3),
+    // and its supervisor read tag is what an implicit supervisor read needs
+    // at any CPL. Any other is read once by `system_read`, and its page
+    // filled.
+    let read = |cpu: &mut CpuState, linear: u32| {
+        if ctx.ret_stack != 0 && (linear & 0xfff) <= 0x1000 - 4 {
+            // SAFETY: a Machine run points `ret_stack` at its vCPU's view,
+            // which nothing else touches during the compiled call.
+            let view = unsafe { &*(ctx.ret_stack as *const MachineTlb) };
+            let page = linear >> 12;
+            let entry = &view.entries[page as usize % TLB_SLOTS];
+            if entry.read_tag == page + 1 {
+                let host = entry.addend.wrapping_add(u64::from(linear));
+                // SAFETY: a valid slot names a mapped RAM or ROM frame of
+                // the run's memory, which outlives the compiled call, and
+                // the doubleword lies inside its page.
+                return Some(u32::from_le(unsafe {
+                    std::ptr::read_unaligned(host as *const u32)
+                }));
+            }
+        }
+        let value = crate::interp::legacy::machine_jit::system_read(
+            cpu, memory, tlb, mask, routed, order, linear,
+        )?;
+        fill(ctx, cpu, memory, mask, routed, u64::from(linear), 4);
+        Some(value)
+    };
+    if crate::interp::legacy::machine_jit::segment_load(
+        cpu,
+        segment,
+        value as u16,
+        meta & SEGMENT_FLAT != 0,
+        read,
+    ) {
+        ACCESS_DONE
+    } else {
+        ACCESS_DEFER
     }
 }
 

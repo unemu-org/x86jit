@@ -11,7 +11,7 @@
 //! The programs cover the Direct lowering: the data gate and the stack gate
 //! with their 16-bit wrap at FFFFh (a word at FFFFh faults; SP wraps through
 //! zero), A20 on and off at the 1 MiB wrap, DS/ES/FS/GS loads (whose
-//! blocks take the ordinary Direct walk and stay interpreted),
+//! blocks take the ordinary Direct walk; the loads lower inline, J5b),
 //! LOOP/LOOPE/JCXZ with CX and ECX, near CALL and RET (direct, indirect,
 //! RET imm16), string instructions, IN and OUT, INT n and IRET
 //! round trips through the IVT, faults delivered through the IVT, stores
@@ -401,6 +401,35 @@ fn programs() -> Vec<(&'static str, Vec<u8>, Program)> {
                 a.add(bx, word_ptr(0x10).cs()).unwrap();
                 // XCHG with memory is locked (SDM Vol 2B XCHG): interpreted.
                 a.xchg(word_ptr(0x12), dx).unwrap();
+            }),
+            PLAIN,
+        ),
+        // Decision-34 §5 (J5b): DS, ES, FS and GS loads by MOV, POP, LDS,
+        // LES, LFS and LGS, each followed by operands through the segment.
+        (
+            "loads",
+            looped(40, |a| {
+                a.mov(ax, DS as u32).unwrap();
+                a.add(ax, bp).unwrap();
+                a.mov(ds, ax).unwrap();
+                a.mov(word_ptr(0x10), bx).unwrap();
+                a.mov(es, ax).unwrap();
+                a.add(cx, word_ptr(0x10).es()).unwrap();
+                a.push(ds).unwrap();
+                a.pop(fs).unwrap();
+                a.add(dx, word_ptr(0x12).fs()).unwrap();
+                a.mov(gs, ax).unwrap();
+                a.mov(word_ptr(0x14).gs(), cx).unwrap();
+                a.mov(word_ptr(0x40), 0x22u32).unwrap();
+                a.mov(word_ptr(0x42), DS as u32).unwrap();
+                a.lds(si, ptr(0x40)).unwrap();
+                a.add(al, byte_ptr(si)).unwrap();
+                a.les(di, ptr(0x40)).unwrap();
+                a.lfs(di, ptr(0x40)).unwrap();
+                a.lgs(di, ptr(0x40)).unwrap();
+                a.add(bx, word_ptr(di).es()).unwrap();
+                a.add(bx, word_ptr(di + 2).fs()).unwrap();
+                a.add(bx, word_ptr(di + 4).gs()).unwrap();
             }),
             PLAIN,
         ),
@@ -801,6 +830,45 @@ fn ordinary_real_mode_loops_run_compiled() {
     }
 }
 
+/// Decision-34 §5 (J5b): a real-mode block holding DS, ES, FS and GS loads
+/// takes the ordinary Direct walk, and its compiled unit lowers the loads
+/// inline (`reload_real` on the 80386: base = selector << 4, the limit and
+/// attributes kept; SDM Vol 3B §23.1.1): only the final HLT stays
+/// interpreted, nothing defers, and each iteration's block completes with
+/// the context change (`RET_MACHINE_BOUNDARY`).
+#[test]
+fn real_mode_segment_loads_run_compiled() {
+    let boundary = MachineJitCounters::CHAIN_END_NAMES
+        .iter()
+        .position(|n| *n == "boundary")
+        .unwrap();
+    for model in MODELS {
+        for (name, code, setup) in programs() {
+            if name != "loads" {
+                continue;
+            }
+            for a20_off in [false, true] {
+                let setup = Program { a20_off, ..setup };
+                let what = format!("{name} {model:?} a20_off={a20_off}");
+                let c = run(
+                    model,
+                    name,
+                    &code,
+                    Subject::Mode(MachineJitMode::Forced),
+                    setup,
+                    3,
+                    &mut |_| 1000,
+                    &what,
+                );
+                assert_eq!(c.unconditional_defers, 0, "{what}: {c:?}");
+                assert_eq!(c.helper_defers, 0, "{what}: {c:?}");
+                assert!(c.chain_ends[boundary] >= 39, "{what}: {c:?}");
+                assert!(c.compiled_retired >= 39 * 21, "{what}: {c:?}");
+            }
+        }
+    }
+}
+
 /// The 80286 and the twenty-bit models run real-mode code interpreted.
 #[test]
 fn real_mode_on_the_80286_stays_interpreted() {
@@ -923,11 +991,11 @@ fn real_mode_loader_rewrite_expires_in_lockstep() {
 }
 
 /// xj-to9.106: the loader's code that compiled blocks leave interpreted
-/// (segment loads, strings, INT, IRET, far transfers) keeps its
-/// multi-instruction walks: past the window of its one rewrite, no turn of
-/// the Direct state is a one-instruction Checked block, and the interpreted
-/// turns retire more than one instruction each. Background tier-up, as in
-/// production.
+/// (strings, INT, IRET, far transfers; since J5b its segment loads compile,
+/// decision-34 §5) keeps its multi-instruction walks: past the window of
+/// its one rewrite, no turn of the Direct state is a one-instruction
+/// Checked block, and the interpreted turns retire more than one
+/// instruction each. Background tier-up, as in production.
 #[test]
 fn real_mode_loader_mix_keeps_multi_instruction_turns() {
     for model in MODELS {
@@ -956,16 +1024,25 @@ fn real_mode_loader_mix_keeps_multi_instruction_turns() {
                 !(row.regime == "real" && row.walk.contains("checked")),
                 "{model:?}: {row:?} {t} turns"
             );
+            // A one-instruction interpreted turn is a singleton the
+            // compiled blocks leave interpreted (INT, IRET, a far transfer,
+            // HLT), never a block of the one-instruction lowering.
+            assert!(
+                row.icount != "1" || row.walk.starts_with("singleton"),
+                "{model:?}: {row:?} {t} turns"
+            );
             turns += t;
             retired += r;
         }
-        assert!(turns > 10_000, "{model:?}: {turns} turns");
-        // Interpreted turns: 1.5 retired each (unlowered blocks of 2-4 and
-        // INT, IRET and far-transfer singletons); one per turn when the
-        // page is stuck in the one-instruction lowering.
+        assert!(turns > 5_000, "{model:?}: {turns} turns");
+        // The multi-instruction blocks between them, segment loads
+        // included since J5b, run compiled: with the page stuck in the
+        // one-instruction lowering, every instruction would be a turn of
+        // its own.
+        let compiled = cpu.machine_jit_counters_for_test().compiled_retired;
         assert!(
-            retired * 4 >= turns * 5,
-            "{model:?}: {retired} retired in {turns} turns"
+            compiled > 4 * retired,
+            "{model:?}: {compiled} compiled, {retired} retired in {turns} turns"
         );
     }
 }

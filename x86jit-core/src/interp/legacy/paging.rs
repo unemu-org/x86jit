@@ -773,6 +773,27 @@ pub(crate) fn compiled_translation(
     Some((entry.translation.physical & FRAME) | (linear as u32 & 0xfff))
 }
 
+/// [`compiled_translation`] for a read of a descriptor table by a segment
+/// load (decision-34 §5, J5b): an implicit supervisor-mode access at any
+/// CPL (SDM Vol 3A §5.6.1 p. 5-33), so an existing entry for the page
+/// grants it (80386 PRM §§6.4.1-6.4.2 Table 6-5; `permitted`). `None` defers, as
+/// a miss does: the helper never walks.
+pub(crate) fn compiled_system_translation(
+    cpu: &CpuState,
+    tlb: &Tlb,
+    linear: u32,
+    size: u8,
+) -> Option<u32> {
+    if size == 0 || u32::from(size) > 0x1000 - (linear & 0xfff) {
+        return None;
+    }
+    let entry = tlb.entries[Tlb::index(linear)].filter(|entry| entry.page == linear >> 12)?;
+    if !permitted(cpu, AccessKind::Read, Privilege::Supervisor, entry.rights) {
+        return None;
+    }
+    Some((entry.translation.physical & FRAME) | (linear & 0xfff))
+}
+
 /// Why [`compiled_translation`] refused, for the DEFER census.
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) fn compiled_refusal(

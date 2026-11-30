@@ -79,7 +79,7 @@ fn setup(model: CpuModel, code: &[u8], cpl: u8, paged: bool, checked: bool) -> (
 
 fn same(a: &Vcpu, b: &mut Vcpu, avm: &Vm, bvm: &Vm) {
     b.cpu.legacy.segments[5].attributes |= 0x80;
-    assert_eq!(format!("{:?}", a.cpu), format!("{:?}", b.cpu));
+    assert_eq!(state(&a.cpu), state(&b.cpu));
     b.cpu.legacy.segments[5].attributes &= !0x80;
     assert_eq!(a.retired_instructions(), b.retired_instructions());
     let mut am = vec![0; 0x20000];
@@ -298,7 +298,7 @@ fn smc_and_device_retries_stop_before_successors() {
             assert_eq!(cpu.retired_instructions(), 5);
         }
         b.cpu.legacy.segments[5].attributes |= 0x80;
-        assert_eq!(format!("{:?}", a.cpu), format!("{:?}", b.cpu));
+        assert_eq!(state(&a.cpu), state(&b.cpu));
     }
 }
 
@@ -531,4 +531,13 @@ fn paged_cpl3_segment_reloads_and_far_returns_retain_context_blocks() {
             }
         }
     }
+}
+
+/// The state without the retry ledger's dead entries, past its length: an
+/// instruction the interpreter completed leaves its descriptor answers there
+/// (`mmio_parts_len` is zero), a compiled segment load (decision-34 §5) none.
+fn state(cpu: &x86jit_core::CpuState) -> String {
+    let mut cpu = cpu.clone();
+    cpu.mmio_parts[usize::from(cpu.mmio_parts_len)..].fill((0, 0));
+    format!("{cpu:?}")
 }

@@ -90,10 +90,14 @@ pub(crate) fn lowered_op(op: &IrOp) -> bool {
 /// limit check (`check_target`) and stays interpreted. A segment load is a
 /// shared helper op (`lift::legacy::shared_helper`), so a block holding one
 /// takes the ordinary Direct walk, not the Shared one (`direct_block`).
-pub(crate) fn direct_op(op: &IrOp) -> bool {
+/// On that walk (`shared` false, J5b) a DS, ES, FS or GS load lowers
+/// inline (`load_op`), and IN and OUT do not: the ordinary walk ends at a
+/// port exit, where the Shared walk serves the port in place.
+pub(crate) fn direct_op(op: &IrOp, shared: bool) -> bool {
     match op {
         IrOp::SegLimitCheck { .. } | IrOp::LoopCx { .. } | IrOp::SetIf { value: false } => true,
-        IrOp::PortIo { size, .. } => matches!(size, 1 | 2 | 4),
+        IrOp::PortIo { size, .. } => shared && matches!(size, 1 | 2 | 4),
+        IrOp::Legacy(L::LoadSegment { .. }) => !shared && load_op(op),
         IrOp::Legacy(
             L::DirectStackAddress { .. } | L::FusedPush { .. } | L::FusedPop { .. } | L::SharedWalk,
         ) => true,
@@ -110,31 +114,77 @@ pub(crate) fn direct_op(op: &IrOp) -> bool {
 }
 
 /// Whether a block is a real-mode Direct block a compiled Machine block may
-/// run (decision-34 §2, J5d): the ordinary multi-instruction walk of a
-/// Direct context (`BlockWalk::Shared`, whose block ends in the walk
-/// marker) on the 80386 or the Intel486, whose first instruction the
-/// lowering completes. The 80286 and the twenty-bit models stay
-/// interpreted (decision-23 §8, decision-27 §6).
+/// run (decision-34 §2, J5d): the multi-instruction lift of a Direct
+/// context on the 80386 or the Intel486, whose first instruction the
+/// lowering completes. Its walk is the Shared one when the block ends in
+/// the walk marker (`shared_walk`), else, for a block that holds a shared
+/// helper op such as a segment load (J5b), the ordinary Direct walk. The
+/// 80286 and the twenty-bit models stay interpreted (decision-23 §8,
+/// decision-27 §6).
 #[inline]
 pub(crate) fn direct_block(ir: &IrBlock) -> bool {
     ir.legacy_context.is_some_and(|c| {
         c.segment_class == crate::SegmentClass::Direct
             && c.regime == crate::MachineRegime::Real
             && c.generation == crate::CpuGeneration::I386
-    }) && matches!(ir.ops.last(), Some(IrOp::Legacy(L::SharedWalk)))
-        && {
-            // A unit whose first instruction it does not complete would
-            // defer at its entry on every turn.
-            let ops = match ir.ops.first() {
-                Some(IrOp::InsnStart { .. }) => &ir.ops[1..],
-                _ => &ir.ops[..],
-            };
-            let end = ops
-                .iter()
-                .position(|op| matches!(op, IrOp::InsnStart { .. }))
-                .unwrap_or(ops.len());
-            lowered_direct_instruction(&ops[..end])
+    }) && {
+        // A unit whose first instruction it does not complete would
+        // defer at its entry on every turn.
+        let ops = match ir.ops.first() {
+            Some(IrOp::InsnStart { .. }) => &ir.ops[1..],
+            _ => &ir.ops[..],
+        };
+        let end = ops
+            .iter()
+            .position(|op| matches!(op, IrOp::InsnStart { .. }))
+            .unwrap_or(ops.len());
+        lowered_direct_instruction(&ops[..end], shared_walk(ir))
+    }
+}
+
+/// Whether a Direct block takes the Shared walk: its lift ends it in the
+/// walk marker (`interp::legacy::BlockWalk::for_ir`).
+#[inline(always)]
+pub(crate) fn shared_walk(ir: &IrBlock) -> bool {
+    matches!(ir.ops.last(), Some(IrOp::Legacy(L::SharedWalk)))
+}
+
+/// A DS, ES, FS or GS load a compiled Machine block completes (decision-34
+/// §5, J5b; `data_segment_load`): MOV, POP, LDS, LES, LFS or LGS. In
+/// protected mode through the load helper (`segment_load`); in real mode
+/// and V86 inline, as `reload_real` and `reload_virtual8086` load the
+/// cache. An SS load ends its block and arms the shadow (SDM Vol 3A §7.8.3
+/// p. 7-8), so it stays interpreted.
+#[inline]
+pub(crate) fn load_op(op: &IrOp) -> bool {
+    matches!(op, IrOp::Legacy(op) if data_segment_load(op).is_some())
+}
+
+/// Whether instructions `0..count` of `ir` hold a data-segment load: the
+/// loads a compiled block completed before it stopped or deferred at
+/// instruction `count`, after which the interpreted walk reports a context
+/// change (`BlockPass::commit`, `reloaded`). Out of line: only a STOP or a
+/// DEFER asks.
+#[cold]
+#[inline(never)]
+pub(crate) fn loads_before(ir: &IrBlock, count: u64) -> bool {
+    if count == 0 {
+        return false;
+    }
+    // The markers seen, the first instruction's included where its marker
+    // is omitted.
+    let mut current = u64::from(!matches!(ir.ops.first(), Some(IrOp::InsnStart { .. })));
+    for op in &ir.ops {
+        if matches!(op, IrOp::InsnStart { .. }) {
+            if current == count {
+                return false;
+            }
+            current += 1;
+        } else if load_op(op) {
+            return true;
         }
+    }
+    false
 }
 
 /// The IR a compiled unit of the real-mode Direct block `ir` lowers: each
@@ -196,10 +246,12 @@ pub(crate) fn direct_unit_ir(ir: &IrBlock) -> IrBlock {
 /// IOPL, SDM Vol 1 §20.5.2 pp. 20-4-5, 80386 PRM §8.3.2 pp. 8-5-6), and
 /// CLI, STI, PUSHF, POPF, INT n and IRET are blocks of their own outside
 /// the ordinary walk (`BlockWalk::for_checked`), so none of them compiles.
-/// A segment load is not lowered: its instruction defers.
+/// A DS, ES, FS or GS load lowers inline (J5b, `load_op`): `reload_real`'s
+/// base in big real mode, `reload_virtual8086`'s cache in V86.
 pub(crate) fn checked_op(op: &IrOp, v86: bool) -> bool {
     match op {
         IrOp::Legacy(L::Address { .. } | L::Loop { .. }) => true,
+        IrOp::Legacy(L::LoadSegment { .. }) => load_op(op),
         IrOp::PortIo { size, .. } => !v86 && matches!(size, 1 | 2 | 4),
         IrOp::SetIf { value: false } => !v86,
         IrOp::Legacy(L::Flat32Address { .. } | L::SegmentedAddress { .. }) => false,
@@ -250,12 +302,13 @@ pub(crate) fn checked_block(ir: &IrBlock) -> bool {
 /// lift's baked CS proof, which the unit's key names (`code_segment`, Q2).
 /// A taken Jcc and LOOP's checked target are checked against the live CS
 /// limit, LOOP's before its count commit (SDM Vol 2A Jcc and LOOP/LOOPcc,
-/// "Operation"). A segment load is not lowered: its instruction defers
-/// (§5). IN, OUT, CLI, STI, PUSHF, POPF and strings are outside the
-/// ordinary walk of protected-mode code, so none occurs here.
+/// "Operation"). A DS, ES, FS or GS load goes through the load helper
+/// (§5, J5b, `load_op`). IN, OUT, CLI, STI, PUSHF, POPF and strings are
+/// outside the ordinary walk of protected-mode code, so none occurs here.
 pub(crate) fn segmented_op(op: &IrOp) -> bool {
     match op {
         IrOp::Legacy(L::Address { .. } | L::SegmentedAddress { .. } | L::Loop { .. }) => true,
+        IrOp::Legacy(L::LoadSegment { .. }) => load_op(op),
         IrOp::Legacy(L::Flat32Address { .. }) => false,
         _ => lowered_op(op),
     }
@@ -491,7 +544,7 @@ pub(crate) fn popf(cpu: &mut CpuState, image: u32, size: u8) -> u64 {
 /// Flat32 jump, branch or loop cannot fail: its target is masked to the
 /// operand size and CS's limit is 0xFFFFFFFF. In a Checked or Segmented
 /// block (J5e, J5a) a taken Jcc or a checked LOOP target is checked against
-/// the CS limit.
+/// the CS limit. A protected-mode segment load's helper may defer (J5b).
 fn fallible(op: &IrOp) -> bool {
     matches!(
         op,
@@ -512,6 +565,7 @@ fn fallible(op: &IrOp) -> bool {
                         check_target: true,
                         ..
                     }
+                    | L::LoadSegment { .. }
             )
             | IrOp::PortIo { .. }
     ) || string_op(op)
@@ -572,14 +626,19 @@ fn commits(op: &IrOp) -> bool {
 /// most one store. A deferred instruction has then committed nothing when
 /// the interpreter re-executes it, so its `Checkpoint`, if any, is not
 /// needed by the compiled code.
+/// A Flat32 block's DS, ES, FS and GS loads go through the load helper
+/// (decision-34 §5, J5b, `load_op`).
 pub(crate) fn lowered_instruction(ops: &[IrOp]) -> bool {
-    lowered_instruction_with(ops, |op| lowered_op(op) || system_op(op) || string_op(op))
+    lowered_instruction_with(ops, |op| {
+        lowered_op(op) || system_op(op) || string_op(op) || load_op(op)
+    })
 }
 
 /// [`lowered_instruction`] for an instruction of a real-mode Direct block
-/// (`direct_block`): its ops are [`direct_op`]s, under the same rule.
-pub(crate) fn lowered_direct_instruction(ops: &[IrOp]) -> bool {
-    lowered_instruction_with(ops, direct_op)
+/// (`direct_block`) on the Shared walk or not: its ops are [`direct_op`]s,
+/// under the same rule.
+pub(crate) fn lowered_direct_instruction(ops: &[IrOp], shared: bool) -> bool {
+    lowered_instruction_with(ops, |op| direct_op(op, shared))
 }
 
 /// [`lowered_instruction`] for an instruction of an unpaged Checked block
@@ -642,12 +701,30 @@ pub(crate) const CAUSE_AC_GATE: u8 = 5;
 pub(crate) const CAUSE_SEGMENT: u8 = 6;
 #[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
 pub(crate) const CAUSE_OTHER: u8 = 7;
-pub(crate) const CAUSES: usize = 8;
+/// Decision-34 §5 (J5b): a segment load the helper did not complete,
+/// because its descriptor is not readable without a walk (a TLB miss, a
+/// page crossing, a device or hole), the load faults (a selector outside
+/// its table, the type, RPL/DPL or present test), its descriptor's A bit
+/// is clear, or a Flat32 block's DS or ES load leaves the class.
+pub(crate) const CAUSE_LOAD_DESCRIPTOR: u8 = 8;
+pub(crate) const CAUSE_LOAD_FAULT: u8 = 9;
+pub(crate) const CAUSE_LOAD_ACCESSED: u8 = 10;
+pub(crate) const CAUSE_LOAD_FLAT: u8 = 11;
+pub(crate) const CAUSES: usize = 12;
 
 #[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// The cause of the access helper's last defer on this thread.
     static DEFER_CAUSE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Record `cause` as the defer's, over any an inner access noted.
+#[inline(always)]
+fn set_cause(cause: u8) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    DEFER_CAUSE.with(|c| c.set(Some(cause)));
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let _ = cause;
 }
 
 #[inline(always)]
@@ -849,6 +926,130 @@ pub(crate) fn paged_access(
         Some(addr as u32),
         devices,
     )
+}
+
+/// A doubleword of a descriptor table at `linear`, read for a compiled
+/// segment load (`segment_load`) as `descriptor_at` reads it, but only
+/// where that needs no walk: unpaged, J1's access of RAM or ROM (A20 and
+/// the bus mask applied); paged (`tlb`), through an existing TLB entry of
+/// its page, which grants the implicit supervisor read at any CPL
+/// (`paging::compiled_system_translation`), then the frame's RAM or ROM.
+/// `None` has had no effect.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn system_read(
+    cpu: &mut CpuState,
+    memory: &Memory,
+    tlb: Option<&std::cell::RefCell<paging::Tlb>>,
+    mask: u32,
+    routed: bool,
+    order: u8,
+    linear: u32,
+) -> Option<u32> {
+    let ip = cpu.rip;
+    let done = match tlb {
+        None => access(
+            cpu,
+            memory,
+            mask,
+            routed,
+            order,
+            u64::from(linear),
+            4,
+            None,
+            ip,
+            None,
+            false,
+        ),
+        Some(tlb) => {
+            let physical = paging::compiled_system_translation(cpu, &tlb.borrow(), linear, 4)?;
+            access(
+                cpu,
+                memory,
+                u32::MAX,
+                routed,
+                order,
+                u64::from(physical),
+                4,
+                None,
+                ip,
+                Some(linear),
+                false,
+            )
+        }
+    };
+    match done {
+        Access::Done(value) => Some(value as u32),
+        Access::Served(_) | Access::Defer => None,
+    }
+}
+
+/// The compiled DS, ES, FS or GS load of protected-mode code (decision-34
+/// §5, J5b): `load_segment`'s checks (`protected_load`), with an effect
+/// gate. A null selector loads the unusable cache. Otherwise the
+/// descriptor's two doublewords are read by `read`, which reads only where
+/// no walk is needed (`system_read`, or the compiled view of a page it
+/// read before) and has no effect when it refuses. The type, RPL/DPL and
+/// present tests must pass, and the descriptor's A bit must be set, so that
+/// `accessed` has nothing to write (SDM Vol 3A §3.4.5.1 p. 3-13). In a
+/// Flat32 block (`flat`) a DS or ES load must keep its cache flat
+/// (`legacy::flat32_cache`), as the interpreted walk requires to go on
+/// (`reload_continues`). Then the selector and the cache are written as
+/// `install` writes them, and the result is true. Anything else returns
+/// false having written nothing: the block defers the instruction, and the
+/// interpreter raises #GP(selector), #NP(selector) or #PF, walks, or sets
+/// A. A guest that edits the descriptor afterwards keeps the loaded cache
+/// in both tiers (SDM Vol 3A §3.4.3 p. 3-8).
+pub(crate) fn segment_load(
+    cpu: &mut CpuState,
+    segment: SegmentId,
+    value: u16,
+    flat: bool,
+    mut read: impl FnMut(&mut CpuState, u32) -> Option<u32>,
+) -> bool {
+    debug_assert!(
+        cpu.legacy.cr0 & 1 != 0 && segment != SegmentId::Cs && segment != SegmentId::Ss,
+        "a compiled protected-mode data-segment load"
+    );
+    let generation = crate::CpuGeneration::I386;
+    let loaded = protected_load(
+        cpu,
+        segment,
+        value,
+        |cpu| {
+            let address = descriptor_address(cpu, value, generation).ok_or(CAUSE_LOAD_FAULT)?;
+            let low = read(cpu, address).ok_or(CAUSE_LOAD_DESCRIPTOR)?;
+            let high = read(cpu, address.wrapping_add(4)).ok_or(CAUSE_LOAD_DESCRIPTOR)?;
+            Ok(Descriptor {
+                cache: descriptor_cache(low, high, generation),
+                access_address: None,
+            })
+        },
+        |_, _, _| CAUSE_LOAD_FAULT,
+    );
+    let cache = match loaded {
+        Ok(ProtectedLoad::Null) => legacy::SegmentCache {
+            unusable: 1,
+            ..Default::default()
+        },
+        Ok(ProtectedLoad::Descriptor(d)) if d.cache.attributes & 1 != 0 => d.cache,
+        Ok(ProtectedLoad::Descriptor(_)) => {
+            set_cause(CAUSE_LOAD_ACCESSED);
+            return false;
+        }
+        Err(cause) => {
+            set_cause(cause);
+            return false;
+        }
+    };
+    if flat
+        && matches!(segment, SegmentId::Ds | SegmentId::Es)
+        && !legacy::flat32_cache(&cache, segment as usize, cpu.legacy.cpl)
+    {
+        set_cause(CAUSE_LOAD_FLAT);
+        return false;
+    }
+    install(cpu, segment, value, cache);
+    true
 }
 
 /// The rest of an ordinary block from its instruction at op index `from`, with

@@ -346,6 +346,10 @@ impl MachineJitCounters {
         "ac gate",
         "segment",
         "other",
+        "load: descriptor read",
+        "load: fault",
+        "load: accessed clear",
+        "load: leaves flat32",
     ];
 
     /// The names of [`Self::refusals`]' entries, in order.
@@ -1213,6 +1217,26 @@ fn segmented_admitted(cpu: &CpuState, ir: &IrBlock, walk: BlockWalk, paged: bool
     walked && machine_jit::segmented_block(ir)
 }
 
+/// Decision-34 §2 (J5d): whether a real-mode Direct block is admitted: a
+/// block `machine_jit::direct_block` lowers, on the Shared walk (its lift
+/// ends in the walk marker) or (J5b) on the ordinary Direct walk, which a
+/// block holding a shared helper op (a segment load, a far transfer,
+/// PUSHF/POPF, ENTER/LEAVE) takes. On the ordinary walk only a block the
+/// Direct resolver lifted: the masked-bus lift (A20 off with a selector
+/// above F000h, not `raw_direct`) takes the same walk one instruction at a
+/// time, and stays interpreted. Out of line, so the Flat32 turn keeps its
+/// code.
+#[inline(never)]
+fn direct_admitted(cpu: &CpuState, ir: &IrBlock, walk: BlockWalk) -> bool {
+    let shared = machine_jit::shared_walk(ir);
+    let walked = match walk {
+        BlockWalk::Shared => shared,
+        BlockWalk::Direct => !shared && super::raw_direct(cpu),
+        _ => false,
+    };
+    walked && machine_jit::direct_block(ir)
+}
+
 /// Decision-32 §2: a paged block may enter a compiled unit when its bytes
 /// lie in one 4 KiB linear page (so one frame), no paged transaction or port
 /// completion is outstanding (E9), and the block came from a paged proof
@@ -1656,8 +1680,11 @@ impl Vcpu {
             );
         // Decision-34 §2 (J5d): a real-mode Direct block on the 80386 or the
         // Intel486, its ordinary walk the Shared one (`direct_block`). Real
-        // mode is CPL 0 and unpaged (SDM Vol 3A §§2.5, 9.1.1).
-        let direct = matches!(walk, BlockWalk::Shared) && machine_jit::direct_block(ir);
+        // mode is CPL 0 and unpaged (SDM Vol 3A §§2.5, 9.1.1). J5b: also on
+        // the ordinary Direct walk, which a block holding a segment load
+        // takes (`direct_ordinary_admitted`).
+        let direct = context.segment_class == crate::SegmentClass::Direct
+            && direct_admitted(&self.cpu, ir, walk);
         // Decision-34 §2 (J5e): an unpaged Checked block, big real or V86,
         // on its ordinary walk (`BlockWalk::for_checked`), whose bytes lie
         // in one linear page (`checked_page`).
@@ -2257,6 +2284,12 @@ impl Vcpu {
         {
             counters.chained_defers[1] += 1;
         }
+        // Decision-34 §5 (J5b): a chained block may hold a load before the
+        // deferred instruction (only its own exits end the chain); the turn
+        // then ends with that load's context change, as a STOP does.
+        if machine_jit::loads_before(ir, c) {
+            return Compiled::Walk(machine_jit::completed_at_boundary(c, false, true));
+        }
         Compiled::Done {
             count: c,
             stop: true,
@@ -2399,6 +2432,15 @@ impl Vcpu {
                 counters.compiled_retired += ordinal;
                 census(counters, CHAIN_END_STOP);
                 debug_assert!(ordinal != 0 && ordinal < n, "a STOP inside its block");
+                // Decision-34 §5 (J5b): the interpreted walk that stops here
+                // reports the context change of the loads it completed
+                // (`BlockPass::commit`); the dispatcher derives the context
+                // again before the next turn.
+                if machine_jit::loads_before(ir, ordinal) {
+                    return Compiled::Walk(machine_jit::completed_at_boundary(
+                        ordinal, false, true,
+                    ));
+                }
                 Compiled::Done {
                     count: ordinal,
                     stop: true,
@@ -2417,9 +2459,18 @@ impl Vcpu {
                     counters.unconditional_defers += 1;
                 }
                 census(counters, CHAIN_END_DEFER);
-                Compiled::Walk(
-                    self.deferred::<ROUTED, ORDER>(vm, ir, context, c, remaining, exit_word),
-                )
+                let mut progress =
+                    self.deferred::<ROUTED, ORDER>(vm, ir, context, c, remaining, exit_word);
+                // J5b: the walk of the whole block reports the context
+                // change of a load the compiled prefix completed where it
+                // ends with an outcome (`BlockPass::commit`), as the suffix
+                // reports its own; a failing walk reports none.
+                if c != 0 && machine_jit::loads_before(ir, c) {
+                    if let Some(Ok(outcome)) = &mut progress.outcome {
+                        outcome.context_changed = true;
+                    }
+                }
+                Compiled::Walk(progress)
             }
             // xj-to9.79: a CLI/STI or POPF singleton completed with an
             // outcome the next boundary must see. The walk result is the
@@ -2540,8 +2591,12 @@ impl Vcpu {
             "a DEFER leaves RIP at its instruction"
         );
         // Decision-34 (J5d): a real-mode Direct block's rest takes the walk
-        // its block takes interpreted, the Shared one.
-        if machine_jit::direct_block(ir) {
+        // its block takes interpreted: the Shared one, or (J5b) for a block
+        // holding a shared helper op the ordinary one below.
+        let direct = ir
+            .legacy_context
+            .is_some_and(|c| c.segment_class == crate::SegmentClass::Direct);
+        if direct && machine_jit::shared_walk(ir) {
             return self.deferred_direct::<ROUTED, ORDER>(vm, ir, c, remaining, exit_word);
         }
         // A device transfer the suffix serves in its pass is counted from c.
@@ -2553,6 +2608,8 @@ impl Vcpu {
         // ordinary walk (`execute_instructions_from`, the V86 pass in V86),
         // which serves a port in process inside the block as the compiled
         // IN or OUT would (`BlockPass::port`).
+        // A Direct block's (J5b) takes the ordinary walk as well; its IN and
+        // OUT always defer.
         let checked = ir
             .legacy_context
             .is_some_and(|c| c.segment_class == crate::SegmentClass::Checked);
@@ -2562,7 +2619,7 @@ impl Vcpu {
         // xj-to9.79: a singleton outside the ordinary walk takes the walk the
         // dispatcher gives it (`BlockWalk::Protected`), which raises the
         // #GP, consults the I/O bitmap and issues the port exit itself.
-        if !checked && ir.icount == 1 && !machine_jit::ordinary_walk(ir) {
+        if !checked && !direct && ir.icount == 1 && !machine_jit::ordinary_walk(ir) {
             let suffix = if context.paging_enabled {
                 self.execute_paged::<ROUTED, ORDER>(vm, ir, context, remaining, false)
             } else {
@@ -2607,10 +2664,12 @@ impl Vcpu {
                 from,
             )
         };
-        // Ordinary blocks hold no string instruction: every step the suffix
-        // took retired one, and RIP stands where the merged count says.
-        debug_assert_eq!(
-            suffix.steps, suffix.retired,
+        // Ordinary blocks hold no string instruction but a Direct block's
+        // (J5b), whose REP iterations are steps that retire nothing: every
+        // other step the suffix took retired one, and RIP stands where the
+        // merged count says.
+        debug_assert!(
+            direct || suffix.steps == suffix.retired,
             "a suffix step that retired nothing"
         );
         debug_assert!(

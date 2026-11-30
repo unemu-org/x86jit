@@ -4,7 +4,12 @@
 //! protected16 paths only); the default is I80386.
 //! farcall uses MACHINE32_FAR_INTERVAL guest instructions per call (default 25).
 //! farseg reloads DS/ES and calls far in protected16 or paged V86.
-//! popds (Segmented paths) chains into a block whose POP DS defers.
+//! popds (Segmented paths) chains into a block with a POP DS (deferred until
+//! J5b, which loads DS in the compiled block).
+//! segload is the memory loop with DS reloaded from itself at its top (MOV
+//! DX,DS; MOV DS,DX), on the real16, bigreal, protected16, paged16-cpl3 and
+//! protected32seg paths: a segment load inside the hot block (decision-34
+//! §5, J5b).
 //! segmix mirrors a PC-class embedder's 16-bit protected and V86 body: per 25
 //! retired, one DS and one ES reload, a near and a far CALL/RET pair (the far
 //! callee in a second code segment) and three memory operands.
@@ -105,7 +110,7 @@ const PATHS: [&str; 28] = [
     "machine-protected32seg-bg",
     "machine-paged-v86-bg",
 ];
-const WORKS: [&str; 8] = [
+const WORKS: [&str; 9] = [
     "register",
     "memory",
     "callret",
@@ -114,6 +119,7 @@ const WORKS: [&str; 8] = [
     "segmix",
     "cr3switch",
     "popds",
+    "segload",
 ];
 
 fn cr3_interval() -> u64 {
@@ -163,11 +169,21 @@ fn code(work: &str, real: bool) -> Vec<u8> {
             0xf4,
         ],
         // xj-to9.108: PUSH DS; INC A; JMP next; next: INC B; POP DS; DEC DI;
-        // JNZ start. The JMP chains into the block whose POP DS defers (a
+        // JNZ start. The JMP chains into the block whose POP DS deferred (a
         // segment load) under the identity its slot was filled with
-        // (decision-34 §7, J5a note 8). Segmented paths only; the same bytes
-        // in 16- and 32-bit code.
+        // (decision-34 §7, J5a note 8) until J5b's load helper completed it
+        // compiled (§5). Segmented paths only; the same bytes in 16- and
+        // 32-bit code.
         "popds" => vec![0x1e, 0x40, 0xeb, 0x00, 0x43, 0x1f, 0x4f, 0x75, 0xf7, 0xf4],
+        // MOV DX,DS; MOV DS,DX, then the memory loop: JNZ to the MOV DX,DS.
+        "segload" => {
+            let mut bytes = vec![0x8c, 0xda, 0x8e, 0xda];
+            bytes.extend(code("memory", real));
+            // The JNZ displacement, four bytes further back.
+            let at = bytes.len() - 2;
+            bytes[at] -= 4;
+            bytes
+        }
         // CALL sub; DEC DI; JNZ start; HLT; sub: INC A; RET.
         "callret" if real => vec![0xe8, 4, 0, 0x4f, 0x75, 0xfa, 0xf4, 0x40, 0xc3],
         "callret" => vec![0xe8, 4, 0, 0, 0, 0x4f, 0x75, 0xf8, 0xf4, 0x40, 0xc3],
@@ -574,6 +590,12 @@ fn main() {
                         && (!path.starts_with("machine")
                             || path.starts_with("machine-real16")
                             || path.starts_with("machine-bigreal")))
+                    || (base_work == "segload"
+                        && !(path.starts_with("machine-real16")
+                            || path.starts_with("machine-bigreal")
+                            || path.starts_with("machine-protected16")
+                            || path.starts_with("machine-paged16-cpl3")
+                            || path.starts_with("machine-protected32seg")))
                 {
                     continue;
                 }
@@ -641,6 +663,7 @@ fn main() {
                     "farseg" => 8 + u64::from(sliced),
                     "farcall" => farcall_interval(),
                     "segmix" => 25,
+                    "segload" => 7,
                     "cr3switch" => 7,
                     "popds" => 7,
                     _ => 5,
@@ -668,7 +691,7 @@ fn main() {
                 } else {
                     assert_eq!(cpu.reg(Reg::Rax) & mask, n & mask);
                 }
-                if work == "memory" {
+                if work == "memory" || work == "segload" {
                     let mut data = [0; 4];
                     vm.read_bytes(DATA, &mut data).unwrap();
                     assert_eq!(u64::from(u32::from_le_bytes(data)) & mask, n & mask);

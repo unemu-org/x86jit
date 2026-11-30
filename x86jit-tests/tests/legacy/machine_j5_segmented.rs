@@ -42,52 +42,52 @@ use x86jit_core::{
     SegmentId, StepStop, Vcpu, Vm,
 };
 
-const UNPAGED: Setup = Setup {
+pub(super) const UNPAGED: Setup = Setup {
     paged: false,
     ..PAGED
 };
-const UNPAGED_USER: Setup = Setup {
+pub(super) const UNPAGED_USER: Setup = Setup {
     paged: false,
     ..PAGED_USER
 };
 
 /// The code segment's base: the code `machine` writes at linear 1000h
 /// starts at EIP 100h.
-const CS_BASE: u32 = 0xf00;
-const ENTRY: u64 = 0x100;
+pub(super) const CS_BASE: u32 = 0xf00;
+pub(super) const ENTRY: u64 = 0x100;
 /// Selectors (index | TI = 0); the RPL is the CPL.
-const CS1: u16 = 0x18;
-const CS2: u16 = 0x20;
-const DS: u16 = 0x28;
-const ES: u16 = 0x30;
-const SS: u16 = 0x38;
-const FS: u16 = 0x40;
-const GS: u16 = 0x48;
+pub(super) const CS1: u16 = 0x18;
+pub(super) const CS2: u16 = 0x20;
+pub(super) const DS: u16 = 0x28;
+pub(super) const ES: u16 = 0x30;
+pub(super) const SS: u16 = 0x38;
+pub(super) const FS: u16 = 0x40;
+pub(super) const GS: u16 = 0x48;
 /// The first of the 64 data selectors of the shared-routine witness.
 const MANY: u16 = 0x50;
-const GDT: u64 = 0x2000;
+pub(super) const GDT: u64 = 0x2000;
 
 /// The segment configuration beyond the CPL and paging.
 #[derive(Clone, Copy, Debug)]
-struct Env {
+pub(super) struct Env {
     /// CS.D.
-    code32: bool,
+    pub(super) code32: bool,
     /// SS.B.
-    stack32: bool,
+    pub(super) stack32: bool,
     /// An expand-down stack segment.
-    stack_down: bool,
+    pub(super) stack_down: bool,
     /// FS.B of the expand-down data segment.
-    fs_big: bool,
+    pub(super) fs_big: bool,
     /// DS based above 1 MiB (the A20 witness).
-    ds_high: bool,
+    pub(super) ds_high: bool,
     /// The CS limit.
-    cs_limit: u32,
+    pub(super) cs_limit: u32,
     /// A conforming CS of DPL 0, which CPL 3 code runs in too (SDM Vol 3A
     /// §6.8.1.2 p. 6-12: the CPL does not change).
-    conforming: bool,
+    pub(super) conforming: bool,
 }
 
-const ENV: Env = Env {
+pub(super) const ENV: Env = Env {
     code32: false,
     stack32: false,
     stack_down: false,
@@ -98,7 +98,8 @@ const ENV: Env = Env {
 };
 
 /// The stack configurations: (SS.B, expand-down).
-const STACKS: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
+pub(super) const STACKS: [(bool, bool); 4] =
+    [(false, false), (true, false), (false, true), (true, true)];
 
 /// The SS cache of `env`: base, limit, attributes without DPL, and the
 /// initial ESP, which names linear 7F00h in every form.
@@ -184,7 +185,7 @@ fn segmented(vm: &Vm, cpu: &mut Vcpu, env: Env) {
     }
 }
 
-fn assembler(env: Env) -> CodeAssembler {
+pub(super) fn assembler(env: Env) -> CodeAssembler {
     CodeAssembler::new(if env.code32 { 32 } else { 16 }).unwrap()
 }
 
@@ -300,7 +301,7 @@ fn with_table(vm: &Vm) {
 /// One lockstep run of `code` in `env`, ended by its HLT (#GP(0) at CPL 3)
 /// or by a fault; the subject's counters and the last stop.
 #[allow(clippy::too_many_arguments)]
-fn run(
+pub(super) fn run(
     model: CpuModel,
     code: &[u8],
     env: Env,
@@ -318,9 +319,9 @@ fn run(
     lockstep(model, code, subject, setup, 7, &tweak, budgets, what)
 }
 
-fn nothing(_: &Vm, _: &mut Vcpu) {}
+pub(super) fn nothing(_: &Vm, _: &mut Vcpu) {}
 
-const SUBJECTS: [(Subject, bool); 7] = [
+pub(super) const SUBJECTS: [(Subject, bool); 7] = [
     (Subject::Mode(MachineJitMode::Forced), false),
     (Subject::Mode(MachineJitMode::Forced), true),
     (Subject::Mode(MachineJitMode::Delayed(1)), false),
@@ -331,7 +332,7 @@ const SUBJECTS: [(Subject, bool); 7] = [
 ];
 
 /// The setups: (name, setup) for paged or not, CPL 0 and 3.
-fn setups(paged: bool) -> [(&'static str, Setup); 2] {
+pub(super) fn setups(paged: bool) -> [(&'static str, Setup); 2] {
     if paged {
         [("paged", PAGED), ("paged-cpl3", PAGED_USER)]
     } else {
@@ -419,7 +420,7 @@ fn mix_matrix(model: CpuModel, paged: bool) {
 
 /// The program ended at its HLT: the stop at CPL 0, #GP(0) at CPL 3 (SDM
 /// Vol 2A HLT, "Protected Mode Exceptions").
-fn ended(stop: &StepStop, setup: Setup, what: &str) {
+pub(super) fn ended(stop: &StepStop, setup: Setup, what: &str) {
     if setup.user {
         fault(stop, 13, what);
     } else {
@@ -531,7 +532,7 @@ fn walker_on(env: Env, walk: Walk, start: u32, up: bool, via_bp: bool, addr16: b
 }
 
 /// The fault subjects: Forced chains on and off, Delayed(1), background.
-const FAULT_SUBJECTS: [(Subject, bool); 4] = [
+pub(super) const FAULT_SUBJECTS: [(Subject, bool); 4] = [
     (Subject::Mode(MachineJitMode::Forced), false),
     (Subject::Mode(MachineJitMode::Forced), true),
     (Subject::Mode(MachineJitMode::Delayed(1)), false),
@@ -1189,9 +1190,10 @@ fn two_code_descriptors_key_their_own_units() {
 }
 
 /// Decision-34 §12: one routine called under 64 data segments (each call
-/// loads DS from the next selector, a load that defers and is interpreted).
-/// Units are keyed without the data caches, so the routine and the loop
-/// compile as often as under one data segment, and the results agree.
+/// loads DS from the next selector; since J5b the load completes in the
+/// compiled caller, `machine_j5b_loads`). Units are keyed without the data
+/// caches, so the routine and the loop compile as often as under one data
+/// segment, and the results agree.
 #[test]
 fn shared_code_under_many_data_segments_compiles_once() {
     let build = |step: u16| {
@@ -1401,11 +1403,22 @@ fn a_16_bit_stack_ignores_the_upper_halves_of_esp_and_ebp() {
 /// A second stack segment: base 7000h like SS, limit FFFFh.
 const SS2: u16 = 0x258;
 
+/// Two XCHGs of AX with the stack word at `[bp + disp]`, which leave both as
+/// they were: an XCHG with memory is locked (SDM Vol 2B XCHG) and defers
+/// in compiled code. Since J5b a POP DS completes compiled (decision-34
+/// §5), so the chained-defer witnesses defer here, before it: the rest the
+/// interpreter would walk holds the stack proofs of the BP operand, the
+/// POP DS and the RET.
+fn locked_pair(a: &mut CodeAssembler, disp: i32) {
+    a.xchg(word_ptr(bp + disp), ax).unwrap();
+    a.xchg(word_ptr(bp + disp), ax).unwrap();
+}
+
 /// `call a` three times under SS, then MOV SS to [`SS2`] with ESP 00508E7Eh
 /// (SP past SS's limit FFFh) and three more calls; `a: add ax, 1; jmp b`,
-/// `b: push ds; push dx; push ax; pop ax; pop dx; pop ds; ret`. The JMP
-/// chains A into B; the POPs of AX and DX complete compiled, POP DS defers
-/// (a segment load). With `data`, MOV DS to the first [`MANY`] selector (base
+/// `b: push ds; push dx; push ax; pop ax; pop dx; mov bp, sp; xchg [bp],
+/// ax; xchg [bp], ax; pop ds; ret`. The JMP chains A into B; the POPs of AX
+/// and DX complete compiled, the first XCHG defers (`locked_pair`). With `data`, MOV DS to the first [`MANY`] selector (base
 /// 6000h) instead, and B is `b: inc bx; xchg [10h], ax; ret`: the XCHG with memory
 /// defers (a locked operand) and must exchange at 6010h, not at DS's old
 /// 5F10h.
@@ -1447,6 +1460,8 @@ fn second_stack_program(rpl: u16, data: bool) -> Vec<u8> {
         a.push(ax).unwrap();
         a.pop(ax).unwrap();
         a.pop(dx).unwrap();
+        a.mov(bp, sp).unwrap();
+        locked_pair(&mut a, 0);
         a.pop(ds).unwrap();
     }
     a.ret().unwrap();
@@ -1531,8 +1546,9 @@ fn chained_defer_variant(
     forced
 }
 
-/// Six calls of `b: push ds; push dx; push ax; pop ax; pop dx; pop ds; ret`
-/// through `a: add ax, 1; jmp b` on one stack: the shape of
+/// Six calls of `b: push ds; push dx; push ax; pop ax; pop dx; mov bp, sp;
+/// xchg [bp], ax; xchg [bp], ax; pop ds; ret` through `a: add ax, 1; jmp
+/// b` on one stack: the shape of
 /// [`second_stack_program`] without the stack change.
 fn one_stack_program() -> Vec<u8> {
     let mut a = CodeAssembler::new(16).unwrap();
@@ -1553,6 +1569,8 @@ fn one_stack_program() -> Vec<u8> {
     a.push(ax).unwrap();
     a.pop(ax).unwrap();
     a.pop(dx).unwrap();
+    a.mov(bp, sp).unwrap();
+    locked_pair(&mut a, 0);
     a.pop(ds).unwrap();
     a.ret().unwrap();
     a.assemble(ENTRY).unwrap()
@@ -1561,7 +1579,7 @@ fn one_stack_program() -> Vec<u8> {
 /// Decision-34 §7 (J5a note 8): a DEFER in a chained Segmented block whose
 /// slot was filled under the live identity walks the rest of its block in
 /// the same turn (`chained_defers[0]`), and none ends a turn
-/// (`chained_defers[1]`): the POP DS reloads the same cache. After MOV SS to
+/// (`chained_defers[1]`): the stack proofs hold. After MOV SS to
 /// another stack ([`second_stack_program`]) the same DEFER ends the turn.
 /// Both in lockstep with the interpreter, unpaged and paged, CPL 0 and 3.
 #[test]
@@ -1658,9 +1676,10 @@ const SS3: u16 = 0x260;
 /// An embedder's DOS-extender startup: one call site calls `r` three times
 /// on one 16-bit stack (base C000h, limit FFFFh, SP F00h), then, after MOV
 /// SS to [`SS3`] (base 10000h) with ESP `upper` | 215Ah, three more times;
-/// `r: push bp; mov bp, sp; push MANY; pop ds; pop bp; ret`. The CALL
-/// chains into R through the slot filled on the first stack; R's PUSH
-/// writes the selector through the live SS, and its POP DS defers.
+/// `r: push bp; mov bp, sp; push MANY; xchg [bp-2], ax; xchg [bp-2], ax;
+/// pop ds; pop bp; ret`. The CALL chains into R through the slot filled on
+/// the first stack; R's PUSH writes the selector through the live SS, and
+/// its first XCHG defers (`locked_pair`), before the POP DS.
 fn pop_ds_routine_program(rpl: u16, upper: u32) -> Vec<u8> {
     let mut a = CodeAssembler::new(16).unwrap();
     let mut top = a.create_label();
@@ -1681,6 +1700,7 @@ fn pop_ds_routine_program(rpl: u16, upper: u32) -> Vec<u8> {
     a.push(bp).unwrap();
     a.mov(bp, sp).unwrap();
     a.push(i32::from(MANY | rpl)).unwrap();
+    locked_pair(&mut a, -2);
     a.pop(ds).unwrap();
     a.pop(bp).unwrap();
     a.ret().unwrap();

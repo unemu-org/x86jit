@@ -1336,6 +1336,16 @@ fn descriptor_at<const ROUTED: bool, const ORDER: u8>(
     }
     let low = read(cpu, mem, u64::from(address), 4)? as u32;
     let high = read(cpu, mem, u64::from(address.wrapping_add(4)), 4)? as u32;
+    Ok(Descriptor {
+        cache: descriptor_cache(low, high, generation),
+        access_address: Some(address.wrapping_add(5)),
+    })
+}
+
+/// The cache a descriptor's two doublewords load, `low` at its address and
+/// `high` four bytes above (SDM Vol 3A §3.4.5 Fig. 3-8 p. 3-10; 80386 PRM
+/// §5.1.1 Fig. 5-3 p. 5-3).
+fn descriptor_cache(low: u32, high: u32, generation: crate::CpuGeneration) -> legacy::SegmentCache {
     // I286 PRM §6.3 Fig. 6-3 p. 6-5 (scan checked): bytes 6/7 are
     // reserved; they supply no limit, size, granularity or high base bits.
     let high = if generation == crate::CpuGeneration::I286 {
@@ -1345,20 +1355,17 @@ fn descriptor_at<const ROUTED: bool, const ORDER: u8>(
     };
     let limit = (low & 0xffff) | (high & 0x000f_0000);
     let attributes = ((high >> 8) & 0xf0ff) as u16;
-    Ok(Descriptor {
-        cache: legacy::SegmentCache {
-            base: (low >> 16) | ((high & 0xff) << 16) | (high & 0xff00_0000),
-            limit: if attributes & 0x8000 != 0 {
-                (limit << 12) | 0xfff
-            } else {
-                limit
-            },
-            attributes,
-            unusable: 0,
-            reserved: 0,
+    legacy::SegmentCache {
+        base: (low >> 16) | ((high & 0xff) << 16) | (high & 0xff00_0000),
+        limit: if attributes & 0x8000 != 0 {
+            (limit << 12) | 0xfff
+        } else {
+            limit
         },
-        access_address: Some(address.wrapping_add(5)),
-    })
+        attributes,
+        unusable: 0,
+        reserved: 0,
+    }
 }
 
 #[cfg(test)]
@@ -1612,14 +1619,14 @@ fn load_segment<const ROUTED: bool, const ORDER: u8>(
         reload_real(cpu, segment, value, generation);
         return Ok(());
     }
-    // SDM Vol 2B §4.3 MOV; Vol 3A §§6.3, 6.6, 6.7;
-    // 80386 PRM §17 MOV pp. 17-109–110 (scan checked).
-    // I286 PRM §7.4.1 p. 7-12; Appendix B MOV pp. B-73–74.
-    if value & !3 == 0 {
-        if segment == SegmentId::Ss {
-            return Err(fault(cpu, 13, 0));
-        }
-        install(
+    match protected_load(
+        cpu,
+        segment,
+        value,
+        |cpu| descriptor(cpu, mem, value, generation),
+        fault,
+    )? {
+        ProtectedLoad::Null => install(
             cpu,
             segment,
             value,
@@ -1627,10 +1634,47 @@ fn load_segment<const ROUTED: bool, const ORDER: u8>(
                 unusable: 1,
                 ..Default::default()
             },
-        );
-        return Ok(());
+        ),
+        ProtectedLoad::Descriptor(mut d) => {
+            accessed(cpu, mem, &mut d)?;
+            install(cpu, segment, value, d.cache);
+        }
     }
-    let mut d = descriptor(cpu, mem, value, generation)?;
+    Ok(())
+}
+
+/// What a protected-mode segment load installs once its checks passed: an
+/// unusable cache for a null selector, or the descriptor it read, whose
+/// accessed bit is still to be set (`accessed`).
+enum ProtectedLoad {
+    Null,
+    Descriptor(Descriptor),
+}
+
+/// The checks of a protected-mode segment load, in their order, before its
+/// first effect: the null selector, the descriptor read that `fetch` makes
+/// (it refuses a selector outside its table), the type, RPL/DPL and present
+/// tests. `refuse(cpu, vector, code)` is a failing check's result: the
+/// interpreter's fault (`load_segment`), or a compiled block's defer
+/// (`machine_jit::segment_load`, decision-34 §5), which then writes nothing.
+#[inline(always)]
+fn protected_load<E>(
+    cpu: &mut CpuState,
+    segment: SegmentId,
+    value: u16,
+    fetch: impl FnOnce(&mut CpuState) -> Result<Descriptor, E>,
+    refuse: impl Fn(&CpuState, u8, u16) -> E,
+) -> Result<ProtectedLoad, E> {
+    // SDM Vol 2B §4.3 MOV; Vol 3A §§6.3, 6.6, 6.7;
+    // 80386 PRM §17 MOV pp. 17-109–110 (scan checked).
+    // I286 PRM §7.4.1 p. 7-12; Appendix B MOV pp. B-73–74.
+    if value & !3 == 0 {
+        if segment == SegmentId::Ss {
+            return Err(refuse(cpu, 13, 0));
+        }
+        return Ok(ProtectedLoad::Null);
+    }
+    let d = fetch(cpu)?;
     let attr = d.cache.attributes;
     let code = attr & 8 != 0;
     let dpl = ((attr >> 5) & 3) as u8;
@@ -1643,18 +1687,16 @@ fn load_segment<const ROUTED: bool, const ORDER: u8>(
             (!code || attr & 2 != 0) && ((code && attr & 4 != 0) || dpl >= cpl.max(rpl))
         };
     if !valid {
-        return Err(fault(cpu, 13, value & !3));
+        return Err(refuse(cpu, 13, value & !3));
     }
     if attr & 0x80 == 0 {
-        return Err(fault(
+        return Err(refuse(
             cpu,
             if segment == SegmentId::Ss { 12 } else { 11 },
             value & !3,
         ));
     }
-    accessed(cpu, mem, &mut d)?;
-    install(cpu, segment, value, d.cache);
-    Ok(())
+    Ok(ProtectedLoad::Descriptor(d))
 }
 
 fn code_descriptor<const ROUTED: bool, const ORDER: u8>(

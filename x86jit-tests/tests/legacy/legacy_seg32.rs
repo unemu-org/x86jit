@@ -115,7 +115,7 @@ fn compare(pair: &mut [(Vm, Vcpu); 2], budget: u64, what: &str) -> StepRun {
     let br = b.run_steps(bvm, budget, StepOptions::default()).unwrap();
     assert_eq!(format!("{ar:?}"), format!("{br:?}"), "{what}");
     b.cpu.legacy.segments[5].attributes |= 0x80;
-    assert_eq!(format!("{:?}", a.cpu), format!("{:?}", b.cpu), "{what}");
+    assert_eq!(state(&a.cpu), state(&b.cpu), "{what}");
     b.cpu.legacy.segments[5].attributes &= !0x80;
     assert_eq!(a.retired_instructions(), b.retired_instructions(), "{what}");
     let mut am = vec![0; 0x20000];
@@ -627,7 +627,7 @@ fn smc_and_device_retries_stop_before_successors() {
             }
             let [(_, a), (_, b)] = &mut fixtures;
             b.cpu.legacy.segments[5].attributes |= 0x80;
-            assert_eq!(format!("{:?}", a.cpu), format!("{:?}", b.cpu));
+            assert_eq!(state(&a.cpu), state(&b.cpu));
         }
     }
 }
@@ -908,4 +908,13 @@ fn x87_ten_byte_operands_check_the_whole_operand_against_the_limit() {
             }
         }
     }
+}
+
+/// The state without the retry ledger's dead entries, past its length: an
+/// instruction the interpreter completed leaves its descriptor answers there
+/// (`mmio_parts_len` is zero), a compiled segment load (decision-34 §5) none.
+fn state(cpu: &x86jit_core::CpuState) -> String {
+    let mut cpu = cpu.clone();
+    cpu.mmio_parts[usize::from(cpu.mmio_parts_len)..].fill((0, 0));
+    format!("{cpu:?}")
 }

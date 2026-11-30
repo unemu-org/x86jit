@@ -80,6 +80,7 @@ mod machine_j2_devices;
 mod machine_j2b_chains;
 mod machine_j34_paged;
 mod machine_j5_segmented;
+mod machine_j5b_loads;
 mod machine_real_mode;
 mod machine_rep_strings;
 mod machine_sparse;

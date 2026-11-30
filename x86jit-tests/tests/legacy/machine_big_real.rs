@@ -30,11 +30,12 @@ use super::legacy_checked_blocks::{
 };
 use super::machine_j1_lockstep::{add, Subject};
 use iced_x86::code_asm::{
-    al, ax, bx, byte_ptr, cx, dword_ptr, dx, edi, edx, esi, si, word_ptr, CodeAssembler,
+    al, ax, bx, byte_ptr, cx, di, ds, dword_ptr, dx, ebx, edi, edx, es, esi, fs, gs, ptr, si,
+    word_ptr, CodeAssembler,
 };
 use x86jit_core::{
-    CpuModel, DeviceStop, Exit, MachineJitCounters, MachineJitMode, PortDir, StepOptions, StepStop,
-    Vcpu, Vm, VmConfig,
+    derive_legacy_context, CpuModel, DeviceStop, Exit, MachineJitCounters, MachineJitMode, PortDir,
+    SegmentCache, SegmentClass, StepOptions, StepStop, Vcpu, Vm, VmConfig,
 };
 use x86jit_cranelift::JitBackend;
 
@@ -357,9 +358,10 @@ fn compiled_checked_timer_loop_equals_the_interpreter() {
     }
 }
 
-/// Ports of every outcome, MMIO, ES reloads (interpreted, their block
-/// defers), a store into the running block, CLI/STI windows; V86 at IOPL 3
-/// and IOPL 0, whose CLI, STI and INT n are #GP singletons.
+/// Ports of every outcome, MMIO, ES and FS reloads (inline in compiled
+/// blocks since J5b, decision-34 §5), a store into the running block,
+/// CLI/STI windows; V86 at IOPL 3 and IOPL 0, whose CLI, STI and INT n are
+/// #GP singletons. An inline load never defers.
 #[test]
 fn compiled_checked_device_outcomes_equal_the_interpreter() {
     for model in MODELS {
@@ -369,7 +371,13 @@ fn compiled_checked_device_outcomes_equal_the_interpreter() {
             let name = format!("mixed {env:?}");
             let c = sweep(model, env, (&program, patch), 8, PLAIN, &name, &mut seen);
             ran(&c, &name);
-            assert!(c.unconditional_defers > 0, "{name}: {c:?}");
+            let loads: u64 = MachineJitCounters::DEFER_CAUSE_NAMES
+                .iter()
+                .zip(c.defer_causes)
+                .filter(|(name, _)| name.starts_with("load"))
+                .map(|(_, n)| n)
+                .sum();
+            assert_eq!(loads, 0, "{name}: {c:?}");
         }
     }
 }
@@ -418,11 +426,11 @@ fn looped(body: impl Fn(&mut CodeAssembler)) -> Vec<(u64, Vec<u8>)> {
 /// DS's retained limit (`arg` above bit 32) and ESI (below it).
 fn limit_tweak(cpu: &mut Vcpu, arg: u64) {
     let (limit, start) = (arg >> 32, arg & 0xffff_ffff);
-    let ds = &mut cpu.cpu.legacy.segments[1];
-    ds.limit = limit as u32;
+    let data = &mut cpu.cpu.legacy.segments[1];
+    data.limit = limit as u32;
     // The wrap case: base 100000h, so the operand's linear address wraps
     // past 2^32 into low RAM.
-    ds.base = if limit == 0xffff_ffff { 0x10_0000 } else { 0 };
+    data.base = if limit == 0xffff_ffff { 0x10_0000 } else { 0 };
     cpu.cpu.gpr[6] = start;
 }
 
@@ -738,5 +746,164 @@ fn other_checked_states_stay_interpreted() {
         assert!(seen.ended, "{what}");
         assert_eq!(c.compiled_retired, 0, "{what}: {c:?}");
         assert_eq!(c.entries, 0, "{what}: {c:?}");
+    }
+}
+
+/// Decision-34 §5 (J5b): the DS, ES, FS and GS loads of a Checked block's
+/// loop, by MOV, POP, LDS, LES, LFS and LGS, each followed by operands
+/// through the loaded segment; in big real mode also a 32-bit offset past
+/// FFFFh through the reloaded DS, which keeps its retained limit.
+fn loads_program(v86: bool) -> Vec<(u64, Vec<u8>)> {
+    let home = if v86 { 0x9000u32 } else { 0 };
+    vec![(
+        0,
+        assemble(0, |a| {
+            let mut top = a.create_label();
+            a.mov(cx, 30u32).unwrap();
+            a.set_label(&mut top).unwrap();
+            a.mov(ax, cx).unwrap();
+            a.and(ax, 3).unwrap();
+            a.add(ax, 0x9000).unwrap();
+            a.mov(ds, ax).unwrap();
+            a.add(bx, word_ptr(0x10)).unwrap();
+            a.mov(es, ax).unwrap();
+            a.mov(word_ptr(0x20).es(), bx).unwrap();
+            a.push(ds).unwrap();
+            a.pop(fs).unwrap();
+            a.add(bx, word_ptr(0x30).fs()).unwrap();
+            a.mov(gs, ax).unwrap();
+            a.add(bx, word_ptr(0x40).gs()).unwrap();
+            a.mov(word_ptr(0x50), 0x60u32).unwrap();
+            a.mov(word_ptr(0x52), 0x9001u32).unwrap();
+            a.lds(si, ptr(0x50)).unwrap();
+            a.add(bx, word_ptr(si)).unwrap();
+            a.les(di, ptr(0x50)).unwrap();
+            a.lfs(di, ptr(0x50)).unwrap();
+            a.lgs(di, ptr(0x50)).unwrap();
+            a.add(bx, word_ptr(di).es()).unwrap();
+            a.add(bx, word_ptr(di + 2).fs()).unwrap();
+            a.add(bx, word_ptr(di + 4).gs()).unwrap();
+            if !v86 {
+                a.mov(esi, 0x1_2340u32).unwrap();
+                a.add(ebx, dword_ptr(esi)).unwrap();
+            }
+            a.mov(ax, home).unwrap();
+            a.mov(ds, ax).unwrap();
+            a.mov(es, ax).unwrap();
+            a.dec(cx).unwrap();
+            a.jne(top).unwrap();
+            a.out(END as u32, al).unwrap();
+        }),
+    )]
+}
+
+/// The `RET_MACHINE_BOUNDARY` turns, which a block that completed a load
+/// ends with.
+fn boundaries(c: &MachineJitCounters) -> u64 {
+    let index = MachineJitCounters::CHAIN_END_NAMES
+        .iter()
+        .position(|n| *n == "boundary")
+        .unwrap();
+    c.chain_ends[index]
+}
+
+/// Decision-34 §5 (J5b): loads inside Checked blocks lower inline, in big
+/// real mode as `reload_real` (base = selector << 4, the limit and the
+/// attributes retained; SDM Vol 3B §23.1.1, decision-18 §1), in V86 as
+/// `reload_virtual8086` (SDM Vol 3B §23.2 p. 23-5; 80386 PRM §15.1.2 pp.
+/// 15-2-3): every mode, budget and schedule in lockstep, and the Forced
+/// runs complete the loads' blocks in compiled code without a defer.
+/// In big real mode also with FS and GS unusable at entry (loaded with a
+/// null selector in protected mode): the real-mode reload makes them usable
+/// (`reload`).
+#[test]
+fn compiled_checked_segment_loads_equal_the_interpreter() {
+    fn unusable(cpu: &mut Vcpu, _: u64) {
+        for cache in &mut cpu.cpu.legacy.segments[4..] {
+            cache.unusable = 1;
+        }
+    }
+    for model in MODELS {
+        for (env, base) in [
+            (Env::BigReal, PLAIN),
+            (
+                Env::BigReal,
+                Run {
+                    tweak: unusable,
+                    ..PLAIN
+                },
+            ),
+            (Env::V86 { iopl: 3 }, PLAIN),
+        ] {
+            let program = loads_program(env != Env::BigReal);
+            let mut seen = Seen::default();
+            let name = format!("loads {env:?}");
+            let c = sweep(model, env, (&program, 0), 1, base, &name, &mut seen);
+            assert!(seen.ended, "{name}");
+            // Eight Forced runs (`BUDGETS`) of 30 iterations; the budgets of
+            // one to three steps run no block whole. Every block that holds
+            // a load ends its turn, so none chains.
+            assert!(c.compiled > 0, "{name} {model:?}: {c:?}");
+            assert!(boundaries(&c) > 4 * 30, "{name} {model:?}: {c:?}");
+            assert!(c.compiled_retired > 4 * 30 * 20, "{name} {model:?}: {c:?}");
+            assert_eq!(c.unconditional_defers, 0, "{name} {model:?}: {c:?}");
+            // Only the final OUT, a device's, defers.
+            let index = MachineJitCounters::DEFER_CAUSE_NAMES
+                .iter()
+                .position(|n| *n == "device or hole")
+                .unwrap();
+            assert_eq!(
+                c.helper_defers, c.defer_causes[index],
+                "{name} {model:?}: {c:?}"
+            );
+        }
+    }
+}
+
+/// Big real mode whose only non-reset cache is DS's base (`Checked`): the
+/// block's first load makes every cache reset-style, so the state is Direct
+/// after it. The interpreted walk runs the rest of the block's Checked ops
+/// and derives the class where the block ends; the compiled block does the
+/// same and ends with the context change.
+fn ds_base_only(cpu: &mut Vcpu, _: u64) {
+    let selectors = [
+        cpu.cpu.cs, cpu.cpu.ds, cpu.cpu.es, cpu.cpu.ss, cpu.cpu.fs, cpu.cpu.gs,
+    ];
+    for (i, selector) in selectors.into_iter().enumerate() {
+        cpu.cpu.legacy.segments[i] = SegmentCache {
+            base: u32::from(selector) << 4,
+            limit: 0xffff,
+            attributes: if i == 0 { 0x9b } else { 0x93 },
+            ..SegmentCache::default()
+        };
+    }
+    cpu.cpu.legacy.segments[1].base += 0x10;
+}
+
+#[test]
+fn a_load_that_makes_a_checked_state_direct_equals_the_interpreter() {
+    for model in MODELS {
+        // The program without the 32-bit offset, which the 64 KiB limits
+        // would refuse.
+        let program = loads_program(true);
+        let mut seen = Seen::default();
+        let base = Run {
+            tweak: ds_base_only,
+            ..PLAIN
+        };
+        let name = "checked to direct";
+        let c = sweep(model, Env::BigReal, (&program, 0), 1, base, name, &mut seen);
+        assert!(seen.ended, "{name}");
+        assert!(boundaries(&c) > 0, "{name} {model:?}: {c:?}");
+        // The state before the first load is Checked, the one after Direct.
+        let ((_, mut cpu), _) = pair(model, Env::BigReal, &program, 1, base);
+        let context = |cpu: &Vcpu| {
+            derive_legacy_context(cpu.legacy_cpu_model().unwrap(), &cpu.cpu)
+                .unwrap()
+                .segment_class
+        };
+        assert_eq!(context(&cpu), SegmentClass::Checked);
+        cpu.cpu.legacy.segments[1].base = u32::from(cpu.cpu.ds) << 4;
+        assert_eq!(context(&cpu), SegmentClass::Direct);
     }
 }
