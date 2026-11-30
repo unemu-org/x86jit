@@ -238,6 +238,57 @@ pub(crate) fn checked_block(ir: &IrBlock) -> bool {
         }
 }
 
+/// An op a compiled Machine block of a protected-mode Segmented block lowers
+/// (decision-34 §3, J5a), besides the Flat32 set of [`lowered_op`]. Every
+/// data and stack operand, the IR's baked `SegmentedAddress` and the live
+/// `Address` alike, is checked against the live descriptor cache as
+/// `legacy::access` checks it (unusable, type rights for the access,
+/// expand-up and expand-down limits with the B-bit upper bound; SDM Vol 3A
+/// §§3.4.5.1, 6.3-6.4 pp. 3-13, 6-4-6-5; 80386 PRM §§6.3.1.1-6.3.1.2 pp.
+/// 6-3-6-5): one unit serves every data segment the code runs under (Q1). A
+/// CS operand (a near transfer's execute check, a CS-override read) uses the
+/// lift's baked CS proof, which the unit's key names (`code_segment`, Q2).
+/// A taken Jcc and LOOP's checked target are checked against the live CS
+/// limit, LOOP's before its count commit (SDM Vol 2A Jcc and LOOP/LOOPcc,
+/// "Operation"). A segment load is not lowered: its instruction defers
+/// (§5). IN, OUT, CLI, STI, PUSHF, POPF and strings are outside the
+/// ordinary walk of protected-mode code, so none occurs here.
+pub(crate) fn segmented_op(op: &IrOp) -> bool {
+    match op {
+        IrOp::Legacy(L::Address { .. } | L::SegmentedAddress { .. } | L::Loop { .. }) => true,
+        IrOp::Legacy(L::Flat32Address { .. }) => false,
+        _ => lowered_op(op),
+    }
+}
+
+/// Whether a block is a protected-mode Segmented block a compiled Machine
+/// block may run (decision-34 §2, J5a): CS.D 0 or 1, paged or not, on the
+/// 80386 or the Intel486, at CPL 0 or 3, whose first instruction the
+/// lowering completes. The dispatcher admits it on its ordinary walk
+/// (unpaged `BlockWalk::Direct`, paged `BlockWalk::Paged`). The 80286 stays
+/// interpreted (decision-23 §8, Q7), and so do CPL 1 and 2 (Q6).
+#[inline]
+pub(crate) fn segmented_block(ir: &IrBlock) -> bool {
+    let Some(c) = ir.legacy_context else {
+        return false;
+    };
+    c.segment_class == crate::SegmentClass::Segmented
+        && c.regime == crate::MachineRegime::Protected
+        && c.generation == crate::CpuGeneration::I386
+        && (c.cpl == 0 || c.cpl == 3)
+        && {
+            let ops = match ir.ops.first() {
+                Some(IrOp::InsnStart { .. }) => &ir.ops[1..],
+                _ => &ir.ops[..],
+            };
+            let end = ops
+                .iter()
+                .position(|op| matches!(op, IrOp::InsnStart { .. }))
+                .unwrap_or(ops.len());
+            lowered_segmented_instruction(&ops[..end])
+        }
+}
+
 /// An op a compiled Machine block lowers only as the one instruction of a
 /// singleton block outside the ordinary walk (`system_singleton`, xj-to9.79):
 /// the IOPL test of CLI, STI, IN and OUT, read live (decision-30 §7); CLI and
@@ -438,8 +489,9 @@ pub(crate) fn popf(cpu: &mut CpuState, image: u32, size: u8) -> u64 {
 /// Whether a lowered op can end its instruction with a defer in compiled code
 /// (decision-30 §3): an access, the 4 GiB operand check, a divide error. A
 /// Flat32 jump, branch or loop cannot fail: its target is masked to the
-/// operand size and CS's limit is 0xFFFFFFFF. In a Checked block (J5e) a
-/// taken Jcc or a checked LOOP target is checked against the CS limit.
+/// operand size and CS's limit is 0xFFFFFFFF. In a Checked or Segmented
+/// block (J5e, J5a) a taken Jcc or a checked LOOP target is checked against
+/// the CS limit.
 fn fallible(op: &IrOp) -> bool {
     matches!(
         op,
@@ -451,6 +503,7 @@ fn fallible(op: &IrOp) -> bool {
             | IrOp::Legacy(
                 L::Flat32Address { .. }
                     | L::Address { .. }
+                    | L::SegmentedAddress { .. }
                     | L::I486Gate
                     | L::Privileged { .. }
                     | L::Flags { .. }
@@ -480,6 +533,7 @@ fn commits(op: &IrOp) -> bool {
         | IrOp::Legacy(
             L::Flat32Address { .. }
             | L::Address { .. }
+            | L::SegmentedAddress { .. }
             | L::I486Gate
             | L::Checkpoint
             | L::LiveField { .. }
@@ -532,6 +586,13 @@ pub(crate) fn lowered_direct_instruction(ops: &[IrOp]) -> bool {
 /// (`checked_block`): its ops are [`checked_op`]s, under the same rule.
 pub(crate) fn lowered_checked_instruction(ops: &[IrOp], v86: bool) -> bool {
     lowered_instruction_with(ops, |op| checked_op(op, v86))
+}
+
+/// [`lowered_instruction`] for an instruction of a protected-mode Segmented
+/// block (`segmented_block`): its ops are [`segmented_op`]s, under the same
+/// rule.
+pub(crate) fn lowered_segmented_instruction(ops: &[IrOp]) -> bool {
+    lowered_instruction_with(ops, segmented_op)
 }
 
 fn lowered_instruction_with(ops: &[IrOp], lowered: impl Fn(&IrOp) -> bool) -> bool {
@@ -616,10 +677,12 @@ pub(crate) fn take_defer_cause(ir: &IrBlock, ordinal: u64, cpu: &CpuState) -> u8
         .unwrap_or(ops.len())];
     if ops.iter().any(|op| matches!(op, IrOp::Legacy(L::I486Gate))) && alignment_regime(cpu) {
         CAUSE_AC_GATE
-    } else if ops
-        .iter()
-        .any(|op| matches!(op, IrOp::Legacy(L::Address { .. })))
-    {
+    } else if ops.iter().any(|op| {
+        matches!(
+            op,
+            IrOp::Legacy(L::Address { .. } | L::SegmentedAddress { .. })
+        )
+    }) {
         CAUSE_SEGMENT
     } else {
         CAUSE_OTHER
@@ -973,5 +1036,38 @@ mod tests {
                 access: crate::AccessKind::Read,
             }),
         ]));
+    }
+
+    /// Decision-34 §3 (J5a): a Segmented operand check is an op that can
+    /// defer and commits nothing, under the same rule: it may precede the
+    /// access it forms, never follow a commit.
+    #[test]
+    fn a_segmented_operand_check_is_fallible_and_commits_nothing() {
+        let check = || {
+            IrOp::Legacy(L::SegmentedAddress {
+                dst: 0,
+                segment: crate::legacy::SegmentId::Ss,
+                offset: Val::Imm(0),
+                bytes: 4,
+                access: crate::AccessKind::Read,
+                proof: crate::legacy::SegmentAccessProof::new(
+                    crate::legacy::SegmentCache::default(),
+                    crate::AccessKind::Read,
+                ),
+            })
+        };
+        assert!(lowered_segmented_instruction(&[
+            check(),
+            load(),
+            add(FlagMask::NONE),
+            write_eax()
+        ]));
+        assert!(!lowered_segmented_instruction(&[write_eax(), check()]));
+        assert!(!lowered_segmented_instruction(&[
+            IrOp::SetCf { value: Some(true) },
+            check()
+        ]));
+        // Flat32's lowering never meets one.
+        assert!(!lowered_instruction(&[check(), load()]));
     }
 }

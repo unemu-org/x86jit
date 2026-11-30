@@ -4,6 +4,8 @@
 #[path = "../support/descriptor_fixture.rs"]
 #[allow(dead_code)]
 mod fixture;
+#[path = "../support/machine_forced.rs"]
+mod machine_forced;
 use fixture::descriptor;
 use x86jit_core::fault::ErrorCode;
 use x86jit_core::{
@@ -41,7 +43,10 @@ fn seg16_delivery(
     checked: bool,
     delivery: ExceptionDelivery,
 ) -> (Vm, Vcpu) {
-    let mut vm = Vm::new(VmConfig::flat(0x20000));
+    let mut vm = Vm::with_backend(
+        VmConfig::flat(0x20000),
+        machine_forced::backend(Box::new(x86jit_core::InterpreterBackend)),
+    );
     vm.set_cpu_model(model);
     vm.set_exception_delivery(delivery);
     vm.map(0, 0x20000, Prot::RWX, RegionKind::Ram).unwrap();
@@ -445,7 +450,10 @@ fn flat32_in_block_loads_keep_the_block_only_while_flat() {
 /// Paged (or, as the reference, unpaged) V86 at IOPL 3: CS 100h, DS/ES
 /// 0A00h, SS 700h, identity page tables at 1E000h with user pages.
 fn v86(model: CpuModel, code: &[u8], paged: bool) -> (Vm, Vcpu) {
-    let mut vm = Vm::new(VmConfig::flat(0x20000));
+    let mut vm = Vm::with_backend(
+        VmConfig::flat(0x20000),
+        machine_forced::backend(Box::new(x86jit_core::InterpreterBackend)),
+    );
     vm.set_cpu_model(model);
     vm.set_exception_delivery(ExceptionDelivery::Outward);
     vm.map(0, 0x20000, Prot::RWX, RegionKind::Ram).unwrap();

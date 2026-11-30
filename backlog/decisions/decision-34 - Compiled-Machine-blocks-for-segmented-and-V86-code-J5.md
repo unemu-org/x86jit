@@ -563,3 +563,95 @@ changes an answered question.
    page rewritten through a CS-override store with CS base 10000h; the 80286's Checked real
    mode and a Checked protected-mode state compile nothing. Dropping the limit check or the
    CS target check fails them.
+
+## Implementation notes (2026-11-30, J5a, proposed record diff)
+
+Recorded while implementing J5a (bead xj-to9.99), after J5d and J5e. None changes an answered
+question.
+
+1. **What E2 admits (§2).** A protected-mode Segmented block (CS.D 0 or 1) on the 80386 and
+   the Intel486 at CPL 0 or 3, on its ordinary walk (unpaged `BlockWalk::Direct`, paged
+   `BlockWalk::Paged`), whose first instruction the lowering completes
+   (`machine_jit::segmented_block`) and whose bytes lie in one linear page (`checked_page`;
+   with PG = 1 `paged_entry`, now formed from the linear address). The 80286, CPL 1 and 2 and
+   Scripted mode compile nothing. The admitted ops are the Flat32 set plus `Address` of every
+   access kind, `SegmentedAddress` and the checked `Loop` (`segmented_op`); `SegmentedAddress`
+   joined the fallible, non-committing ops of the compiled-fallibility rule.
+2. **The key, the bus address and chains (§§4, 7).** As J5d and J5e left them:
+   `code_segment` names the whole CS cache, and the bus address is `code_linear`, the CS base
+   plus EIP. J5a adds the linear page to the two places that still took EIP for it: a paged
+   block's one-page entry test (E9/E10, and its census refusal) and the chain edge's page
+   (`edge_key`, at the chain start and at a `RET_LINK` fill). A CS base that is not page
+   aligned makes EIP's page offset differ from the linear one.
+3. **Address formation (§3).** A CS operand (a near JMP, CALL or RET's execute check, a
+   CS-override read or write) lowers the lift's baked CS proof as constants
+   (`jit_abi::machine::segment_proof`): offset ≥ lower (`u64::MAX` when the cached rights refuse
+   the access) and offset + size − 1 ≤ upper, linear = base + offset. Every other operand,
+   `SegmentedAddress` (whose data proof an unpaged lift baked) and live `Address` alike, is
+   `legacy::access` with CR0.PE set, read from the live cache: base, limit and the attribute
+   word with the unusable marker in three loads; the passing case of usable expand-up data
+   (readable, writable for a write) or, for an execute check, usable code, with the whole
+   operand within the limit, is tested inline (`expand_up_access`'s tag test); any other cache
+   goes to a cold block with the whole rule: unusable; a read needs data or readable code, a
+   write writable data, an execute code; expand-down data needs offset > limit and
+   offset + size − 1 ≤ (B ? FFFFFFFFh : FFFFh); otherwise offset + size − 1 ≤ limit. A refusal
+   defers at its instruction, and the interpreter raises #GP(0) or #SS(0). A taken Jcc and a
+   checked LOOP target are checked against the live CS limit and unusable marker (J5e's
+   `machine_code_target`; the class proves CS a code segment), LOOP's before its count write.
+   SS is read live although the lift baked it (decision-20's amendment of 3cafeaee): the key
+   names SS.B only.
+4. **What stays interpreted:** DS, ES, FS and GS loads (the instruction defers; the
+   interpreted rest performs the load and reports the context change), SS loads, far
+   transfers, INT n, IRET, gates, task switches, the IOPL-sensitive and descriptor-table
+   instructions and strings (singletons outside the ordinary walk; the Flat32 singletons of
+   xj-to9.79 and xj-to9.76 stay Flat32 only), and in admitted blocks every op outside
+   `segmented_op` (locked operands, x87, ENTER/LEAVE helpers, CR moves): an unconditional
+   defer at the instruction.
+5. **Layout.** A first cut computed the Segmented admission inline in the E2 test, and every
+   compiled `-bg` cell (Flat32, real16, big real) rose by 0.2 host instructions per step
+   (+0.5 to +1.1 %) with no change to the code they run; out of line (`segmented_admitted`),
+   tested only for the Segmented class, the cells are back to their base values.
+6. **Measured** (release, macOS arm64, host instructions per step, median of rounds 2-4 of
+   2 M iterations, register / memory / callret). New `machine32_loops` cells:
+   `machine-protected16-bg` 21.2 / 39.6 / 70.0, `machine-paged16-cpl3-bg` 21.2 / 39.4 / 69.8,
+   `machine-protected32seg-bg` 19.0 / 37.4 / 67.8; gate 40 / 71 / 131 (interpreted 420 / 560 /
+   1023, 523 / 739 / 1257, 420 / 560 / 1023). `machine-paged-v86-bg` (new, interpreted until
+   J5c): 545 / 761 / 1339. The other workloads at 500 K iterations: segmix 793 / 956 / 797
+   (interpreted protected16 924, paged16-cpl3 1153), farcall 438 / 495 / 441 (553, 686), farseg
+   1751 / 2051 / 1766 (1739, 2083): the segment loads defer and the far pairs stay
+   interpreted, J5b's and §6's items. Against f5e99b82: the Flat32 `-bg` cells (protected32,
+   paged32, paged32-cpl3), `machine-real16-bg` and `machine-bigreal-bg` within ±0.01 %; the
+   interpreted cells (protected16, paged16-cpl3, protected32seg, paged-v86, protected32,
+   paged32, real16) within ±0.02 %; `real16_loops`, 140 of 144 cells within ±0.08 %, and the
+   twenty-bit smc-rmw-64 paths −1.2 to −1.3 %, a path no changed code reaches (as J5d
+   note 10). `machine_game_census`: compiled 99.4 % of 1.62 M retired; E2's segment-class
+   refusals are 135 turns and 135 retired, every one a one-instruction singleton (segment
+   loads, CR moves, a far transfer), 75 of them Segmented.
+7. **Witnesses.** `machine_j5_segmented` (new): a program of DS and ES reads, writes and
+   read-modify-writes, FS expand-down data (B = 0 and 1), GS a readable code segment read as
+   data, CS-override table reads, register and memory pushes and pops, a near CALL and RET, a
+   Jcc loop and a LOOP, with CS base F00h (EIP 100h at linear 1000h), in 16-bit and 16:32
+   code, with expand-up and expand-down stacks of SS.B 0 and 1, in lockstep with the
+   interpreter on the 80386 and the Intel486, paged and unpaged, CPL 0 and 3, Forced (chains on
+   and off), Delayed(1), Delayed(3), Scripted(7) and background T1 = 1 and 3, at budgets 1, 7
+   and 1000 and first budgets 0-3, with compiled-retired, chains and CPL-3 retired asserted
+   per setup; #GP(0) at every byte around DS's limit, FS's expand-down limit and its FFFFh
+   bound (B = 0; B = 1 wraps the 16-bit offset), loads and stores of 1, 2 and 4 bytes; #SS(0)
+   on PUSH, POP, CALL and RET at SP 0, 1, FFFFh and around the limit of each stack form;
+   #SS(0) for BP- and EBP-based operands (SS by default) walked across an expand-down SS's
+   limit (B = 0 and 1) and an expand-up SS's, and #GP(0) for the same walk with a DS override,
+   in 16-bit code, 16:32 code and 16:32 code with 16-bit addresses (67h), the walk's accesses
+   before the edge completed compiled; the program also in a conforming CS of DPL 0 at CPL 0
+   and 3, and its 16:32 form with 16-bit BX/SI/BP operands;
+   #GP(0) for a null ES, a store to read-only DS, a store to code through GS and through CS, a
+   read of execute-only code through CS, and a near JMP, a taken Jcc and a taken LOOP past the
+   CS limit (each deferred by its segment check); DS based above 1 MiB with A20 on and off; a
+   routine on another page rewritten through ES before each call, with CS base F00h; two code
+   descriptors with one base and different limits alternated by far JMPs compile more units
+   than one (the CS cache in the key, the ring and fill guards across each change); one routine
+   under 64 data segments compiles as often as under one; the 80286 and CPL 1 compile
+   nothing. Baking DS proofs, dropping the slow-path defer or dropping the CS target checks
+   fails them. `legacy_seg16`, `legacy_seg32` and `legacy_segment_blocks` honour
+   `X86JIT_TEST_MACHINE_JIT=forced` through `support/machine_forced.rs` and pass; the whole
+   legacy suite passes forced and scripted, `machine_determinism` and `machine_game_census`
+   unchanged.
