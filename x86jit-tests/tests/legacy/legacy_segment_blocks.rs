@@ -598,13 +598,15 @@ fn in_block_reloads_keep_retained_proofs_warm() {
             assert_eq!(lifts, 0, "{blocks} {reselections}");
             // Per seven-instruction iteration, five blocks: the loads with
             // the MOV, the far call, INC DX, the RETF and the JMP; one
-            // reselection each for the loads, the call and the return. A
-            // compiling mode completes the loads' block in compiled code
-            // (decision-34 §5), which the interpreted walks do not count.
+            // reselection each for the loads, the call and the return.
+            // Compiled identical reloads need no reselection (decision-34
+            // §5); the interpreted walks do not count their compiled block.
             if !machine_forced::compiling() {
                 assert_eq!(blocks, 500);
+                assert_eq!(reselections, 300);
+            } else {
+                assert_eq!(reselections, 200);
             }
-            assert_eq!(reselections, 300);
         }
     }
 }

@@ -1003,6 +1003,7 @@ fn real_mode_loader_mix_keeps_multi_instruction_turns() {
         // The rewrite, then a window: 1 << 16 retired.
         let warm = cpu.run_steps(&vm, 120_000, StepOptions::default()).unwrap();
         assert!(answer(&mut cpu, warm.stop()), "{model:?}: {warm:?}");
+        let compiled_before = cpu.machine_jit_counters_for_test().compiled_retired;
         cpu.enable_segment_census_for_test();
         let mut calls = 0;
         loop {
@@ -1039,7 +1040,7 @@ fn real_mode_loader_mix_keeps_multi_instruction_turns() {
         // included since J5b, run compiled: with the page stuck in the
         // one-instruction lowering, every instruction would be a turn of
         // its own.
-        let compiled = cpu.machine_jit_counters_for_test().compiled_retired;
+        let compiled = cpu.machine_jit_counters_for_test().compiled_retired - compiled_before;
         assert!(
             compiled > 4 * retired,
             "{model:?}: {compiled} compiled, {retired} retired in {turns} turns"

@@ -874,3 +874,115 @@ Recorded while implementing J5b (bead xj-to9.100), after J5d, J5e and J5a. It co
    and paged32-bg 18.60 / 31.61 / 63.21, real16-bg 20.82 / 36.82 / 63.63, bigreal-bg 21.41 /
    37.62 / 71.62, protected16-bg 21.41 / 39.82 / 70.64, paged16-cpl3-bg 21.43 / 39.63 / 70.43,
    protected32seg-bg 19.20 / 37.60 / 68.41.
+
+## Implementation notes (2026-11-30, J5b reselection, xj-to9.110)
+
+1. **Cost attribution (MEASURED).** Temporary instruction-counter scopes sampled one turn in
+   128, calibrated in the benchmark process after warm-up; these probes are removed from the
+   delivered source. In `segload` on the unpaged protected16 background path, approximate host
+   instructions per sampled call were: context derivation 380, identity selection 310,
+   resolver/link lookup including proof validation 460, compiled admission 380, and unit memo,
+   TLB-view and executable-entry work 280. Combined reselection was about 870; the remaining
+   boundary/outcome bookkeeping and next dispatch make up the rest of the roughly 2,000
+   instructions attributed to the extra turn. The scopes perturb layout and are not an
+   additive instruction accounting. On paged16-CPL3, steady reloads already use
+   `reselect_recent`: no full derivation or `sync_class`, about 320 for reselection, 630 for
+   resolve, 350 for admission and 260 for unit memo/entry. The existing recent-context and
+   per-proof unit memos therefore already work, but the load's outcome still forces the
+   slow completion epilogue and prevents consulting successor links before resolution.
+2. **Exact completion shortcut (READ).** Generated code still returns
+   `RET_MACHINE_BOUNDARY | BOUNDARY_CONTEXT` after a load and ends its native chain (§§5, 7).
+   At that return only, `unchanged_load_context` compares the selected interpreter stamp
+   against the live state. An unpaged Segmented stamp compares every cache, including SS;
+   complete stamps compare caches, selectors and system state. A reduced Flat32 stamp also
+   requires live Flat32 admission. Reduced Checked stamps fall back: their omitted data
+   caches can change their class. A match discharges reselection and produces the existing
+   ordinary completion result, whose successor links retain their identity, source and run
+   checks. A mismatch keeps full reselection. No compiled key substitutes for a baked-proof
+   check, and chained DEFERs retain `stale_proofs`. STOPs and deferred suffixes keep their
+   existing outcome handling. Plain interpreted turns and completions without loads do not
+   call the comparison. No accepted chaining or ABI rule changes.
+3. **Correction to §5 (READ).** Its claim that a load cannot change the class is incorrect;
+   J5b note 4 already describes the implemented behavior. A data reload can make Segmented
+   become Flat32, or make a big-real Checked state Direct. Comparing an identity that omits
+   the deciding caches cannot prove class stability. These transitions keep full reselection;
+   the existing class-transition witnesses remain required. This records the correction,
+   without changing the accepted execution behavior or the CS-override speed note.
+4. **Witnesses (READ).** New reload-boundary sweeps separate the load and its successor so
+   that successor proofs must be validated across turns: repeated selectors, alternating
+   bases and limits, and descriptor edits between reloads. Both models, both CPLs, paging
+   on/off, both code sizes, Forced/Delayed/background, chains on/off, budgets 1–24 and larger
+   budgets are compared with the interpreter; compiled retirement and boundary completions
+   are asserted. An injected interrupt between reload turns checks gate entry and return.
+   The loader coverage witness now subtracts its warm-up compiled retirement.
+5. **Cells (MEASURED).** Release, host instructions per step, 100,000 iterations,
+   median of rounds 2–4, 10,000 warm-up iterations. Every sample keeps the benchmark's
+   retired-count and result assertions. Entries below are before → after; a dash means
+   the benchmark does not offer that workload on the path. The Checked path retains its
+   original untagged boundary: it cannot use the comparison and pays no failed comparison.
+   The appended `BOUNDARY_SEGMENT_LOAD` outcome bit identifies eligible load completions;
+   POPF and other boundaries do not scan IR or compare stamps.
+
+| Background path | register | memory | callret | segmix | segload | popds |
+|---|---:|---:|---:|---:|---:|---:|
+| protected32-bg | 18.62 → 18.66 | 31.65 → 31.62 | 63.22 → 63.22 | — | — | — |
+| protected32-bg-nochain | 18.62 → 18.62 | 31.65 → 31.62 | 63.26 → 63.34 | — | — | — |
+| paged32-bg | 18.63 → 18.72 | 31.65 → 31.63 | 63.23 → 63.23 | — | — | — |
+| paged32-cpl3-bg | 18.63 → 18.63 | 31.43 → 31.43 | 63.03 → 63.18 | — | — | — |
+| real16-bg | 20.83 → 20.89 | 36.87 → 36.87 | 63.65 → 63.74 | — | 390.03 → 260.79 | — |
+| bigreal-bg | 21.43 → 21.43 | 37.72 → 37.68 | 71.65 → 71.67 | — | 318.48 → 318.85 | — |
+| protected16-bg | 21.43 → 21.44 | 39.84 → 39.91 | 70.65 → 70.66 | 560.60 → 522.78 | 351.66 → 216.73 | 421.12 → 285.44 |
+| paged16-cpl3-bg | 21.44 → 21.44 | 39.75 → 39.64 | 70.58 → 70.50 | 606.65 → 575.18 | 330.18 → 219.09 | 400.21 → 288.60 |
+| protected32seg-bg | 19.22 → 19.22 | 37.70 → 37.62 | 68.53 → 68.51 | 562.98 → 523.47 | 355.45 → 213.75 | 425.23 → 283.96 |
+| paged-v86-bg | 552.36 → 552.48 | 773.12 → 773.47 | 1362.79 → 1363.75 | 1060.33 → 1060.45 | — | — |
+
+   **Gate limitation (MEASURED).** Paged16-CPL3 meets 600; protected16 still misses 400.
+   A temporary control replaced the two protected16 `segmix` reloads with NOPs, preserving
+   its 25 retired steps per iteration and allowing ordinary chaining. Even that control
+   costs 457.64 instructions per step. The unchanged farcall control at a 25-step interval
+   costs 440.67. Both diagnostic changes were removed. Load-boundary work alone does not
+   reach the protected16 gate in these controls. No far-transfer lowering or accepted
+   chaining rule is changed; broader work or a gate revision is **proposed, pending the
+   maintainer**.
+6. **Real16 gate (MEASURED).** Release, divisor 8, three rounds per process and three
+   process pairs, alternating side order, all 144 cells. Every process and sample is included.
+   140 cells are within ±0.3%; four `smc-rmw-64` cells are outside the gate:
+
+| Path | Before | After | Change |
+|---|---:|---:|---:|
+| machine-i8088 | 7069.358 | 7139.455 | +0.992% |
+| machine-i8086 | 7070.420 | 7139.026 | +0.970% |
+| machine-nec-v20 | 7353.283 | 7422.092 | +0.936% |
+| machine-nec-v30 | 7355.769 | 7422.139 | +0.902% |
+
+   READ: these twenty-bit paths cannot enter the new compiled-load completion check.
+   ASSUMED: the difference is generated-code placement; no disassembly attribution is claimed.
+   The 0.3% gate remains unmet. No padding, unrelated refactoring or changes outside the
+   allowed files were introduced to tune placement.
+7. **Correctness and checks (MEASURED).** The three full `legacy` CI runs passed 1,549
+   tests each (six ignored tests skipped), default, `forced` and `scripted:7`. After expanding
+   the new reload sweeps to budgets 1–24 for every subject and both chain settings, the five
+   new tests passed again in each environment (15 additional passes). Each Forced large-budget
+   run asserts compiled retirement and at least 20 load-boundary completions; an always-
+   deferring load cannot pass. Existing witnesses cover class changes, two 16-bit stacks with
+   nonzero upper ESP, a defer after the load and stale proofs later in the deferred suffix.
+   The loader's measured compiled coverage excludes warm-up, and the warm identical-reload
+   witness observes 200 reselections per 100 iterations compiled, 300 interpreted, with no
+   lifts in either case.
+
+   Forcing the new acceptance condition true fails
+   `reload_boundaries_revalidate_successor_proofs_unpaged_386`: alternating selectors,
+   16-bit code, CPL 0, chains on, budget 3, call 6. Both live DS caches have base 6000h,
+   but BX differs by 4444h (the difference between the fixture's 5678h and 1234h words).
+   Restoring the comparison passes the expanded witness; the driver verifies byte-for-byte
+   source restoration. The mutation and temporary probes are removed.
+
+   `cargo fmt --check`, both requested clippy commands and all 147 script tests pass.
+   Core library tests pass 631 with three ignored; backend library tests pass 190 with four
+   ignored. Core's child-link witness initially used the default linker independently of
+   Cargo; rerunning the full library binary with a rustc wrapper selecting the Nix-store
+   clang passes. Every test command has a timeout, Cargo uses four build jobs, and nextest
+   uses four test threads. The four new reload sweeps exceeded six seconds locally and are
+   in the slow list; `test-tiers.py sync` generates the nextest change. No files outside the
+   allowed scope are changed, and no accepted rule is amended. The performance gates in
+   notes 5 and 6 remain unmet; this is a partial candidate, not a completed gate landing.

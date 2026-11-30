@@ -145,7 +145,7 @@ fn segment(
 
 /// The Segmented state of `env` on a machine `machine_j1_lockstep::machine`
 /// built (flat caches, CR0.PE, paging per its setup).
-fn segmented(vm: &Vm, cpu: &mut Vcpu, env: Env) {
+pub(super) fn segmented(vm: &Vm, cpu: &mut Vcpu, env: Env) {
     cpu.cpu.legacy.gdtr.base = GDT as u32;
     cpu.cpu.legacy.gdtr.limit = 0x27f;
     let d = if env.code32 { 0x4000 } else { 0 };

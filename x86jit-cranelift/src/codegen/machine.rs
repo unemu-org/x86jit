@@ -1251,11 +1251,17 @@ impl Translator<'_, '_> {
 
     /// Decision-34 §5 (J5b): the completion of a block that loaded a data
     /// segment. RIP holds the successor; the block returns
-    /// `RET_MACHINE_BOUNDARY` with `BOUNDARY_CONTEXT`, and the dispatcher
-    /// derives the context and the identity again before the next turn, as
-    /// after the interpreted walk of the block (`BlockPass::commit`).
+    /// `RET_MACHINE_BOUNDARY` with `BOUNDARY_CONTEXT`. The dispatcher
+    /// reselects before the next turn, or proves its selected identity
+    /// unchanged by comparing it with the live state.
     fn machine_context_exit(&mut self) {
-        let bits = self.iconst(abi::BOUNDARY_CONTEXT);
+        let bits = if self.machine.as_ref().unwrap().checked {
+            // Reduced Checked stamps omit caches that can change the class.
+            abi::BOUNDARY_CONTEXT
+        } else {
+            abi::BOUNDARY_CONTEXT | abi::BOUNDARY_SEGMENT_LOAD
+        };
+        let bits = self.iconst(bits);
         self.store_mem(std::mem::offset_of!(MemCtx, machine_ordinal) as i32, bits);
         self.ret(RET_MACHINE_BOUNDARY);
     }

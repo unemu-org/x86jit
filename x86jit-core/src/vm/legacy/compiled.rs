@@ -2656,7 +2656,9 @@ impl Vcpu {
             // outcome the next boundary must see. The walk result is the
             // interpreted walk's for that instruction (`execute_checked`).
             RET_MACHINE_BOUNDARY => {
-                use crate::jit_abi::machine::{BOUNDARY_ARM_STI, BOUNDARY_CONTEXT};
+                use crate::jit_abi::machine::{
+                    BOUNDARY_ARM_STI, BOUNDARY_CONTEXT, BOUNDARY_SEGMENT_LOAD,
+                };
                 debug_assert!(
                     static_successor(ir, self.cpu.rip),
                     "a boundary left RIP at {:#x}, no successor of {:#x}",
@@ -2669,6 +2671,14 @@ impl Vcpu {
                     counters.compiled_retired += n;
                 }
                 census(counters, CHAIN_END_BOUNDARY);
+                if ordinal == BOUNDARY_CONTEXT | BOUNDARY_SEGMENT_LOAD
+                    && self.unchanged_load_context(context)
+                {
+                    return Compiled::Done {
+                        count: n,
+                        stop: false,
+                    };
+                }
                 Compiled::Walk(machine_jit::completed_at_boundary(
                     n,
                     ordinal & BOUNDARY_ARM_STI != 0,
@@ -2680,6 +2690,28 @@ impl Vcpu {
             }
             other => panic!("compiled Machine block returned invalid ABI code {other}"),
         }
+    }
+
+    /// Decision-34 §5: equality with the selected identity proves that a
+    /// completed reload left the context and every baked proof unchanged.
+    /// This compares the dispatcher's stamp, never the compiled unit key,
+    /// which deliberately omits data caches and SS. A reduced Checked stamp
+    /// omits the caches that can change its class, so it takes full reselection.
+    #[inline(never)]
+    fn unchanged_load_context(&self, context: MachineContext) -> bool {
+        let execution = self.legacy_execution.as_ref().unwrap();
+        let model = self.legacy_model.unwrap();
+        let class = context.segment_class;
+        execution.task_switch.context().is_none()
+            && execution.stamp.as_ref().is_some_and(|stamp| {
+                if LegacyContextStamp::reduced(&self.cpu, class) {
+                    class != crate::SegmentClass::Checked
+                        && stamp.is_reduced_identity(&self.cpu, model, class)
+                        && (class != crate::SegmentClass::Flat32 || flat32_segments(&self.cpu))
+                } else {
+                    stamp.is_identity_of(&self.cpu, model)
+                }
+            })
     }
 
     /// `RET_MACHINE_STRING` (xj-to9.76): a string singleton took

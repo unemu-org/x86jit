@@ -35,6 +35,10 @@ pub const BOUNDARY_CONTEXT: u64 = 2;
 /// [`machine_popf`] status bit: the block returns `RET_MACHINE_BOUNDARY`
 /// with the status's outcome bits.
 pub const BOUNDARY: u64 = 4;
+/// [`RET_MACHINE_BOUNDARY`](super::RET_MACHINE_BOUNDARY) outcome bit: the
+/// context change is from completed data-segment loads (decision-34 §5).
+/// Only these completions may use the dispatcher's unchanged-identity check.
+pub const BOUNDARY_SEGMENT_LOAD: u64 = 8;
 
 /// [`RET_MACHINE_STRING`](super::RET_MACHINE_STRING) in
 /// `MemCtx::machine_ordinal` (xj-to9.76): the low 32 bits count the steps

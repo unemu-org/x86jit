@@ -891,3 +891,179 @@ fn a_chained_block_defers_after_a_compiled_segment_load() {
         }
     }
 }
+
+/// Decision-34 §5: a completed reload's successor must use the live caches.
+/// SDM Vol 3A §3.4.3: loading a selector replaces its hidden descriptor
+/// cache; editing the descriptor alone leaves the loaded cache intact.
+/// Separate blocks put the successor's baked proofs across the boundary.
+fn reload_boundary_matrix(model: CpuModel, paged: bool) {
+    for (name, setup) in setups(paged) {
+        for code32 in [false, true] {
+            let env = Env { code32, ..ENV };
+            for variant in 0..3 {
+                let mut a = assembler(env);
+                let mut top = a.create_label();
+                let mut body = a.create_label();
+                a.mov(cx, 24u32).unwrap();
+                a.mov(dx, u32::from(MANY | rpl(setup))).unwrap();
+                a.mov(ax, u32::from(TBL | rpl(setup))).unwrap();
+                a.mov(gs, ax).unwrap();
+                a.set_label(&mut top).unwrap();
+                a.mov(ds, dx).unwrap();
+                a.jmp(body).unwrap();
+                a.set_label(&mut body).unwrap();
+                a.add(bx, word_ptr(0x10)).unwrap();
+                a.mov(word_ptr(0x12), bx).unwrap();
+                if variant == 1 {
+                    a.xor(dx, 8).unwrap();
+                } else if variant == 2 {
+                    // Next reload of the same selector changes both base
+                    // and limit (6000h/FFh <-> 6200h/7Fh).
+                    a.xor(word_ptr(GDT as u32 + u32::from(MANY) + 2).gs(), 0x200)
+                        .unwrap();
+                    a.xor(byte_ptr(GDT as u32 + u32::from(MANY)).gs(), 0x80)
+                        .unwrap();
+                }
+                a.dec(cx).unwrap();
+                a.jne(top).unwrap();
+                a.hlt().unwrap();
+                let code = a.assemble(ENTRY).unwrap();
+                let extra = |vm: &Vm, cpu: &mut Vcpu| {
+                    tables(vm, cpu, env);
+                    let dpl = u16::from(cpu.cpu.legacy.cpl) << 5;
+                    fixture::descriptor(vm, GDT + u64::from(MANY), 0x6000, 0xff, 0x93 | dpl);
+                    fixture::descriptor(vm, GDT + u64::from(MANY + 8), 0x6200, 0x7f, 0x93 | dpl);
+                    vm.write_bytes(0x6010, &0x1234u16.to_le_bytes()).unwrap();
+                    vm.write_bytes(0x6210, &0x5678u16.to_le_bytes()).unwrap();
+                };
+                for (subject, chain_off) in SUBJECTS
+                    .into_iter()
+                    .filter(|(_, off)| !off)
+                    .flat_map(|(subject, _)| [(subject, false), (subject, true)])
+                {
+                    let setup = Setup { chain_off, ..setup };
+                    for budget in (1..=24).chain([64, 1000]) {
+                        let what = format!(
+                            "reload boundary {name} {model:?} code32={code32} variant={variant} {subject:?} chain_off={chain_off} budget={budget}"
+                        );
+                        let (c, stop) = run(
+                            model,
+                            &code,
+                            env,
+                            setup,
+                            subject,
+                            &mut |_| budget,
+                            &extra,
+                            &what,
+                        );
+                        ended(&stop, setup, &what);
+                        if subject == Subject::Mode(MachineJitMode::Forced) && budget == 1000 {
+                            assert!(c.compiled_retired > 120, "{what}: {c:?}");
+                            assert!(boundaries(&c) >= 20, "{what}: {c:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reload_boundaries_revalidate_successor_proofs_unpaged_386() {
+    reload_boundary_matrix(MODELS[0], false);
+}
+
+#[test]
+fn reload_boundaries_revalidate_successor_proofs_unpaged_486() {
+    reload_boundary_matrix(MODELS[1], false);
+}
+
+#[test]
+fn reload_boundaries_revalidate_successor_proofs_paged_386() {
+    reload_boundary_matrix(MODELS[0], true);
+}
+
+#[test]
+fn reload_boundaries_revalidate_successor_proofs_paged_486() {
+    reload_boundary_matrix(MODELS[1], true);
+}
+
+/// Decision-34 §7: delivery between reload turns still selects the
+/// handler's context and the returned context. SDM Vol 3A §6.12.1 and
+/// Vol 2A IRET, "Operation": the gate and return use the live CS and SS.
+#[test]
+fn an_interrupt_between_reload_turns_keeps_live_proofs() {
+    use super::machine_j1_lockstep::{machine, same, same_memory, SPANS};
+    use super::machine_j5_segmented::segmented;
+    use x86jit_core::StepOptions;
+    use x86jit_cranelift::JitBackend;
+
+    for model in MODELS {
+        for paged in [false, true] {
+            for (name, setup) in setups(paged) {
+                for code32 in [false, true] {
+                    let env = Env { code32, ..ENV };
+                    let mut a = assembler(env);
+                    let mut top = a.create_label();
+                    a.mov(cx, 30u32).unwrap();
+                    a.mov(dx, u32::from(DS | rpl(setup))).unwrap();
+                    a.set_label(&mut top).unwrap();
+                    a.mov(ds, dx).unwrap();
+                    a.add(word_ptr(0x10), 1).unwrap();
+                    a.dec(cx).unwrap();
+                    a.jne(top).unwrap();
+                    a.hlt().unwrap();
+                    let code = a.assemble(ENTRY).unwrap();
+                    for (subject, chain_off) in SUBJECTS
+                        .into_iter()
+                        .filter(|(_, off)| !off)
+                        .flat_map(|(subject, _)| [(subject, false), (subject, true)])
+                    {
+                        let setup = Setup { chain_off, ..setup };
+                        let what = format!("reload irq {name} {model:?} code32={code32} {subject:?} chain_off={chain_off}");
+                        let build = |subject| {
+                            let (vm, mut cpu) =
+                                machine(JitBackend::new(), model, &code, subject, setup, 7);
+                            segmented(&vm, &mut cpu, env);
+                            segmented_kernel(&vm, &mut cpu);
+                            // A same-level interrupt keeps the segmented SS;
+                            // this offset fits it and the flat ring-0 stack.
+                            vm.write_bytes(0x1804, &0x40u32.to_le_bytes()).unwrap();
+                            cpu.cpu.flags.if_ = true;
+                            (vm, cpu)
+                        };
+                        let (avm, mut a) = build(subject);
+                        let (bvm, mut b) = build(Subject::Mode(MachineJitMode::Off));
+                        let mut delivered = 0;
+                        let mut done = false;
+                        for call in 0..200 {
+                            if [4, 8, 12].contains(&call) {
+                                assert!(a.irq_ready() && b.irq_ready(), "{what}");
+                                a.inject_irq(0x80);
+                                b.inject_irq(0x80);
+                                delivered += 1;
+                            }
+                            let ar = a.run_steps(&avm, 7, StepOptions::default()).unwrap();
+                            let br = b.run_steps(&bvm, 7, StepOptions::default()).unwrap();
+                            assert_eq!(format!("{ar:?}"), format!("{br:?}"), "{what} call={call}");
+                            same(&a, &b, &what);
+                            same_memory(&avm, &bvm, &SPANS, &what);
+                            if !matches!(ar.stop(), StepStop::Exit(Exit::BudgetExhausted)) {
+                                ended(ar.stop(), setup, &what);
+                                done = true;
+                                break;
+                            }
+                        }
+                        assert!(done, "{what}");
+                        assert_eq!(delivered, 3, "{what}");
+                        if subject == Subject::Mode(MachineJitMode::Forced) {
+                            let c = a.machine_jit_counters_for_test();
+                            assert!(c.compiled_retired > 80, "{what}: {c:?}");
+                            assert!(boundaries(&c) > 15, "{what}: {c:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
