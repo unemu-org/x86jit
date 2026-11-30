@@ -813,6 +813,10 @@ Recorded while implementing J5b (bead xj-to9.100), after J5d, J5e and J5a. It co
    change, compares the caches instead of deriving the context again; compiled far transfers
    (§6). **Amendment (maintainer, 2026-11-30):** the gate miss (557 / 599.5 against 400 / 600)
    is accepted as land-then-optimise; the reselection cost is follow-up bead xj-to9.110.
+   **Amendment (maintainer, 2026-11-30, after xj-to9.110):** the §10 `segmix` protected16 gate
+   is ≤ 530 instead of ≤ 400. 5801df40 measures 522.8; with both reloads replaced by NOPs and
+   ordinary chaining the cell still costs 457.6, so 400 is out of reach of the load path.
+   paged16-cpl3 ≤ 600 stands and is met (575.2).
 8. **Witnesses.** `machine_j5b_loads` (new): a loop of loads by MOV, POP, LFS, LES and LGS, from
    the GDT and from an LDT whose descriptors lie in a supervisor-only page, across a page (a
    doubleword over the boundary) and in a read-only user page, a null DS, a descriptor whose
