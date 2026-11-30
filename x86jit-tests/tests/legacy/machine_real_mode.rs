@@ -17,13 +17,14 @@
 //! round trips through the IVT, faults delivered through the IVT, stores
 //! into the running block and into another block, a near RET under another
 //! code segment than the CALL that pushed its frame, a routine on another
-//! page rewritten between calls, one IP in two code segments, and budget
-//! stops at every boundary.
+//! page rewritten between calls, one IP in two code segments, a loader's
+//! mix that rewrites its own page once (xj-to9.106), and budget stops at
+//! every boundary.
 use super::machine_j1_lockstep::{add, answer, live, same_memory, Subject};
 use iced_x86::code_asm::*;
 use x86jit_core::{
-    CpuModel, CpuState, ExceptionDelivery, MachineJitCounters, MachineJitMode, Prot, RegionKind,
-    StepOptions, Vcpu, Vm, VmConfig,
+    CpuModel, CpuState, ExceptionDelivery, Exit, MachineJitCounters, MachineJitMode, Prot,
+    RegionKind, StepOptions, StepStop, Vcpu, Vm, VmConfig,
 };
 use x86jit_cranelift::JitBackend;
 
@@ -207,8 +208,76 @@ fn two_bases() -> Vec<u8> {
     code
 }
 
+/// xj-to9.106: a real-mode loader's mix, `n` iterations: DS and ES loads,
+/// REP MOVSB and REP STOSW, memory operands, PUSH and POP, INT 20h through
+/// the IVT and back by IRET, a far CALL to `CS2:0C00h` (`CS:0D00h`: XOR
+/// DX,AX; RETF) and ordinary ops. In its second iteration the loop rewrites
+/// the immediate of its first instruction with its own value, once, as a
+/// loader patching its code: the drop retains the loop's page
+/// (`smc_pages`) for the one-instruction lowering, which it leaves once
+/// the rewrite is a window of retired instructions old.
+fn loader(n: u16) -> Vec<u8> {
+    loader_with(n, false)
+}
+
+/// [`loader`]; with `every`, each iteration also rewrites the immediate of
+/// a routine it then calls on the same page (`CS:0D10h`: MOV CX,imm16;
+/// RET) with BP, so the page's own code keeps rewriting it.
+fn loader_with(n: u16, every: bool) -> Vec<u8> {
+    let mut code = asm(|a| {
+        let mut top = a.create_label();
+        let mut skip = a.create_label();
+        a.mov(bp, u32::from(n)).unwrap();
+        a.set_label(&mut top).unwrap();
+        // At 0003h: BB imm16, its immediate at 0004h.
+        a.mov(bx, u32::from(DS)).unwrap();
+        a.mov(ds, bx).unwrap();
+        a.mov(es, bx).unwrap();
+        a.mov(si, 0x10u32).unwrap();
+        a.mov(di, 0x40u32).unwrap();
+        a.mov(cx, 8u32).unwrap();
+        a.rep().movsb().unwrap();
+        a.mov(di, 0x80u32).unwrap();
+        a.mov(cx, 4u32).unwrap();
+        a.mov(ax, bp).unwrap();
+        a.rep().stosw().unwrap();
+        a.mov(ax, word_ptr(0x10)).unwrap();
+        a.add(ax, 3).unwrap();
+        a.mov(word_ptr(0x10), ax).unwrap();
+        a.push(ax).unwrap();
+        a.xor(ax, 0x55aa).unwrap();
+        a.pop(ax).unwrap();
+        a.int(0x20).unwrap();
+        let [lo, hi] = CS2.to_le_bytes();
+        a.db(&[0x9a, 0x00, 0x0c, lo, hi]).unwrap();
+        a.inc(si).unwrap();
+        a.add(dx, ax).unwrap();
+        a.rol(dx, 1).unwrap();
+        a.add(bx, 7).unwrap();
+        a.xor(bx, 0x1234).unwrap();
+        a.ror(bx, 1).unwrap();
+        a.cmp(bp, u32::from(n - 1)).unwrap();
+        a.jne(skip).unwrap();
+        a.mov(word_ptr(4).cs(), u32::from(DS)).unwrap();
+        a.set_label(&mut skip).unwrap();
+        if every {
+            a.mov(word_ptr(0x0d11).cs(), bp).unwrap();
+            a.call(0x0d10).unwrap();
+        }
+        a.dec(bp).unwrap();
+        a.jne(top).unwrap();
+        a.hlt().unwrap();
+    });
+    code.resize(0xd00, 0x90);
+    code.extend([0x31, 0xc2, 0xcb]);
+    code.resize(0xd10, 0x90);
+    code.extend([0xb9, 0x00, 0x00, 0xc3]);
+    code
+}
+
 fn programs() -> Vec<(&'static str, Vec<u8>, Program)> {
     vec![
+        ("loader", loader(12), PLAIN),
         (
             "register",
             looped(40, |a| {
@@ -809,6 +878,138 @@ fn real_mode_units_are_keyed_at_their_linear_address() {
                 );
                 assert!(c.compiled_retired > 0, "{what}: {c:?}");
                 assert!(c.compiled >= 2, "{what}: {c:?}");
+            }
+        }
+    }
+}
+
+/// xj-to9.106: once the loader's one rewrite of its page is a window of
+/// retired instructions old, the page leaves the one-instruction lowering,
+/// and the compiled blocks of its code equal the interpreter in lockstep:
+/// Forced, Delayed and background tier-up, chains on and off, and with the
+/// page rewriting itself every iteration.
+#[test]
+fn real_mode_loader_rewrite_expires_in_lockstep() {
+    for model in MODELS {
+        for subject in [
+            Subject::Mode(MachineJitMode::Forced),
+            Subject::Mode(MachineJitMode::Delayed(3)),
+            Subject::Background(1),
+        ] {
+            for (chain_off, every) in [(false, false), (true, false), (false, true)] {
+                if every && subject != Subject::Mode(MachineJitMode::Forced) {
+                    continue;
+                }
+                let what =
+                    format!("loader {model:?} {subject:?} chain_off={chain_off} every={every}");
+                let c = run(
+                    model,
+                    "loader",
+                    &loader_with(3000, every),
+                    subject,
+                    Program { chain_off, ..PLAIN },
+                    7,
+                    &mut |call| if call % 2 == 0 { 1000 } else { 997 },
+                    &what,
+                );
+                // Past the window, the loop's blocks compile again; a page
+                // that keeps rewriting itself stays retained.
+                if !every {
+                    assert!(c.compiled_retired > 5_000, "{what}: {c:?}");
+                }
+            }
+        }
+    }
+}
+
+/// xj-to9.106: the loader's code that compiled blocks leave interpreted
+/// (segment loads, strings, INT, IRET, far transfers) keeps its
+/// multi-instruction walks: past the window of its one rewrite, no turn of
+/// the Direct state is a one-instruction Checked block, and the interpreted
+/// turns retire more than one instruction each. Background tier-up, as in
+/// production.
+#[test]
+fn real_mode_loader_mix_keeps_multi_instruction_turns() {
+    for model in MODELS {
+        let (vm, mut cpu) = machine(model, &loader(6000), Subject::Background(50), PLAIN, 3);
+        // The rewrite, then a window: 1 << 16 retired.
+        let warm = cpu.run_steps(&vm, 120_000, StepOptions::default()).unwrap();
+        assert!(answer(&mut cpu, warm.stop()), "{model:?}: {warm:?}");
+        cpu.enable_segment_census_for_test();
+        let mut calls = 0;
+        loop {
+            let run = cpu.run_steps(&vm, 20_000, StepOptions::default()).unwrap();
+            if !answer(&mut cpu, run.stop()) {
+                assert!(
+                    matches!(run.stop(), StepStop::Exit(Exit::Hlt)),
+                    "{model:?}: {run:?}"
+                );
+                break;
+            }
+            calls += 1;
+            assert!(calls < 1000, "{model:?}");
+        }
+        let census = cpu.segment_census_for_test().expect("a compiling run");
+        let (mut turns, mut retired) = (0, 0);
+        for (row, &(t, r)) in &census.rows {
+            assert!(
+                !(row.regime == "real" && row.walk.contains("checked")),
+                "{model:?}: {row:?} {t} turns"
+            );
+            turns += t;
+            retired += r;
+        }
+        assert!(turns > 10_000, "{model:?}: {turns} turns");
+        // Interpreted turns: 1.5 retired each (unlowered blocks of 2-4 and
+        // INT, IRET and far-transfer singletons); one per turn when the
+        // page is stuck in the one-instruction lowering.
+        assert!(
+            retired * 4 >= turns * 5,
+            "{model:?}: {retired} retired in {turns} turns"
+        );
+    }
+}
+
+/// xj-to9.106: the segment census counts the self-modified page hint. The
+/// loader's one rewrite retains its page once, from a drop the dispatcher
+/// counts, and a window releases it; a page whose own code rewrites an
+/// instruction it runs every iteration keeps refreshing its stamp and is
+/// never released. Each run is checked against the interpreter in lockstep
+/// by `real_mode_loader_rewrite_expires_in_lockstep` and the sweep.
+#[test]
+fn real_mode_rewrites_are_counted_by_the_census() {
+    for model in MODELS {
+        for every in [false, true] {
+            let what = format!("{model:?} every={every}");
+            let code = loader_with(3000, every);
+            let (vm, mut cpu) = machine(model, &code, Subject::Background(50), PLAIN, 3);
+            cpu.enable_segment_census_for_test();
+            let mut calls = 0;
+            loop {
+                let run = cpu.run_steps(&vm, 20_000, StepOptions::default()).unwrap();
+                if !answer(&mut cpu, run.stop()) {
+                    assert!(
+                        matches!(run.stop(), StepStop::Exit(Exit::Hlt)),
+                        "{what}: {run:?}"
+                    );
+                    break;
+                }
+                calls += 1;
+                assert!(calls < 1000, "{what}");
+            }
+            let smc = cpu.segment_census_for_test().expect("a compiling run").smc;
+            assert!(smc.inserted >= 1, "{what}: {smc:?}");
+            assert_eq!(smc.evicted, 0, "{what}: {smc:?}");
+            assert!(
+                smc.drops_dispatched + smc.drops_published >= 1,
+                "{what}: {smc:?}"
+            );
+            if every {
+                assert!(smc.refreshed > 1000, "{what}: {smc:?}");
+                assert_eq!(smc.released, 0, "{what}: {smc:?}");
+            } else {
+                assert_eq!(smc.released, 1, "{what}: {smc:?}");
+                assert_eq!(smc.reretained, 0, "{what}: {smc:?}");
             }
         }
     }

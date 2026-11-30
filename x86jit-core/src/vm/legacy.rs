@@ -32,7 +32,9 @@ pub(crate) fn paging_generation() -> u64 {
 
 pub use compiled::{ChainEdgeAction, MachineJitCounters, MachineJitMode};
 #[cfg(feature = "test-hooks")]
-pub use compiled::{ColdCensus, ColdKey, ColdKeyStats, SegmentCensus, SegmentRow, SegmentStart};
+pub use compiled::{
+    ColdCensus, ColdKey, ColdKeyStats, SegmentCensus, SegmentRow, SegmentStart, SmcCensus,
+};
 use nmi::External;
 pub(super) use nmi::{NMI_BLOCKED, NMI_REMEMBERED};
 
@@ -687,6 +689,13 @@ const RECENT_CONTEXTS: usize = 4;
 // bounds. A block is one instruction's IR (about 1–2 KiB) and its bytes:
 // about 4–8 MiB.
 const MAX_CHECKED_BLOCKS: usize = 4096;
+// Retired instructions after its latest code drop for which a Direct page
+// keeps its one-instruction lowering (`smc_pages`, xj-to9.106). Without the
+// bound only 16 newer retained pages release one, so a loader page that a
+// rewrite retained once can step its code one instruction a turn for the
+// rest of a run. A page still rewritten is retained again at its next drop,
+// at the cost of one multi-instruction lift that the drop discards.
+const SMC_PAGE_WINDOW: u64 = 1 << 16;
 
 struct RetainedContext {
     id: u64,
@@ -1170,6 +1179,18 @@ pub(super) struct Execution {
     pub(super) pending_a20_enabled: Option<bool>,
     direct_proofs: DirectProofs,
     smc_pages: Vec<u64>,
+    // The retired count at the latest code drop each page of `smc_pages`
+    // took part in, for its expiry (`SMC_PAGE_WINDOW`).
+    smc_dropped: Vec<(u64, u64)>,
+    // A drain that a publication of finished background compiles made at
+    // the top of this turn dropped translations (`compiled::drain`): it
+    // re-raises the turn's code notice, and the dispatcher's own drain,
+    // which then drops nothing itself, counts the drop.
+    drain_dropped: bool,
+    // `resolve` relifted a Checked block whose bytes changed under it: a
+    // rewrite of an instruction a retained page runs, which moves that
+    // page's stamp at its next check (`smc_page_current`).
+    checked_rewrite: bool,
     // Twenty-bit blocks of `smc_pages`, outside the shared cache.
     retained20: super::i8086::RetainedBlocks,
     last_direct_fetch: Option<u64>,
@@ -1245,6 +1266,9 @@ impl Execution {
             pending_a20_enabled: None,
             direct_proofs: DirectProofs::default(),
             smc_pages: Vec::new(),
+            smc_dropped: Vec::new(),
+            drain_dropped: false,
+            checked_rewrite: false,
             retained20: Default::default(),
             last_direct_fetch: None,
             stall_retired: 0,
@@ -1279,6 +1303,9 @@ impl Execution {
         self.direct_proofs.clear();
         self.links.clear();
         self.smc_pages.clear();
+        self.smc_dropped.clear();
+        self.drain_dropped = false;
+        self.checked_rewrite = false;
         self.retained20.clear();
         self.last_direct_fetch = None;
         self.stall_count = 0;
@@ -1287,6 +1314,97 @@ impl Execution {
             paging.reset();
         }
     }
+    /// A code drop drained while `page` held the last Direct fetch or the
+    /// next one (`smc_pages`), at retired count `retired`.
+    #[cold]
+    #[inline(never)]
+    fn note_smc_page(&mut self, page: u64, retired: u64) {
+        if !self.smc_pages.contains(&page) {
+            let evicted = self.smc_pages.len() == 16;
+            if evicted {
+                self.smc_pages.remove(0);
+            }
+            self.smc_pages.push(page);
+            let pages = &self.smc_pages;
+            self.smc_dropped.retain(|(p, _)| pages.contains(p));
+            #[cfg(any(test, feature = "test-hooks"))]
+            if let Some(census) = self.machine_jit.smc_census() {
+                census.insert(page, evicted);
+            }
+        } else {
+            #[cfg(any(test, feature = "test-hooks"))]
+            if let Some(census) = self.machine_jit.smc_census() {
+                census.refreshed += 1;
+            }
+        }
+        match self.smc_dropped.iter_mut().find(|(p, _)| *p == page) {
+            Some(entry) => entry.1 = retired,
+            None => self.smc_dropped.push((page, retired)),
+        }
+    }
+
+    /// A drained code drop at retired count `retired` in a run that compiles
+    /// (xj-to9.106), the next fetch at `page`: the last Direct fetch's page
+    /// and `page` enter `smc_pages` or move their stamps; after a turn on a
+    /// retained page (no last Direct fetch), only `page`'s stamp moves.
+    #[cold]
+    #[inline(never)]
+    fn note_smc_drop(&mut self, page: u64, retired: u64) {
+        // This bounded page hint is only a lowering choice. Precise source
+        // invalidation and byte revalidation remain authoritative.
+        if let Some(last) = self.last_direct_fetch {
+            for page in [last >> crate::memory::CODE_PAGE_BITS, page] {
+                self.note_smc_page(page, retired);
+            }
+        } else {
+            self.refresh_smc_page(page, retired);
+        }
+    }
+
+    /// A rewrite of retained `page`, or a code drop while it ran, at retired
+    /// count `retired`: its stamp moves, so a page its own code keeps
+    /// rewriting stays retained; a page off the list is left off.
+    #[cold]
+    #[inline(never)]
+    fn refresh_smc_page(&mut self, page: u64, retired: u64) {
+        if self.smc_pages.contains(&page) {
+            self.note_smc_page(page, retired);
+        }
+    }
+
+    /// Whether the retained Direct page `page` of `smc_pages` still holds
+    /// its one-instruction lowering at retired count `retired` (xj-to9.106):
+    /// a page whose latest code drop is `SMC_PAGE_WINDOW` retired
+    /// instructions old leaves `smc_pages`, and its code takes the
+    /// multi-instruction walk again, whose blocks a later rewrite drops and
+    /// so retains the page anew. A retained page lifts no shared block, so
+    /// its own rewrites move its stamp through `refresh_smc_page`: a drop
+    /// while it runs, or a relift of a Checked block whose bytes changed
+    /// (`checked_rewrite`), which this check takes. Only runs that compile
+    /// check (the dispatcher); a page retained outside one gets its stamp
+    /// at its first check.
+    #[cold]
+    #[inline(never)]
+    fn smc_page_current(&mut self, page: u64, retired: u64) -> bool {
+        if std::mem::take(&mut self.checked_rewrite) {
+            self.refresh_smc_page(page, retired);
+        }
+        let Some(&(_, at)) = self.smc_dropped.iter().find(|(p, _)| *p == page) else {
+            self.smc_dropped.push((page, retired));
+            return true;
+        };
+        if retired.wrapping_sub(at) < SMC_PAGE_WINDOW {
+            return true;
+        }
+        self.smc_pages.retain(|p| *p != page);
+        self.smc_dropped.retain(|(p, _)| *p != page);
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(census) = self.machine_jit.smc_census() {
+            census.release(page);
+        }
+        false
+    }
+
     fn retry_slice(&mut self, ir: &Arc<IrBlock>, ip: u64) -> Arc<IrBlock> {
         self.retry_slices.get(ir, ip)
     }
@@ -1832,6 +1950,7 @@ impl Execution {
                 probe!(PROOFS);
                 return Ok((block.ir.clone(), block.walk));
             }
+            self.checked_rewrite = true;
         }
         probe!(LIFTS);
         #[cfg(feature = "test-hooks")]
@@ -1967,6 +2086,21 @@ enum SplitRetry {
 }
 
 impl Vcpu {
+    /// A turn's drain of its code notices (xj-to9.106): whether a code drop
+    /// is to be counted, the drain's own (`dispatched`) or one a
+    /// publication drained before it (`Execution::drain_dropped`).
+    #[cold]
+    #[inline(never)]
+    fn counted_drop(&mut self, dispatched: bool) -> bool {
+        let execution = self.legacy_execution.as_mut().unwrap();
+        #[cfg(any(test, feature = "test-hooks"))]
+        if dispatched {
+            if let Some(census) = execution.machine_jit.smc_census() {
+                census.drops_dispatched += 1;
+            }
+        }
+        std::mem::take(&mut execution.drain_dropped) || dispatched
+    }
     /// An interpreted application block ended with the containment miss `exit`. If
     /// its operand lies in adjacent RAM/ROM regions, the rest of the block is
     /// re-executed (`interp::split_application`) with the accounting of an
@@ -4223,13 +4357,20 @@ impl Vcpu {
                 // `ctx.ret_stack` holds the compiled TLB view exactly when this
                 // run compiles (decision-30 §4), so the loop keeps no flag.
                 if KIND == MACHINE_DISPATCH && ctx.ret_stack != 0 && vm.cache.machine_inflight() {
+                    // xj-to9.106: a publication drains this turn's code
+                    // notices before the drain below, whose drop it records.
+                    let before = vm.cache.invalidated_blocks();
                     let published = compiled::drain(vm, exit_word, &self.engine_sections);
-                    self.legacy_execution
-                        .as_mut()
-                        .unwrap()
-                        .machine_jit
-                        .counters()
-                        .compiled += published;
+                    let execution = self.legacy_execution.as_mut().unwrap();
+                    if vm.cache.invalidated_blocks() != before {
+                        execution.drain_dropped = true;
+                        exit_word.fetch_or(crate::memory::DISPATCH_DIRTY, Ordering::Relaxed);
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        if let Some(census) = execution.machine_jit.smc_census() {
+                            census.drops_published += 1;
+                        }
+                    }
+                    execution.machine_jit.counters().compiled += published;
                 }
                 if refresh_boundary {
                     boundary = self.machine_boundary::<SINGLE, KIND>(options);
@@ -4422,13 +4563,27 @@ impl Vcpu {
                 let dirty = exit_word.load(Ordering::Relaxed) & crate::memory::DISPATCH_DIRTY != 0;
                 let dropped = dirty.then(|| vm.cache.invalidated_blocks());
                 vm.handle_smc(exit_word);
-                let dropped = dropped.is_some_and(|before| before != vm.cache.invalidated_blocks());
+                // xj-to9.106: a run that compiles keeps the window of each
+                // retained Direct page; every other run keeps the hint as it
+                // was. A drop a publication drained in such a run
+                // (`drain_dropped`) re-raised the notice, so only a turn that
+                // drained one reads it.
+                let dropped = dropped.is_some_and(|before| {
+                    let dispatched = before != vm.cache.invalidated_blocks();
+                    if KIND == MACHINE_DISPATCH && ctx.ret_stack != 0 {
+                        self.counted_drop(dispatched)
+                    } else {
+                        dispatched
+                    }
+                });
                 if KIND == MACHINE_DISPATCH && dropped && ctx.ret_stack != 0 && !direct {
                     self.note_machine_code_drop(context.paging_enabled, physical_mask);
                 }
                 let execution = self.legacy_execution.as_mut().unwrap();
                 if dropped {
-                    if let Some(last) = execution.last_direct_fetch {
+                    if KIND == MACHINE_DISPATCH && ctx.ret_stack != 0 {
+                        execution.note_smc_drop(page, self.retired);
+                    } else if let Some(last) = execution.last_direct_fetch {
                         // This bounded page hint is only a lowering choice. Precise
                         // source invalidation and byte revalidation remain authoritative.
                         for page in [last >> crate::memory::CODE_PAGE_BITS, page] {
@@ -4443,8 +4598,15 @@ impl Vcpu {
                 }
                 // The twenty-bit bus has no masked lowering: only its
                 // self-modifying pages are retained.
-                let retained =
-                    direct && ((!direct20 && !direct_bus) || execution.smc_pages.contains(&page));
+                // In a run that compiles, a Direct page leaves `smc_pages` a
+                // window after its latest code drop (`smc_page_current`).
+                let retained = direct
+                    && ((!direct20 && !direct_bus)
+                        || (execution.smc_pages.contains(&page)
+                            && (KIND != MACHINE_DISPATCH
+                                || ctx.ret_stack == 0
+                                || direct20
+                                || execution.smc_page_current(page, self.retired))));
                 // Pages that self-modifying code rewrites keep their
                 // twenty-bit blocks per vCPU, as the 80286 path's retained
                 // pages do. Such a block is invalidated by no store and is

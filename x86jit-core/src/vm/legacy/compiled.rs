@@ -18,7 +18,7 @@ mod segment_census;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use segment_census::SegmentCensus;
 #[cfg(feature = "test-hooks")]
-pub use segment_census::{SegmentRow, SegmentStart};
+pub use segment_census::{SegmentRow, SegmentStart, SmcCensus};
 
 /// Which compiled Machine units a VM admits (decision-29 §9). `Off` is the only
 /// value production code can hold; the others are set by
@@ -1018,6 +1018,19 @@ impl Compiling {
 }
 
 impl State {
+    /// Test-only: the segment census's self-modified page counts, when the
+    /// census is on (xj-to9.106).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cold]
+    #[inline(never)]
+    pub(super) fn smc_census(&mut self) -> Option<&mut segment_census::SmcCensus> {
+        self.compiling
+            .as_deref_mut()?
+            .segments
+            .as_deref_mut()
+            .map(|census| &mut census.smc)
+    }
+
     /// The share of a run that compiles: it exists.
     #[cfg(any(test, feature = "test-hooks"))]
     fn compiling(&mut self) -> &mut Compiling {

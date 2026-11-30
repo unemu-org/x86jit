@@ -25,6 +25,9 @@
 //! Decision-34 §10 (J5-0): MACHINE32_SEGMENT_CENSUS=1 (`--features
 //! test-hooks`) runs every Machine path with the background tier-up at
 //! T1 = 50 and prints the segment census of the measured span on stderr.
+//! xj-to9.106: paths machine-real16-loader[-smc|-sticky][-bg] run a real-mode
+//! loader's mix (segment loads, REP strings, INT/IRET, far CALL/RETF) on the
+//! 80386 (`loader`), interpreted or background T1 = 50.
 //! MACHINE32_DELIVERY_LOG=1 enables the vCPU's delivery log (64 entries), as
 //! an embedder's harness may (the sliced workloads disable it each slice).
 use std::sync::Arc;
@@ -518,6 +521,13 @@ fn main() {
         v86gp(n, rounds, args.get(4).map(String::as_str));
         return;
     }
+    if let Some(path) = args
+        .get(3)
+        .filter(|s| s.starts_with("machine-real16-loader"))
+    {
+        loader(n, rounds, path);
+        return;
+    }
     println!(
         "workload,path,round,iterations,instructions,retired_counter,seconds,mips,host_per_step"
     );
@@ -979,5 +989,192 @@ fn v86gp(n: u64, rounds: usize, only: Option<&str>) {
                 host as f64 / count as f64
             );
         }
+    }
+}
+
+// xj-to9.106: a real-mode loader-style body, as a DOS-side loader or
+// extender runs it: ordinary ops mixed with DS/ES loads, REP MOVSB and REP
+// STOSW, an INT to an IVT handler that IRETs and a far CALL/RETF, the loop
+// counted down in memory. 34 retired per iteration (handler and callee
+// included) plus the HLT. The -smc paths also rewrite the immediate of a
+// routine the loop calls on its own page every iteration (4 more retired);
+// the -sticky paths rewrite the loop's first instruction once, with its own
+// bytes, after the warm-up.
+const LOADER_CS: u16 = 0x1000;
+const LOADER_DS: u16 = 0x0400;
+const LOADER_SS: u16 = 0x0500;
+const LOADER_FAR: u16 = 0x1100;
+const LOADER_VECTOR: u8 = 0x60;
+const LOADER_COUNTER: u64 = (LOADER_DS as u64) * 16 + 0x10;
+/// The -smc paths' routine, MOV CX,imm16; RET, at this CS offset.
+const LOADER_PATCHED: u16 = 0x0800;
+
+fn loader_code(smc: bool) -> (Vec<u8>, Vec<u8>) {
+    use iced_x86::code_asm::*;
+    let mut a = CodeAssembler::new(16).unwrap();
+    let mut top = a.create_label();
+    a.set_label(&mut top).unwrap();
+    a.mov(bx, LOADER_DS as u32).unwrap();
+    a.mov(ds, bx).unwrap();
+    a.mov(es, bx).unwrap();
+    a.mov(si, 0x100).unwrap();
+    a.mov(di, 0x200).unwrap();
+    a.mov(cx, 8).unwrap();
+    a.rep().movsb().unwrap();
+    a.mov(di, 0x300).unwrap();
+    a.mov(cx, 4).unwrap();
+    a.mov(ax, bp).unwrap();
+    a.rep().stosw().unwrap();
+    a.mov(ax, word_ptr(0x100)).unwrap();
+    a.add(ax, 3).unwrap();
+    a.mov(word_ptr(0x100), ax).unwrap();
+    a.push(ax).unwrap();
+    a.xor(ax, 0x55aa).unwrap();
+    a.pop(ax).unwrap();
+    a.int(LOADER_VECTOR as u32).unwrap();
+    a.db(&[0x9a, 0x10, 0, 0x00, 0x11]).unwrap(); // CALL FAR 1100h:10h.
+    a.inc(bp).unwrap();
+    a.add(dx, ax).unwrap();
+    a.rol(dx, 1).unwrap();
+    a.add(bx, 7).unwrap();
+    a.xor(bx, 0x1234).unwrap();
+    a.add(si, bx).unwrap();
+    a.inc(di).unwrap();
+    a.xor(di, si).unwrap();
+    a.ror(bx, 1).unwrap();
+    if smc {
+        // MOV CS:[routine+1],BP; CALL routine.
+        a.mov(word_ptr(u32::from(LOADER_PATCHED) + 1).cs(), bp)
+            .unwrap();
+        a.call(u64::from(LOADER_PATCHED)).unwrap();
+    }
+    a.dec(word_ptr(0x10)).unwrap();
+    a.jne(top).unwrap();
+    a.hlt().unwrap();
+    let body = a.assemble(0).unwrap();
+    // 1100h:0, the INT handler: ADD AX,1; IRET. 1100h:10h, the far callee:
+    // XOR DX,AX; RETF.
+    let mut far = vec![0x90; 0x13];
+    far[..4].copy_from_slice(&[0x83, 0xc0, 0x01, 0xcf]);
+    far[0x10..].copy_from_slice(&[0x31, 0xc2, 0xcb]);
+    (body, far)
+}
+
+fn loader_setup(path: &str) -> (Vm, x86jit_core::Vcpu) {
+    let memory_size = 0x20000;
+    let mut vm = if path.ends_with("-bg") {
+        let mut vm = Vm::with_backend(
+            VmConfig::flat(memory_size),
+            Box::new(JitBackend::with_opt_level(OptLevel::Speed)),
+        );
+        vm.set_tier_up_after(Some(50));
+        vm.set_tier_up_background(true);
+        vm
+    } else {
+        Vm::new(VmConfig::flat(memory_size))
+    };
+    vm.set_cpu_mode(CpuMode::Compat32);
+    vm.set_cpu_model(match std::env::var("MACHINE32_MODEL").as_deref() {
+        Ok("486") => CpuModel::I80486Dx,
+        _ => CpuModel::I80386,
+    });
+    vm.set_exception_delivery(ExceptionDelivery::Outward);
+    vm.map(0, memory_size as usize, Prot::RWX, RegionKind::Ram)
+        .unwrap();
+    let smc = path.contains("-smc");
+    let (body, far) = loader_code(smc);
+    let base = u64::from(LOADER_CS) << 4;
+    vm.write_bytes(base, &body).unwrap();
+    if smc {
+        vm.write_bytes(base + u64::from(LOADER_PATCHED), &[0xb9, 0, 0, 0xc3])
+            .unwrap();
+    }
+    vm.write_bytes(u64::from(LOADER_FAR) << 4, &far).unwrap();
+    // The IVT entry: offset 0, segment 1100h (80386 PRM §14.1.4).
+    let entry = u32::from(LOADER_FAR) << 16;
+    vm.write_bytes(u64::from(LOADER_VECTOR) * 4, &entry.to_le_bytes())
+        .unwrap();
+    let mut cpu = vm.new_vcpu();
+    cpu.cpu = CpuState::legacy_real_entry([LOADER_CS, LOADER_DS, LOADER_DS, LOADER_SS, 0, 0]);
+    cpu.set_a20_enabled(true);
+    (vm, cpu)
+}
+
+fn loader_execute(vm: &Vm, cpu: &mut x86jit_core::Vcpu, n: u64) {
+    let mut remaining = n;
+    while remaining != 0 {
+        let count = remaining.min(0xffff);
+        vm.write_bytes(LOADER_COUNTER, &(count as u16).to_le_bytes())
+            .unwrap();
+        cpu.set_reg(Reg::Rip, 0);
+        cpu.set_reg(Reg::Rsp, 0x1000);
+        let exit = cpu.run(vm, None);
+        assert!(matches!(exit, Exit::Hlt), "{exit:?}");
+        assert_eq!(cpu.reg(Reg::Rsp) & 0xffff, 0x1000);
+        remaining -= count;
+    }
+}
+
+fn loader(n: u64, rounds: usize, path: &str) {
+    println!(
+        "workload,path,round,iterations,instructions,retired_counter,seconds,mips,host_per_step"
+    );
+    for round in 0..rounds {
+        let (vm, mut cpu) = loader_setup(path);
+        loader_execute(&vm, &mut cpu, 1000);
+        if path.contains("-sticky") {
+            // One rewrite of the loop's first instruction, with its own
+            // bytes, as a loader patching its code once: the drop retains
+            // the page (`smc_pages`), which no store writes again.
+            let at = u64::from(LOADER_CS) << 4;
+            let mut first = [0; 3];
+            vm.read_bytes(at, &mut first).unwrap();
+            vm.write_bytes(at, &first).unwrap();
+        }
+        let retired_before = cpu.retired_instructions();
+        #[cfg(feature = "test-hooks")]
+        let chain_before = cpu.machine_jit_counters_for_test();
+        #[cfg(feature = "test-hooks")]
+        if segment_census() {
+            cpu.enable_segment_census_for_test();
+            vm.relift_diagnostics(true);
+        }
+        let host_before = instructions();
+        let start = Instant::now();
+        loader_execute(&vm, &mut cpu, n);
+        let seconds = start.elapsed().as_secs_f64();
+        let host = instructions() - host_before;
+        let retired = cpu.retired_instructions() - retired_before;
+        let per = if path.contains("-smc") { 38 } else { 34 };
+        let count = per * n + n.div_ceil(0xffff);
+        assert_eq!(retired, count);
+        #[cfg(feature = "test-hooks")]
+        if let Some(census) = cpu.segment_census_for_test().filter(|_| segment_census()) {
+            eprint!(
+                "loader {path} {}",
+                census.report(retired, &vm.relift_diagnostics(false).segment_lifts)
+            );
+        }
+        #[cfg(feature = "test-hooks")]
+        {
+            let c = cpu.machine_jit_counters_for_test();
+            let per = |n: u64| (n * 1000) as f64 / retired.max(1) as f64;
+            let ends: Vec<_> = x86jit_core::MachineJitCounters::CHAIN_END_NAMES
+                .iter()
+                .zip(c.chain_ends.iter().zip(chain_before.chain_ends))
+                .filter(|(_, (now, before))| *now != before)
+                .map(|(name, (now, before))| format!("{name} {:.3}", per(now - before)))
+                .collect();
+            eprintln!(
+                "chains loader {path}: chained {:.3}, ends {}",
+                per(c.chained - chain_before.chained),
+                ends.join(", ")
+            );
+        }
+        println!(
+            "loader,{path},{round},{n},{count},{retired},{seconds:.9},{:.3},{:.3}",
+            count as f64 / seconds / 1e6,
+            host as f64 / count as f64
+        );
     }
 }

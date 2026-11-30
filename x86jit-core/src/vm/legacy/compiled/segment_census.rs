@@ -78,7 +78,52 @@ pub struct SegmentCensus {
     /// Each block start (CS base + EIP, linear) of an E2 segment-class turn;
     /// at most 65,536 starts, then new ones are not tracked.
     pub starts: HashMap<u64, SegmentStart>,
+    /// The dispatcher's self-modified Direct page hint (`smc_pages`).
+    pub smc: SmcCensus,
     pending: Option<(SegmentRow, Option<(&'static str, &'static str)>)>,
+}
+
+/// Bound on the pages [`SmcCensus`] remembers as released.
+const RELEASED: usize = 4096;
+
+/// xj-to9.106: what happened to the dispatcher's self-modified Direct page
+/// hint (`smc_pages`, a 16-page list whose pages take one-instruction
+/// Checked blocks) while the census was on.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default)]
+pub struct SmcCensus {
+    /// Pages that entered the list.
+    pub inserted: u64,
+    /// Pages pushed out by the 16-page bound.
+    pub evicted: u64,
+    /// Pages released a window after their latest code drop.
+    pub released: u64,
+    /// Insertions of a page a window had released.
+    pub reretained: u64,
+    /// Stamp refreshes of a page already on the list: a drop while it was
+    /// the last or next fetch, or a rewrite of an instruction it ran.
+    pub refreshed: u64,
+    /// Drains that dropped translations: the dispatcher's own, at the top of
+    /// a turn, and those the publication of finished background compiles
+    /// made before it (`compiled::drain`), which the hint now counts too.
+    pub drops_dispatched: u64,
+    pub drops_published: u64,
+    released_pages: HashSet<u64>,
+}
+
+impl SmcCensus {
+    pub(in crate::vm::legacy) fn insert(&mut self, page: u64, evicted: bool) {
+        self.inserted += 1;
+        self.evicted += u64::from(evicted);
+        self.reretained += u64::from(self.released_pages.remove(&page));
+    }
+
+    pub(in crate::vm::legacy) fn release(&mut self, page: u64) {
+        self.released += 1;
+        if self.released_pages.len() < RELEASED {
+            self.released_pages.insert(page);
+        }
+    }
 }
 
 /// The segments `ir`'s ops address, as a bit per `SegmentId`.
@@ -272,6 +317,19 @@ impl SegmentCensus {
              ({:.1} % of {retired}), {:.2} per turn",
             share(e2_retired),
             per_turn(e2_retired, turns),
+        );
+        let smc = &self.smc;
+        let _ = writeln!(
+            out,
+            "  smc pages: {} inserted, {} evicted, {} released, {} retained again, {} refreshed; \
+             drops drained {} at the turn, {} at publication",
+            smc.inserted,
+            smc.evicted,
+            smc.released,
+            smc.reretained,
+            smc.refreshed,
+            smc.drops_dispatched,
+            smc.drops_published,
         );
         let mut rows: Vec<_> = self.rows.iter().collect();
         rows.sort_by_key(|(row, &(t, r))| (std::cmp::Reverse(r), std::cmp::Reverse(t), **row));
