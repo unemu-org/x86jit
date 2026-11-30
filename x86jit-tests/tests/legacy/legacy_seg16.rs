@@ -3,8 +3,6 @@
 #[path = "../support/descriptor_fixture.rs"]
 #[allow(dead_code)]
 mod fixture;
-#[path = "../support/machine_forced.rs"]
-mod machine_forced;
 use fixture::descriptor;
 use x86jit_core::{
     derive_legacy_context, CpuModel, ExceptionDelivery, Exit, Prot, RegionKind, SegmentClass,
@@ -18,10 +16,7 @@ fn class(cpu: &Vcpu) -> SegmentClass {
 }
 
 fn setup(model: CpuModel, code: &[u8], cpl: u8, paged: bool, checked: bool) -> (Vm, Vcpu) {
-    let mut vm = Vm::with_backend(
-        VmConfig::flat(0x20000),
-        machine_forced::backend(Box::new(x86jit_core::InterpreterBackend)),
-    );
+    let mut vm = Vm::new(VmConfig::flat(0x20000));
     vm.set_cpu_model(model);
     vm.set_exception_delivery(ExceptionDelivery::Outward);
     vm.map(0, 0x20000, Prot::RWX, RegionKind::Ram).unwrap();

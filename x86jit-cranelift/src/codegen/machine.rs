@@ -50,13 +50,6 @@ pub(crate) struct MachineLowering {
     checked: bool,
     /// A Checked block of the V86 regime (`virtual8086_access`).
     v86: bool,
-    /// A protected-mode Segmented block (decision-34 §3, J5a): its
-    /// instructions are classified by `lowered_segmented_instruction`, its
-    /// data and stack operands are checked against the live cache
-    /// (`machine_segmented_address`), its CS operands against the baked CS
-    /// proof, and a taken Jcc or checked LOOP target against the live CS
-    /// limit.
-    segmented: bool,
 }
 
 impl MachineLowering {
@@ -77,7 +70,6 @@ impl MachineLowering {
             v86: ir
                 .legacy_context
                 .is_some_and(|c| c.regime == x86jit_core::legacy::MachineRegime::Virtual8086),
-            segmented: abi::segmented_block(ir),
         }
     }
 }
@@ -146,8 +138,6 @@ impl Translator<'_, '_> {
             abi::lowered_direct_instruction(&body[..end])
         } else if machine.checked {
             abi::lowered_checked_instruction(&body[..end], machine.v86)
-        } else if machine.segmented {
-            abi::lowered_segmented_instruction(&body[..end])
         } else {
             abi::lowered_instruction(&body[..end])
         };
@@ -274,40 +264,6 @@ impl Translator<'_, '_> {
                 } else {
                     self.machine_real_address(*segment, offset, *bytes)
                 };
-                self.set(*dst, linear);
-                Some(false)
-            }
-            // Decision-34 §3 (J5a): an operand of a protected-mode Segmented
-            // block. CS is baked from the lift's proof, which the unit's key
-            // names; every other segment, whose proof the lift baked too in
-            // an unpaged block, is checked against its live cache, so one
-            // unit serves every data segment its code runs under (Q1).
-            IrOp::Legacy(LegacyOp::SegmentedAddress {
-                dst,
-                segment,
-                offset,
-                bytes,
-                access,
-                proof,
-            }) if self.machine.as_ref().unwrap().segmented => {
-                let offset = self.val(*offset);
-                let linear = if *segment == x86jit_core::legacy::SegmentId::Cs {
-                    self.machine_baked_address(abi::segment_proof(proof), offset, *bytes)
-                } else {
-                    self.machine_segmented_address(*segment, offset, *bytes, *access)
-                };
-                self.set(*dst, linear);
-                Some(false)
-            }
-            IrOp::Legacy(LegacyOp::Address {
-                dst,
-                segment,
-                offset,
-                bytes,
-                access,
-            }) if self.machine.as_ref().unwrap().segmented => {
-                let offset = self.val(*offset);
-                let linear = self.machine_segmented_address(*segment, offset, *bytes, *access);
                 self.set(*dst, linear);
                 Some(false)
             }
@@ -490,10 +446,8 @@ impl Translator<'_, '_> {
                 next,
             }) => {
                 // J5e: a Checked block checks a taken target against the
-                // live CS cache (`interp::legacy::loop_ip`); J5a: so does a
-                // Segmented block.
-                let machine = self.machine.as_ref().unwrap();
-                let check = *check_target && (machine.checked || machine.segmented);
+                // live CS cache (`interp::legacy::loop_ip`).
+                let check = *check_target && self.machine.as_ref().unwrap().checked;
                 self.machine_loop(
                     *kind,
                     *count_bits / 8,
@@ -589,11 +543,8 @@ impl Translator<'_, '_> {
                 // J5e: a taken target of a Checked block is checked against
                 // the live CS cache, as the interpreter's `target` checks it
                 // (SDM Vol 2A Jcc, "Operation"); the fallthrough is the next
-                // fetch's. J5a: so is a Segmented block's, whose CS is a code
-                // segment (`legacy::derive_context`), so the execute right
-                // holds and the unusable marker and the limit decide.
-                let machine = self.machine.as_ref().unwrap();
-                if machine.checked || machine.segmented {
+                // fetch's.
+                if self.machine.as_ref().unwrap().checked {
                     let refused = self.machine_code_target(*taken & 0xffff_ffff);
                     self.machine_defer_if(refused);
                 }
@@ -867,154 +818,6 @@ impl Translator<'_, '_> {
         let refused = self.builder.ins().bor(beyond, unusable);
         self.machine_defer_if(refused);
         let linear = self.builder.ins().iadd(base, offset);
-        self.builder.ins().band_imm_s(linear, 0xffff_ffff)
-    }
-
-    /// A Segmented operand of `bytes` at `offset` checked against the live
-    /// cache of `segment` (decision-34 §3, J5a): `legacy::access` with
-    /// CR0.PE set, op for op (SDM Vol 3A §§3.4.5.1, 6.3-6.4 pp. 3-13,
-    /// 6-4-6-5; 80386 PRM §§6.3.1.1-6.3.1.2 pp. 6-3-6-5). The passing case
-    /// of a usable expand-up data segment (readable, writable for a write)
-    /// or, for an execute check, a usable code segment, whose limit holds
-    /// the whole operand, is tested inline (`legacy::expand_up_access`);
-    /// every other cache takes a cold block with the whole rule: the
-    /// unusable marker; a read needs data or readable code, a write
-    /// writable data, an execute code; expand-down data (E set) needs
-    /// `offset > limit` and `offset + size - 1 <= (B ? FFFFFFFFh : FFFFh)`,
-    /// anything else `offset + size - 1 <= limit`. A refusal defers before
-    /// any effect, and the interpreter raises #GP(0) or #SS(0). Linear =
-    /// base + offset mod 2^32.
-    fn machine_segmented_address(
-        &mut self,
-        segment: x86jit_core::legacy::SegmentId,
-        offset: Value,
-        bytes: u8,
-        access: x86jit_core::AccessKind,
-    ) -> Value {
-        use x86jit_core::legacy::SegmentCache;
-        use x86jit_core::AccessKind;
-        let field = |f: usize| Self::machine_cache_field(segment, f);
-        let base = self.builder.ins().uload32(
-            MemFlagsData::trusted(),
-            self.cpu,
-            field(std::mem::offset_of!(SegmentCache, base)),
-        );
-        let limit = self.builder.ins().uload32(
-            MemFlagsData::trusted(),
-            self.cpu,
-            field(std::mem::offset_of!(SegmentCache, limit)),
-        );
-        // The attributes in bits 15:0, the unusable marker in 23:16 and the
-        // reserved byte, which the rule does not read, in 31:24.
-        let tag = self.builder.ins().uload32(
-            MemFlagsData::trusted(),
-            self.cpu,
-            field(std::mem::offset_of!(SegmentCache, attributes)),
-        );
-        let last = self
-            .builder
-            .ins()
-            .iadd_imm_s(offset, i64::from(bytes.saturating_sub(1)));
-        // Type bits 3:1 (code, expand-down or readable, writable) and the
-        // unusable marker of the inline passing case.
-        let (mask, want) = match access {
-            AccessKind::Read => (0xff_000c, 0),
-            AccessKind::Write => (0xff_000e, 2),
-            AccessKind::Execute => (0xff_0008, 8),
-        };
-        let kind = self.builder.ins().band_imm_s(tag, mask);
-        let right = self.builder.ins().icmp_imm_s(IntCC::Equal, kind, want);
-        let within = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThanOrEqual, last, limit);
-        let fast = self.builder.ins().band(right, within);
-        let slow = self.builder.create_block();
-        let join = self.builder.create_block();
-        self.builder.ins().brif(fast, join, &[], slow, &[]);
-        self.builder.seal_block(slow);
-        self.builder.switch_to_block(slow);
-        self.builder.set_cold_block(slow);
-        let unusable = self.builder.ins().band_imm_s(tag, 0xff_0000);
-        let unusable = self.builder.ins().icmp_imm_s(IntCC::NotEqual, unusable, 0);
-        let wrong = match access {
-            // Code without the readable bit.
-            AccessKind::Read => {
-                let kind = self.builder.ins().band_imm_s(tag, 0xa);
-                self.builder.ins().icmp_imm_s(IntCC::Equal, kind, 0x8)
-            }
-            // Anything but writable data.
-            AccessKind::Write => {
-                let kind = self.builder.ins().band_imm_s(tag, 0xa);
-                self.builder.ins().icmp_imm_s(IntCC::NotEqual, kind, 0x2)
-            }
-            AccessKind::Execute => {
-                let kind = self.builder.ins().band_imm_s(tag, 0x8);
-                self.builder.ins().icmp_imm_s(IntCC::Equal, kind, 0)
-            }
-        };
-        let down = self.builder.ins().band_imm_s(tag, 0xc);
-        let down = self.builder.ins().icmp_imm_s(IntCC::Equal, down, 0x4);
-        let big = self.builder.ins().band_imm_s(tag, 0x4000);
-        let small = self.iconst(0xffff);
-        let wide = self.iconst(u64::from(u32::MAX));
-        let bound = self.builder.ins().select(big, wide, small);
-        let up_beyond = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThan, last, limit);
-        let below = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThanOrEqual, offset, limit);
-        let above = self
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThan, last, bound);
-        let down_beyond = self.builder.ins().bor(below, above);
-        let beyond = self.builder.ins().select(down, down_beyond, up_beyond);
-        let refused = self.builder.ins().bor(unusable, wrong);
-        let refused = self.builder.ins().bor(refused, beyond);
-        self.machine_defer_if(refused);
-        self.builder.ins().jump(join, &[]);
-        self.builder.seal_block(join);
-        self.builder.switch_to_block(join);
-        let linear = self.builder.ins().iadd(base, offset);
-        self.builder.ins().band_imm_s(linear, 0xffff_ffff)
-    }
-
-    /// A CS operand of a Segmented block (decision-34 §3, J5a): the lift's
-    /// baked proof (`legacy::SegmentAccessProof`, built from the CS cache
-    /// the unit's key names) as constants, `(lower, upper, base)`: the
-    /// operand starts at or above `lower` (`u64::MAX` when the cached
-    /// rights refuse the access, a read of execute-only code) and ends at or
-    /// below `upper`, else a defer and the interpreter's #GP(0). Linear =
-    /// base + offset mod 2^32.
-    fn machine_baked_address(
-        &mut self,
-        (lower, upper, base): (u64, u32, u32),
-        offset: Value,
-        bytes: u8,
-    ) -> Value {
-        let last = self
-            .builder
-            .ins()
-            .iadd_imm_s(offset, i64::from(bytes.saturating_sub(1)));
-        let beyond =
-            self.builder
-                .ins()
-                .icmp_imm_s(IntCC::UnsignedGreaterThan, last, i64::from(upper));
-        let refused = if lower == 0 {
-            beyond
-        } else {
-            let below =
-                self.builder
-                    .ins()
-                    .icmp_imm_s(IntCC::UnsignedLessThan, offset, lower as i64);
-            self.builder.ins().bor(below, beyond)
-        };
-        self.machine_defer_if(refused);
-        let linear = self.builder.ins().iadd_imm_s(offset, i64::from(base));
         self.builder.ins().band_imm_s(linear, 0xffff_ffff)
     }
 

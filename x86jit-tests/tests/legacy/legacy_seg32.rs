@@ -7,8 +7,6 @@
 #[path = "../support/descriptor_fixture.rs"]
 #[allow(dead_code)]
 mod fixture;
-#[path = "../support/machine_forced.rs"]
-mod machine_forced;
 use fixture::descriptor;
 use x86jit_core::fault::ErrorCode;
 use x86jit_core::{
@@ -30,10 +28,7 @@ fn class(cpu: &Vcpu) -> SegmentClass {
 /// which keeps the same program on the Checked class (P is checked on a
 /// descriptor load, not on a cached access: SDM Vol 3A §3.4.5).
 fn setup(model: CpuModel, code: &[u8], cpl: u8, paged: bool, checked: bool) -> (Vm, Vcpu) {
-    let mut vm = Vm::with_backend(
-        VmConfig::flat(0x20000),
-        machine_forced::backend(Box::new(x86jit_core::InterpreterBackend)),
-    );
+    let mut vm = Vm::new(VmConfig::flat(0x20000));
     vm.set_cpu_model(model);
     vm.set_exception_delivery(ExceptionDelivery::Outward);
     vm.map(0, 0x20000, Prot::RWX, RegionKind::Ram).unwrap();
