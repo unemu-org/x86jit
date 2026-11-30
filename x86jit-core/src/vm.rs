@@ -1822,6 +1822,33 @@ impl Vm {
 
     #[inline(always)]
     fn invalidate_dirty<const RECORD: bool>(&self, dirty: &[(u64, u64)]) -> bool {
+        // Test-only: the churn census notes each range, in a copy of the
+        // loop of its own, so the drain's loop is unchanged while it is off.
+        // Only a recording drain, out of line, tests for it: a drain records
+        // once a private proof exists, as in every run that compiles Machine
+        // blocks, and the census sees no drain before that.
+        #[cfg(feature = "test-hooks")]
+        if RECORD && crate::churn::on() {
+            return self.invalidate_noted::<RECORD>(dirty);
+        }
+        self.invalidate_ranges::<RECORD, false>(dirty)
+    }
+
+    /// `invalidate_dirty` while the churn census is on.
+    #[cfg(feature = "test-hooks")]
+    #[cold]
+    #[inline(never)]
+    fn invalidate_noted<const RECORD: bool>(&self, dirty: &[(u64, u64)]) -> bool {
+        self.invalidate_ranges::<RECORD, true>(dirty)
+    }
+
+    /// Drop what the written ranges `dirty` overlap; with `NOTE`, note each
+    /// range in the churn census (test-hooks only).
+    #[inline(always)]
+    fn invalidate_ranges<const RECORD: bool, const NOTE: bool>(
+        &self,
+        dirty: &[(u64, u64)],
+    ) -> bool {
         let mut invalidated = false;
         for &(lo, hi) in dirty {
             // A patch inside a live Machine instruction field (xj-to9.46).
@@ -1833,6 +1860,14 @@ impl Vm {
                 && self.mem.fetch_policy.is_none()
                 && self.live_fields.absorb(&self.cache, &self.mem, lo, hi)
             {
+                #[cfg(feature = "test-hooks")]
+                if NOTE {
+                    crate::churn::note(crate::churn::Event::Store {
+                        lo,
+                        hi,
+                        hit: crate::churn::SharedHit::Absorbed,
+                    });
+                }
                 continue;
             }
             let page = lo >> crate::memory::CODE_PAGE_BITS;
@@ -1853,11 +1888,24 @@ impl Vm {
                     self.mem.clear_code_page(page);
                 }
             };
-            invalidated |= if RECORD {
+            let dropped = if RECORD {
                 self.cache.invalidate_written_recorded(lo, hi, on_write)
             } else {
                 self.cache.invalidate_written(lo, hi, on_write)
             };
+            #[cfg(feature = "test-hooks")]
+            if NOTE {
+                crate::churn::note(crate::churn::Event::Store {
+                    lo,
+                    hi,
+                    hit: if dropped {
+                        crate::churn::SharedHit::Block
+                    } else {
+                        crate::churn::SharedHit::None
+                    },
+                });
+            }
+            invalidated |= dropped;
         }
         invalidated
     }

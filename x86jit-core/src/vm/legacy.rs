@@ -2092,6 +2092,8 @@ impl Vcpu {
     #[cold]
     #[inline(never)]
     fn counted_drop(&mut self, dispatched: bool) -> bool {
+        #[cfg(feature = "test-hooks")]
+        self.churn_drained();
         let execution = self.legacy_execution.as_mut().unwrap();
         #[cfg(any(test, feature = "test-hooks"))]
         if dispatched {
@@ -4361,6 +4363,8 @@ impl Vcpu {
                     // notices before the drain below, whose drop it records.
                     let before = vm.cache.invalidated_blocks();
                     let published = compiled::drain(vm, exit_word, &self.engine_sections);
+                    #[cfg(feature = "test-hooks")]
+                    self.churn_ingest();
                     let execution = self.legacy_execution.as_mut().unwrap();
                     if vm.cache.invalidated_blocks() != before {
                         execution.drain_dropped = true;

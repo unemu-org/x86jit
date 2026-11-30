@@ -427,6 +427,18 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         self.index.victims = victims;
     }
 
+    /// Test-only (the churn census): whether a proof's registered bytes
+    /// overlap `[lo, hi)`.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn overlaps(&mut self, lo: u64, hi: u64) -> bool {
+        let mut victims = std::mem::take(&mut self.index.victims);
+        self.index.overlapping(&[(lo, hi)], &mut victims);
+        let hit = !victims.is_empty();
+        victims.clear();
+        self.index.victims = victims;
+        hit
+    }
+
     /// Drop the proof for `key`, if any, recording why.
     pub(super) fn remove(&mut self, key: &K, why: Why) {
         self.remove_because(key, why, None);
@@ -679,6 +691,13 @@ impl<K: ProofKey + super::diag::DiagKey, V> ProofMap<K, V> {
             }
         }
         diag.lift(class, cause);
+        if crate::churn::on() {
+            crate::churn::note(crate::churn::Event::Relift {
+                class,
+                cause,
+                bus: sources.and_then(|s| s.first()).map(|&(lo, _)| lo),
+            });
+        }
         let (key, key_diff) = diag.key(key);
         diag.record(ReliftRecord {
             class,

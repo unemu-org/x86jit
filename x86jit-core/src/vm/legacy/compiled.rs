@@ -186,6 +186,38 @@ const NO_UNIT_SUPPRESSED: usize = 6;
 const NO_UNIT_RACED: usize = 7;
 const NO_UNITS: usize = 8;
 
+/// The churn census's names of the no-unit rows
+/// (`MachineJitCounters::NO_UNIT_NAMES`).
+#[cfg(feature = "test-hooks")]
+const CHURN_NO_UNIT: [&str; NO_UNITS] = [
+    "no unit: cold",
+    "no unit: awaiting",
+    "no unit: failed",
+    "no unit: demoted page",
+    "no unit: delayed",
+    "no unit: busy recount",
+    "no unit: interpreter only",
+    "no unit: generation moved",
+];
+
+/// Test-only: note the page of this turn's block in the churn census, and
+/// whether a unit it knows lives there, for the turn's walk
+/// (`Vcpu::census_retired`).
+#[cfg(feature = "test-hooks")]
+#[cold]
+#[inline(never)]
+fn churn_turn(
+    churn: &mut crate::churn::ChurnCensus,
+    cpu: &CpuState,
+    paging: Option<&super::paging::State>,
+    context: MachineContext,
+    ir: &IrBlock,
+) {
+    let page = block_bus(cpu, paging, context, ir)
+        .map_or(u64::MAX, |bus| bus >> crate::memory::CODE_PAGE_BITS);
+    churn.pending = Some((page, page != u64::MAX && churn.unit_page(page)));
+}
+
 /// xj-to9.79: whether a singleton block outside the ordinary walk is one
 /// compiled code completes now (`machine_jit::system_singleton`,
 /// `system_entry`). An IN or OUT of a port the device table serves needs the
@@ -912,6 +944,8 @@ pub(super) struct Compiling {
     classes: Option<Box<ClassCensus>>,
     #[cfg(any(test, feature = "test-hooks"))]
     segments: Option<Box<SegmentCensus>>,
+    #[cfg(feature = "test-hooks")]
+    churn: Option<Box<crate::churn::ChurnCensus>>,
     /// A compiled IN or OUT of a port served in process was refused for
     /// want of the run's in-block hook (`system_admitted`): runs create it
     /// from now on.
@@ -947,6 +981,8 @@ impl Default for Compiling {
             classes: None,
             #[cfg(any(test, feature = "test-hooks"))]
             segments: None,
+            #[cfg(feature = "test-hooks")]
+            churn: None,
             ports_wanted: false,
             suffixes: (0..DIRECT_SUFFIXES).map(|_| None).collect(),
         }
@@ -1468,6 +1504,13 @@ impl Vcpu {
         }
         let state = &mut self.legacy_execution.as_mut().unwrap().machine_jit;
         state.begin_run(vm.cache.code_lifetime(), vm.mem.mapping_identity());
+        #[cfg(feature = "test-hooks")]
+        crate::churn::set_on(
+            state
+                .compiling
+                .as_deref()
+                .is_some_and(|c| c.churn.is_some()),
+        );
         std::ptr::from_ref::<crate::jit_abi::machine::MachineTlb>(
             &state.compiling.as_deref().unwrap().tlb,
         ) as u64
@@ -1594,6 +1637,100 @@ impl Vcpu {
             .and_then(|c| c.segments.as_deref().cloned())
     }
 
+    /// Test-only: record [`crate::churn::ChurnCensus`] (xj-to9.112) on this
+    /// vCPU from its next run on. While it is off, a turn pays one test of
+    /// an empty option (`machine_progress`), and the shared side one
+    /// thread-local load where it would note an event.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn enable_churn_census_for_test(&mut self) {
+        if let Some(execution) = self.legacy_execution.as_mut() {
+            execution
+                .machine_jit
+                .compiling
+                .get_or_insert_with(Box::default)
+                .churn
+                .get_or_insert_with(Box::default);
+        }
+    }
+
+    /// Test-only: stop recording the churn census and forget it.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn disable_churn_census_for_test(&mut self) {
+        if let Some(compiling) = self
+            .legacy_execution
+            .as_mut()
+            .and_then(|e| e.machine_jit.compiling.as_deref_mut())
+        {
+            compiling.churn = None;
+        }
+        crate::churn::set_on(false);
+        let mut events = Vec::new();
+        crate::churn::take(&mut events);
+    }
+
+    /// Test-only: the churn census, if it was enabled, with the events this
+    /// thread noted since its last turn; read between runs on the thread
+    /// that ran the vCPU.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn churn_census_for_test(&mut self) -> Option<crate::churn::ChurnCensus> {
+        self.churn_ingest();
+        self.legacy_execution
+            .as_ref()
+            .and_then(|e| e.machine_jit.compiling.as_deref())
+            .and_then(|c| c.churn.as_deref().cloned())
+    }
+
+    /// Test-only: move this thread's churn events into the census, if on.
+    #[cfg(feature = "test-hooks")]
+    #[cold]
+    #[inline(never)]
+    pub(super) fn churn_ingest(&mut self) {
+        let retired = self.retired;
+        let Some(execution) = self.legacy_execution.as_mut() else {
+            return;
+        };
+        let Some(churn) = execution
+            .machine_jit
+            .compiling
+            .as_deref_mut()
+            .and_then(|c| c.churn.as_deref_mut())
+        else {
+            return;
+        };
+        let mut events = Vec::new();
+        crate::churn::take(&mut events);
+        if events.is_empty() {
+            return;
+        }
+        let (paging, flat32) = (&mut execution.paging, &mut execution.flat32);
+        churn.ingest(&mut events, retired, |lo, hi| {
+            paging
+                .as_deref_mut()
+                .is_some_and(|p| p.proof_overlaps(lo, hi))
+                || flat32.proof_overlaps(lo, hi)
+        });
+    }
+
+    /// Test-only: a turn drained code stores (`counted_drop`).
+    #[cfg(feature = "test-hooks")]
+    #[cold]
+    #[inline(never)]
+    pub(super) fn churn_drained(&mut self) {
+        let Some(churn) = self
+            .legacy_execution
+            .as_mut()
+            .and_then(|e| e.machine_jit.compiling.as_deref_mut())
+            .and_then(|c| c.churn.as_deref_mut())
+        else {
+            return;
+        };
+        churn.drains += 1;
+        self.churn_ingest();
+    }
+
     /// Test-only: an interpreted walk that followed a census entry retired
     /// `retired` instructions; charge them to the entry's row.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1607,6 +1744,30 @@ impl Vcpu {
         else {
             return;
         };
+        #[cfg(feature = "test-hooks")]
+        if let Some(churn) = state.churn.as_deref_mut() {
+            let reason = match state.row.map(usize::from) {
+                Some(row) if row < REFUSALS => MachineJitCounters::REFUSAL_NAMES[row],
+                Some(row) => CHURN_NO_UNIT[row - REFUSALS],
+                None => "no row (no bus address, scripted)",
+            };
+            churn.interpreted(reason, retired);
+            self.churn_ingest();
+            let Some(state) = self
+                .legacy_execution
+                .as_mut()
+                .and_then(|e| e.machine_jit.compiling.as_deref_mut())
+            else {
+                return;
+            };
+            return Self::census_rows(state, retired);
+        }
+        Self::census_rows(state, retired);
+    }
+
+    /// `census_retired`'s rows.
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn census_rows(state: &mut Compiling, retired: u64) {
         if let Some(row) = state.row.take() {
             let row = usize::from(row);
             if row < REFUSALS {
@@ -1648,6 +1809,15 @@ impl Vcpu {
     ) -> Option<(Compiled, Option<Chain>)> {
         let n = u64::from(ir.icount);
         let execution = self.legacy_execution.as_mut().unwrap();
+        #[cfg(feature = "test-hooks")]
+        if let Some(churn) = execution
+            .machine_jit
+            .compiling
+            .as_deref_mut()
+            .and_then(|state| state.churn.as_deref_mut())
+        {
+            churn_turn(churn, &self.cpu, execution.paging.as_deref(), context, ir);
+        }
         // A pending fill is offered to this turn's entry only.
         let fill = execution
             .machine_jit
@@ -1916,6 +2086,8 @@ impl Vcpu {
                 row: census_row,
             #[cfg(any(test, feature = "test-hooks"))]
                 cold: cold_census,
+            #[cfg(feature = "test-hooks")]
+                churn: churn_census,
             ..
         } = state;
         let slot = memo[index].as_mut().unwrap();
@@ -1935,6 +2107,10 @@ impl Vcpu {
                 slot.entry = live.then_some((entry, epoch));
                 if !live {
                     slot.request = Request::None;
+                    #[cfg(feature = "test-hooks")]
+                    if let Some(churn) = churn_census.as_deref_mut() {
+                        churn.slot_retired();
+                    }
                 }
                 live.then_some(entry)
             }
@@ -2027,6 +2203,10 @@ impl Vcpu {
                 counters.compiled += u64::from(compiled);
                 slot.entry = Some((found, epoch));
                 slot.bus = physical;
+                #[cfg(feature = "test-hooks")]
+                if let Some(churn) = churn_census.as_deref_mut() {
+                    churn.adopted(machine_key(ir, physical, context, &self.cpu, model));
+                }
                 if slot.delay != 0 {
                     tally_no_unit!(counters, census_row, NO_UNIT_DELAYED);
                     return None;
@@ -3032,6 +3212,10 @@ fn tier_up(
     {
         Ok(id) => id,
         Err(why) => {
+            #[cfg(feature = "test-hooks")]
+            if crate::churn::on() {
+                crate::churn::note(crate::churn::Event::NotRequested);
+            }
             // In flight elsewhere, suppressed, or a code write moved the
             // generation: look again after the next publication.
             slot.hot = 0;
@@ -3060,6 +3244,10 @@ fn tier_up(
         };
         match vm.backend.tier_up_async(request) {
             crate::TierUpSubmit::Queued => {
+                #[cfg(feature = "test-hooks")]
+                if crate::churn::on() {
+                    crate::churn::note(crate::churn::Event::Requested);
+                }
                 vm.cache.record_tier_bg_submitted();
                 slot.busy = false;
                 slot.hot = 0;
@@ -3067,6 +3255,10 @@ fn tier_up(
                 slot.held = NO_UNIT_AWAITING as u8;
             }
             crate::TierUpSubmit::Busy => {
+                #[cfg(feature = "test-hooks")]
+                if crate::churn::on() {
+                    crate::churn::note(crate::churn::Event::Busy);
+                }
                 vm.cache.machine_request(id);
                 vm.cache.abandon_machine_tier_up(key, &vm.mem);
                 slot.busy = true;
@@ -3079,6 +3271,10 @@ fn tier_up(
             }
         }
         return None;
+    }
+    #[cfg(feature = "test-hooks")]
+    if crate::churn::on() {
+        crate::churn::note(crate::churn::Event::Requested);
     }
     let compiled = vm.backend.materialize_machine(ir, vm.consistency, config);
     vm.cache.machine_request(id);

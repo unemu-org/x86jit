@@ -114,6 +114,13 @@ pub(super) struct State {
 }
 
 impl State {
+    /// Test-only (the churn census): whether a proof's registered bytes
+    /// overlap `[lo, hi)`.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn proof_overlaps(&mut self, lo: u64, hi: u64) -> bool {
+        self.blocks.overlaps(lo, hi)
+    }
+
     /// Advances whenever the map may drop or replace a proof, and with it
     /// its registration; successor links (`links.rs`) name it.
     /// The proof generation the proofs were last reconciled to.

@@ -143,6 +143,8 @@
 pub mod aes;
 pub mod cache;
 pub mod child;
+#[cfg(feature = "test-hooks")]
+mod churn;
 pub mod code_lifetime;
 pub mod codemap;
 mod delivery_log;
@@ -189,6 +191,9 @@ pub use child::{
     ChildArena, ChildFault, ChildRefusal, ChildRegion, ChildStep, ChildView, ChildViewError,
     ChildViewMetadata,
 };
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use churn::{ChurnCensus, ChurnPage};
 pub use codemap::{
     mark_shared_address_space_child, retire_shared_address_space_child, GuestAccessKind,
     GuestTrapSite, SharedAddressSpaceChild, SharedChildRetirement, SharedChildTableFull,

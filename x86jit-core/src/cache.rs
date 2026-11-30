@@ -1352,6 +1352,10 @@ impl TranslationCache {
                     0,
                 );
             }
+            #[cfg(feature = "test-hooks")]
+            if crate::churn::on() {
+                crate::churn::note(crate::churn::Event::UnitsCleared(machine.len() as u64));
+            }
             machine.clear();
             cache.requests.lock().unwrap().clear();
             cache.inflight.store(0, Ordering::Release);
@@ -1800,6 +1804,8 @@ impl TranslationCache {
             .get(&key)
             .is_none_or(|p| p.id != request_id)
         {
+            #[cfg(feature = "test-hooks")]
+            churn_rejected("superseded request");
             self.record_tier_bg_rejected();
             self.tier_bg_superseded.fetch_add(1, Ordering::Relaxed);
             self.code_lifetime().discard(&block);
@@ -1810,6 +1816,8 @@ impl TranslationCache {
         self.coverage_bytes
             .store(spans.coverage_bytes(), Ordering::Relaxed);
         if pending.cancelled {
+            #[cfg(feature = "test-hooks")]
+            churn_rejected("cancelled by a store");
             self.record_tier_bg_rejected_generation();
             self.code_lifetime().discard(&block);
             return false;
@@ -1817,12 +1825,16 @@ impl TranslationCache {
         let source_spans = source_spans.expect("a Machine request registers its sources");
         let mut map = self.machine_cache().map.write().unwrap();
         if map.contains_key(&key) {
+            #[cfg(feature = "test-hooks")]
+            churn_rejected("already published");
             self.record_tier_bg_rejected();
             self.tier_bg_superseded.fetch_add(1, Ordering::Relaxed);
             self.code_lifetime().discard(&block);
             return false;
         }
         if matches!(block, CachedBlock::Interpreted(_)) {
+            #[cfg(feature = "test-hooks")]
+            churn_rejected("compile failed");
             self.record_tier_bg_compile_failed();
             if compile_failure.is_some_and(crate::CompileFailureReason::is_deterministic) {
                 // A write to any source byte releases the suppression.
@@ -1839,8 +1851,14 @@ impl TranslationCache {
         }
         on_mark(&source_spans);
         if !self.account_replace(None, 0, Some(&block), source_spans.len()) {
+            #[cfg(feature = "test-hooks")]
+            churn_rejected("over the cache budget");
             self.record_tier_bg_rejected();
             return false;
+        }
+        #[cfg(feature = "test-hooks")]
+        if crate::churn::on() {
+            crate::churn::note(crate::churn::Event::Published(key));
         }
         map.insert(key, block);
         spans.machine_spans().interpreter_only.remove(&key);
@@ -1868,6 +1886,10 @@ impl TranslationCache {
             self.code_lifetime()
                 .remove_publications(victims.iter().filter_map(|key| map.get(key)));
             for key in &victims {
+                #[cfg(feature = "test-hooks")]
+                if crate::churn::on() && map.contains_key(key) {
+                    crate::churn::note(crate::churn::Event::UnitDropped(*key));
+                }
                 self.account_memory_replace(
                     map.get(key),
                     machine.cached.units.get(key).map_or(0, Vec::len),
@@ -1881,6 +1903,10 @@ impl TranslationCache {
         }
         if lo < hi {
             for key in machine.pending_sources.victims(lo, hi) {
+                #[cfg(feature = "test-hooks")]
+                if crate::churn::on() {
+                    crate::churn::note(crate::churn::Event::RequestCancelled);
+                }
                 machine.pending.get_mut(&key).unwrap().cancelled = true;
                 machine.pending_sources.remove(&key);
             }
@@ -2483,6 +2509,15 @@ impl TranslationCache {
             spans.victims = victims;
         }
         dropped
+    }
+}
+
+/// Test-only: a Machine publication rejected for `why` (the churn census).
+#[cfg(feature = "test-hooks")]
+#[cold]
+fn churn_rejected(why: &'static str) {
+    if crate::churn::on() {
+        crate::churn::note(crate::churn::Event::Rejected(why));
     }
 }
 
