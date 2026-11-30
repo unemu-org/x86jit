@@ -540,7 +540,8 @@ fn v86() -> Vec<u8> {
 }
 
 fn build(subject: Subject) -> (Vm, Vcpu) {
-    let mut vm = Vm::with_backend(VmConfig::flat(MEMORY), Box::new(JitBackend::new()));
+    let jit = JitBackend::new().with_compile_workers(WORKERS.with(std::cell::Cell::get));
+    let mut vm = Vm::with_backend(VmConfig::flat(MEMORY), Box::new(jit));
     vm.map(0, MMIO as usize, Prot::RWX, RegionKind::Ram)
         .unwrap();
     vm.map(MMIO, 0x1000, Prot::RW, RegionKind::Trap).unwrap();
@@ -784,6 +785,8 @@ thread_local! {
     static SHAPES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether [`build`] enables the delivery log (spec.md §17.10).
     static DELIVERY_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The compile workers of the backend [`build`] gives the VM (xj-to9.111).
+    static WORKERS: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
 }
 
 /// The in-process device: reads answer from the request's address and
@@ -1146,6 +1149,41 @@ fn an_operating_system_with_background_tier_up_equals_the_interpreter() {
         let what = format!("{subject:?} long run");
         run(subject, &mut |i| MIX[i % MIX.len()], 1_500_000, 3001, &what);
     }
+}
+
+/// xj-to9.111: four compile workers generate units in parallel and publish
+/// them in groups; only when a unit lands moves, never what the guest
+/// computes. The long background runs, and the engine events that retire
+/// units and move the proof generation while requests are in flight.
+#[test]
+fn an_operating_system_with_four_compile_workers_equals_the_interpreter() {
+    WORKERS.with(|w| w.set(4));
+    const MIX: [u64; 5] = [10_000, 65_536, 9_973, 4_096, 12_345];
+    for subject in [Subject::Background(50), Subject::Background(2)] {
+        let what = format!("{subject:?} four workers long run");
+        let c = run(subject, &mut |i| MIX[i % MIX.len()], 1_500_000, 3001, &what);
+        assert!(c.compiled_retired > 0, "{what}: {c:?}");
+    }
+    for action in [
+        ChainEdgeAction::Retire,
+        ChainEdgeAction::CodeWrite(KERNEL + 0x40),
+        ChainEdgeAction::CodeWrite(FUNCTION + 0x200),
+    ] {
+        let what = format!("four workers {action:?}");
+        let mut z = 0x9e37_79b9u64;
+        run_with(
+            Subject::Background(2),
+            &mut |i| [10_000, 997, 4_093, 97, 65_536][i % 5],
+            400_000,
+            3001,
+            &what,
+            &mut |_| {
+                z = z.wrapping_mul(6364136223846793005).wrapping_add(1);
+                Vcpu::raise_at_chain_edge_for_test((z >> 33) % 200, action);
+            },
+        );
+    }
+    WORKERS.with(|w| w.set(1));
 }
 
 /// Engine events at chain edges that change nothing the guest sees: a unit

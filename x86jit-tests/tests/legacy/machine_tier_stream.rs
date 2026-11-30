@@ -5,7 +5,9 @@
 //! phase at new addresses. The worker compiles Machine requests newest
 //! first and, where the code provider keeps page tails, publishes each unit
 //! alone; neither may change what the guest computes, and units finalized
-//! one at a time must still share pages.
+//! one at a time must still share pages. With four compile workers
+//! (xj-to9.111) units are generated in parallel and published in groups,
+//! also while the guest rewrites code whose requests are in flight.
 use iced_x86::code_asm::*;
 use x86jit_core::{
     CpuMode, CpuModel, ExceptionDelivery, Exit, MachineJitMode, Prot, Reg, RegionKind, Vcpu, Vm,
@@ -93,12 +95,21 @@ fn pass(vm: &Vm, cpu: &mut Vcpu) -> [u64; 5] {
 
 #[test]
 fn fresh_code_stream_matches_the_interpreter_and_packs_units_alone() {
+    fresh_code_stream(1);
+}
+
+#[test]
+fn fresh_code_stream_with_four_compile_workers_matches_the_interpreter() {
+    fresh_code_stream(4);
+}
+
+fn fresh_code_stream(workers: usize) {
     let code = guest();
     let mut reference = Vm::new(VmConfig::flat(MEMORY));
     let mut rcpu = setup(&mut reference, &code);
     let expected = pass(&reference, &mut rcpu);
 
-    let jit = JitBackend::new();
+    let jit = JitBackend::new().with_compile_workers(workers);
     let handle = jit.tier_up_handle();
     let mut vm = Vm::with_backend(VmConfig::flat(MEMORY), Box::new(jit));
     // The production background tier, whatever X86JIT_TEST_MACHINE_JIT names.
@@ -143,4 +154,113 @@ fn fresh_code_stream_matches_the_interpreter_and_packs_units_alone() {
             stats.backend.code_bytes_committed
         );
     }
+}
+
+/// Phases of [`patching_guest`].
+const PATCHED: usize = 16;
+
+/// Like [`guest`], with each phase's hot loop adding an imm32 that the phase
+/// rewrites through DS once the loop ends (`add dword [imm], 10001h`): a code
+/// write into blocks whose requests may still be in flight, so each pass runs
+/// different bytes. `at` holds the immediates' offsets, from a first assembly.
+fn patching_guest(at: &[u64]) -> (Vec<u8>, Vec<u64>) {
+    let mut a = CodeAssembler::new(32).unwrap();
+    let mut labels = Vec::new();
+    for i in 0..PATCHED {
+        let mut warm = a.create_label();
+        a.mov(esi, 60u32).unwrap();
+        a.set_label(&mut warm).unwrap();
+        a.add(ebp, (i + 1) as i32).unwrap();
+        a.dec(esi).unwrap();
+        a.jnz(warm).unwrap();
+        let mut top = a.create_label();
+        let mut skip = a.create_label();
+        a.mov(ecx, 400u32).unwrap();
+        a.set_label(&mut top).unwrap();
+        // 05 id: the immediate is the instruction's bytes 1-4.
+        a.add(eax, 0x1234_0001 + 0x100 * i as i32).unwrap();
+        a.xor(ebx, eax).unwrap();
+        a.test(eax, 2).unwrap();
+        a.jz(skip).unwrap();
+        a.inc(edx).unwrap();
+        a.set_label(&mut skip).unwrap();
+        a.dec(ecx).unwrap();
+        a.jnz(top).unwrap();
+        a.add(dword_ptr(at.get(i).copied().unwrap_or(0)), 0x1_0001)
+            .unwrap();
+        labels.push(top);
+    }
+    a.hlt().unwrap();
+    let result = a
+        .assemble_options(
+            CODE,
+            iced_x86::BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
+        )
+        .unwrap();
+    let imms = labels
+        .iter()
+        .map(|label| result.label_ip(label).unwrap() + 1)
+        .collect();
+    (result.inner.code_buffer, imms)
+}
+
+/// xj-to9.111 stress: four compile workers while the guest rewrites the code
+/// of requests in flight, so units compiled for a proof generation that has
+/// moved arrive, and published units are retired and reclaimed while the
+/// workers compile. Every pass equals the interpreter, which runs the same
+/// rewrites: no stale unit is ever entered. The first pass runs with the
+/// compiler held, so its units compile after the code they were requested for
+/// was rewritten, and those completions are rejected.
+#[test]
+fn four_compile_workers_under_code_writes_and_retirement_match_the_interpreter() {
+    let (_, imms) = patching_guest(&[]);
+    let (code, again) = patching_guest(&imms);
+    // [disp32] keeps its length: the second assembly has the same layout.
+    assert_eq!(imms, again);
+    let mut reference = Vm::new(VmConfig::flat(MEMORY));
+    let mut rcpu = setup(&mut reference, &code);
+
+    let jit = JitBackend::new().with_compile_workers(4);
+    let handle = jit.tier_up_handle();
+    let mut vm = Vm::with_backend(VmConfig::flat(MEMORY), Box::new(jit));
+    vm.set_machine_jit_for_test(MachineJitMode::Off);
+    vm.set_tier_up_after(Some(50));
+    vm.set_tier_up_background(true);
+    let mut cpu = setup(&mut vm, &code);
+    for round in 0..6 {
+        let expected = pass(&reference, &mut rcpu);
+        // The first pass, before any unit of this code was published (whose
+        // drops would demote its page): its requests wait while it rewrites.
+        let held = (round == 0).then(|| handle.pause_compiler());
+        assert_eq!(pass(&vm, &mut cpu), expected, "pass {round}");
+        drop(held);
+        if round % 2 == 0 {
+            handle.wait_idle();
+        }
+    }
+    handle.wait_idle();
+    // A last pass drains every completion.
+    let expected = pass(&reference, &mut rcpu);
+    assert_eq!(pass(&vm, &mut cpu), expected, "last pass");
+    let mut written = vec![0u8; code.len()];
+    vm.read_bytes(BASE + CODE, &mut written).unwrap();
+    let mut reference_code = vec![0u8; code.len()];
+    reference
+        .read_bytes(BASE + CODE, &mut reference_code)
+        .unwrap();
+    assert_eq!(written, reference_code);
+    let stats = vm.memory_stats();
+    assert!(stats.backend.compiled_units_total > 0);
+    assert!(
+        stats.cache.tier_bg_rejected > 0,
+        "no completion for moved code was rejected: {:?}",
+        stats.cache
+    );
+    // Whether a unit lands between two rewrites is the host's timing.
+    println!(
+        "published {}, rejected {}, compiled retired {}",
+        stats.cache.tier_bg_published,
+        stats.cache.tier_bg_rejected,
+        cpu.machine_jit_counters_for_test().compiled_retired
+    );
 }

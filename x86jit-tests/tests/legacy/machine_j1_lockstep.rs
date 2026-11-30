@@ -315,6 +315,30 @@ pub(crate) fn lockstep_subject(
     budgets: &mut dyn FnMut(usize) -> u64,
     what: &str,
 ) -> MachineJitCounters {
+    lockstep_backend(
+        JitBackend::new(),
+        model,
+        code,
+        subject,
+        setup,
+        seed,
+        budgets,
+        what,
+    )
+}
+
+/// [`lockstep_subject`] with the subject machine's backend given.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lockstep_backend(
+    backend: JitBackend,
+    model: CpuModel,
+    code: &[u8],
+    subject: Subject,
+    setup: Setup,
+    seed: u64,
+    budgets: &mut dyn FnMut(usize) -> u64,
+    what: &str,
+) -> MachineJitCounters {
     let (bvm, mut b) = machine(
         JitBackend::new(),
         model,
@@ -323,7 +347,7 @@ pub(crate) fn lockstep_subject(
         setup,
         seed,
     );
-    let (avm, mut a) = machine(JitBackend::new(), model, code, subject, setup, seed);
+    let (avm, mut a) = machine(backend, model, code, subject, setup, seed);
     for call in 0..4000 {
         let budget = budgets(call);
         let ar = a.run_steps(&avm, budget, StepOptions::default()).unwrap();
@@ -1114,6 +1138,46 @@ fn background_tier_up_equals_the_interpreter() {
             entries > 0,
             "{model:?}: background compilation never entered"
         );
+    }
+}
+
+/// xj-to9.111: background tier-up with four compile workers equals the
+/// interpreter at every call, whatever order and grouping the workers
+/// publish in. The stores-into-code program moves the proof generation while
+/// units of the rewritten block are in flight.
+#[test]
+fn background_tier_up_with_four_compile_workers_equals_the_interpreter() {
+    let four = || JitBackend::new().with_compile_workers(4);
+    for model in MODELS {
+        let mut entries = 0;
+        for (name, code, setup) in programs(model) {
+            for (t1, budget) in [(1, 7), (3, 64)] {
+                let what = format!("{name} {model:?} four workers t1={t1} budget={budget}");
+                let c = lockstep_backend(
+                    four(),
+                    model,
+                    &code,
+                    Subject::Background(t1),
+                    setup,
+                    3,
+                    &mut |_| budget,
+                    &what,
+                );
+                entries += c.entries;
+            }
+        }
+        let c = lockstep_backend(
+            four(),
+            model,
+            &patch_called(100_000),
+            Subject::Background(20),
+            Setup::default(),
+            6,
+            &mut |_| 20_000,
+            "four workers patch",
+        );
+        entries += c.entries;
+        assert!(entries > 0, "{model:?}: four workers never entered");
     }
 }
 

@@ -866,7 +866,6 @@ fn repeated_automatic_reclamation_bounds_all_metadata_including_ibtc() {
                 let module = jit.shared.jit(0);
                 assert!(module.functions.is_empty());
                 assert!(module.pending_slots.is_empty());
-                assert!(module.slots.is_empty());
                 assert_eq!(module.module.declarations().get_functions().count(), 1);
                 assert!(jit.shared.retirement_announced.lock().unwrap().is_empty());
                 assert!(jit.shared.retired_metadata.lock().unwrap().is_empty());
@@ -890,7 +889,6 @@ fn failed_definitions_release_storage_and_scratch_slots() {
             CachedBlock::Interpreted(_)
         ));
         let module = jit.shared.jit(0);
-        assert!(module.slots.is_empty(), "stage {stage}");
         assert!(module.pending_slots.is_empty(), "stage {stage}");
         assert!(module.functions.is_empty(), "stage {stage}");
         assert_eq!(module.reusable_functions.len(), 1);
@@ -946,11 +944,12 @@ fn abandoned_codegen_scratch_and_failed_background_definitions_are_released() {
             })
     }));
     assert!(panic.is_err());
-    assert!(jit.shared.jit(0).slots.is_empty());
     assert!(jit.shared.jit(0).pending_slots.is_empty());
     drop(jit);
-    for stage in 1..=4 {
-        let jit = JitBackend::new();
+    // With one worker, and with four (xj-to9.111: code generated off the
+    // compiler lock, defined under it).
+    for (stage, workers) in (1..=4).flat_map(|stage| [(stage, 1), (stage, 4)]) {
+        let jit = JitBackend::new().with_compile_workers(workers);
         jit.shared
             .fail_compile_stage
             .store(stage, Ordering::Relaxed);
@@ -961,7 +960,6 @@ fn abandoned_codegen_scratch_and_failed_background_definitions_are_released() {
         let module = jit.shared.jit(0);
         assert!(module.functions.is_empty(), "stage {stage}");
         assert!(module.pending_slots.is_empty(), "stage {stage}");
-        assert!(module.slots.is_empty(), "stage {stage}");
         assert_eq!(module.module.defined_function_count(), 0);
         assert_eq!(jit.memory_stats().code_bytes_used, 0, "stage {stage}");
     }
@@ -1101,4 +1099,157 @@ fn a_buried_machine_request_is_taken_within_the_bound_under_a_stream_of_newer_on
     }
     assert_eq!(last, Some(u64::MAX));
     assert_eq!(q.machine, 0);
+}
+
+/// The completions of `count` queued copies of the fixture request, alternating
+/// MXCSR modules, epoch = submission order, after `release` lets them run.
+fn queued_fixtures(
+    jit: &JitBackend,
+    count: usize,
+    release: impl FnOnce(CompilerPause),
+) -> Vec<TierUpFinished> {
+    let handle = jit.tier_up_handle();
+    let pause = handle.pause_compiler();
+    for i in 0..count {
+        let (_, mut req) = fixture();
+        req.epoch = i as u64;
+        req.mxcsr_mode = if i % 2 == 0 { 0 } else { 0x2000 };
+        assert_eq!(jit.tier_up_async(req), TierUpSubmit::Queued);
+    }
+    release(pause);
+    handle.wait_idle();
+    jit.tier_up_finished()
+}
+
+/// xj-to9.111: four workers generate a group at once, without the compiler
+/// lock, then define, finalize and publish its units: every request
+/// completes once and its entry runs, small units still share pages, and
+/// shutdown joins the worker and its three helpers. A batch is defined in the
+/// order its requests were taken; a unit still generating when a batch forms
+/// joins a later one, so completions need not arrive in submission order.
+#[test]
+fn parallel_workers_generate_off_the_lock_and_publish_every_unit() {
+    let (mem, _) = fixture();
+    let mut jit = JitBackend::with_opt_level(OptLevel::Speed).with_compile_workers(4);
+    jit.shared.codegen_rendezvous.store(4, Ordering::Release);
+    let done = queued_fixtures(&jit, TIER_QUEUE_CAP, |pause| {
+        // Held by this thread: no unit can be defined, yet a whole group is
+        // generated, four at once.
+        let serial = jit.shared.compile_serial.lock().unwrap();
+        drop(pause);
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while jit.shared.codegen_peak.load(Ordering::Acquire) < 4 {
+            assert!(
+                Instant::now() < deadline,
+                "four generations never overlapped"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(jit.shared.jit(0).module.defined_function_count(), 0);
+        assert!(jit.tier_up_finished().is_empty());
+        drop(serial);
+    });
+    assert_eq!(jit.shared.codegen_peak.load(Ordering::Acquire), 4);
+    assert_eq!(done.len(), TIER_QUEUE_CAP);
+    let mut pages = [
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeSet::new(),
+    ];
+    let mut epochs: Vec<u64> = done.iter().map(|finished| finished.epoch).collect();
+    epochs.sort_unstable();
+    assert_eq!(epochs, (0..TIER_QUEUE_CAP as u64).collect::<Vec<_>>());
+    for finished in done {
+        assert!(finished.compile_failure.is_none());
+        let module = usize::from(finished.mxcsr_mode != 0);
+        pages[module].insert(execute(finished.block, &mem) / region::page::size());
+    }
+    assert_eq!(
+        jit.memory_stats().compiled_units_total,
+        TIER_QUEUE_CAP as u64
+    );
+    // Batches finalized apart share pages where the provider keeps tails.
+    if jit.shared.code_tails_retained() {
+        for pages in pages {
+            assert!(
+                pages.len() <= TIER_QUEUE_CAP.div_ceil(TIER_FINALIZE_BATCH),
+                "small queued units wasted pages: {pages:?}"
+            );
+        }
+    }
+    let report = Backend::shutdown(&mut jit).unwrap();
+    assert_eq!(report.workers_joined, 4);
+    assert_eq!(report.jobs_cancelled, 0);
+}
+
+/// xj-to9.111: a helper's panic is contained like the worker's: its request
+/// completes interpreted with a failure, and the helpers keep compiling.
+#[test]
+fn a_panic_on_a_helper_fails_its_request_and_the_helpers_survive() {
+    let (mem, _) = fixture();
+    let jit = JitBackend::new().with_compile_workers(4);
+    jit.shared.fail_compile_stage.store(5, Ordering::Relaxed);
+    let done = queued_fixtures(&jit, 8, drop);
+    assert_eq!(done.len(), 8);
+    for finished in done {
+        assert!(matches!(finished.block, CachedBlock::Interpreted(_)));
+        assert!(finished.compile_failure.is_some());
+    }
+    jit.shared.fail_compile_stage.store(0, Ordering::Relaxed);
+    jit.shared.codegen_rendezvous.store(4, Ordering::Release);
+    let done = queued_fixtures(&jit, 8, drop);
+    assert_eq!(jit.shared.codegen_peak.load(Ordering::Acquire), 4);
+    assert_eq!(done.len(), 8);
+    for finished in done {
+        execute(finished.block, &mem);
+    }
+}
+
+/// xj-to9.111: a unit whose fetch permit goes stale while it is generated is
+/// dropped before definition, as a stale request is before generation: no
+/// code is defined or published for it, and its completion is a cancellation,
+/// not a compile failure.
+#[test]
+fn a_permit_that_goes_stale_during_generation_defines_no_code() {
+    use x86jit_core::{Exit, FetchVerdict, Reg, Vm, VmConfig};
+    let jit = JitBackend::new().with_compile_workers(4);
+    let shared = jit.shared.clone();
+    let handle = jit.tier_up_handle();
+    let failures = Arc::new(AtomicUsize::new(0));
+    jit.set_compile_failure_observer({
+        let failures = failures.clone();
+        move |_| {
+            failures.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    // Generation stops inside the test hook, after the permit check.
+    shared.codegen_hold.store(true, Ordering::Release);
+    let mut vm = Vm::with_backend(VmConfig::flat(0x4000), Box::new(jit));
+    vm.map(0, 0x4000, Prot::RWX, RegionKind::Ram).unwrap();
+    vm.write_bytes(0x1000, &[0xb8, 42, 0, 0, 0, 0xf4]).unwrap();
+    vm.set_tier_up_after(Some(1));
+    vm.set_tier_up_background(true);
+    vm.set_fetch_policy(Box::new(|_| FetchVerdict::Allow));
+    let mut cpu = vm.new_vcpu();
+    for _ in 0..3 {
+        cpu.set_reg(Reg::Rip, 0x1000);
+        assert!(matches!(cpu.run(&vm, Some(100)), Exit::Hlt));
+    }
+    assert!(vm.cache.tier_pending_len() > 0, "no request was submitted");
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    while shared.codegen_peak.load(Ordering::Acquire) == 0 {
+        assert!(Instant::now() < deadline, "generation never started");
+        std::thread::yield_now();
+    }
+    vm.mem.clear_code_page(1);
+    shared.codegen_hold.store(false, Ordering::Release);
+    handle.wait_idle();
+    assert_eq!(shared.jit(0).module.defined_function_count(), 0);
+    assert_eq!(vm.memory_stats().backend.compiled_units_total, 0);
+    assert_eq!(failures.load(Ordering::Relaxed), 0);
+    // The completion is drained as a cancellation and the block still runs.
+    cpu.set_reg(Reg::Rip, 0x1000);
+    cpu.set_reg(Reg::Rax, 0);
+    assert!(matches!(cpu.run(&vm, Some(100)), Exit::Hlt));
+    assert_eq!(cpu.reg(Reg::Rax), 42);
+    assert_eq!(failures.load(Ordering::Relaxed), 0);
 }

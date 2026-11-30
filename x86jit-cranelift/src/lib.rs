@@ -65,9 +65,10 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use cranelift::codegen::ir;
+use cranelift::codegen::isa::OwnedTargetIsa;
 use cranelift::prelude::*;
 use cranelift_jit::JITModule;
-use cranelift_module::{FuncId, Linkage, Module, ModuleError};
+use cranelift_module::{FuncId, Linkage, Module, ModuleError, ModuleReloc};
 
 use x86jit_core::cache::CompiledPtr;
 use x86jit_core::jit_abi::{cpu_offsets, CpuOffsets, MAX_GUEST_ACCESS_DESCRIPTORS};
@@ -3244,6 +3245,8 @@ pub struct JitBackend {
     /// first [`tier_up_async`](Backend::tier_up_async) and joined on `Drop`. `None`
     /// until a background tier-up is first requested — eager/sync use never spawns.
     worker: Mutex<Option<JoinHandle<()>>>,
+    /// The other compile workers (xj-to9.111), spawned with the worker.
+    helpers: Mutex<Vec<JoinHandle<()>>>,
     worker_spawner: WorkerSpawner,
     maintenance: Mutex<Option<JoinHandle<()>>>,
     shutdown_report: ShutdownReport,
@@ -3268,9 +3271,17 @@ struct Shared {
     /// `Vm` reports after the backend is constructed. `None` until then.
     inner: Mutex<Option<Jit>>,
     nondefault_inner: Mutex<Option<Jit>>,
+    /// Each module's ISA once built, for code generation off the module lock.
+    isas: [std::sync::OnceLock<OwnedTargetIsa>; 2],
     lock_telemetry: Telemetry,
     compile_serial: Mutex<()>,
     compile_attempts: AtomicU64,
+    /// Background compile workers (xj-to9.111). With one, background code
+    /// generation runs under `compile_serial` like every foreground compile;
+    /// with more, each runs `parallel_worker_loop`.
+    compile_workers: usize,
+    /// What the workers share when there is more than one.
+    codegen: CodegenPool,
     /// Codegen recipe, kept for the deferred build.
     target: HostTarget,
     /// Explicit [`OptLevel`], or `None` to derive it from `tiered` at build time.
@@ -3313,9 +3324,12 @@ struct Shared {
     ready: AtomicUsize,
     /// Total nanoseconds spent in `compile_with` (every foreground / tier-up / bg
     /// compile), for the bench's compile-vs-run split. Relaxed:
-    /// a monotone accumulator, not a synchronization channel.
+    /// a monotone accumulator, not a synchronization channel. With several
+    /// compile workers it sums their threads' time, which can exceed wall time.
     compile_ns: AtomicU64,
     time_enabled: AtomicBool,
+    /// Background worker busy time, summed over the compile workers' threads
+    /// like `compile_ns`.
     background_ns: AtomicU64,
     /// Sticky: a failed module is never finalized or allocated from again.
     code_space_exhausted: AtomicBool,
@@ -3327,6 +3341,47 @@ struct Shared {
     fail_compile_stage: AtomicUsize,
     #[cfg(test)]
     fail_worker_spawn: AtomicBool,
+    #[cfg(test)]
+    codegen_rendezvous: AtomicUsize,
+    #[cfg(test)]
+    codegen_inside: AtomicUsize,
+    #[cfg(test)]
+    codegen_peak: AtomicUsize,
+    #[cfg(test)]
+    codegen_hold: AtomicBool,
+}
+
+/// The compile workers' shared state when there is more than one
+/// (xj-to9.111): the units generated and waiting to be defined and published.
+#[derive(Default)]
+struct CodegenPool {
+    state: Mutex<CodegenState>,
+}
+
+/// A worker's claim on publication, released when dropped.
+struct Publishing<'a>(&'a CodegenPool);
+
+impl Drop for Publishing<'_> {
+    fn drop(&mut self) {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .publishing = false;
+    }
+}
+
+#[derive(Default)]
+struct CodegenState {
+    /// Requests taken from the queue so far, which numbers each in order.
+    taken: u64,
+    /// Requests taken whose generation has not finished.
+    in_flight: usize,
+    /// Generated units (or their failures) not yet published, with the order
+    /// their requests were taken in.
+    ready: Vec<(u64, QueuedCompile, Result<Generated, CompileError>)>,
+    /// A worker is defining and publishing a batch.
+    publishing: bool,
 }
 
 impl Drop for Shared {
@@ -3506,28 +3561,60 @@ struct PendingCode {
 
 type Publication<T> = Result<(T, Option<CompiledCode>), CompileError>;
 
+/// The translation of a unit's IR into CLIF, given its builder, helpers and
+/// link-slot allocator; returns the guest RIP of each source location.
+type Translate<'a> = Box<
+    dyn FnOnce(&mut FunctionBuilder, codegen::Helpers, &mut dyn FnMut() -> u64) -> Box<[u64]> + 'a,
+>;
+
+/// A unit to compile: what code generation needs besides the ISA.
+struct UnitSource<'a> {
+    // Observer metadata follows the real guest entry, before any source location.
+    kind: CompiledCodeKind,
+    guest_rip: u64,
+    mxcsr_mode: u32,
+    instructions: Vec<x86jit_core::fault::InstructionFaultInfo>,
+    translate: Translate<'a>,
+}
+
+/// A unit translated and compiled by Cranelift, not yet defined in a module:
+/// `ctx` holds the function and its compiled code (xj-to9.111).
+struct Generated {
+    ctx: cranelift::codegen::Context,
+    trap_metadata: Vec<GuestTrap>,
+    guest_rips: Box<[u64]>,
+    slots: Vec<Arc<AtomicU64>>,
+    instructions: Vec<x86jit_core::fault::InstructionFaultInfo>,
+    guest_rip: u64,
+    kind: CompiledCodeKind,
+    mxcsr_mode: u32,
+}
+
 struct Jit {
     allocations: memory_stats::PendingAllocations,
     module: JITModule,
+    /// The module's ISA, shared with code generation off the module lock
+    /// (`Shared::codegen_isa`, xj-to9.111).
+    isa: OwnedTargetIsa,
     return_address_bkey: bool,
     fbctx: FunctionBuilderContext,
     next_id: u64,
     reusable_functions: Vec<FuncId>,
-    pending_slots: HashMap<FuncId, Vec<Arc<AtomicU64>>>,
-    functions: HashMap<u64, FunctionRecord>,
-    // Slots for the current definition (§12 M5), transferred to pending_slots
-    // and then FunctionRecord. Each `Arc<AtomicU64>` holds a
-    // compiled entry pointer (0 = unlinked); its heap address is baked into the
-    // code and filled by the dispatcher. Retained through both grace periods.
-    // The `Arc` is load-bearing: a bare `Vec` would move its elements on growth,
-    // invalidating the addresses already baked into compiled code.
+    // A definition's link slots (§12 M5), held by its `Generated` until
+    // definition, then here, then by its FunctionRecord. Each `Arc<AtomicU64>`
+    // holds a compiled entry pointer (0 = unlinked); its heap address is baked
+    // into the code and filled by the dispatcher. Retained through both grace
+    // periods. The `Arc` is load-bearing: a bare `Vec` would move its elements on
+    // growth, invalidating the addresses already baked into compiled code.
     //
     // `AtomicU64` (not plain `u64`): the dispatcher fill and the SMC-driven clear
     // (`invalidate_links`) both store atomically, so a vcpu reading the slot
     // from compiled code sees 0 or a valid entry, never a torn value. Compiled-code
     // loads are plain machine loads (aligned u64 is naturally atomic on the hosts
-    // we target); only the Rust-side writes need the atomic type.
-    slots: Vec<Arc<AtomicU64>>,
+    // we target); only the Rust-side writes need the atomic type. A slot of a
+    // unit still being generated is reachable from no code and stays 0.
+    pending_slots: HashMap<FuncId, Vec<Arc<AtomicU64>>>,
+    functions: HashMap<u64, FunctionRecord>,
 }
 
 struct FunctionRecord {
@@ -3675,6 +3762,35 @@ impl JitBackend {
         } else {
             memory_stats::ProviderChoice::NoFd(policy)
         };
+        self
+    }
+
+    /// Compile background tier-up requests on `workers` threads (xj-to9.111;
+    /// default 1). Each thread takes the next queued request, in the queue's
+    /// order, and translates and compiles it with Cranelift without the
+    /// compiler lock, so a burst of requests compiles in parallel. One thread
+    /// at a time then defines the units generated so far under the lock, each
+    /// batch in the order its requests were taken (a unit still generating
+    /// joins a later batch), and finalizes and publishes them together under
+    /// the same batch limits as one worker, so more workers add no
+    /// instruction-stream synchronizations per unit. Results do not depend
+    /// on the count; only when a unit is published does. The backend's compile
+    /// and background-compile times then sum the workers' threads and can
+    /// exceed wall-clock time. With one worker,
+    /// background code generation holds the compiler lock as foreground
+    /// compilation does. The other threads start with the worker, through the
+    /// [worker spawner](Self::set_worker_spawner); one it refuses leaves its
+    /// share to the rest. Call immediately after construction, before
+    /// sharing or compiling. Panics if `workers` is 0.
+    pub fn with_compile_workers(mut self, workers: usize) -> Self {
+        assert!(workers >= 1, "at least one compile worker");
+        let shared =
+            Arc::get_mut(&mut self.shared).expect("configure workers before sharing the backend");
+        assert!(
+            self.worker.get_mut().unwrap().is_none(),
+            "configure workers before the first background compile"
+        );
+        shared.compile_workers = workers;
         self
     }
 
@@ -3859,8 +3975,11 @@ impl JitBackend {
                 system_memory: false,
                 inner: Mutex::new(None),
                 nondefault_inner: Mutex::new(None),
+                isas: Default::default(),
                 lock_telemetry: Telemetry::default(),
                 compile_serial: Mutex::new(()),
+                compile_workers: 1,
+                codegen: CodegenPool::default(),
                 memory: Arc::default(),
                 lifetime: Arc::new(x86jit_core::code_lifetime::CodeLifetime::managed()),
                 retired_metadata: Mutex::new(HashMap::new()),
@@ -3902,8 +4021,17 @@ impl JitBackend {
                 fail_compile_stage: AtomicUsize::new(0),
                 #[cfg(test)]
                 fail_worker_spawn: AtomicBool::new(false),
+                #[cfg(test)]
+                codegen_rendezvous: AtomicUsize::new(0),
+                #[cfg(test)]
+                codegen_inside: AtomicUsize::new(0),
+                #[cfg(test)]
+                codegen_peak: AtomicUsize::new(0),
+                #[cfg(test)]
+                codegen_hold: AtomicBool::new(false),
             }),
             worker: Mutex::new(None),
+            helpers: Mutex::new(Vec::new()),
             maintenance: Mutex::new(None),
             worker_spawner: Box::new(|task| {
                 std::thread::Builder::new()
@@ -3995,7 +4123,7 @@ impl JitBackend {
             .expect("finish ISA");
         let return_address_bkey = unwind::uses_bkey(isa.as_ref());
         let builder = libcalls::builder_with_memory(
-            isa,
+            isa.clone(),
             if system_memory {
                 code_memory::system_provider(memory)
             } else {
@@ -4007,13 +4135,13 @@ impl JitBackend {
         Jit {
             allocations: memory_stats::PendingAllocations::default(),
             module,
+            isa,
             return_address_bkey,
             fbctx: FunctionBuilderContext::new(),
             next_id: 0,
             reusable_functions: Vec::new(),
             pending_slots: HashMap::new(),
             functions: HashMap::new(),
-            slots: Vec::new(),
         }
     }
 
@@ -4078,6 +4206,16 @@ impl JitBackend {
                 (self.worker_spawner)(Box::new(move || shared.worker_loop()))
             };
             *w = Some(spawned?);
+            // A helper the spawner refuses leaves its share to the others.
+            let mut helpers = lock_recovering(&self.helpers, "compile helpers");
+            for _ in 1..self.shared.compile_workers {
+                let shared = Arc::clone(&self.shared);
+                if let Ok(helper) =
+                    (self.worker_spawner)(Box::new(move || shared.parallel_worker_loop()))
+                {
+                    helpers.push(helper);
+                }
+            }
         }
         Ok(())
     }
@@ -4141,6 +4279,14 @@ impl JitBackend {
             .take()
         {
             if let Err(payload) = worker.join() {
+                self.worker_panicked = true;
+                drop_observer_value(payload);
+            }
+            self.shutdown_report.workers_joined += 1;
+        }
+        // The helpers return at the same shutdown, after publishing what they took.
+        for helper in std::mem::take(self.helpers.get_mut().unwrap_or_else(|e| e.into_inner())) {
+            if let Err(payload) = helper.join() {
                 self.worker_panicked = true;
                 drop_observer_value(payload);
             }
@@ -4231,12 +4377,14 @@ impl Shared {
             let opt = self
                 .opt
                 .unwrap_or_else(|| OptLevel::for_tiering(self.tiered.load(Ordering::Relaxed)));
-            *guard = Some(JitBackend::build_jit_with_memory(
+            let jit = JitBackend::build_jit_with_memory(
                 self.target,
                 opt,
                 self.memory.clone(),
                 self.system_memory,
-            ));
+            );
+            let _ = self.isas[usize::from(mxcsr_mode != 0)].set(jit.isa.clone());
+            *guard = Some(jit);
         }
         Guard(guard)
     }
@@ -4287,19 +4435,39 @@ impl Shared {
         precise_split_stores: bool,
         finish: impl FnOnce(&Self, &mut Jit, PendingCode) -> Publication<T>,
     ) -> Result<T, CompileError> {
+        let source = self.block_source(
+            ir,
+            consistency,
+            mmio,
+            guest_base,
+            mxcsr_mode,
+            precise_split_stores,
+        )?;
+        self.define_with_fault_info(source, finish)
+    }
+
+    fn block_source<'a>(
+        &'a self,
+        ir: &'a IrBlock,
+        consistency: MemConsistency,
+        mmio: Option<(u64, u64)>,
+        guest_base: u64,
+        mxcsr_mode: u32,
+        precise_split_stores: bool,
+    ) -> Result<UnitSource<'a>, CompileError> {
         if ir.legacy_context.is_some() {
             return Err(CompileError::BackendError);
         }
         let icount_on = self.icount_on();
-        self.define_with_fault_info(
-            CompiledCodeKind::Block,
-            ir.guest_start,
+        Ok(UnitSource {
+            kind: CompiledCodeKind::Block,
+            guest_rip: ir.guest_start,
             mxcsr_mode,
-            x86jit_core::fault::InstructionFaultInfo::for_block_with_split_stores(
+            instructions: x86jit_core::fault::InstructionFaultInfo::for_block_with_split_stores(
                 ir,
                 precise_split_stores,
             ),
-            |builder, mut helpers, alloc_slot| {
+            translate: Box::new(move |builder, mut helpers, alloc_slot| {
                 helpers.precise_split_stores = precise_split_stores;
                 codegen::translate_block(
                     builder,
@@ -4312,9 +4480,8 @@ impl Shared {
                     guest_base,
                     icount_on,
                 )
-            },
-            finish,
-        )
+            }),
+        })
     }
 
     /// Compile a superblock region (§12 M5-T3) as one function.
@@ -4360,15 +4527,35 @@ impl Shared {
         precise_split_stores: bool,
         finish: impl FnOnce(&Self, &mut Jit, PendingCode) -> Publication<T>,
     ) -> Result<T, CompileError> {
+        let source = self.region_source(
+            region,
+            consistency,
+            mmio,
+            guest_base,
+            mxcsr_mode,
+            precise_split_stores,
+        )?;
+        self.define_with_fault_info(source, finish)
+    }
+
+    fn region_source<'a>(
+        &'a self,
+        region: &'a IrRegion,
+        consistency: MemConsistency,
+        mmio: Option<(u64, u64)>,
+        guest_base: u64,
+        mxcsr_mode: u32,
+        precise_split_stores: bool,
+    ) -> Result<UnitSource<'a>, CompileError> {
         if region.blocks.iter().any(|b| b.legacy_context.is_some()) {
             return Err(CompileError::BackendError);
         }
         let icount_on = self.icount_on();
-        self.define_with_fault_info(
-            CompiledCodeKind::Region,
-            region.entry,
+        Ok(UnitSource {
+            kind: CompiledCodeKind::Region,
+            guest_rip: region.entry,
             mxcsr_mode,
-            region
+            instructions: region
                 .blocks
                 .iter()
                 .flat_map(|ir| {
@@ -4378,7 +4565,7 @@ impl Shared {
                     )
                 })
                 .collect(),
-            |builder, mut helpers, alloc_slot| {
+            translate: Box::new(move |builder, mut helpers, alloc_slot| {
                 helpers.precise_split_stores = precise_split_stores;
                 codegen::translate_region(
                     builder,
@@ -4391,9 +4578,8 @@ impl Shared {
                     guest_base,
                     icount_on,
                 )
-            },
-            finish,
-        )
+            }),
+        })
     }
 
     /// Decision-29 (J1): compile one ordinary Machine block. Loads and stores
@@ -4442,6 +4628,16 @@ impl Shared {
         access_config: u64,
         finish: impl FnOnce(&Self, &mut Jit, PendingCode) -> Publication<T>,
     ) -> Result<T, CompileError> {
+        let source = self.machine_source(ir, consistency, access_config)?;
+        self.define_with_fault_info(source, finish)
+    }
+
+    fn machine_source<'a>(
+        &'a self,
+        ir: &'a IrBlock,
+        consistency: MemConsistency,
+        access_config: u64,
+    ) -> Result<UnitSource<'a>, CompileError> {
         // Flat32 (decision-30, decision-32), real-mode Direct blocks of the
         // 80386 and the Intel486 (decision-34 §2, J5d), their unpaged
         // Checked blocks, big real and V86 (J5e), and their protected-mode
@@ -4455,72 +4651,57 @@ impl Shared {
         {
             return Err(CompileError::BackendError);
         }
-        let owned;
-        let ir = if x86jit_core::jit_abi::machine::direct_block(ir) {
-            owned = x86jit_core::jit_abi::machine::direct_unit_ir(ir);
-            &owned
-        } else {
-            ir
-        };
+        let owned = x86jit_core::jit_abi::machine::direct_block(ir)
+            .then(|| x86jit_core::jit_abi::machine::direct_unit_ir(ir));
         check_compile_allowed()?;
-        self.define_with_fault_info(
-            CompiledCodeKind::Block,
-            ir.guest_start,
-            0,
-            Vec::new(),
-            |builder, helpers, alloc_slot| {
+        Ok(UnitSource {
+            kind: CompiledCodeKind::Block,
+            guest_rip: owned.as_ref().unwrap_or(ir).guest_start,
+            mxcsr_mode: 0,
+            instructions: Vec::new(),
+            translate: Box::new(move |builder, helpers, alloc_slot| {
                 codegen::translate_machine_block(
                     builder,
-                    ir,
+                    owned.as_ref().unwrap_or(ir),
                     &self.offsets,
                     alloc_slot,
                     helpers,
                     consistency,
                     access_config,
                 )
-            },
-            finish,
-        )
+            }),
+        })
     }
 
     #[cfg(test)]
-    fn compile_with(
-        &self,
+    fn compile_with<'a>(
+        &'a self,
         kind: CompiledCodeKind,
         guest_rip: u64,
         mxcsr_mode: u32,
-        translate: impl FnOnce(
-            &mut FunctionBuilder,
-            codegen::Helpers,
-            &mut dyn FnMut() -> u64,
-        ) -> Box<[u64]>,
+        translate: impl FnOnce(&mut FunctionBuilder, codegen::Helpers, &mut dyn FnMut() -> u64) -> Box<[u64]>
+            + 'a,
     ) -> Result<CompiledPtr, CompileError> {
         check_compile_allowed()?;
         self.define_with_fault_info(
-            kind,
-            guest_rip,
-            mxcsr_mode,
-            Vec::new(),
-            translate,
+            UnitSource {
+                kind,
+                guest_rip,
+                mxcsr_mode,
+                instructions: Vec::new(),
+                translate: Box::new(translate),
+            },
             self.foreground_publication(),
         )
     }
 
-    /// Build a definition and save its metadata before clearing the compiler
-    /// context. `finish` either finalizes now or retains it for the worker batch.
-    #[allow(clippy::too_many_arguments)]
+    /// Generate, compile and define a unit under the compiler locks, and save
+    /// its metadata. `finish` either finalizes now or retains it for the worker
+    /// batch. Every foreground compile, and a background one with one worker,
+    /// takes this path; [`Self::generate_request`] is the parallel workers' one.
     fn define_with_fault_info<T>(
         &self,
-        // Observer metadata follows the real guest entry, before any source location.
-        kind: CompiledCodeKind,
-        guest_rip: u64,
-        mxcsr_mode: u32,
-        instructions: Vec<x86jit_core::fault::InstructionFaultInfo>,
-        translate: impl FnOnce(
-            &mut FunctionBuilder,
-            codegen::Helpers,
-            &mut dyn FnMut() -> u64,
-        ) -> Box<[u64]>,
+        source: UnitSource<'_>,
         finish: impl FnOnce(&Self, &mut Jit, PendingCode) -> Publication<T>,
     ) -> Result<T, CompileError> {
         check_compile_allowed()?;
@@ -4529,29 +4710,85 @@ impl Shared {
         {
             return Err(CompileError::Unavailable);
         }
+        let mut spent = None;
         let _serial = self.lock_telemetry.lock(
             &self.compile_serial,
             LockKind::CompileSerial,
             "JIT compilation",
         );
-        let mut module_guard = self.jit(mxcsr_mode);
+        let mut module_guard = self.jit(source.mxcsr_mode);
         let mut jit = reclamation::Definition::new(&mut module_guard);
         // Serialized with every foreground/background compile. After an error the
         // module may contain unfinalized definitions; never retry or publish those.
         if self.code_space_exhausted.load(Ordering::Acquire) {
             return Err(CompileError::Unavailable);
         }
+        self.claim_attempt()?;
+        let name = Self::next_name(&mut jit);
+        let isa = jit.isa.clone();
+        let generated = self.generate(&*isa, source, &mut jit.fbctx)?;
+        let (result, observed) =
+            self.define_generated(&mut jit, &name, generated, &mut spent, finish)?;
+        jit.keep = true;
+        drop(jit);
+        drop(module_guard);
+        drop(_serial);
+        drop(spent);
+        if let Some(code) = observed {
+            self.observe(code);
+        }
+        self.compile_ns
+            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        Ok(result)
+    }
+
+    /// Count a compilation attempt against the limit, under `compile_serial`.
+    fn claim_attempt(&self) -> Result<(), CompileError> {
         if self.compile_attempts.load(Ordering::Relaxed)
             >= self.compile_limit.load(Ordering::Relaxed)
         {
             return self.exhaust_code_space().ok_or(CompileError::Unavailable);
         }
         self.compile_attempts.fetch_add(1, Ordering::Relaxed);
-        jit.next_id += 1;
-        let name = format!("blk_{}", jit.next_id);
+        Ok(())
+    }
 
-        let mut ctx = jit.module.make_context();
-        let ptr = jit.module.target_config().pointer_type();
+    fn next_name(jit: &mut Jit) -> String {
+        jit.next_id += 1;
+        format!("blk_{}", jit.next_id)
+    }
+
+    /// The ISA of the module for `mxcsr_mode`, building the module on first use
+    /// (xj-to9.111). The module never changes its ISA, so code generation off
+    /// the module lock compiles exactly what a definition under it would.
+    fn codegen_isa(&self, mxcsr_mode: u32) -> OwnedTargetIsa {
+        let cell = &self.isas[usize::from(mxcsr_mode != 0)];
+        if let Some(isa) = cell.get() {
+            return isa.clone();
+        }
+        self.jit(mxcsr_mode).isa.clone()
+    }
+
+    /// Translate a unit into CLIF and compile it with Cranelift: everything a
+    /// definition needs but the module. Takes no compiler lock, so workers run
+    /// it in parallel (xj-to9.111); the link slots it allocates stay 0 until
+    /// a dispatcher fills them after publication.
+    fn generate(
+        &self,
+        isa: &dyn cranelift::codegen::isa::TargetIsa,
+        source: UnitSource<'_>,
+        fbctx: &mut FunctionBuilderContext,
+    ) -> Result<Generated, CompileError> {
+        let UnitSource {
+            kind,
+            guest_rip,
+            mxcsr_mode,
+            instructions,
+            translate,
+        } = source;
+        let mut ctx = cranelift::codegen::Context::new();
+        ctx.func.signature.call_conv = isa.default_call_conv();
+        let ptr = isa.pointer_type();
         ctx.func.signature.params.push(AbiParam::new(ptr));
         ctx.func.signature.params.push(AbiParam::new(ptr));
         ctx.func.signature.returns.push(AbiParam::new(types::I64));
@@ -4565,7 +4802,7 @@ impl Shared {
         // `n` I64 params, plus an I64 return when `ret` (the value-returning helpers);
         // the void helpers (cpuid/vmaskmov/bmi write through a `cpu`/`out` pointer).
         let params = |n: usize, ret: bool| {
-            let mut s = jit.module.make_signature();
+            let mut s = ir::Signature::new(isa.default_call_conv());
             for _ in 0..n {
                 s.params.push(AbiParam::new(types::I64));
             }
@@ -4655,10 +4892,9 @@ impl Shared {
         let bmi_sig = params(5, false); // bmi(a, b, op, size, out) -> () — result + CF via `out`
 
         let fp_signatures = (mxcsr_mode != 0).then(|| (params(1, false), params(8, false)));
-        let slots_start = jit.slots.len();
+        let mut slots = Vec::new();
         let guest_rips = {
-            let frontend_config = jit.module.isa().frontend_config();
-            let Jit { fbctx, slots, .. } = &mut *jit;
+            let frontend_config = isa.frontend_config();
             let mut alloc_slot = || {
                 let b = Arc::new(AtomicU64::new(0));
                 let addr = Arc::as_ptr(&b) as u64;
@@ -4892,6 +5128,9 @@ impl Shared {
                 crc32: helper!(crc_sig, crc32_helper, IntegerOnly),
                 note_watch: helper!(note_watch_sig, note_write_helper, IntegerOnly),
             };
+            // The names are the same for every unit; parallel workers
+            // translate without holding them.
+            drop(hnames);
             let guest_rips = translate(&mut builder, helpers, &mut alloc_slot);
             builder.finalize(frontend_config);
             guest_rips
@@ -4900,18 +5139,58 @@ impl Shared {
         if mxcsr_mode != 0 {
             codegen::preserve_float_environment(&mut ctx.func);
         }
-        let trap_metadata = match prepare_guest_traps(&mut ctx.func, &guest_rips) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                jit.slots.truncate(slots_start);
-                return Err(error);
-            }
-        };
+        let trap_metadata = prepare_guest_traps(&mut ctx.func, &guest_rips)?;
+        #[cfg(test)]
+        self.codegen_rendezvous();
+        let compiled = ctx
+            .compile(
+                isa,
+                &mut cranelift::codegen::control::ControlPlane::default(),
+            )
+            .map(|_| ())
+            .map_err(|error| ModuleError::Compilation(error.inner));
+        self.compile_result(compiled)
+            .ok_or(CompileError::Unavailable)?;
+        Ok(Generated {
+            ctx,
+            trap_metadata,
+            guest_rips,
+            slots,
+            instructions,
+            guest_rip,
+            kind,
+            mxcsr_mode,
+        })
+    }
+
+    /// Define a generated unit in `jit`, its module, and save its metadata
+    /// before `finish`. Under `compile_serial` and the module lock: declaring,
+    /// allocating and writing code, and the module's records. The compiler
+    /// context moves to `spent`, for the caller to drop after the locks.
+    fn define_generated<T>(
+        &self,
+        jit: &mut reclamation::Definition<'_>,
+        name: &str,
+        generated: Generated,
+        spent: &mut Option<cranelift::codegen::Context>,
+        finish: impl FnOnce(&Self, &mut Jit, PendingCode) -> Publication<T>,
+    ) -> Publication<T> {
+        let Generated {
+            ctx,
+            trap_metadata,
+            guest_rips,
+            slots,
+            instructions,
+            guest_rip,
+            kind,
+            mxcsr_mode: _,
+        } = generated;
+        let ctx = &*spent.insert(ctx);
         let id = match jit.reusable_functions.pop() {
             Some(id) => id,
             None => jit
                 .module
-                .declare_function(&name, Linkage::Export, &ctx.func.signature)
+                .declare_function(name, Linkage::Export, &ctx.func.signature)
                 .expect("declare function"),
         };
         jit.id = Some(id);
@@ -4922,17 +5201,27 @@ impl Shared {
             }))
             .ok_or(CompileError::Unavailable)?;
         }
-        self.compile_result(jit.module.define_function(id, &mut ctx))
-            .ok_or(CompileError::Unavailable)?;
-        let slots = jit.slots.split_off(slots_start);
-        assert!(jit.pending_slots.insert(id, slots).is_none());
         let cc = ctx.compiled_code().expect("compiled code present");
+        // What `Module::define_function` does after compiling, for code
+        // compiled before the definition.
+        let relocs: Vec<ModuleReloc> = cc
+            .buffer
+            .relocs()
+            .iter()
+            .map(|reloc| ModuleReloc::from_mach_reloc(reloc, &ctx.func, id))
+            .collect();
+        self.compile_result(jit.module.define_function_bytes(
+            id,
+            u64::from(cc.buffer.alignment),
+            cc.code_buffer(),
+            &relocs,
+        ))
+        .ok_or(CompileError::Unavailable)?;
+        assert!(jit.pending_slots.insert(id, slots).is_none());
         jit.allocations.define(cc.code_info().total_size as usize);
-        // Capture the code size + sorted `(host_off, rip_index)` srcloc table before
-        // `clear_context` wipes it, to register in the process-global `CodeMap` once
-        // the host entry address is known below.
+        // The code size + sorted `(host_off, rip_index)` srcloc table, to register
+        // in the process-global `CodeMap` once the host entry address is known.
         let (code_len, srcloc_table, trap_sites, recipe) = {
-            let cc = ctx.compiled_code().expect("compiled code present");
             let trap_sites = collect_guest_traps(cc, &trap_metadata);
             #[cfg(test)]
             let trap_sites = if self.fail_compile_stage.load(Ordering::Relaxed) == 4 {
@@ -4970,10 +5259,9 @@ impl Shared {
                 ),
             )
         };
-        jit.module.clear_context(&mut ctx);
-        let (result, observed) = finish(
+        finish(
             self,
-            &mut jit,
+            jit,
             PendingCode {
                 id,
                 code_len,
@@ -4985,17 +5273,7 @@ impl Shared {
                 guest_rip,
                 kind,
             },
-        )?;
-        jit.keep = true;
-        drop(jit);
-        drop(module_guard);
-        drop(_serial);
-        if let Some(code) = observed {
-            self.observe(code);
-        }
-        self.compile_ns
-            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        Ok(result)
+        )
     }
 
     fn finalize_module(&self, jit: &mut Jit) -> Result<(), CompileError> {
@@ -5230,6 +5508,12 @@ impl Shared {
         req: &TierUpRequest,
         permit: Option<&x86jit_core::FetchPermit>,
     ) -> Result<PendingCode, CompileError> {
+        self.check_request(permit)?;
+        let source = self.request_source(req)?;
+        self.define_with_fault_info(source, |_, _, code| Ok((code, None)))
+    }
+
+    fn check_request(&self, permit: Option<&x86jit_core::FetchPermit>) -> Result<(), CompileError> {
         check_compile_allowed()?;
         if permit.is_some_and(|p| !p.is_current()) {
             return Err(CompileError::Unavailable);
@@ -5240,32 +5524,123 @@ impl Shared {
                 std::io::Error::from_raw_os_error(libc::EACCES).into(),
             )));
         }
-        let defer = |_: &Self, _: &mut Jit, code| Ok((code, None));
+        Ok(())
+    }
+
+    /// What a background request compiles: a Machine block, an Application
+    /// block or a superblock region.
+    fn request_source<'a>(
+        &'a self,
+        req: &'a TierUpRequest,
+    ) -> Result<UnitSource<'a>, CompileError> {
         if let (Some(config), TierUpUnit::Block(ir)) =
             (Self::machine_request_config(req), &req.unit)
         {
-            return self.compile_machine_with(ir, req.consistency, config, defer);
+            return self.machine_source(ir, req.consistency, config);
         }
         match &req.unit {
-            TierUpUnit::Block(ir) => self.compile_block_with(
+            TierUpUnit::Block(ir) => self.block_source(
                 ir,
                 req.consistency,
                 req.mmio,
                 req.guest_base,
                 req.mxcsr_mode,
                 req.precise_split_stores,
-                defer,
             ),
-            TierUpUnit::Region(region) => self.compile_region_with(
+            TierUpUnit::Region(region) => self.region_source(
                 region,
                 req.consistency,
                 req.mmio,
                 req.guest_base,
                 req.mxcsr_mode,
                 req.precise_split_stores,
-                defer,
             ),
         }
+    }
+
+    /// xj-to9.111: generate a background request's unit off the compiler
+    /// locks, on the worker or a helper. A panic is contained as the locked
+    /// path contains it, and leaves this thread a fresh builder context.
+    fn generate_request(
+        &self,
+        queued: &QueuedCompile,
+        fbctx: &mut FunctionBuilderContext,
+    ) -> Result<Generated, CompileError> {
+        let started = Instant::now();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.check_request(queued.fetch_permit.as_ref())?;
+            let source = self.request_source(&queued.request)?;
+            check_compile_allowed()?;
+            if self.stopped.load(Ordering::Acquire)
+                || self.code_space_exhausted.load(Ordering::Acquire)
+            {
+                return Err(CompileError::Unavailable);
+            }
+            let isa = self.codegen_isa(source.mxcsr_mode);
+            self.generate(&*isa, source, fbctx)
+        }));
+        self.compile_ns
+            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        result.unwrap_or_else(|payload| {
+            *fbctx = FunctionBuilderContext::new();
+            drop_observer_value(payload);
+            Err(CompileError::Panicked)
+        })
+    }
+
+    /// xj-to9.111: define a unit generated off the locks in its module, for the
+    /// worker's batch finalization. Counts the attempt and names the function
+    /// as a definition under the locks does.
+    fn define_generated_request(&self, generated: Generated) -> Result<PendingCode, CompileError> {
+        check_compile_allowed()?;
+        let started = Instant::now();
+        if self.stopped.load(Ordering::Acquire) || self.code_space_exhausted.load(Ordering::Acquire)
+        {
+            return Err(CompileError::Unavailable);
+        }
+        let mut spent = None;
+        let _serial = self.lock_telemetry.lock(
+            &self.compile_serial,
+            LockKind::CompileSerial,
+            "JIT definition",
+        );
+        let mut module_guard = self.jit(generated.mxcsr_mode);
+        let mut jit = reclamation::Definition::new(&mut module_guard);
+        if self.code_space_exhausted.load(Ordering::Acquire) {
+            return Err(CompileError::Unavailable);
+        }
+        self.claim_attempt()?;
+        let name = Self::next_name(&mut jit);
+        let (code, _) =
+            self.define_generated(&mut jit, &name, generated, &mut spent, |_, _, code| {
+                Ok((code, None))
+            })?;
+        jit.keep = true;
+        drop(jit);
+        drop(module_guard);
+        drop(_serial);
+        drop(spent);
+        self.compile_ns
+            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        Ok(code)
+    }
+
+    /// Test hook (xj-to9.111): record how many generations run at once, and
+    /// hold each until `codegen_rendezvous` of them have run at once and
+    /// `codegen_hold` is clear, or five seconds pass.
+    #[cfg(test)]
+    fn codegen_rendezvous(&self) {
+        let inside = self.codegen_inside.fetch_add(1, Ordering::AcqRel) + 1;
+        self.codegen_peak.fetch_max(inside, Ordering::AcqRel);
+        let want = self.codegen_rendezvous.load(Ordering::Acquire);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while (self.codegen_peak.load(Ordering::Acquire) < want
+            || self.codegen_hold.load(Ordering::Acquire))
+            && Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        self.codegen_inside.fetch_sub(1, Ordering::AcqRel);
     }
 
     fn interpreted_request(req: &TierUpRequest) -> CachedBlock {
@@ -5298,7 +5673,14 @@ impl Shared {
     /// the queue is short, and a batch of `TIER_MACHINE_BATCH` under a backlog,
     /// so a unit is published within a few compiles of its own rather than after
     /// every request queued behind it.
+    /// xj-to9.111: with N compile workers the worker takes up to N requests at a
+    /// time and generates them with its helpers ([`Self::compile_group`]); the
+    /// batch limit then applies to whole groups, so a batch holds at least one
+    /// group and its units share one finalization.
     fn worker_loop(&self) {
+        if self.compile_workers > 1 {
+            return self.parallel_worker_loop();
+        }
         loop {
             let mut batch = Vec::with_capacity(TIER_FINALIZE_BATCH);
             {
@@ -5338,134 +5720,295 @@ impl Shared {
                     }
                 };
                 let block = Self::interpreted_request(&queued.request);
-                let limit = if !tails_retained || !queued.newest_first {
-                    TIER_FINALIZE_BATCH
-                } else if waiting <= TIER_MACHINE_SHORT_QUEUE {
-                    1
-                } else {
-                    TIER_MACHINE_BATCH
-                };
+                let limit = Self::batch_limit(tails_retained, &queued, waiting);
                 batch.push((queued, code, block, completion));
                 if batch.len() >= limit {
                     break;
                 }
             }
-            // Finalize each used MXCSR module once, never exposing unsealed code.
-            // If any resource operation failed, the sticky exhaustion state rejects
-            // all remaining definitions, exactly as on the synchronous path.
-            let started = Instant::now();
-            let mut finalized_entries = Vec::with_capacity(batch.len());
-            let mut panic_payloads = Vec::new();
+            self.finish_batch(batch, time_batch);
+        }
+    }
+
+    /// How many units a batch holding `queued` may reach before it is
+    /// finalized, with `waiting` requests queued behind it (xj-to9.109).
+    fn batch_limit(tails_retained: bool, queued: &QueuedCompile, waiting: usize) -> usize {
+        if !tails_retained || !queued.newest_first {
+            TIER_FINALIZE_BATCH
+        } else if waiting <= TIER_MACHINE_SHORT_QUEUE {
+            1
+        } else {
+            TIER_MACHINE_BATCH
+        }
+    }
+
+    /// xj-to9.111: each of `compile_workers` threads (the worker and its
+    /// helpers) runs this loop. A thread takes one request at a time, as the
+    /// queue orders them, and generates its unit without the compiler lock, so
+    /// a burst of requests compiles in parallel as soon as threads are free.
+    /// Generated units wait in `ready`; one thread at a time defines them,
+    /// in the order their requests were taken, and finalizes and publishes
+    /// them as one batch ([`Self::publish_ready`]).
+    fn parallel_worker_loop(&self) {
+        let mut fbctx = FunctionBuilderContext::new();
+        loop {
+            let (seq, queued) = {
+                let mut q = self.background.queue.lock().unwrap();
+                if q.shutdown {
+                    // Shutdown cancelled what was queued. What was taken is
+                    // published by the last worker to finish generating.
+                    drop(q);
+                    self.publish_ready();
+                    break;
+                }
+                if q.items.is_empty() || q.paused || q.foreground != 0 {
+                    // Nothing more joins a batch now: publish what is ready.
+                    drop(q);
+                    self.publish_ready();
+                    let mut q = self.background.queue.lock().unwrap();
+                    while (q.items.is_empty() || q.paused || q.foreground != 0) && !q.shutdown {
+                        q = self.background.work_cv.wait(q).unwrap();
+                    }
+                    continue;
+                }
+                let queued = q.pop().expect("a queued request");
+                let seq = {
+                    let mut state = self.codegen.state.lock().unwrap();
+                    state.in_flight += 1;
+                    state.taken += 1;
+                    state.taken
+                };
+                if !q.items.is_empty() {
+                    // Hand the rest to another free worker.
+                    self.background.work_cv.notify_one();
+                }
+                (seq, queued)
+            };
+            let time = self
+                .time_enabled
+                .load(Ordering::Relaxed)
+                .then(x86jit_core::time_stats::MonotonicTime::now);
+            let generated = self.generate_request(&queued, &mut fbctx);
             {
-                let _serial = self.lock_telemetry.lock(
-                    &self.compile_serial,
-                    LockKind::CompileSerial,
-                    "JIT batch publication",
-                );
-                for nondefault in [false, true] {
-                    if !batch.iter().any(|(queued, code, _, _)| {
-                        (queued.request.mxcsr_mode != 0) == nondefault && code.is_ok()
-                    }) {
+                let mut state = self.codegen.state.lock().unwrap();
+                state.in_flight -= 1;
+                state.ready.push((seq, queued, generated));
+            }
+            if let Some(start) = time {
+                self.add_background_ns(start.elapsed_ns());
+            }
+            self.publish_ready();
+        }
+    }
+
+    /// Define, finalize and publish generated units, unless another worker is
+    /// publishing (it takes these too before it stops). A batch is published
+    /// once it reaches the batch limit the queue sets, as with one worker
+    /// (xj-to9.109: one unit while the queue is short, two under a Machine
+    /// backlog, up to the queue's capacity otherwise), or once no request can
+    /// be taken now; units other workers are still generating go to a later
+    /// batch. A batch's units are defined in the order their requests were
+    /// taken, and each batch costs one finalization, so a backlog costs no
+    /// more instruction-stream synchronizations per unit than with one worker.
+    /// A unit whose fetch permit went stale while it was generated is dropped
+    /// before definition: it takes no code memory and no finalization.
+    fn publish_ready(&self) {
+        loop {
+            let tails_retained = self.code_tails_retained();
+            let (waiting, open) = {
+                let q = self.background.queue.lock().unwrap();
+                (
+                    q.items.len(),
+                    !(q.shutdown || q.paused || q.foreground != 0),
+                )
+            };
+            let mut ready = {
+                let mut state = self.codegen.state.lock().unwrap();
+                let limit = state
+                    .ready
+                    .iter()
+                    .map(|(_, queued, _)| Self::batch_limit(tails_retained, queued, waiting))
+                    .max()
+                    .unwrap_or(usize::MAX);
+                let more = open && waiting != 0;
+                if state.publishing || state.ready.is_empty() || (state.ready.len() < limit && more)
+                {
+                    return;
+                }
+                state.publishing = true;
+                state.ready.sort_unstable_by_key(|(seq, ..)| *seq);
+                let take = state.ready.len().min(TIER_FINALIZE_BATCH);
+                let rest = state.ready.split_off(take);
+                std::mem::replace(&mut state.ready, rest)
+            };
+            // Cleared however the batch ends, so the next worker can publish.
+            let _publishing = Publishing(&self.codegen);
+            let time_batch = self
+                .time_enabled
+                .load(Ordering::Relaxed)
+                .then(x86jit_core::time_stats::MonotonicTime::now);
+            let batch = ready
+                .drain(..)
+                .map(|(_, queued, generated)| {
+                    let completion = CompileCompletion(self);
+                    let stale = queued
+                        .fetch_permit
+                        .as_ref()
+                        .is_some_and(|p| !p.is_current());
+                    // A stale permit is a cancellation, as `check_request` treats it.
+                    let generated = if stale {
+                        Err(CompileError::Unavailable)
+                    } else {
+                        generated
+                    };
+                    let code = generated.and_then(|generated| {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.define_generated_request(generated)
+                        }))
+                        .unwrap_or_else(|payload| {
+                            drop_observer_value(payload);
+                            Err(CompileError::Panicked)
+                        })
+                    });
+                    let block = Self::interpreted_request(&queued.request);
+                    (queued, code, block, completion)
+                })
+                .collect();
+            // A panic in `finish_batch` outside its own containment (around
+            // finalization) ends this thread, as it ends the single worker:
+            // `_publishing` lets the other workers keep publishing, and
+            // shutdown reports the panic.
+            self.finish_batch(batch, time_batch);
+        }
+    }
+
+    /// Finalize, register and publish a batch of defined units, then hand the
+    /// completions to the dispatcher.
+    fn finish_batch(
+        &self,
+        mut batch: Vec<(
+            QueuedCompile,
+            Result<PendingCode, CompileError>,
+            CachedBlock,
+            CompileCompletion<'_>,
+        )>,
+        time_batch: Option<x86jit_core::time_stats::MonotonicTime>,
+    ) {
+        // Finalize each used MXCSR module once, never exposing unsealed code.
+        // If any resource operation failed, the sticky exhaustion state rejects
+        // all remaining definitions, exactly as on the synchronous path.
+        let started = Instant::now();
+        let mut finalized_entries = Vec::with_capacity(batch.len());
+        let mut panic_payloads = Vec::new();
+        {
+            let _serial = self.lock_telemetry.lock(
+                &self.compile_serial,
+                LockKind::CompileSerial,
+                "JIT batch publication",
+            );
+            for nondefault in [false, true] {
+                if !batch.iter().any(|(queued, code, _, _)| {
+                    (queued.request.mxcsr_mode != 0) == nondefault && code.is_ok()
+                }) {
+                    continue;
+                }
+                let mut jit = self.jit(u32::from(nondefault));
+                let finalized = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.finalize_module(&mut jit)
+                })) {
+                    Ok(result) => result,
+                    Err(payload) => {
+                        panic_payloads.push(payload);
+                        Err(CompileError::Panicked)
+                    }
+                };
+                for (index, (queued, code, _, _)) in batch.iter_mut().enumerate() {
+                    if (queued.request.mxcsr_mode != 0) != nondefault {
                         continue;
                     }
-                    let mut jit = self.jit(u32::from(nondefault));
-                    let finalized =
-                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            self.finalize_module(&mut jit)
-                        })) {
-                            Ok(result) => result,
-                            Err(payload) => {
-                                panic_payloads.push(payload);
-                                Err(CompileError::Panicked)
-                            }
-                        };
-                    for (index, (queued, code, _, _)) in batch.iter_mut().enumerate() {
-                        if (queued.request.mxcsr_mode != 0) != nondefault {
-                            continue;
-                        }
-                        if code.is_ok() {
-                            let pending = std::mem::replace(
-                                code,
-                                Err(finalized.err().unwrap_or(CompileError::Unavailable)),
-                            )
-                            .unwrap();
-                            if finalized.is_ok()
-                                && !self.code_space_exhausted.load(Ordering::Acquire)
-                            {
-                                let entry = Self::finalized_entry(&mut jit, &pending);
-                                finalized_entries.push((index, entry, pending));
-                            } else {
-                                reclamation::discard_definition(&mut jit, pending.id);
-                            }
+                    if code.is_ok() {
+                        let pending = std::mem::replace(
+                            code,
+                            Err(finalized.err().unwrap_or(CompileError::Unavailable)),
+                        )
+                        .unwrap();
+                        if finalized.is_ok() && !self.code_space_exhausted.load(Ordering::Acquire) {
+                            let entry = Self::finalized_entry(&mut jit, &pending);
+                            finalized_entries.push((index, entry, pending));
+                        } else {
+                            reclamation::discard_definition(&mut jit, pending.id);
                         }
                     }
                 }
             }
-            for payload in panic_payloads {
-                drop_observer_value(payload);
-            }
-            // Registration can allocate O(log n) codemap nodes per definition;
-            // keep that batch work outside the compiler locks so foreground
-            // compilation waits only for a definition or module finalization.
-            for (index, entry, code) in finalized_entries {
-                if !self.code_space_exhausted.load(Ordering::Acquire) {
-                    match self.publish(entry, code) {
-                        Ok((entry, event)) => {
-                            batch[index].2 = CachedBlock::Compiled { entry };
-                            self.observe(event);
-                        }
-                        Err(error) => {
-                            batch[index].1 = Err(error);
-                            self.discard_unpublished_entry(entry);
-                        }
+        }
+        for payload in panic_payloads {
+            drop_observer_value(payload);
+        }
+        // Registration can allocate O(log n) codemap nodes per definition;
+        // keep that batch work outside the compiler locks so foreground
+        // compilation waits only for a definition or module finalization.
+        for (index, entry, code) in finalized_entries {
+            if !self.code_space_exhausted.load(Ordering::Acquire) {
+                match self.publish(entry, code) {
+                    Ok((entry, event)) => {
+                        batch[index].2 = CachedBlock::Compiled { entry };
+                        self.observe(event);
                     }
-                } else {
-                    self.discard_unpublished_entry(entry);
+                    Err(error) => {
+                        batch[index].1 = Err(error);
+                        self.discard_unpublished_entry(entry);
+                    }
                 }
+            } else {
+                self.discard_unpublished_entry(entry);
             }
-            self.compile_ns
-                .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-            for (queued, code, block, _) in &batch {
-                if matches!(block, CachedBlock::Interpreted(_))
+        }
+        self.compile_ns
+            .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        for (queued, code, block, _) in &batch {
+            if matches!(block, CachedBlock::Interpreted(_))
+                && queued.fetch_permit.as_ref().is_none_or(|p| p.is_current())
+            {
+                self.observe_failure(CompileFailure::for_request(
+                    &queued.request,
+                    *code.as_ref().err().expect("failed compile has a reason"),
+                ));
+            }
+        }
+        let mut done = self.done.lock().unwrap();
+        for (queued, code, block, _) in &mut batch {
+            let req = &mut queued.request;
+            let block = std::mem::replace(block, Self::interpreted_request(req));
+            done.push(TierUpFinished {
+                pc: req.pc,
+                mxcsr_mode: req.mxcsr_mode,
+                compile_failure: if matches!(block, CachedBlock::Interpreted(_))
                     && queued.fetch_permit.as_ref().is_none_or(|p| p.is_current())
                 {
-                    self.observe_failure(CompileFailure::for_request(
-                        &queued.request,
-                        *code.as_ref().err().expect("failed compile has a reason"),
-                    ));
-                }
-            }
-            let mut done = self.done.lock().unwrap();
-            for (queued, code, block, _) in &mut batch {
-                let req = &mut queued.request;
-                let block = std::mem::replace(block, Self::interpreted_request(req));
-                done.push(TierUpFinished {
-                    pc: req.pc,
-                    mxcsr_mode: req.mxcsr_mode,
-                    compile_failure: if matches!(block, CachedBlock::Interpreted(_))
-                        && queued.fetch_permit.as_ref().is_none_or(|p| p.is_current())
-                    {
-                        code.as_ref().err().copied().map(CompileError::reason)
-                    } else {
-                        None
-                    },
-                    block,
-                    spans: std::mem::take(&mut req.spans),
-                    epoch: req.epoch,
-                });
-            }
-            self.ready.store(done.len(), Ordering::Release);
-            drop(done);
-            if let Some(start) = time_batch {
-                let ns = start.elapsed_ns();
-                self.background_ns
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-                        Some(old.saturating_add(ns))
-                    })
-                    .ok();
-            }
-            drop(batch); // completion guards notify wait_idle only after publication
+                    code.as_ref().err().copied().map(CompileError::reason)
+                } else {
+                    None
+                },
+                block,
+                spans: std::mem::take(&mut req.spans),
+                epoch: req.epoch,
+            });
         }
+        self.ready.store(done.len(), Ordering::Release);
+        drop(done);
+        if let Some(start) = time_batch {
+            self.add_background_ns(start.elapsed_ns());
+        }
+        drop(batch); // completion guards notify wait_idle only after publication
+    }
+
+    fn add_background_ns(&self, ns: u64) {
+        self.background_ns
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                Some(old.saturating_add(ns))
+            })
+            .ok();
     }
 }
 
@@ -5738,9 +6281,6 @@ impl Backend for JitBackend {
         for mode in [0, 1] {
             let jit = self.shared.lock_module(mode);
             if let Some(jit) = jit.as_ref() {
-                for slot in &jit.slots {
-                    slot.store(0, Ordering::Relaxed);
-                }
                 for slots in jit
                     .pending_slots
                     .values()

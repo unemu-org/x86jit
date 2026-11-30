@@ -12,11 +12,13 @@
 //! based at 1000h with byte-granular limits to 4 MiB, the Segmented class; `flat`:
 //! zero bases and 4 GiB limits, Flat32). The background tier-up runs at
 //! T1 = 50. `TIER_LATENCY_OPT=none` builds the backend at `OptLevel::None`,
-//! `TIER_LATENCY_T1` sets another threshold. Each round builds a fresh VM,
+//! `TIER_LATENCY_T1` sets another threshold, `TIER_LATENCY_WORKERS` the
+//! backend's compile workers (xj-to9.111; default 1). Each round builds a fresh VM,
 //! checks the final registers against the interpreter, and prints retired
 //! instructions, seconds, guest MIPS and published units; with
 //! `TIER_LATENCY_TIME=1` the worker's busy share of the run
-//! (`TimeStats::background_compile_ns`, time accounting on); with
+//! (`TimeStats::background_compile_ns`, time accounting on; summed over the
+//! compile workers, so it exceeds 100 with more than one); with
 //! `--features test-hooks` the compiled share and the census's no-unit rows.
 use iced_x86::code_asm::*;
 use std::time::Instant;
@@ -61,13 +63,18 @@ fn setup(code: &[u8], jit: bool, seg: bool) -> (Vm, x86jit_core::Vcpu) {
     let mut vm = if jit {
         let mut vm = Vm::with_backend(
             VmConfig::flat(MEMORY),
-            Box::new(JitBackend::with_opt_level(
-                if std::env::var("TIER_LATENCY_OPT").as_deref() == Ok("none") {
-                    OptLevel::None
-                } else {
-                    OptLevel::Speed
-                },
-            )),
+            Box::new(
+                JitBackend::with_opt_level(
+                    if std::env::var("TIER_LATENCY_OPT").as_deref() == Ok("none") {
+                        OptLevel::None
+                    } else {
+                        OptLevel::Speed
+                    },
+                )
+                .with_compile_workers(
+                    std::env::var("TIER_LATENCY_WORKERS").map_or(1, |s| s.parse().unwrap()),
+                ),
+            ),
         );
         vm.set_tier_up_after(Some(
             std::env::var("TIER_LATENCY_T1").map_or(50, |s| s.parse().unwrap()),

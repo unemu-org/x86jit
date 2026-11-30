@@ -631,3 +631,74 @@ returns with `STRING_DEFER`, and the interpreter runs that element in the same t
 ends the string after that element, as the interpreted turn ends there. CMPS and SCAS
 (whose REPE/REPNE flags the dispatcher saves across turns), INS, OUTS and FS/GS sources
 stay interpreted.
+
+## Amendment to §2: the compile worker's queue and parallel compile workers (2026-11-30, xj-to9.109, xj-to9.111)
+
+Accepted by the maintainer on 2026-11-30. §2 gave each backend one background worker that took
+a FIFO queue of up to 64 requests and finalized everything it had taken before publishing. A
+compiled loop is fast only once its whole burst of blocks is published, and one worker
+compiles a burst serially (about 72 µs per small Segmented unit, Cranelift about 75 % of it).
+§2 now reads:
+
+1. **Queue order (xj-to9.109).** Machine requests are taken newest first, ahead of Application
+   requests, and every 8th take is the oldest queued Machine request, so none waits longer than
+   8 × 64 compiles however many newer ones arrive. Application requests are taken in arrival
+   order once no Machine request waits.
+2. **Publication batches (xj-to9.109).** Where the code provider keeps page tails, a Machine
+   unit is finalized and published alone while at most 4 requests wait behind it, and in
+   batches of 2 under a longer backlog: each finalization synchronizes instruction streams,
+   which on Linux aarch64 is a `membarrier` that interrupts every thread of the process.
+   Elsewhere a batch holds up to 64 units.
+3. **Compile workers (xj-to9.111).** `JitBackend::with_compile_workers(n)` sets the number of
+   background compile threads; the default is 1. With n > 1, each thread takes the next
+   request in the order of item 1 and translates and compiles it (CLIF construction,
+   `Context::compile`, register allocation) without `compile_serial` or a module lock, against
+   the module's ISA. What stays serialized is everything that touches a module or the
+   process-wide maps: declaring the function, allocating and writing its code
+   (`define_function_bytes`), the module's slot and function records, finalization,
+   code-map registration and publication. One thread at a time defines the units that are
+   ready, each batch in the order its requests were taken, and finalizes and publishes them
+   together under the limits of item 2. A batch is also published once no request can be
+   taken; a unit still being generated then joins a later batch. More workers therefore
+   never cost more finalizations per unit than one worker does. The backend's compile and
+   background-compile times sum the workers' threads and can exceed wall-clock time. With n = 1 the worker keeps the path above:
+   code generation under `compile_serial`, exactly as before.
+4. **What does not change.** Results do not depend on n; only when a unit is published does.
+   The generation checks are unchanged: the core rejects a completion whose sources or proof
+   generation moved, exactly as for one worker, and a request whose fetch permit went stale
+   is cancelled before generation, or, if it went stale during generation, before
+   definition, so it takes no code memory and no finalization. Code generation holds no module state: function ids are
+   assigned and declarations recycled under the lock, the link slots of a unit in generation
+   are reachable from no code and stay 0, and code lifetime and reclamation see only defined
+   units. Forced and Delayed compile synchronously and are unchanged.
+
+**Measured** (darwin arm64, release, `machine32_tier_latency` P = 1500, K = 3000, L = 60,
+median of 9 rounds per cell, interleaved with a 025cb894 baseline; the host carried another
+build, so compare within a row). Normal load is W = 0; saturated is W = 8 lukewarm loops per
+phase, whose requests keep one worker busy for the whole run. Wall time against the baseline;
+in brackets the share of retired instructions in compiled code and awaiting a unit
+(`--features test-hooks`, a separate run).
+
+| Class, load | 1 worker | 2 workers | 4 workers |
+|---|---:|---:|---:|
+| Segmented, normal | +0.7 % (64 / 34 %) | −12.5 % (69 / 28 %) | −31.0 % (76 / 22 %) |
+| Segmented, saturated | +0.6 % (33 / 43 %) | −18.9 % (44 / 43 %) | −39.7 % (55 / 37 %) |
+| Flat32, normal | −1.0 % (62 / 35 %) | −18.9 % (68 / 30 %) | −29.5 % (74 / 24 %) |
+| Flat32, saturated | −0.4 % (31 / 44 %) | −16.1 % (42 / 44 %) | −25.3 % (54 / 39 %) |
+
+With one worker `machine32_loops` is unchanged: every `-bg` cell (protected32, paged32,
+paged32-cpl3, real16, protected16, paged16-cpl3, protected32seg, paged-v86; register, memory,
+callret) is within ±0.07 % host instructions per step of 025cb894. The finalization count on
+Linux aarch64 with more workers is not measured yet.
+
+**Witnesses.** Unit tests (`batch_tests.rs`): four workers generate four units at once while
+the test holds `compile_serial`, then publish all 64 queued units sharing pages; a panic on
+one worker fails only its request; a fetch permit that goes stale during generation defines
+no code and reports no failure; the resource-failure stages leave no definition with four
+workers. Stress (`machine_tier_stream.rs`): four workers while the guest
+rewrites the code of requests in flight, the first pass with the compiler held so that its
+units compile after their code was rewritten and are rejected, each pass equal to the
+interpreter. `machine_determinism` (the
+long background runs, and unit retirement and code writes at chain edges) and
+`machine_j1_lockstep` (every program at T1 = 1 and 3, and the stores-into-code program) with
+four workers.

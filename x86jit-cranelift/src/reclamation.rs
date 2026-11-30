@@ -23,14 +23,12 @@ pub struct CodeLifecycleEvent {
 
 pub(super) struct Definition<'a> {
     jit: &'a mut Jit,
-    slots_start: usize,
     pub id: Option<FuncId>,
     pub keep: bool,
 }
 impl<'a> Definition<'a> {
     pub fn new(jit: &'a mut Jit) -> Self {
         Self {
-            slots_start: jit.slots.len(),
             jit,
             id: None,
             keep: false,
@@ -51,7 +49,6 @@ impl DerefMut for Definition<'_> {
 impl Drop for Definition<'_> {
     fn drop(&mut self) {
         if !self.keep {
-            self.jit.slots.truncate(self.slots_start);
             if let Some(id) = self.id {
                 discard_definition(self.jit, id);
             }
