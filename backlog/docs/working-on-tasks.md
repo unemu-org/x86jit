@@ -86,9 +86,8 @@ bd close <id> --reason "<commit> — <what landed; doc/spec section changed>"   
 
 A bead closes only when all of these hold on `main`:
 
-1. The full test tier is green in CI on both Linux lanes, the fast-tier ratchet included:
-   every test except `fuzz_robustness`, and the release subset
-   ([`commands.md`](commands.md) § Test tiers).
+1. The full test tier is green in CI on both Linux lanes (the job *gate*): every test except
+   `fuzz_robustness`, and the release subset ([`commands.md`](commands.md) § Test tiers).
 2. `cargo clippy --all-targets --all-features -- -D warnings` is clean.
 3. `cargo fmt --check` is clean (the nix-pinned rustfmt).
 
@@ -97,9 +96,13 @@ The test tiers, and where each runs:
 - **fast** (nextest profile `fast`: every test except `fuzz_robustness` and the slow list in
   `.config/slow-tests.txt`) runs locally. The worker hands back after it passes, and the
   supervisor runs it before a push: `bash scripts/test-scope.sh --run origin/main`, whose
-  shared and legacy-only scopes use it.
+  shared and legacy-only scopes use it. New tests over about 6 s locally go to the slow tier
+  before the push: `python3 -B scripts/test-tiers.py missing target/nextest/fast/junit.xml`
+  prints the lines for the list, then `python3 -B scripts/test-tiers.py sync`.
 - **full** (profile `ci`, plus the release subset) runs in CI on every `ci/*` push and before
-  `main`; the local full run is a debugging command, not a gate.
+  `main`; the local full run is a debugging command, not a gate. The job *fast-tier ratchet*
+  only warns on a branch about fast tests over 10 s; on `main` it fails until the lines it
+  prints are in the list, so add them with the next landing.
 - **heavy** (profile `heavy`: `fuzz_robustness` and the ignored soaks) runs off the path to
   `main`.
 

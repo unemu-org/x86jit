@@ -4,7 +4,7 @@
 set -euo pipefail
 
 usage() {
-    echo 'Usage: bash scripts/ci-gate.sh {devshell|corpus|fmt|guard|clippy|deny|tests|ratchet|fast|heavy|release|build-tests|build-release|doctests|cross <target>}' >&2
+    echo 'Usage: bash scripts/ci-gate.sh {devshell|corpus|fmt|guard|clippy|deny|tests [<k>-of-<n>]|ratchet|fast|heavy|release|build-tests|build-release|doctests|cross <target>}' >&2
     exit 2
 }
 
@@ -16,13 +16,18 @@ if [[ "$step" == cross ]]; then
         x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|x86_64-unknown-freebsd|aarch64-unknown-freebsd) ;;
         *) usage ;;
     esac
+elif [[ "$step" == tests && $# -eq 2 ]]; then
+    [[ "$2" =~ ^([1-9][0-9]*)-of-([1-9][0-9]*)$ ]] || usage
+    shard=${BASH_REMATCH[1]} shards=${BASH_REMATCH[2]}
+    (( shard <= shards )) || usage
 else
     [[ $# -eq 1 ]] || usage
 fi
 
 # The test tiers are nextest profiles in .config/nextest.toml
 # (backlog/docs/commands.md § Test tiers): tests is the full tier and writes the
-# JUnit report that ratchet checks, fast is the local hand-back gate, and heavy
+# JUnit report that ratchet checks (`tests <k>-of-<n>` runs one of the n shards CI
+# splits it into, by test-name hash), fast is the local hand-back gate, and heavy
 # runs fuzz_robustness and the ignored soaks.
 #
 # XJ_DEVSHELL selects a flake dev shell other than the default; the aarch64
@@ -72,8 +77,10 @@ case "$step" in
         gate_command+=(cargo nextest run --profile ci --locked --workspace
             --features x86jit-tests/unicorn
             --no-fail-fast --success-output final -E 'not binary(fuzz_robustness)')
+        [[ -z "${shard:-}" ]] || gate_command+=(--partition "hash:$shard/$shards")
         ;;
-    # Reads the report of the tests step; needs no dev shell. nextest writes it
+    # Reads the report of an unsharded tests step; needs no dev shell. CI checks its
+    # shards' reports together, with test-tiers.py report. nextest writes it
     # under the workspace's target/nextest, also when CARGO_TARGET_DIR is set.
     ratchet)
         junit=target/nextest/ci/junit.xml
@@ -113,6 +120,7 @@ esac
 log_dir=${CI_LOG_DIR:-ci-logs}
 log_name=$step
 [[ "$step" != cross ]] || log_name="cross-$2"
+[[ -z "${shard:-}" ]] || log_name="tests-$2"
 mkdir -p "$log_dir"
 if [[ -n "$host_toolchain" && "$step" == fmt ]]; then
     rustup toolchain install "$host_toolchain" --profile minimal --component rustfmt \

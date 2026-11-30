@@ -5,14 +5,17 @@
 
 Run from the repository root in a full clone (checkout with fetch-depth 0). It reads
 the GitHub Actions environment and writes `gates`, `docs` and `warm` (each "true" or
-"false"), `scope` and `reason` to $GITHUB_OUTPUT, and prints them.
+"false"), `tested_run`, `scope` and `reason` to $GITHUB_OUTPUT, and prints them.
 
   gates  run the test jobs on both architectures (the full gate).
   docs   run the docs-only lane: fmt and the guest-agnostic guard, without Nix.
-  warm   refresh main's dependency caches, because no test job runs to do it.
+  warm   keep main's caches present (every push to main); no test job saves caches.
+  tested_run  the earlier run whose test results stand for this commit, or empty: the
+              ratchet job reads its timings.
 
 The run is skipped (gates and docs false) only on a push to main whose commit
-already has a CI run, on any branch, in which both test jobs succeeded. Otherwise
+already has a CI run, on any branch, in which every test job and the gate job
+succeeded. Otherwise
 the changed paths are classified by `scripts/test-scope.sh --scope`: docs-only
 runs the docs lane, every other scope the full gate. The base is the previous
 tip for a push to main, the merge base with origin/main for any other push, and
@@ -32,8 +35,12 @@ import sys
 
 SCOPE_SCRIPT = Path(__file__).resolve().parent / "test-scope.sh"
 MAIN = "refs/heads/main"
-# The matrix of the test job in ci.yml; test_ci_gate.py keeps the two in step.
-REQUIRED_JOBS = ("test (x86_64)", "test (aarch64)")
+# The matrix of the test job in ci.yml, and the gate job that needs all of it;
+# test_ci_gate.py keeps them in step. The gate alone does not show that tests ran:
+# it also passes on a docs-only run.
+ARCHES = ("x86_64", "aarch64")
+PARTS = ("checks", "1-of-3", "2-of-3", "3-of-3")
+REQUIRED_JOBS = ("gate", *(f"test ({arch}, {part})" for arch in ARCHES for part in PARTS))
 # Runs that tested the commit itself. A pull_request run tests a merge commit.
 TRUSTED_EVENTS = ("push", "workflow_dispatch")
 ZERO_SHA = "0" * 40
@@ -60,8 +67,8 @@ def workflow_file(env):
 
 
 def passed_elsewhere(env):
-    """The id of an earlier run of this workflow, for this commit, whose test jobs
-    all succeeded; None if there is none. Raises when the lookup fails."""
+    """The id of an earlier run of this workflow, for this commit, whose
+    required jobs all succeeded; None if there is none. Raises when the lookup fails."""
     repo, sha = env["GITHUB_REPOSITORY"], env["GITHUB_SHA"]
     current = str(env.get("GITHUB_RUN_ID", ""))
     runs = gh_json(f"repos/{repo}/actions/workflows/{workflow_file(env)}/runs"
@@ -107,16 +114,17 @@ def classify(base):
 
 
 def plan(env):
-    full = {"gates": "true", "docs": "false", "warm": "false", "scope": "shared"}
     is_main_push = env.get("GITHUB_EVENT_NAME") == "push" and env.get("GITHUB_REF") == MAIN
+    warm = "true" if is_main_push else "false"
+    full = {"gates": "true", "docs": "false", "warm": warm, "tested_run": "", "scope": "shared"}
     if is_main_push:
         try:
             run = passed_elsewhere(env)
         except Exception as error:  # noqa: BLE001 - any lookup failure runs everything
             return {**full, "reason": f"run lookup failed ({error}); full gate"}
         if run is not None:
-            return {"gates": "false", "docs": "false", "warm": "true", "scope": "skip",
-                    "reason": f"commit already passed both test jobs in run {run}"}
+            return {"gates": "false", "docs": "false", "warm": warm, "tested_run": run,
+                    "scope": "skip", "reason": f"commit already passed the test jobs in run {run}"}
     base = diff_base(env)
     if base is None:
         return {**full, "reason": "no safe diff base for this event; full gate"}
@@ -124,7 +132,7 @@ def plan(env):
     if scope is None:
         return {**full, "reason": f"{error}; full gate"}
     if scope == "docs-only":
-        return {"gates": "false", "docs": "true", "warm": "true" if is_main_push else "false",
+        return {"gates": "false", "docs": "true", "warm": warm, "tested_run": "",
                 "scope": scope, "reason": f"every path changed since {base} is docs"}
     if scope == "none":
         return {**full, "reason": f"no path changed since {base}; full gate"}
@@ -134,7 +142,8 @@ def plan(env):
 def main():
     result = plan(os.environ)
     # One line per output: $GITHUB_OUTPUT is line-oriented.
-    lines = [f"{key}={' '.join(str(result[key]).split())}" for key in ("gates", "docs", "warm", "scope", "reason")]
+    lines = [f"{key}={' '.join(str(result[key]).split())}"
+             for key in ("gates", "docs", "warm", "tested_run", "scope", "reason")]
     print("\n".join(lines))
     output = os.environ.get("GITHUB_OUTPUT")
     if output:

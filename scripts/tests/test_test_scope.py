@@ -338,10 +338,12 @@ class Plans(unittest.TestCase):
         plan = self.plan("shared")
         gates = re.findall(r"run: (bash scripts/ci-gate\.sh [^\n]+)", workflow)
         expected = {"bash scripts/ci-gate.sh fast"}
-        full_tier = {"bash scripts/ci-gate.sh tests", "bash scripts/ci-gate.sh ratchet",
+        full_tier = {'bash scripts/ci-gate.sh tests "$SHARD"',
                      "bash scripts/ci-gate.sh release"}
         self.assertLessEqual(full_tier, set(gates))
-        self.assertFalse(full_tier & set(plan), "the full tier runs only in CI")
+        self.assertFalse([c for c in plan if c.startswith(("bash scripts/ci-gate.sh tests",
+                                                           "bash scripts/ci-gate.sh release"))],
+                         "the full tier runs only in CI")
         for gate in gates:
             if gate.endswith(("devshell", "corpus", "build-tests", "build-release")):
                 continue  # CI setup and cache warming; the plan fetches the corpus only when absent

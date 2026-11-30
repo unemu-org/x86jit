@@ -392,8 +392,8 @@ x86jit-tests builds a few test binaries instead of one per file:
 
 To add a test file to a group, put it in `tests/<group>/` and add its `mod` line to that group's
 `main.rs`. Cargo does not find it on its own. A test's nextest name is
-`x86jit-tests::<group> <file>::<test>`. If the new file holds a test slower than 5 s, list it in
-`.config/slow-tests.txt` and run `python3 -B scripts/test-tiers.py sync`.
+`x86jit-tests::<group> <file>::<test>`. A new test that takes over about 6 s locally goes to the
+slow list before the push (§ Test tiers).
 ## Test tiers
 
 The test suite runs in three tiers, each a nextest profile in `.config/nextest.toml`.
@@ -402,12 +402,13 @@ The overrides of the default profile (the code-memory group) apply to all three.
 | Tier | Profile | Contents | Runs where |
 | ---- | ------- | -------- | ---------- |
 | fast | `fast` | every test except `fuzz_robustness` and the slow list | locally: the worker before hand-back and the supervisor before a push (`scripts/test-scope.sh`, the Definition of Done) |
-| full | `ci` | every test except `fuzz_robustness`, with a JUnit report; plus the release subset | CI, on every push that runs the gate, both Linux lanes, before `main` |
+| full | `ci` | every test except `fuzz_robustness`, with a JUnit report; plus the release subset | CI, on every push that runs the gate, both Linux lanes, in three shards each, before `main` |
 | heavy | `heavy` | `fuzz_robustness` and the ignored soaks (`dense_reclamation_soak`, the 100,000-unit bound) | off the path to `main`: by hand today, a scheduled workflow later |
 
 ```sh
 bash scripts/ci-gate.sh fast      # the fast tier: cargo nextest run --profile fast ...
-bash scripts/ci-gate.sh tests     # the full tier, as CI runs it
+bash scripts/ci-gate.sh tests     # the full tier in one piece
+bash scripts/ci-gate.sh tests 1-of-3   # one of CI's shards: --partition hash:1/3
 bash scripts/ci-gate.sh heavy     # the heavy tier: --profile heavy --run-ignored all
 cargo nextest run --profile fast -p x86jit-tests --test codegen   # the profile takes any selection
 ```
@@ -419,17 +420,38 @@ lane. The fast profile's filter is generated from it; after editing the list, ru
 `python3 -B scripts/test-tiers.py sync`, and the gate-script tests fail while the two
 differ.
 
-The **ratchet** keeps the fast tier honest in both directions. The CI step *Fast-tier
-ratchet* (`scripts/ci-gate.sh ratchet`) reads the full tier's JUnit report and fails when a
-test that the fast tier runs took more than 10 s, or when a listed test that applies to the
-lane is missing from the report. Tests between 5 s and 10 s are printed as candidates
-without failing: the gap absorbs the run-to-run variance of shared runners. The report is
-kept in the lane's log artifact as `junit-tests.xml`, the input for the next list update.
-A worker can check a local fast run the same way, timing only:
+**Before a push, a worker puts every new test that takes over about 6 s locally into the
+slow list.** The CI runners are slower than most workstations, so such a test is likely to
+pass 10 s there. The command reads a run's JUnit report, or its captured terminal output,
+and prints the lines to append (exit status 1 when there are any):
 
 ```sh
-python3 -B scripts/test-tiers.py ratchet --tier fast target/nextest/fast/junit.xml   # also with CARGO_TARGET_DIR set
+python3 -B scripts/test-tiers.py missing target/nextest/fast/junit.xml   # also with CARGO_TARGET_DIR set
+cargo nextest run ... 2>&1 | tee out.txt; python3 -B scripts/test-tiers.py missing out.txt
+python3 -B scripts/test-tiers.py missing target/nextest/fast/junit.xml >> .config/slow-tests.txt
+python3 -B scripts/test-tiers.py sync      # after editing the list
 ```
+
+The **ratchet** keeps the fast tier honest in both directions. The CI job *fast-tier
+ratchet* (`scripts/test-tiers.py report`) reads the timings of all six shards and looks for
+tests that the fast tier runs and that took more than 10 s on either lane, and for listed
+tests that apply to a lane and that it did not report. It runs no test, and neither the test
+jobs nor *gate* depend on it, so a slow test costs no rerun:
+
+- on every ref but `main` a finding is a **warning**: an annotation and the job summary hold
+  the lines to append (also in the `slow-tests-missing` artifact), with `only=` filled in
+  when the other lane does not have the test;
+- on `main` a finding **fails the job**, and so the run. A push to `main` that skips the
+  tests checks the timings of the run that tested the commit, so a warning left on a branch
+  turns red on `main` a minute after it lands and on each later landing, until the lines are
+  in the list. A docs-only push has no timings and is not checked.
+
+Append the lines, run `sync`, and land them with the next change; that push needs no other
+fix. Findings are also the output of an individual run:
+`python3 -B scripts/test-tiers.py ratchet --tier fast <junit.xml>` checks one at the CI bound
+and prints the tests between 5 s and 10 s as candidates; the gap absorbs the run-to-run
+variance of shared runners. Each shard's report is kept for 30 days as the artifact
+`junit-<lane>-<k>-of-3`.
 
 Every test of the full tier still runs before `main`, in CI on Linux x86-64 and aarch64; the
 slow list does not run on the developer's machine for every change. Darwin-specific slow
@@ -495,13 +517,13 @@ only on GitHub Actions, and the workflow publishes nothing.
 
 - **GitHub**: `.github/workflows/ci.yml` runs on every push, on pull requests and
   on manual dispatch; pull requests are disabled on the repository, so in practice
-  pushes and dispatches start it. It has three jobs.
+  pushes and dispatches start it. It has five jobs.
   - **plan** (`ubuntu-24.04`, about a minute) checks out the full history and runs
     `scripts/ci-plan.py`, then the gate-script tests
     (`python3 -B -m unittest discover -s scripts/tests -p 'test_*.py'`). The plan
     decides:
-    - a **push to `main` whose commit already has a run, on any branch, in which both
-      test jobs succeeded** (a `push` or `workflow_dispatch` run of `ci.yml`, found
+    - a **push to `main` whose commit already has a run, on any branch, in which every
+      test job and *gate* succeeded** (a `push` or `workflow_dispatch` run of `ci.yml`, found
       through the Actions API by commit SHA) skips the test jobs. This is the normal
       case after a `ci/*` branch passed and `main` is fast-forwarded to it;
     - otherwise the changed paths are classified with `scripts/test-scope.sh --scope`
@@ -516,46 +538,63 @@ only on GitHub Actions, and the workflow publishes nothing.
     Every doubt runs the full gate: a failed API lookup, an event other than push or
     pull request, a missing base commit, an empty diff, a classifier error, or the
     plan script itself failing.
-  - **test (x86_64)** on `ubuntu-24.04` and **test (aarch64)** on `ubuntu-24.04-arm`,
-    when the plan asks for the gate. Both install pinned Nix, restore the Nix store,
-    and use the devShell from `flake.lock`. Each runs fmt, the guest-agnostic guard,
-    clippy with all features and `-D warnings`, cargo-deny, the workspace nextest run
-    with Unicorn and without `fuzz_robustness` (the full tier, nextest profile `ci`),
-    the fast-tier ratchet on its JUnit report (§ Test tiers), the release subset, workspace doctests
-    with all features, and a workspace/test type-check for the opposite Linux
-    architecture; the x86-64 job adds separate FreeBSD compile-check steps for both
-    architectures. The release subset builds only the eight binaries it runs (`jit`,
-    `differential`, `corpus`, `smc`, `mt`, `fault_landing_pad`, `region_fault_state`,
-    `rust_memory_faults`). There is no separate Compat32 lane: its 22 tests
-    (`differential32` and the two `*_matches_interp_32` fuzz tests) run in the
-    workspace nextest step.
+  - **test (x86_64, …)** on `ubuntu-24.04` and **test (aarch64, …)** on
+    `ubuntu-24.04-arm`, when the plan asks for the gate: four parallel parts per
+    architecture. Every part installs pinned Nix, restores the Nix store and the Rust
+    dependency cache, and uses the devShell from `flake.lock`.
+    - **1-of-3, 2-of-3, 3-of-3** are the shards of the workspace nextest run with Unicorn
+      and without `fuzz_robustness` (the full tier, nextest profile `ci`,
+      `--partition hash:K/3`: a test's shard depends only on its name). Each uploads its
+      JUnit report for the ratchet. There is no separate Compat32 lane: its 22 tests
+      (`differential32` and the two `*_matches_interp_32` fuzz tests) run in the shards.
+    - **checks** runs fmt, the guest-agnostic guard, clippy with all features and
+      `-D warnings`, cargo-deny, the release subset, workspace doctests with all
+      features, and a workspace/test type-check for the opposite Linux architecture; the
+      x86-64 one adds separate FreeBSD compile-check steps for both architectures. The
+      release subset builds only the binaries it runs (§ Test tiers).
+
     The cross-check uses default features because the cross architecture's
     Unicorn library is unavailable; each native lane tests Unicorn. The x86-64 Linux
-    job also exercises the cfg-gated native oracle.
+    shards also exercise the cfg-gated native oracle.
     After the devShell succeeds, later gates run even if an earlier gate fails; the
-    test jobs also run when only the gate-script tests failed. Any job's failure fails
-    the workflow, without cancelling the other architecture.
-  - **warm caches** (both architectures), on a push to `main` whose test jobs did not
-    run, so the caches other refs restore stay present. It restores the Nix store and
+    test jobs also run when only the gate-script tests failed. Any part's failure fails
+    the workflow, without cancelling the others, and *Re-run failed jobs* repeats only
+    that part.
+
+    Each shard builds its own test binaries. Building once and handing the shards a
+    `cargo nextest archive` (574 MB for the dev profile) would end about 2.5 min later:
+    the shards need the Nix store for the binaries' libraries, so they repeat the setup
+    (about 2 min), while the build they would save takes 2 to 2.5 min. Three shards,
+    because the longest tests take 3 min and the `checks` part about 9; more shards
+    would not shorten the run by much and the organization's limit is 20 concurrent jobs
+    (the free plan's, for public repositories as well). A run uses eight at once.
+  - **gate** is the one check that stands for the run: it passes when plan passed and
+    every test part did, or when the plan skipped them (docs-only, or a commit that
+    already passed). It always runs, so it is the job to name in a branch protection
+    rule; the parts' names change with the shard count.
+  - **fast-tier ratchet** checks the slow list against the shards' timings (§ Test tiers);
+    it warns, and on `main` fails, outside the gate.
+  - **warm caches** (both architectures), on every push to `main`, so the caches other
+    refs restore stay present. It is the only job that saves caches: a test part builds
+    only a part of what the dependency cache holds. It restores the Nix store and
     the Rust dependency cache; on a dependency-cache miss (a changed `Cargo.lock`,
-    toolchain or evicted entry) it builds what the test job builds without running
+    toolchain or evicted entry) it builds what the test jobs build without running
     any test (`ci-gate.sh clippy`, `build-tests`, `build-release` and the cross
     checks), and saves both.
 
   GitHub supplies the job checks; this workflow posts no commit statuses of its own.
-  Combined gate logs are retained as `ci-logs-x86_64` / `ci-logs-aarch64` (and
-  `ci-logs-plan` for the docs-only lane) artifacts for seven days; the test lanes'
-  artifacts also hold the full tier's JUnit report, `junit-tests.xml`. Installer and cache
+  Combined gate logs are retained as `ci-logs-<arch>-<part>` (and
+  `ci-logs-plan` for the docs-only lane) artifacts for seven days. Installer and cache
   diagnostics remain in the Actions job log.
   All actions are pinned to commit SHAs, checkout does not persist credentials, and
   the repository permissions are `contents: read` and `actions: read` (the plan's run
-  lookup, with the default token). No configured secrets are needed, and every runner
+  lookup and the ratchet's artifact download, with the default token). No configured secrets are needed, and every runner
   is GitHub-hosted.
   Caches: the Nix store (`nix-community/cache-nix-action`, keyed by OS, architecture,
   dev shell and the flake files), the Rust dependency cache (`Swatinem/rust-cache`)
   and the pinned 80286 corpus, shared between architectures. The Rust dependency cache
   holds the Cargo registry and git checkouts and the compiled dependencies under
-  `target/` of every profile and target one job builds (dev, test, the release subset,
+  `target/` of every profile and target the gate builds (dev, test, the release subset,
   cross checks); workspace crates are pruned, so the project's own crates always build
   fresh. It has one entry per architecture and dev shell (`shared-key`), keyed further
   by the toolchain's `rustc -vV`, the Cargo manifests and lockfile and the `CARGO*` /
@@ -564,14 +603,15 @@ only on GitHub Actions, and the workflow publishes nothing.
   the dependency builds it saved. The steady state is two Nix stores, two dependency
   entries and the corpus, which must stay under GitHub's 10 GB per repository; check
   with `gh api repos/unemu-org/x86jit/actions/cache/usage` and `gh cache list`.
-  Only pushes to `main` save caches; every other ref restores `main`'s,
+  Only pushes to `main` save caches (the warm-caches job); every other ref restores `main`'s,
   as GitHub scopes caches, and per-branch copies would evict them. A corpus cache miss
   fetches the corpus, and `SS286_REQUIRED=1` makes an absent corpus fail the test gate.
   The `oracles` submodule is deliberately not checked out: these gates use in-code
   witness values, while `vendor/80286/fetch.sh` fetches its pinned corpus separately.
   Manuals remain necessary when deriving new hardware facts.
-  A test job took about 30 minutes with the former `target/` cache; the target is 18
-  minutes or less with warm caches, and a docs-only push finishes in under 3 minutes.
+  Before the shards (2026-11) a run took 25 to 36 minutes, of which the Unicorn test step
+  was 18 to 28; with them and warm caches the expected time is 11 to 13 minutes, for about
+  80 instead of 52 runner-minutes. A docs-only push finishes in under 3 minutes.
   Each test job has a 90-minute timeout.
   Every push to `origin` starts a run. To rerun a ref without a new push, dispatch it
   with an authenticated GitHub CLI, `gh workflow run ci.yml --ref <ref>`; read the
@@ -599,7 +639,8 @@ bash scripts/ci-gate.sh fmt
 bash scripts/ci-gate.sh clippy
 bash scripts/ci-gate.sh deny
 bash scripts/ci-gate.sh corpus       # fetch the corpus before the full test gate
-bash scripts/ci-gate.sh tests
+bash scripts/ci-gate.sh tests         # all of it; CI runs tests 1-of-3, 2-of-3, 3-of-3
+bash scripts/ci-gate.sh ratchet      # checks that run's report
 bash scripts/ci-gate.sh release
 bash scripts/ci-gate.sh doctests
 bash scripts/ci-gate.sh cross aarch64-unknown-linux-gnu   # on x86-64
@@ -616,8 +657,8 @@ nix shell nixpkgs#actionlint -c actionlint .github/workflows/ci.yml
 exit status through `tee`. The script tests stub external commands, checking dispatch,
 required corpus settings, all four cross-targets and failure propagation without running
 the full gate. `test_ci_gate.py` also runs `scripts/ci-plan.py` against throwaway
-repositories and a stubbed `gh`, and checks the workflow's plan, docs-only, cache and
-skip steps.
+repositories and a stubbed `gh`, and checks the workflow's plan, docs-only, shard, gate,
+ratchet, cache and skip steps.
 
 The FreeBSD lane runs `cargo check --locked --workspace --tests --target <target>`
 with default features. It type-checks the libraries and test code, including the

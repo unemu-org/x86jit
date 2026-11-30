@@ -4,8 +4,9 @@ name: CI
 # on GitHub-hosted x86-64 and aarch64 Ubuntu runners. This is the project's only
 # CI (decision-26). Runs on every push, on pull requests and on manual dispatch.
 # The plan job decides first (scripts/ci-plan.py): a push to main whose commit
-# already passed both test jobs skips them, a docs-only change runs fmt and the
-# guard without Nix, and everything else runs the full gate.
+# already passed the test jobs skips them, a docs-only change runs fmt and the
+# guard without Nix, and everything else runs the full gate. The gate job is the
+# one check that stands for all of it.
 on:
   push:
   pull_request:
@@ -36,6 +37,7 @@ jobs:
       gates: ${{ steps.plan.outputs.gates }}
       docs: ${{ steps.plan.outputs.docs }}
       warm: ${{ steps.plan.outputs.warm }}
+      tested_run: ${{ steps.plan.outputs.tested_run }}
     env:
       CARGO_TERM_COLOR: never
     steps:
@@ -57,7 +59,7 @@ jobs:
         run: |
           python3 -B scripts/ci-plan.py || {
             echo 'ci-plan.py failed; running the full gate'
-            printf '%s\n' gates=true docs=false warm=false scope=shared >> "$GITHUB_OUTPUT"
+            printf '%s\n' gates=true docs=false warm=false tested_run= scope=shared >> "$GITHUB_OUTPUT"
           }
 
       # Includes test_legacy_scope.py, which keeps the legacy-only scope of
@@ -87,8 +89,12 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # Each architecture runs the full gate as four parallel parts: the three shards of
+  # the Unicorn test step, and `checks`, which is every other gate. A shard builds its
+  # own test binaries: a build job that uploads a nextest archive would end later,
+  # since its consumers need the Nix store as well (commands.md § Git remote and CI).
   test:
-    name: test (${{ matrix.arch }})
+    name: test (${{ matrix.arch }}, ${{ matrix.part }})
     needs: plan
     # Runs even when only the script tests failed, so every gate reports.
     if: ${{ !cancelled() && needs.plan.outputs.gates == 'true' }}
@@ -97,6 +103,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        arch: [x86_64, aarch64]
+        part: [checks, 1-of-3, 2-of-3, 3-of-3]
+        # Keyed on arch: each entry extends that architecture's four parts.
         include:
           # The aarch64 Linux host cannot load the aarch64 FreeBSD std (flake.nix),
           # so it uses the no-freebsd shell and the x86-64 lane runs both FreeBSD
@@ -143,32 +152,22 @@ jobs:
         id: devshell
         run: bash scripts/ci-gate.sh devshell
 
-      # Saved right after the dev shell, so a failing gate cannot lose it.
-      - name: Save Nix store
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.devshell.outcome == 'success' && steps.nix_cache.outputs.hit-primary-key != 'true' }}
-        uses: nix-community/cache-nix-action/save@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
-        with:
-          primary-key: ${{ steps.nix_cache.outputs.primary-key }}
-
-      # Needs the dev shell: the key includes the Nix toolchain's rustc -vV. Saved by
-      # its post step at the end of the job, also when a gate fails.
+      # Needs the dev shell: the key includes the Nix toolchain's rustc -vV. Restored
+      # only: no part builds everything the entry holds, so warm-caches saves it.
       - name: Rust dependency cache
         id: rust_cache
         if: ${{ steps.devshell.outcome == 'success' }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # One entry per architecture and dev shell, shared by the test and warm-caches
-          # jobs (shared-key replaces the job id). It holds the registry and the compiled
-          # dependencies of every profile and target one job builds (dev, test, release,
-          # cross checks); workspace crates are pruned and always build fresh. The key
-          # also hashes rustc -vV, Cargo.toml/Cargo.lock and CARGO*/RUST* variables, so
-          # both jobs keep identical env blocks.
+          # jobs (shared-key replaces the job id); see warm-caches. The key also hashes
+          # rustc -vV, Cargo.toml/Cargo.lock and CARGO*/RUST* variables, so both jobs
+          # keep identical env blocks.
           prefix-key: rust-v1
           shared-key: ${{ matrix.arch }}-${{ matrix.devshell }}
           cmd-format: nix develop .#${{ matrix.devshell }} --no-update-lock-file --command {0}
           cache-bin: "false"
-          cache-on-failure: "true"
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          save-if: "false"
 
       # The corpus is architecture independent and pinned inside fetch.sh.
       - name: Restore 80286 corpus cache
@@ -185,42 +184,50 @@ jobs:
 
       # Keep collecting failures after setup succeeds; a failed gate still fails the job.
       - name: Formatting
-        if: ${{ !cancelled() && steps.devshell.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.devshell.outcome == 'success' && matrix.part == 'checks' }}
         run: bash scripts/ci-gate.sh fmt
 
       - name: Guest-agnostic guard
-        if: ${{ !cancelled() && steps.devshell.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.devshell.outcome == 'success' && matrix.part == 'checks' }}
         run: bash scripts/ci-gate.sh guard
 
       - name: Clippy
-        if: ${{ !cancelled() && steps.devshell.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.devshell.outcome == 'success' && matrix.part == 'checks' }}
         run: bash scripts/ci-gate.sh clippy
 
       - name: Licences (cargo-deny)
-        if: ${{ !cancelled() && steps.devshell.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.devshell.outcome == 'success' && matrix.part == 'checks' }}
         run: bash scripts/ci-gate.sh deny
 
-      # The full tier (backlog/docs/commands.md § Test tiers).
+      # One shard of the full tier (backlog/docs/commands.md § Test tiers).
       - name: Tests (Unicorn, excluding fuzz_robustness)
-        if: ${{ !cancelled() && steps.devshell.outcome == 'success' }}
-        run: bash scripts/ci-gate.sh tests
+        if: ${{ !cancelled() && steps.devshell.outcome == 'success' && matrix.part != 'checks' }}
+        env:
+          SHARD: ${{ matrix.part }}
+        run: bash scripts/ci-gate.sh tests "$SHARD"
 
-      # Fails when a fast-tier test ran over the bound or a slow-listed test is gone
-      # (scripts/test-tiers.py, .config/slow-tests.txt).
-      - name: Fast-tier ratchet
-        if: ${{ !cancelled() && steps.devshell.outcome == 'success' }}
-        run: bash scripts/ci-gate.sh ratchet
+      # The shard's timings, which the ratchet job checks with the other shards'. The
+      # tests' verdict is this job's; a slow test is not.
+      - name: Upload test timings
+        if: ${{ !cancelled() && steps.devshell.outcome == 'success' && matrix.part != 'checks' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: junit-linux-${{ matrix.arch }}-${{ matrix.part }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30
 
       - name: Tests (release profile)
-        if: ${{ !cancelled() && steps.devshell.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.devshell.outcome == 'success' && matrix.part == 'checks' }}
         run: bash scripts/ci-gate.sh release
 
       - name: Documentation tests
-        if: ${{ !cancelled() && steps.devshell.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.devshell.outcome == 'success' && matrix.part == 'checks' }}
         run: bash scripts/ci-gate.sh doctests
 
       - name: Cross-target check
-        if: ${{ !cancelled() && steps.devshell.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.devshell.outcome == 'success' && matrix.part == 'checks' }}
         env:
           CROSS_TARGET: ${{ matrix.cross-target }}
         run: bash scripts/ci-gate.sh cross "$CROSS_TARGET"
@@ -228,39 +235,110 @@ jobs:
       # Compile-only coverage of FreeBSD cfg branches, without cross-linking Unicorn.
       # Embedders supply runtime coverage until a FreeBSD runner is available.
       - name: FreeBSD compile-check lane (aarch64)
-        if: ${{ !cancelled() && steps.devshell.outcome == 'success' && matrix.freebsd }}
+        if: ${{ !cancelled() && steps.devshell.outcome == 'success' && matrix.part == 'checks' && matrix.freebsd }}
         run: bash scripts/ci-gate.sh cross aarch64-unknown-freebsd
 
       - name: FreeBSD compile-check lane (x86_64)
-        if: ${{ !cancelled() && steps.devshell.outcome == 'success' && matrix.freebsd }}
+        if: ${{ !cancelled() && steps.devshell.outcome == 'success' && matrix.part == 'checks' && matrix.freebsd }}
         run: bash scripts/ci-gate.sh cross x86_64-unknown-freebsd
-
-      # Only pushes to main save caches (here, the Nix store above and the Rust
-      # dependency cache's save-if); every other ref restores main's (GitHub's cache
-      # scoping), and per-branch copies would evict them.
-      - name: Save 80286 corpus cache
-        if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.corpus.outcome == 'success' && steps.corpus_cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: x86jit-tests/vendor/80286/v1_real_mode
-          key: ${{ steps.corpus_cache.outputs.cache-primary-key }}
 
       # GitHub reports the job checks; the workflow posts no commit statuses of its own.
       - name: Upload gate logs
         if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ci-logs-${{ matrix.arch }}
-          path: |
-            ci-logs/*.log
-            ci-logs/*.xml
+          name: ci-logs-${{ matrix.arch }}-${{ matrix.part }}
+          path: ci-logs/*.log
           if-no-files-found: ignore
+          overwrite: true
           retention-days: 7
 
-  # A main push that skips the test jobs still keeps main's caches present, since
-  # other refs can restore only those. On a hit nothing is built; a miss (a changed
-  # flake.lock, Cargo.lock, toolchain or corpus pin, or an evicted entry) rebuilds the
-  # dependencies the test job builds, without running any test.
+  # The one required check: every test part, or a run that rightly needed none. It
+  # runs always, since a skipped job counts as a passed check.
+  gate:
+    name: gate
+    needs: [plan, test]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every required job passed
+        env:
+          PLAN: ${{ needs.plan.result }}
+          GATES: ${{ needs.plan.outputs.gates }}
+          TEST: ${{ needs.test.result }}
+        run: |
+          echo "plan: $PLAN, gates: $GATES, test: $TEST"
+          case "$GATES" in
+            true) expected=success ;;
+            false) expected=skipped ;;
+            *) echo '::error title=gate::the plan job decided nothing'; exit 1 ;;
+          esac
+          [[ "$PLAN" == success && "$TEST" == "$expected" ]] || {
+            echo "::error title=gate::plan $PLAN, test $TEST (expected $expected)"
+            exit 1
+          }
+
+  # The slow list against the measured times of both lanes (scripts/test-tiers.py
+  # report). It runs no test, is not part of the gate, and only warns off main; on main
+  # it fails while the list is incomplete, also when main skipped the tests: then it
+  # reads the timings of the run that tested this commit.
+  ratchet:
+    name: fast-tier ratchet
+    needs: [plan, test]
+    if: ${{ !cancelled() && (needs.plan.outputs.gates == 'true' || needs.plan.outputs.tested_run != '') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Download test timings
+        if: ${{ needs.plan.outputs.gates == 'true' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: junit-*
+          path: timings
+
+      # Timings that are gone (the run is older than the retention) leave a warning.
+      - name: Download test timings of the run that tested this commit
+        if: ${{ needs.plan.outputs.tested_run != '' }}
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: junit-*
+          path: timings
+          run-id: ${{ needs.plan.outputs.tested_run }}
+          github-token: ${{ github.token }}
+
+      - name: Fast-tier ratchet
+        env:
+          ENFORCE: ${{ github.ref == 'refs/heads/main' }}
+        run: |
+          flags=(--lines slow-tests-missing.txt)
+          [[ "$ENFORCE" != true ]] || flags+=(--enforce)
+          python3 -B scripts/test-tiers.py report "${flags[@]}" timings
+
+      - name: Upload the missing slow-list lines
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: slow-tests-missing
+          path: slow-tests-missing.txt
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30
+
+  # Every main push keeps main's caches present, since other refs can restore only
+  # those. This is the only job that saves caches: it alone builds what all the test
+  # parts build, so its dependency entry covers each of them, and per-branch copies
+  # would evict main's. On a hit nothing is built; a miss (a changed flake.lock,
+  # Cargo.lock, toolchain or corpus pin, or an evicted entry) rebuilds the dependencies
+  # the test jobs build, without running any test.
   warm-caches:
     name: warm caches (${{ matrix.arch }})
     needs: plan
@@ -346,7 +424,7 @@ jobs:
         with:
           # One entry per architecture and dev shell, shared by the test and warm-caches
           # jobs (shared-key replaces the job id). It holds the registry and the compiled
-          # dependencies of every profile and target one job builds (dev, test, release,
+          # dependencies of every profile and target the gate builds (dev, test, release,
           # cross checks); workspace crates are pruned and always build fresh. The key
           # also hashes rustc -vV, Cargo.toml/Cargo.lock and CARGO*/RUST* variables, so
           # both jobs keep identical env blocks.

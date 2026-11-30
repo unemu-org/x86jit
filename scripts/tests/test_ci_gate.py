@@ -96,6 +96,16 @@ class CiGateTests(unittest.TestCase):
             "not binary(fuzz_robustness)",
         ])
 
+    def test_a_shard_is_the_full_gate_with_a_hash_partition(self):
+        self.assertEqual(self.run_gate("tests").returncode, 0)
+        whole = self.call()
+        result = self.run_gate("tests", "2-of-3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        call = self.call()
+        self.assertEqual(call["args"], [*whole["args"], "--partition", "hash:2/3"])
+        self.assertEqual(call["corpus_required"], "1")
+        self.assertIn("gate stdout", (self.root / "logs" / "tests-2-of-3.log").read_text())
+
     def test_fast_tier_requires_corpus_and_uses_the_fast_profile(self):
         result = self.run_gate("fast")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -131,7 +141,6 @@ class CiGateTests(unittest.TestCase):
         self.assertEqual(call["args"], ["ratchet", "target/nextest/ci/junit.xml"])
         self.assertEqual((self.root / "logs" / "junit-tests.xml").read_text(),
                          "<testsuites/>\n")
-        self.assertIn("run: bash scripts/ci-gate.sh ratchet", WORKFLOW.read_text())
 
     def test_other_gates_dispatch_without_running_heavy_jobs(self):
         expected = {
@@ -258,7 +267,8 @@ class CiGateTests(unittest.TestCase):
 
     def test_invalid_invocations_fail_before_dispatch(self):
         for args in ((), ("unknown",), ("lane32",), ("cross",), ("cross", "invalid"),
-                     ("fmt", "extra"), ("cross", "x86_64-unknown-linux-gnu", "extra")):
+                     ("fmt", "extra"), ("tests", "1/3"), ("tests", "0-of-3"), ("tests", "4-of-3"),
+                     ("tests", "1-of-3", "extra"), ("fast", "1-of-3"), ("cross", "x86_64-unknown-linux-gnu", "extra")):
             with self.subTest(args=args):
                 result = self.run_gate(*args)
                 self.assertEqual(result.returncode, 2, result.stderr)
@@ -290,7 +300,7 @@ class Workflow(unittest.TestCase):
         self.jobs = workflow_jobs()
 
     def test_jobs(self):
-        self.assertEqual(set(self.jobs), {"plan", "test", "warm-caches"})
+        self.assertEqual(set(self.jobs), {"plan", "test", "gate", "ratchet", "warm-caches"})
 
     def test_every_gate_step_is_one_ci_gate_dispatches(self):
         usage = re.search(r"ci-gate\.sh \{([^}]*)\}", GATE.read_text()).group(1).split("|")
@@ -299,7 +309,8 @@ class Workflow(unittest.TestCase):
                             self.text)}
         self.assertTrue(steps)
         for step in steps:
-            self.assertIn(step if step != "cross" else "cross <target>", usage)
+            self.assertIn({"cross": "cross <target>", "tests": "tests [<k>-of-<n>]"}.get(step, step),
+                          usage)
         self.assertNotIn("lane32", self.text)
 
     def test_dependency_cache_is_rust_cache_with_workspace_crates_pruned(self):
@@ -308,7 +319,7 @@ class Workflow(unittest.TestCase):
         for block in re.findall(r"(?ms)^\s+path: \|\n(.*?)^\s+key:", self.text):
             paths = [line.strip() for line in block.splitlines()]
             self.assertFalse([p for p in paths if p.startswith("target")])
-        self.assertNotIn("path: target", self.text)
+        self.assertNotRegex(self.text, r"(?m)path: target/?$")
         self.assertNotIn("actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0\n"
                          "        with:\n          path: |\n            ~/.cargo", self.text)
         blocks = {}
@@ -320,14 +331,17 @@ class Workflow(unittest.TestCase):
             self.assertRegex(step, r"uses: Swatinem/rust-cache@[0-9a-f]{40} # v\d+\.\d+\.\d+")
             self.assertNotIn("cache-workspace-crates", step)
             self.assertNotIn("cache-all-crates", step)
-            self.assertIn("save-if: ${{ github.event_name == 'push' && "
-                          "github.ref == 'refs/heads/main' }}", step)
+            # Only warm-caches builds everything the entry holds, so only it saves.
+            self.assertIn({"test": 'save-if: "false"',
+                           "warm-caches": "save-if: ${{ github.event_name == 'push' && "
+                                          "github.ref == 'refs/heads/main' }}"}[job], step)
             # One entry per architecture and dev shell, the same in both jobs.
             self.assertIn("shared-key: ${{ matrix.arch }}-${{ matrix.devshell }}", step)
             self.assertIn("cmd-format: nix develop .#${{ matrix.devshell }} "
                           "--no-update-lock-file --command {0}", step)
             blocks[job] = [line for line in step.split("with:", 1)[1].splitlines()
-                           if line.strip() and not line.strip().startswith("#")]
+                           if line.strip() and not line.strip().startswith(
+                               ("#", "save-if:", "cache-on-failure:"))]
         self.assertEqual(blocks["test"], blocks["warm-caches"])
 
     def test_jobs_sharing_the_rust_cache_have_the_same_env_and_matrix(self):
@@ -355,7 +369,7 @@ class Workflow(unittest.TestCase):
         plan = self.jobs["plan"]
         self.assertIn("fetch-depth: 0", plan)
         self.assertIn("python3 -B scripts/ci-plan.py ||", plan)
-        self.assertIn("printf '%s\\n' gates=true docs=false warm=false scope=shared", plan)
+        self.assertIn("printf '%s\\n' gates=true docs=false warm=false tested_run= scope=shared", plan)
         self.assertIn("GH_TOKEN: ${{ github.token }}", plan)
         self.assertIn("EVENT_BEFORE: ${{ github.event.before }}", plan)
         self.assertRegex(self.text, r"(?m)^permissions:\n  contents: read\n  actions: read\n")
@@ -380,19 +394,87 @@ class Workflow(unittest.TestCase):
         self.assertIn("needs.plan.outputs.warm == 'true'", warm)
         self.assertIn("github.ref == 'refs/heads/main'", warm.split("steps:")[0])
 
-    def test_plan_names_the_test_jobs_of_the_matrix(self):
+    def test_plan_names_the_jobs_of_the_matrix_and_the_gate(self):
         test = self.jobs["test"]
-        self.assertIn("name: test (${{ matrix.arch }})", test)
-        arches = re.findall(r"(?m)^\s+- arch: (\S+)$", test)
-        names = tuple(f"test ({arch})" for arch in arches)
-        self.assertEqual(sorted(names), sorted(load_plan().REQUIRED_JOBS))
+        self.assertIn("name: test (${{ matrix.arch }}, ${{ matrix.part }})", test)
+        axes = {axis: re.search(rf"(?m)^        {axis}: \[(.*)\]$", test).group(1).split(", ")
+                for axis in ("arch", "part")}
+        included = re.findall(r"(?m)^\s+- arch: (\S+)$", test)
+        self.assertEqual(axes["arch"], included)
+        names = [f"test ({arch}, {part})" for arch in axes["arch"] for part in axes["part"]]
+        self.assertEqual(sorted(["gate", *names]), sorted(load_plan().REQUIRED_JOBS))
 
-    def test_only_main_pushes_save_caches(self):
+    def test_the_shards_partition_the_full_tier(self):
+        parts = list(load_plan().PARTS)
+        self.assertEqual(parts.pop(0), "checks")
+        count = len(parts)
+        self.assertEqual(parts, [f"{k}-of-{count}" for k in range(1, count + 1)])
+
+    def test_every_test_step_belongs_to_one_part(self):
+        gates = {}
         for step in steps_of(self.jobs["test"]):
-            if re.search(r"uses: \S+/save@", step):
-                with self.subTest(step=step.splitlines()[0]):
-                    self.assertIn("github.event_name == 'push' && "
-                                  "github.ref == 'refs/heads/main'", step)
+            match = re.search(r"run: bash scripts/ci-gate\.sh (\S+)", step)
+            if not match or match.group(1) in ("devshell", "corpus"):
+                continue
+            condition = re.search(r"(?m)^        if: (.*)$", step).group(1)
+            self.assertIn("!cancelled() && steps.devshell.outcome == 'success'", condition)
+            shards = "matrix.part != 'checks'" in condition
+            self.assertNotEqual(shards, "matrix.part == 'checks'" in condition)
+            gates[match.group(1)] = shards
+        self.assertEqual({gate for gate, shards in gates.items() if shards}, {"tests"})
+        self.assertLessEqual({"fmt", "guard", "clippy", "deny", "release", "doctests", "cross"},
+                             set(gates))
+
+    def test_shard_timings_are_uploaded_under_the_names_the_ratchet_reads(self):
+        tiers = (ROOT / "scripts" / "test-tiers.py").read_text()
+        self.assertIn(r'^junit-(?P<lane>.+)-(?P<shard>\d+)-of-(?P<count>\d+)$', tiers)
+        (upload,) = [step for step in steps_of(self.jobs["test"])
+                     if "path: target/nextest/ci/junit.xml" in step]
+        self.assertIn("name: junit-linux-${{ matrix.arch }}-${{ matrix.part }}", upload)
+        self.assertIn("overwrite: true", upload)  # a rerun of one shard replaces its report
+        self.assertEqual(self.jobs["ratchet"].count("pattern: junit-*"), 2)
+
+    def gate(self, plan, gates, test):
+        (step,) = steps_of(self.jobs["gate"])
+        script = step.split("run: |\n", 1)[1]
+        script = "\n".join(line[10:] for line in script.splitlines() if line.startswith(" " * 10))
+        return subprocess.run(["bash", "-eo", "pipefail", "-c", script], check=False,
+                              env={**os.environ, "PLAN": plan, "GATES": gates, "TEST": test},
+                              capture_output=True, text=True).returncode
+
+    def test_the_gate_passes_only_when_everything_required_did(self):
+        gate = self.jobs["gate"]
+        self.assertIn("needs: [plan, test]", gate)
+        self.assertIn("if: ${{ always() }}", gate)  # a skipped job is a passed check
+        self.assertNotIn("ratchet", gate.split("steps:")[1].split("\n\n")[0])
+        self.assertEqual(self.gate("success", "true", "success"), 0)
+        self.assertEqual(self.gate("success", "false", "skipped"), 0)  # docs-only, skip
+        for results in (("failure", "true", "success"), ("success", "true", "failure"),
+                        ("success", "true", "cancelled"), ("success", "true", "skipped"),
+                        ("success", "false", "failure"), ("failure", "false", "skipped"),
+                        ("failure", "", "skipped"), ("cancelled", "", "skipped")):
+            with self.subTest(results=results):
+                self.assertEqual(self.gate(*results), 1)
+
+    def test_the_ratchet_warns_off_main_and_fails_on_main(self):
+        ratchet = self.jobs["ratchet"]
+        self.assertIn("needs: [plan, test]", ratchet)
+        self.assertIn("ENFORCE: ${{ github.ref == 'refs/heads/main' }}", ratchet)
+        self.assertIn('[[ "$ENFORCE" != true ]] || flags+=(--enforce)', ratchet)
+        # Also when main skipped the tests, with the timings of the run that passed them.
+        self.assertIn("needs.plan.outputs.tested_run != ''", ratchet.split("steps:")[0])
+        self.assertIn("run-id: ${{ needs.plan.outputs.tested_run }}", ratchet)
+        self.assertNotIn("nix", ratchet)
+        self.assertNotIn("ratchet", self.jobs["test"].split("steps:")[1].replace(
+            "the ratchet job checks", ""))
+
+    def test_only_the_warm_job_saves_caches(self):
+        for job in ("plan", "test", "gate", "ratchet"):
+            self.assertIsNone(re.search(r"uses: \S+/save@", self.jobs[job]), job)
+        warm = self.jobs["warm-caches"]
+        self.assertEqual(len(re.findall(r"uses: \S+/save@", warm)), 2)  # nix, corpus
+        self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'",
+                      warm.split("steps:")[0])
 
     def test_warm_job_uses_the_test_job_cache_keys(self):
         self.assertEqual(cache_keys(self.jobs["warm-caches"]), cache_keys(self.jobs["test"]))
@@ -489,8 +571,8 @@ class CiPlan(unittest.TestCase):
         outputs = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
         self.output.unlink()
         self.assertEqual(result.stdout.splitlines(),
-                         [f"{k}={outputs[k]}" for k in ("gates", "docs", "warm", "scope",
-                                                        "reason")])
+                         [f"{k}={outputs[k]}" for k in ("gates", "docs", "warm",
+                                                        "tested_run", "scope", "reason")])
         return outputs
 
     def assertPlan(self, outputs, gates, docs, warm, scope):
@@ -507,8 +589,12 @@ class CiPlan(unittest.TestCase):
                 {"name": name, "conclusion": conclusion} for name, conclusion in jobs.items()]}
         self.fixture.write_text(json.dumps(fixture))
 
-    PASSED = {"plan": "success", "test (x86_64)": "success", "test (aarch64)": "success"}
-    DOCS_ONLY = {"plan": "success", "test (x86_64)": "skipped", "test (aarch64)": "skipped"}
+    TESTS = [f"test ({arch}, {part})" for arch in ("x86_64", "aarch64")
+             for part in ("checks", "1-of-3", "2-of-3", "3-of-3")]
+    PASSED = {"plan": "success", "gate": "success", **dict.fromkeys(TESTS, "success")}
+    # A skipped matrix job is listed once, its name unexpanded.
+    DOCS_ONLY = {"plan": "success", "gate": "success",
+                 "test (${{ matrix.arch }}, ${{ matrix.part }})": "skipped"}
 
     def main_push(self, before):
         return {"GITHUB_REF": "refs/heads/main", "EVENT_BEFORE": before}
@@ -559,24 +645,29 @@ class CiPlan(unittest.TestCase):
         self.assertPlan(outputs, "true", "false", "false", "shared")
         self.assertIn("no path changed", outputs["reason"])
 
-    def test_main_skips_a_commit_that_passed_both_test_jobs(self):
+    def test_main_skips_a_commit_that_passed_the_test_jobs(self):
         self.write("x86jit-core/src/vm.rs", "edited\n")
         self.commit()
         self.runs(self.head(), (1, "push", self.PASSED))
         outputs = self.plan(**self.main_push(self.base))
         self.assertPlan(outputs, "false", "false", "true", "skip")
         self.assertIn("run 1", outputs["reason"])
+        self.assertEqual(outputs["tested_run"], "1")
 
     def test_main_does_not_count_runs_that_did_not_test_the_commit(self):
         self.write("x86jit-core/src/vm.rs", "edited\n")
         self.commit()
-        failed = {**self.PASSED, "test (aarch64)": "failure"}
-        missing = {"plan": "success", "test (x86_64)": "success"}
+        failed = {**self.PASSED, "test (aarch64, 2-of-3)": "failure"}
+        missing = {**self.PASSED}
+        del missing["test (x86_64, 3-of-3)"]
+        ungated = {**self.PASSED, "gate": "failure"}
         self.runs(self.head(), (900, "push", self.PASSED),       # this run
                   (2, "pull_request", self.PASSED),              # a merge commit
-                  (3, "push", self.DOCS_ONLY), (4, "push", failed), (5, "push", missing))
-        self.assertPlan(self.plan(**self.main_push(self.base)),
-                        "true", "false", "false", "shared")
+                  (3, "push", self.DOCS_ONLY), (4, "push", failed), (5, "push", missing),
+                  (7, "push", ungated))
+        outputs = self.plan(**self.main_push(self.base))
+        self.assertPlan(outputs, "true", "false", "true", "shared")
+        self.assertEqual(outputs["tested_run"], "")
         self.runs(self.head(), (6, "workflow_dispatch", self.PASSED))
         self.assertPlan(self.plan(**self.main_push(self.base)),
                         "false", "false", "true", "skip")
@@ -585,7 +676,7 @@ class CiPlan(unittest.TestCase):
         self.write("backlog/docs/guide.md")
         self.commit()
         outputs = self.plan(**self.main_push(self.base))  # no fixture: gh fails
-        self.assertPlan(outputs, "true", "false", "false", "shared")
+        self.assertPlan(outputs, "true", "false", "true", "shared")
         self.assertIn("lookup failed", outputs["reason"])
 
     def test_main_docs_only_since_the_previous_push(self):
@@ -598,7 +689,7 @@ class CiPlan(unittest.TestCase):
         self.assertPlan(self.plan(**self.main_push(before)), "false", "true", "true",
                         "docs-only")
         # The whole push counts, not its last commit.
-        self.assertPlan(self.plan(**self.main_push(self.base)), "true", "false", "false",
+        self.assertPlan(self.plan(**self.main_push(self.base)), "true", "false", "true",
                         "shared")
 
     def test_main_without_a_previous_tip_runs_the_full_gate(self):
@@ -608,7 +699,7 @@ class CiPlan(unittest.TestCase):
         for before in ("", "0" * 40, "1" * 40):
             with self.subTest(before=before):
                 self.assertPlan(self.plan(**self.main_push(before)),
-                                "true", "false", "false", "shared")
+                                "true", "false", "true", "shared")
 
 
 if __name__ == "__main__":
