@@ -999,3 +999,106 @@ fn deferred_teardown_drains_more_than_one_maintenance_batch() {
     assert_eq!(counters.snapshot().code_bytes_used, 0);
     assert_eq!(counters.snapshot().code_bytes_reserved, 0);
 }
+
+/// xj-to9.109: the request `fixture` lifted, as a Machine request (a Flat32
+/// context), which the queue orders newest first. Never compiled here.
+fn machine_fixture(epoch: u64) -> TierUpRequest {
+    let (_, mut req) = fixture();
+    let TierUpUnit::Block(ir) = &req.unit else {
+        unreachable!()
+    };
+    let mut ir = (**ir).clone();
+    ir.legacy_context = Some(x86jit_core::MachineContext {
+        segment_class: x86jit_core::SegmentClass::Flat32,
+        generation: x86jit_core::CpuGeneration::I386,
+        regime: x86jit_core::MachineRegime::Protected,
+        default_operand_bits: 32,
+        default_address_bits: 32,
+        stack_address_bits: 32,
+        cpl: 0,
+        paging_enabled: false,
+    });
+    req.unit = TierUpUnit::Block(Arc::new(ir));
+    req.epoch = epoch;
+    req
+}
+
+#[test]
+fn machine_requests_queue_newest_first_ahead_of_application_requests() {
+    let jit = JitBackend::new();
+    let handle = jit.tier_up_handle();
+    let _pause = handle.pause_compiler();
+    let application = |epoch| {
+        let (_, mut req) = fixture();
+        req.epoch = epoch;
+        req
+    };
+    for req in [
+        application(1),
+        machine_fixture(2),
+        application(3),
+        machine_fixture(4),
+        machine_fixture(5),
+    ] {
+        assert_eq!(jit.tier_up_async(req), TierUpSubmit::Queued);
+    }
+    let order: Vec<u64> = jit
+        .shared
+        .background
+        .queue
+        .lock()
+        .unwrap()
+        .items
+        .iter()
+        .map(|queued| queued.request.epoch)
+        .collect();
+    // The worker takes the front: Machine requests newest first, then the
+    // Application requests in arrival order.
+    assert_eq!(order, [5, 4, 2, 1, 3]);
+}
+
+#[test]
+fn a_buried_machine_request_is_taken_within_the_bound_under_a_stream_of_newer_ones() {
+    let item = |epoch, newest_first| {
+        let (_, mut request) = fixture();
+        request.epoch = epoch;
+        QueuedCompile {
+            request,
+            fetch_permit: None,
+            newest_first,
+        }
+    };
+    let mut q = Queue::default();
+    q.push(item(u64::MAX, false));
+    // 32 older requests, the target, 31 newer: a full queue.
+    let target = 32;
+    for epoch in 0..TIER_QUEUE_CAP as u64 {
+        q.push(item(epoch, true));
+    }
+    let mut next = TIER_QUEUE_CAP as u64;
+    let mut pops: u64 = 0;
+    loop {
+        let taken = q.pop().unwrap();
+        pops += 1;
+        assert!(taken.newest_first, "the Application request waits");
+        if !pops.is_multiple_of(TIER_OLDEST_EVERY) {
+            assert_eq!(taken.request.epoch, next - 1, "newest first");
+        }
+        if taken.request.epoch == target {
+            break;
+        }
+        // A newer request takes every freed place.
+        q.push(item(next, true));
+        next += 1;
+        assert!(pops < TIER_OLDEST_EVERY * TIER_QUEUE_CAP as u64);
+    }
+    // Every older request went first, one per TIER_OLDEST_EVERY pops.
+    assert_eq!(pops, TIER_OLDEST_EVERY * (target + 1));
+    // The rest drain, Machine first, then the Application request.
+    let mut last = None;
+    while let Some(taken) = q.pop() {
+        last = Some(taken.request.epoch);
+    }
+    assert_eq!(last, Some(u64::MAX));
+    assert_eq!(q.machine, 0);
+}

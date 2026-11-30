@@ -2996,6 +2996,23 @@ const TIER_QUEUE_CAP: usize = 64;
 // definitions before the same finalize can share its unused page tail.
 const TIER_FINALIZE_BATCH: usize = TIER_QUEUE_CAP;
 
+// xj-to9.109: where the provider keeps tails (`code_tails_retained`), a Machine
+// unit is finalized alone while at most this many requests wait behind it, and in
+// batches of at most `TIER_MACHINE_BATCH` under a longer backlog. Each finalize
+// synchronizes instruction streams (code_memory.rs: membarrier SYNC_CORE on Linux
+// aarch64, which interrupts every thread of the process), so a backlog must not
+// cost one per unit. The batch stays short: a fresh-code stream measured on darwin
+// (machine32_tier_latency, a saturated worker) lost most of its gain at a batch of
+// 8, whose first unit waits 8 compiles. A batch of 2 halves the backlog's
+// synchronizations; their cost on Linux aarch64 is not measured yet.
+const TIER_MACHINE_SHORT_QUEUE: usize = 4;
+const TIER_MACHINE_BATCH: usize = 2;
+
+// xj-to9.109: every this many pops the worker takes the oldest queued Machine
+// request instead of the newest, so a request waits for at most this many times
+// the queue's capacity in compiles however many newer ones arrive.
+const TIER_OLDEST_EVERY: u64 = 8;
+
 /// Which *host* instruction set Cranelift may emit for the guest IR — the
 /// host-codegen axis, orthogonal to the guest ISA (`GuestCpuFeatures`).
 /// Lives on [`JitBackend`], not `VmConfig`: the interpreter has no codegen target (it
@@ -3390,6 +3407,8 @@ impl Drop for ForegroundCompile<'_> {
 struct QueuedCompile {
     request: TierUpRequest,
     fetch_permit: Option<x86jit_core::FetchPermit>,
+    /// A Machine request, queued newest first (`Queue::push`).
+    newest_first: bool,
 }
 
 /// Diagnostics may upgrade this state during destruction without retaining a
@@ -3402,8 +3421,16 @@ struct CompilerQueue {
 }
 
 /// The background compile queue and its liveness counters (bg-tier).
+/// The worker takes requests through `Queue::pop`.
+#[derive(Default)]
 struct Queue {
+    /// The Machine requests, newest first, then the Application requests in
+    /// arrival order.
     items: VecDeque<QueuedCompile>,
+    /// How many of `items` are Machine requests: the first `machine`.
+    machine: usize,
+    /// Requests taken so far, which `pop` counts to `TIER_OLDEST_EVERY`.
+    pops: u64,
     /// Requests submitted but not yet completed (queued + the active batch).
     /// `wait_idle` blocks until this reaches zero.
     outstanding: usize,
@@ -3416,6 +3443,51 @@ struct Queue {
     /// requests pile up in the queue. Toggled via `TierUpHandle::pause_compiler`;
     /// `shutdown` still wins so `Drop` never hangs. Never set in production.
     paused: bool,
+}
+
+impl Queue {
+    /// Queue a request (xj-to9.109). An Application request waits behind every
+    /// queued one. A Machine request (`newest_first`) goes ahead of them all:
+    /// the newest request names the code the vCPU runs now, an older one code it
+    /// may have left while its unit waited, so a Machine backlog is compiled
+    /// newest first. A backend serves one VM's profile in practice; one that
+    /// served both would run its Application requests only once no Machine
+    /// request waits. The order decides only when a unit is published, never
+    /// what the guest computes.
+    fn push(&mut self, item: QueuedCompile) {
+        if item.newest_first {
+            self.machine += 1;
+            self.items.push_front(item);
+        } else {
+            self.items.push_back(item);
+        }
+    }
+
+    /// The next request to compile: the front, except that every
+    /// `TIER_OLDEST_EVERY`th pop takes the oldest Machine request. That one is
+    /// taken within `TIER_OLDEST_EVERY` pops of becoming the oldest, so none
+    /// waits for more than `TIER_OLDEST_EVERY * TIER_QUEUE_CAP` compiles: a hot
+    /// loop's early request is not starved by a stream of newer ones, whose
+    /// retries a pending request would refuse as in flight.
+    fn pop(&mut self) -> Option<QueuedCompile> {
+        self.pops = self.pops.wrapping_add(1);
+        let index = if self.machine > 1 && self.pops.is_multiple_of(TIER_OLDEST_EVERY) {
+            self.machine - 1
+        } else {
+            0
+        };
+        let item = self.items.remove(index)?;
+        self.machine -= usize::from(item.newest_first);
+        Some(item)
+    }
+
+    /// Drop every queued request (shutdown), returning how many.
+    fn cancel(&mut self) -> usize {
+        let cancelled = self.items.len();
+        self.items.clear();
+        self.machine = 0;
+        cancelled
+    }
 }
 
 // A definition is not callable until finalization and fault-map registration.
@@ -3814,13 +3886,7 @@ impl JitBackend {
                 caps,
                 stopped: AtomicBool::new(false),
                 background: Arc::new(CompilerQueue {
-                    queue: Mutex::new(Queue {
-                        items: VecDeque::new(),
-                        outstanding: 0,
-                        foreground: 0,
-                        shutdown: false,
-                        paused: false,
-                    }),
+                    queue: Mutex::new(Queue::default()),
                     work_cv: Condvar::new(),
                     idle_cv: Condvar::new(),
                 }),
@@ -3983,9 +4049,11 @@ impl JitBackend {
             // Backpressure: never compile inline in response.
             return TierUpSubmit::Busy;
         }
-        q.items.push_back(QueuedCompile {
+        let newest_first = Shared::machine_request_config(&req).is_some();
+        q.push(QueuedCompile {
             request: req,
             fetch_permit,
+            newest_first,
         });
         q.outstanding += 1;
         drop(q);
@@ -4060,8 +4128,7 @@ impl JitBackend {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             q.shutdown = true;
-            let cancelled = q.items.len();
-            q.items.clear();
+            let cancelled = q.cancel();
             q.outstanding -= cancelled;
             self.shutdown_report.jobs_cancelled += cancelled;
         }
@@ -5204,11 +5271,27 @@ impl Shared {
         }
     }
 
+    /// Whether a finalize leaves the unused tail of its last page to later
+    /// definitions: the dense provider and the no-fd RWX policy. Undecided before
+    /// the first allocation; that first batch keeps the count bound.
+    fn code_tails_retained(&self) -> bool {
+        !self.system_memory
+            && matches!(
+                *self.memory.provider_choice.lock().unwrap(),
+                memory_stats::ProviderChoice::Dense
+                    | memory_stats::ProviderChoice::NoFd(CodeMemoryPolicy::ReadWriteExecute)
+            )
+    }
+
     /// Drain only work already queued, at most TIER_FINALIZE_BATCH definitions.
     /// Release compilation locks between definitions: a foreground compile can
     /// finalize immediately (including any pending definitions in its module).
     /// Writes use the provider's write scope and RW view. Dense tails remain
     /// available after finalization; publication follows cache synchronization.
+    /// xj-to9.109: where tails are retained, a Machine unit ends its batch while
+    /// the queue is short, and a batch of `TIER_MACHINE_BATCH` under a backlog,
+    /// so a unit is published within a few compiles of its own rather than after
+    /// every request queued behind it.
     fn worker_loop(&self) {
         loop {
             let mut batch = Vec::with_capacity(TIER_FINALIZE_BATCH);
@@ -5221,6 +5304,7 @@ impl Shared {
                     break;
                 }
             }
+            let tails_retained = self.code_tails_retained();
             let time_batch = self
                 .time_enabled
                 .load(Ordering::Relaxed)
@@ -5231,10 +5315,12 @@ impl Shared {
                     if q.shutdown || q.paused || q.foreground != 0 {
                         None
                     } else {
-                        q.items.pop_front()
+                        q.pop().map(|queued| (queued, q.items.len()))
                     }
                 };
-                let Some(queued) = queued else { break };
+                let Some((queued, waiting)) = queued else {
+                    break;
+                };
                 let completion = CompileCompletion(self);
                 let code = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     self.define_request(&queued.request, queued.fetch_permit.as_ref())
@@ -5246,8 +5332,15 @@ impl Shared {
                     }
                 };
                 let block = Self::interpreted_request(&queued.request);
+                let limit = if !tails_retained || !queued.newest_first {
+                    TIER_FINALIZE_BATCH
+                } else if waiting <= TIER_MACHINE_SHORT_QUEUE {
+                    1
+                } else {
+                    TIER_MACHINE_BATCH
+                };
                 batch.push((queued, code, block, completion));
-                if batch.len() == TIER_FINALIZE_BATCH {
+                if batch.len() >= limit {
                     break;
                 }
             }

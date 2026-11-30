@@ -576,6 +576,17 @@ impl SpanIndex {
     }
 }
 
+/// Why [`TranslationCache::begin_machine_tier_up`] claimed no request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unclaimed {
+    /// The key is interpreter-only after a deterministic compile failure.
+    Suppressed,
+    /// A request for the key is in flight.
+    InFlight,
+    /// A code write moved the proof generation past the requester's.
+    Generation,
+}
+
 struct PendingTierUp {
     queued_at: Option<crate::time_stats::MonotonicTime>,
     id: u64,
@@ -1690,28 +1701,28 @@ impl TranslationCache {
     /// Claim a background slot for `key` and register its sources, under the
     /// proof generation the requesting proof was reconciled to (decision-27
     /// §2.4): an absorbed live-field store does not move it, any other code
-    /// write does. `None` when a request is in flight, the key is suppressed,
-    /// or the generation moved.
+    /// write does. Refused, with why, when the key is suppressed, a request
+    /// is in flight, or the generation moved.
     pub(crate) fn begin_machine_tier_up(
         &self,
         key: MachineBlockKey,
         generation: u64,
         source_spans: Vec<(u64, u32)>,
         on_mark: impl FnOnce(&[(u64, u32)]),
-    ) -> Option<u64> {
+    ) -> Result<u64, Unclaimed> {
         let mut spans = self.spans.write().unwrap();
         if spans.machine_spans().interpreter_only.contains(&key) {
             self.tier_bg_interpreter_only_skipped
                 .fetch_add(1, Ordering::Relaxed);
-            return None;
+            return Err(Unclaimed::Suppressed);
         }
         if spans.machine_spans().pending.contains_key(&key) {
             self.tier_bg_duplicates_skipped
                 .fetch_add(1, Ordering::Relaxed);
-            return None;
+            return Err(Unclaimed::InFlight);
         }
         if self.proof_generation() != generation {
-            return None;
+            return Err(Unclaimed::Generation);
         }
         spans.next_request = spans
             .next_request
@@ -1743,7 +1754,7 @@ impl TranslationCache {
         self.machine_cache()
             .inflight
             .fetch_add(1, Ordering::Release);
-        Some(id)
+        Ok(id)
     }
 
     /// The key of an in-flight Machine request, which it forgets.

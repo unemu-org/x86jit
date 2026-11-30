@@ -84,3 +84,4 @@ mod machine_real_mode;
 mod machine_rep_strings;
 mod machine_sparse;
 mod machine_system_ops;
+mod machine_tier_stream;

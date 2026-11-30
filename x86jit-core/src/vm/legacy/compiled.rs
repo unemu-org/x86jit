@@ -177,7 +177,14 @@ const NO_UNIT_DEMOTED: usize = 3;
 const NO_UNIT_DELAYED: usize = 4;
 /// Counting toward T1 again after the backend refused the request as busy.
 const NO_UNIT_BUSY: usize = 5;
-const NO_UNITS: usize = 6;
+/// xj-to9.109: the slot waits, as "awaiting" does, but no request of its key
+/// is in flight: the key is interpreter-only after a deterministic compile
+/// failure until its bytes change ...
+const NO_UNIT_SUPPRESSED: usize = 6;
+/// ... or a code write moved the proof generation past the one this turn's
+/// proofs were reconciled to, and the claim was refused.
+const NO_UNIT_RACED: usize = 7;
+const NO_UNITS: usize = 8;
 
 /// xj-to9.79: whether a singleton block outside the ordinary walk is one
 /// compiled code completes now (`machine_jit::system_singleton`,
@@ -376,6 +383,8 @@ impl MachineJitCounters {
         "demoted",
         "delayed",
         "busy recount",
+        "interpreter only",
+        "generation moved",
     ];
 
     /// The names of [`Self::chain_ends`]' entries, in order.
@@ -591,6 +600,9 @@ pub(super) struct Slot {
     /// The backend refused this slot's last request as busy, and the slot
     /// counts toward T1 again (the census's "busy recount").
     busy: bool,
+    /// While `request` is `Waiting`, the census row its turns count under:
+    /// awaiting, interpreter only or generation moved (xj-to9.109).
+    held: u8,
 }
 
 /// A block's identity in the cold census: its bus address (`u64::MAX` if the
@@ -1802,6 +1814,7 @@ impl Vcpu {
                     looked: false,
                     bus: 0,
                     busy: false,
+                    held: NO_UNIT_AWAITING as u8,
                 }));
             }
             let slot = state.memo[index].as_mut().unwrap();
@@ -1938,7 +1951,9 @@ impl Vcpu {
                     let reason = match slot.request {
                         Request::None if slot.busy => NO_UNIT_BUSY,
                         Request::None => NO_UNIT_COLD,
-                        Request::Waiting(_) => NO_UNIT_AWAITING,
+                        // A retry the backend refused: nothing is in flight.
+                        Request::Waiting(_) if slot.busy => NO_UNIT_BUSY,
+                        Request::Waiting(_) => usize::from(slot.held),
                         Request::Failed => NO_UNIT_FAILED,
                     };
                     tally_no_unit!(counters, census_row, reason);
@@ -1972,10 +1987,10 @@ impl Vcpu {
                     let Some(unit) =
                         tier_up(vm, ir, key, physical, generation, config, slot, exit_word)
                     else {
-                        let reason = if slot.request == Request::Failed {
-                            NO_UNIT_FAILED
-                        } else {
-                            NO_UNIT_AWAITING
+                        let reason = match slot.request {
+                            Request::Failed => NO_UNIT_FAILED,
+                            Request::Waiting(_) if !slot.busy => usize::from(slot.held),
+                            Request::Waiting(_) | Request::None => NO_UNIT_BUSY,
                         };
                         tally_no_unit!(counters, census_row, reason);
                         return None;
@@ -2952,15 +2967,25 @@ fn tier_up(
         }
     };
     let sources = unit_sources(ir, physical);
-    let Some(id) = vm
+    let id = match vm
         .cache
         .begin_machine_tier_up(key, generation, sources.clone(), mark)
-    else {
-        // In flight elsewhere, suppressed, or a code write moved the
-        // generation: look again after the next publication.
-        slot.hot = 0;
-        slot.request = Request::Waiting(seen);
-        return None;
+    {
+        Ok(id) => id,
+        Err(why) => {
+            // In flight elsewhere, suppressed, or a code write moved the
+            // generation: look again after the next publication.
+            slot.hot = 0;
+            slot.request = Request::Waiting(seen);
+            // Whatever refused an earlier request, this claim names why.
+            slot.busy = false;
+            slot.held = match why {
+                crate::cache::Unclaimed::InFlight => NO_UNIT_AWAITING,
+                crate::cache::Unclaimed::Suppressed => NO_UNIT_SUPPRESSED,
+                crate::cache::Unclaimed::Generation => NO_UNIT_RACED,
+            } as u8;
+            return None;
+        }
     };
     if vm.machine_jit == MachineJitMode::Off {
         let request = crate::TierUpRequest {
@@ -2980,6 +3005,7 @@ fn tier_up(
                 slot.busy = false;
                 slot.hot = 0;
                 slot.request = Request::Waiting(seen);
+                slot.held = NO_UNIT_AWAITING as u8;
             }
             crate::TierUpSubmit::Busy => {
                 vm.cache.machine_request(id);
@@ -3011,6 +3037,7 @@ fn tier_up(
         super::super::discard_materialized(vm, &block);
         slot.hot = 0;
         slot.request = Request::Waiting(seen);
+        slot.held = NO_UNIT_AWAITING as u8;
         None
     }
 }
