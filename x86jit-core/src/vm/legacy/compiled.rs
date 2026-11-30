@@ -1172,9 +1172,27 @@ fn block_bus(
 /// page, so its bus span (`unit_sources`) is one span under A20 and the
 /// bus mask, which never split a page. The lift ends a block at its
 /// linear page's end, but keeps a first instruction that straddles one.
+/// J5a: an unpaged Segmented block's too, and every paged block's, whose
+/// one page is then one frame (`paged_entry`); Flat32's linear address is
+/// its EIP.
 #[inline(always)]
 fn checked_page(cpu: &CpuState, ir: &IrBlock) -> bool {
     (code_linear(cpu, ir.guest_start & 0xffff_ffff) & 0xfff) + u64::from(ir.guest_len) <= 0x1000
+}
+
+/// Decision-34 §2 (J5a): whether a Segmented block is admitted: on its
+/// ordinary walk, unpaged the ordinary one with its bytes in one linear page
+/// (`checked_page`), paged the paged one (whose page `paged_entry` tests),
+/// and a block `machine_jit::segmented_block` lowers. Out of line, so the
+/// Flat32 turn keeps its code.
+#[inline(never)]
+fn segmented_admitted(cpu: &CpuState, ir: &IrBlock, walk: BlockWalk, paged: bool) -> bool {
+    let walked = if paged {
+        matches!(walk, BlockWalk::Paged)
+    } else {
+        matches!(walk, BlockWalk::Direct) && checked_page(cpu, ir)
+    };
+    walked && machine_jit::segmented_block(ir)
 }
 
 /// Decision-32 §2: a paged block may enter a compiled unit when its bytes
@@ -1182,10 +1200,12 @@ fn checked_page(cpu: &CpuState, ir: &IrBlock) -> bool {
 /// completion is outstanding (E9), and the block came from a paged proof
 /// this turn, by a hit or a link the paged path validated (E10): its TLB
 /// token is the entry check that the fetch translation is the lifted one.
+/// The page is the block's linear one (decision-34 §4, J5a): a Segmented
+/// block's EIP is an offset in a code segment whose base need not be page
+/// aligned (`checked_page`).
 #[inline(always)]
-fn paged_entry(paging: Option<&super::paging::State>, ir: &Arc<IrBlock>) -> bool {
-    (ir.guest_start & 0xfff) + u64::from(ir.guest_len) <= 0x1000
-        && paging.is_some_and(|state| state.idle() && state.holds(ir))
+fn paged_entry(cpu: &CpuState, paging: Option<&super::paging::State>, ir: &Arc<IrBlock>) -> bool {
+    checked_page(cpu, ir) && paging.is_some_and(|state| state.idle() && state.holds(ir))
 }
 
 /// The compiled identity of a block (decision-27 §1, decision-30 §2,
@@ -1257,7 +1277,14 @@ fn edge_key(flags: u32, linear: u64, bus: u64) -> u64 {
 /// retirement cleared is never refilled with a dead entry.
 #[cold]
 #[inline(never)]
-fn fill_slot(vm: &Vm, fill: Fill, entry: crate::CompiledPtr, ir: &Arc<IrBlock>, bus: u64) {
+fn fill_slot(
+    vm: &Vm,
+    fill: Fill,
+    entry: crate::CompiledPtr,
+    ir: &Arc<IrBlock>,
+    linear: u64,
+    bus: u64,
+) {
     let target = MachineTarget {
         entry,
         ir: ir.clone(),
@@ -1270,7 +1297,7 @@ fn fill_slot(vm: &Vm, fill: Fill, entry: crate::CompiledPtr, ir: &Arc<IrBlock>, 
         edge: if machine_jit::string_singleton(ir) {
             STRING_EDGE
         } else {
-            edge_key(fill.flags, ir.guest_start, bus)
+            edge_key(fill.flags, linear, bus)
         },
     };
     let slot = fill.slot as *const AtomicU64;
@@ -1589,8 +1616,16 @@ impl Vcpu {
             && context.segment_class != crate::SegmentClass::Flat32
             && machine_jit::checked_block(ir)
             && checked_page(&self.cpu, ir);
+        // Decision-34 §2 (J5a): a protected-mode Segmented block on the
+        // 80386 or the Intel486 at CPL 0 or 3 (`segmented_block`, which
+        // reads the context's CPL), on its ordinary walk: unpaged the
+        // ordinary one, paged the paged one. Its bytes lie in one linear
+        // page (`checked_page`; with paging on, `paged_entry`).
+        let segmented = context.segment_class == crate::SegmentClass::Segmented
+            && segmented_admitted(&self.cpu, ir, walk, paged);
         if !(direct
             || checked
+            || segmented
             || context.segment_class == crate::SegmentClass::Flat32
                 && (cpl == 0 || cpl == 3)
                 && (singleton
@@ -1638,7 +1673,7 @@ impl Vcpu {
             && vm.mem.fetch_policy.is_none()
             && self.cpu.mxcsr & crate::jit_abi::fp::MODE_MASK == 0
             && self.cpu.rflags_system & (1 << 16) == 0
-            && (!paged || paged_entry(execution.paging.as_deref(), ir));
+            && (!paged || paged_entry(&self.cpu, execution.paging.as_deref(), ir));
         if !eligible {
             execution.machine_jit.counters().refused += 1;
             #[cfg(any(test, feature = "test-hooks"))]
@@ -1744,7 +1779,7 @@ impl Vcpu {
                 // modes.
                 // Its prefix walk is the ordinary one: singletons outside
                 // it run interpreted (`system_singleton`).
-                if paged || cpl != 0 || singleton || direct || checked {
+                if paged || cpl != 0 || singleton || direct || checked || segmented {
                     return None;
                 }
                 let runs = slot.runs;
@@ -1926,7 +1961,8 @@ impl Vcpu {
                 key_flags(context, &self.cpu),
                 &self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize],
             ) {
-                fill_slot(vm, fill, entry, ir, slot.bus);
+                let linear = code_linear(&self.cpu, ir.guest_start & 0xffff_ffff);
+                fill_slot(vm, fill, entry, ir, linear, slot.bus);
             }
         }
         // Continuation slots pushed in an earlier epoch may name retired
@@ -1983,7 +2019,13 @@ impl Vcpu {
             // chain, and a target in the same page and frame is a unit of
             // the bytes a fetch would now read. Other pages return to the
             // dispatcher, whose link or resolve carries their own token.
-            let chain_edge = edge_key(chain_flags, ir.guest_start, slot.bus);
+            // Decision-34 §7 (J5a): the page is the linear one, the CS base
+            // plus EIP; CS cannot change inside a chain.
+            let chain_edge = edge_key(
+                chain_flags,
+                code_linear(&self.cpu, ir.guest_start & 0xffff_ffff),
+                slot.bus,
+            );
             loop {
                 let completed = cur.map_or(n, |t| u64::from(t.icount));
                 debug_assert!(
@@ -2078,6 +2120,20 @@ impl Vcpu {
             self.count_privilege(paged, cpl, before);
             return Some((result, None));
         };
+        // Decision-34 §7 (J5a): a chained Segmented block's IR is the one its
+        // slot was filled with, lifted under the data and stack caches of that
+        // turn, which the unit's key does not name; the caches may have
+        // changed since (a segment load, a task's other stack). Its compiled
+        // code read them live, but its baked SS proof (and an unpaged lift's
+        // DS, ES, FS and GS proofs) need not hold now, so the interpreter does
+        // not walk its rest. The completed prefix ends the turn at the
+        // deferred instruction, and the next turn resolves the block there
+        // under the live identity.
+        if code == RET_MACHINE_DEFER && context.segment_class == crate::SegmentClass::Segmented {
+            let result = self.chained_defer(&last, ordinal);
+            self.count_privilege(paged, cpl, before);
+            return Some((result, Some(Chain { prefix, ir: last })));
+        }
         // §4.4: a DEFER's suffix serves its transfers for the last block.
         if let Some(hook) = hook {
             hook.advance(&last, 0);
@@ -2093,6 +2149,44 @@ impl Vcpu {
         );
         self.count_privilege(paged, cpl, before);
         Some((result, Some(Chain { prefix, ir: last })))
+    }
+
+    /// `RET_MACHINE_DEFER` at `ordinal` of a chained Segmented block (decision-34
+    /// §7, J5a): its `ordinal` completed instructions end the turn, with RIP
+    /// at the deferred instruction, as a STOP does; nothing of that
+    /// instruction committed (decision-30 §3).
+    #[cold]
+    #[inline(never)]
+    fn chained_defer(&mut self, ir: &IrBlock, ordinal: u64) -> Compiled {
+        let c = ordinal & !HELPER_DEFER;
+        debug_assert_eq!(
+            self.cpu.rip,
+            instruction_addr(ir, c),
+            "a DEFER leaves RIP at its instruction"
+        );
+        let counters = self
+            .legacy_execution
+            .as_mut()
+            .unwrap()
+            .machine_jit
+            .counters();
+        if ordinal & HELPER_DEFER != 0 {
+            counters.helper_defers += 1;
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                let cause = machine_jit::take_defer_cause(ir, c, &self.cpu);
+                counters.defer_causes[usize::from(cause)] += 1;
+            }
+        } else {
+            counters.unconditional_defers += 1;
+        }
+        counters.defers_at_zero += u64::from(c == 0);
+        counters.compiled_retired += c;
+        census(counters, CHAIN_END_DEFER);
+        Compiled::Done {
+            count: c,
+            stop: true,
+        }
     }
 
     /// Test-only: the first entry condition (E3-E10) that refused this
@@ -2143,7 +2237,7 @@ impl Vcpu {
             REFUSE_RF
         } else if !paged {
             unreachable!("an unpaged block refused by no condition")
-        } else if (ir.guest_start & 0xfff) + u64::from(ir.guest_len) > 0x1000 {
+        } else if !checked_page(&self.cpu, ir) {
             REFUSE_PAGE_CROSSING
         } else if paging.is_none_or(|state| !state.idle()) {
             REFUSE_PAGED_BUSY

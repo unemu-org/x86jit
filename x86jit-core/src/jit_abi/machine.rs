@@ -353,6 +353,28 @@ pub fn lowered_checked_instruction(ops: &[IrOp], v86: bool) -> bool {
     crate::interp::legacy::machine_jit::lowered_checked_instruction(ops, v86)
 }
 
+/// Whether a Machine block is a protected-mode Segmented block (decision-34
+/// §2, J5a), whose instructions [`lowered_segmented_instruction`]
+/// classifies.
+pub fn segmented_block(ir: &crate::ir::IrBlock) -> bool {
+    crate::interp::legacy::machine_jit::segmented_block(ir)
+}
+
+/// [`lowered_instruction`] for an instruction of a protected-mode Segmented
+/// block (decision-34 §3, J5a; [`segmented_block`]).
+pub fn lowered_segmented_instruction(ops: &[IrOp]) -> bool {
+    crate::interp::legacy::machine_jit::lowered_segmented_instruction(ops)
+}
+
+/// The constants of a baked segment proof (decision-34 §3, J5a): the
+/// inclusive lowest offset an operand may start at (`u64::MAX` when the
+/// cached rights refuse the access), the inclusive highest offset it may
+/// end at, and the base. A Segmented unit bakes only its CS proof, which
+/// the unit's key names (`MachineBlockKey::code_segment`).
+pub fn segment_proof(proof: &crate::legacy::SegmentAccessProof) -> (u64, u32, u32) {
+    proof.parts()
+}
+
 /// The IR a compiled unit of a real-mode Direct block lowers (decision-34,
 /// J5d): the block with each instruction's flag writes after its store.
 pub fn direct_unit_ir(ir: &crate::ir::IrBlock) -> crate::ir::IrBlock {

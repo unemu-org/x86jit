@@ -1811,6 +1811,13 @@ impl SegmentAccessProof {
         (offset >= self.lower && last <= u64::from(self.upper))
             .then(|| u64::from(self.base.wrapping_add(offset as u32)))
     }
+
+    /// The proof's lowest start offset, highest end offset and base, which
+    /// a compiled block bakes as constants (`jit_abi::machine::segment_proof`).
+    #[inline]
+    pub(crate) fn parts(self) -> (u64, u32, u32) {
+        (self.lower, self.upper, self.base)
+    }
 }
 
 /// Preserve the operand evidence for cached and proven ordinary segments alike.

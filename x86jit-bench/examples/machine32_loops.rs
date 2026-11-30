@@ -61,7 +61,7 @@ fn instructions() -> u64 {
     0
 }
 
-const PATHS: [&str; 24] = [
+const PATHS: [&str; 28] = [
     "machine-real16",
     "machine-protected32",
     "machine-paged32",
@@ -96,6 +96,13 @@ const PATHS: [&str; 24] = [
     // from protected mode), interpreted and background T1 = 50.
     "machine-bigreal",
     "machine-bigreal-bg",
+    // Decision-34 (J5a): protected-mode Segmented code, 16-bit unpaged at
+    // CPL 0, 16-bit paged at CPL 3 and 16:32 unpaged at CPL 0, background
+    // T1 = 50; paged V86 (J5c, interpreted until then) for its baseline.
+    "machine-protected16-bg",
+    "machine-paged16-cpl3-bg",
+    "machine-protected32seg-bg",
+    "machine-paged-v86-bg",
 ];
 const WORKS: [&str; 7] = [
     "register",
@@ -232,7 +239,7 @@ fn setup(path: &str, work: &str) -> (Vm, x86jit_core::Vcpu) {
     let real = path.starts_with("machine-real16") || bigreal;
     let seg16 = path.contains("protected16") || path.contains("paged16");
     let seg32 = path.contains("32seg");
-    let v86 = path == "machine-paged-v86";
+    let v86 = path.starts_with("machine-paged-v86");
     let user = path.contains("-cpl3") || v86;
     let paged = path.starts_with("machine-paged");
     if machine {
@@ -547,7 +554,7 @@ fn main() {
                 |s| vec![s.as_str()],
             );
             for path in paths {
-                let v86 = path == "machine-paged-v86";
+                let v86 = path.starts_with("machine-paged-v86");
                 let seg16 = path.contains("protected16") || path.contains("paged16");
                 let seg32 = path.contains("32seg");
                 if ((base_work == "farseg" || base_work == "segmix") && !seg16 && !seg32 && !v86)
