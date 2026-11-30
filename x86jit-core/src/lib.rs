@@ -156,6 +156,7 @@ pub mod f80;
 pub mod fault;
 pub mod features;
 pub mod gfni;
+mod guest_unit;
 mod host_write;
 pub mod interp;
 pub mod interruption;
@@ -217,6 +218,7 @@ pub use features::{
     CpuidLeaf, CpuidOutOfRange, CpuidOverride, CpuidOverrides, CpuidRegisters, CpuidTable, Feature,
     GuestCpuFeatures,
 };
+pub use guest_unit::{GuestUnit, GuestUnitKind};
 pub use interruption::{CriticalSectionKind, InterruptionEvidence};
 pub use ir::{
     AesOp, BitScanOp, BtOp, Cond, FPrec, FenceKind, FlagMask, FloatBinOp, FloatUnOp, GfniOp,

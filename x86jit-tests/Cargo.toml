@@ -49,4 +49,4 @@ name = "fuzz"
 path = "src/bin/fuzz.rs"
 
 [dev-dependencies]
-x86jit-core = { path = "../x86jit-core", version = "0.3.0", features = ["test-hooks"] }
+x86jit-core = { path = "../x86jit-core", version = "0.4.0", features = ["test-hooks"] }

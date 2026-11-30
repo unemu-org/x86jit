@@ -36,6 +36,7 @@ fn check_no_fd_batched_bound(units: usize) {
             ir.guest_start = 0x1000 + i as u64 * 16;
             assert_eq!(
                 jit.tier_up_async(TierUpRequest {
+                    guest: x86jit_core::GuestUnit::block(&ir),
                     pc: ir.guest_start,
                     mxcsr_mode: 0,
                     spans: vec![(ir.guest_start, ir.guest_len)],

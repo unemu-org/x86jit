@@ -73,8 +73,16 @@ impl Backend for MachineOnly {
         ir: &IrBlock,
         consistency: MemConsistency,
         access_config: u64,
+        guest: x86jit_core::GuestUnit,
     ) -> Option<CompiledPtr> {
-        let unit = self.jit.materialize_machine(ir, consistency, access_config);
+        assert_eq!(guest.context, ir.legacy_context);
+        assert_eq!(
+            (guest.decode_ip, guest.guest_len, guest.instructions),
+            (ir.guest_start, ir.guest_len, ir.icount)
+        );
+        let unit = self
+            .jit
+            .materialize_machine(ir, consistency, access_config, guest);
         self.compiled
             .fetch_add(u64::from(unit.is_some()), Ordering::Relaxed);
         unit

@@ -65,6 +65,8 @@ struct State {
     retired: Vec<RetiredCodeUnit>,
     retired_by_generation: HashMap<u64, usize>,
     retirement_cursor: usize,
+    /// Units whose publication is being observed ([`CodeLifetime::hold`]).
+    held: Vec<u64>,
     slots: Vec<Weak<AtomicU64>>,
     participants: Vec<Weak<AtomicU64>>,
     descriptors: Vec<Box<[u64; 2]>>,
@@ -116,6 +118,28 @@ pub struct CodeLifetime {
     maintenance: Condvar,
     reclamation_workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
     state: Mutex<State>,
+}
+
+/// Keeps one unit's retirement pending until dropped ([`CodeLifetime::hold`]).
+/// Reclamation and shutdown wait for the unit, so a backend holds it briefly.
+#[doc(hidden)]
+pub struct UnitHold {
+    lifetime: Arc<CodeLifetime>,
+    generation: u64,
+}
+
+impl Drop for UnitHold {
+    fn drop(&mut self) {
+        let mut state = self
+            .lifetime
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(index) = state.held.iter().position(|g| *g == self.generation) {
+            state.held.swap_remove(index);
+        }
+        self.lifetime.maintenance.notify_all();
+    }
 }
 
 impl Default for CodeLifetime {
@@ -190,6 +214,21 @@ impl CodeLifetime {
             previous.is_none(),
             "compiled allocation is already registered"
         );
+    }
+
+    /// Keep `generation`'s unit off the collector until the hold drops: it can
+    /// be retired (unlinked, refused by caches) meanwhile, but it is not a
+    /// retirement candidate, so its extent and records stay. Nothing waits for
+    /// a hold. Taken before [`Self::register_unit`], it covers the unit from
+    /// its first visibility.
+    #[doc(hidden)]
+    #[must_use = "dropping the hold at once protects nothing; keeping it blocks reclamation"]
+    pub fn hold(self: &Arc<Self>, generation: u64) -> UnitHold {
+        self.state.lock().unwrap().held.push(generation);
+        UnitHold {
+            lifetime: self.clone(),
+            generation,
+        }
     }
 
     fn matches(&self, state: &State, entry: CompiledPtr) -> bool {
@@ -472,6 +511,7 @@ impl CodeLifetime {
         let count = limit.min(len);
         let tickets = (0..count)
             .map(|i| state.retired[(start + i) % len])
+            .filter(|ticket| !state.held.contains(&ticket.unit.generation))
             .collect();
         state.retirement_cursor = (start + count) % len;
         tickets
@@ -519,7 +559,7 @@ impl CodeLifetime {
         assert!(state
             .retired_by_generation
             .contains_key(&ticket.unit.generation));
-        let mut complete = true;
+        let mut complete = !state.held.contains(&ticket.unit.generation);
         state.participants.retain(|weak| {
             if let Some(participant) = weak.upgrade() {
                 let epoch = participant.load(Ordering::SeqCst);

@@ -30,7 +30,8 @@ The default `environment` feature exposes explicit legacy diagnostic APIs;
 constructors never read diagnostic variables. Disable default features and enable
 `jit` to compile out environment/file diagnostics. Use
 `set_compiled_code_observer` for compiled host ranges, `perfmap::PerfMap` for a
-caller-owned writer, or `enable_environment_diagnostics` to opt into the legacy
+caller-owned writer, `jitdump::Jitdump` with `set_code_lifecycle_observer` for a
+host profiler that must not pin code, or `enable_environment_diagnostics` to opt into the legacy
 perf-map and flag-elision variables. Frame pointers are always preserved.
 
 Constructors and `Default` remain infallible. In a PID marked with

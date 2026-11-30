@@ -1524,14 +1524,18 @@ Retire or Release. Publish runs on the compiler thread before exposing the entry
 runs on a collector after unlinking, possibly one polling interval later. Release
 runs after both grace periods and before provider reuse; consumers must stop
 using the range before returning. Notifications for one generation are ordered.
+A unit is held from before its registration until its Publish callback returns
+(`CodeLifetime::hold`; only with a lifecycle observer installed): whoever retires
+it meanwhile, its Retire and Release follow the callback.
 Callbacks execute outside compiler, registry and observer locks and may reenter
 compilation or explicit collection; collection itself is guarded against reentry.
 They must not wait for maintenance or call shutdown. Callback panics disable
 notifications with the existing containment rules; consumers must discard their
 references on panic. System providers may retain storage after Release. Installing
 the legacy `set_compiled_code_observer` still permanently pins executable storage
-through backend lifetime, including after callback panic; its signature and
-`CompiledCode` layout are unchanged, even if a lifecycle observer is also present.
+through backend lifetime, including after callback panic, even if a lifecycle
+observer is also present. `jitdump::Jitdump` (decision-35 §5) feeds on lifecycle
+events, so a host profiler's symbols never pin code.
 
 ### Witness scope and deferred validation
 

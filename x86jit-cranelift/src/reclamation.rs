@@ -65,6 +65,47 @@ pub(super) fn discard_definition(jit: &mut Jit, id: FuncId) {
     jit.reusable_functions.push(id);
 }
 
+thread_local! {
+    /// The units whose Publish callbacks this thread is in, innermost last.
+    static PUBLISHING: std::cell::RefCell<Vec<CodeUnit>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A Publish callback in progress on this thread. The unit is held meanwhile
+/// (`Published::hold`), so its code is mapped, sealed and its own.
+pub(super) struct Publishing(());
+impl Publishing {
+    pub fn enter(unit: CodeUnit) -> Option<Self> {
+        PUBLISHING
+            .try_with(|units| units.borrow_mut().push(unit))
+            .is_ok()
+            .then_some(Self(()))
+    }
+}
+impl Drop for Publishing {
+    fn drop(&mut self) {
+        let _ = PUBLISHING.try_with(|units| units.borrow_mut().pop());
+    }
+}
+
+/// The code of `unit`, when this thread is in its Publish callback.
+pub(super) fn published_code(unit: CodeUnit) -> Option<Vec<u8>> {
+    PUBLISHING
+        .try_with(|units| {
+            units.borrow().contains(&unit).then(|| {
+                // SAFETY: `observe` entered this unit, registered and held on this
+                // thread until the callback below us returns: its range stays
+                // mapped and allocated to it, and sealed code is never written.
+                unsafe {
+                    std::slice::from_raw_parts(unit.host_start as *const u8, unit.host_len as usize)
+                }
+                .to_vec()
+            })
+        })
+        .ok()
+        .flatten()
+}
+
 impl JitBackend {
     /// Observe allocation publication, retirement and release, including teardown.
     /// Install before compiling. Callbacks may reenter compilation and explicit
@@ -73,6 +114,8 @@ impl JitBackend {
     /// maintenance thread). Retire delivery also depends on the candidate backlog.
     /// Release completes before address reuse; a consumer must stop using the
     /// range before returning from Release. System storage can remain reserved.
+    /// A unit retired while its Publish callback runs stays allocated until that
+    /// callback returns, and its Retire is delivered afterwards.
     /// Notifications for one generation are ordered. Callback panics disable
     /// notifications with the same containment rules as the legacy observer.
     /// Consumers must discard their references on panic. The legacy observer's

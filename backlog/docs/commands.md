@@ -377,6 +377,34 @@ git push origin HEAD:ci/perf-<name>                              # pushed commit
   base and a new candidate take the cold time, since the candidate's builds are the longest
   path either way. The timeouts are 120 min per build job and 60 min for `measure`.
 
+### Host profilers (perf, samply)
+
+A host profiler sees compiled guest code as unnamed addresses until the embedder names it.
+Two writers do; neither opens a file, and neither costs anything when it is not installed:
+
+- `jitdump::Jitdump` with `JitBackend::set_code_lifecycle_observer` (preferred): timestamped, so
+  a reused code address keeps its units apart, and it never pins code. The module's example
+  (`x86jit-cranelift/src/jitdump.rs`) opens `jit-<pid>.dump`, makes the executable mapping
+  `perf` finds it by, and installs the writer. Install it before the first compile.
+- `perfmap::PerfMap` with `set_compiled_code_observer`, or `X86JIT_PERF_MAP=1` under
+  `enable_environment_diagnostics`: `/tmp/perf-<pid>.map`, which `perf report` reads as it is.
+  It keeps every compiled unit for the backend's lifetime.
+
+```sh
+# Linux, perf: jitdump timestamps are CLOCK_MONOTONIC, so sample with the same clock.
+perf record -k CLOCK_MONOTONIC -g -o perf.data ./embedder
+perf inject --jit -i perf.data -o perf.jit.data     # writes jitted-<pid>-<index>.so beside the dump
+perf report -i perf.jit.data
+# Linux and macOS, samply: finds jit-<pid>.dump when the program opens it.
+samply record ./embedder
+```
+
+A Machine unit is named `<regime> r<cpl>[ pg] 0x<linear>` (`pm32 r3 pg 0x00412f40`; regimes
+`real`, `bigreal`, `v86`, `pm16`, `pm32`), an Application block `jit_0x<rip>` and a region
+`jit_region_0x<rip>`. Parse only the regime prefix; code that needs the fields reads
+`CompiledCode::guest` (decision-35 §8). Code bytes are zeros of the right length, so `perf
+annotate` shows nothing useful unless the dump is built with `Jitdump::with_code_bytes`.
+
 ### Build profiles for tests
 
 Tests build in the dev profile. The workspace is at `opt-level 0`, and the run-time dependencies

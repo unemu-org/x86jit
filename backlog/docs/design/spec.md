@@ -2200,14 +2200,27 @@ explicit lift/JIT option, and interpreter lockstep accepts a caller-supplied wri
 through `lockstep::Trace` and `Vm::set_lockstep_trace`.
 
 `JitBackend::set_compiled_code_observer` receives each successfully compiled block
-or region's host range, guest entry RIP, and kind. Calls run synchronously on the
+or region's host range, guest entry RIP, kind, and `GuestUnit` (decision-35 §5).
+The unit names its guest code: linear address, decode IP, physical PC, `MachineContext`
+(regime, CPL, paging, widths), byte extent and instruction count, with no context or
+physical PC for an Application unit. It is computed where the compile is requested
+(`TierUpRequest::guest`, and foreground compilation) and never changes the generated
+code. Calls run synchronously on the
 compiling thread (vcpu or tier-up worker) after registration and releasing the
 module lock. Re-entry is supported, and callbacks on different threads may overlap.
 An unwinding observer panic is reported and caught, that observer is disabled, and
 compilation completes without stopping the worker. `perfmap::PerfMap` implements this seam with a
-supplied writer. Code is retained for the backend's lifetime; releasing or reusing
-translations requires adding a matching released event before that lifecycle
-changes. Frame pointers remain mandatory for fault recovery (decision-13).
+supplied writer; each symbol is `GuestUnit::symbol()`. Installing this observer
+retains code for the backend's lifetime. `set_code_lifecycle_observer` does not: its
+Publish, Retire and Release events carry the same `CompiledCode`, and
+`jitdump::Jitdump` records Publish as a jitdump version 1 load record (zero-filled
+code bytes unless `with_code_bytes` opts in) and closes the dump when it drops. A
+unit is held while its Publish callback runs (`CodeLifetime::hold`): it can be
+unlinked meanwhile, but its Retire, its Release and its extent's reuse wait for the
+callback. Bytes are copied only there. No lock is held around the dump's sink; a sink
+that fails or panics ends the dump, never a compile. Stable across releases
+(decision-35 §8): `GuestUnit`'s fields, the jitdump format version and the regime prefix of `symbol()`; the rest of the symbol text may
+change. `GuestUnit` and `CompiledCode` are `#[non_exhaustive]`. Frame pointers remain mandatory for fault recovery (decision-13).
 
 `JitBackend::set_compile_failure_observer` reports unsuccessful compilations with
 `CompileFailure`: guest entry RIP, block/region kind, `CompileFailureReason`, guest

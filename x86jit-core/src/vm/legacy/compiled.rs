@@ -2182,6 +2182,12 @@ impl Vcpu {
                     (found, false)
                 } else {
                     let key = machine_key(ir, physical, context, &self.cpu, model);
+                    // `tier_up` names the unit by it (decision-35 §5); Flat32's
+                    // key leaves it out, as its class implies a zero base.
+                    debug_assert_eq!(
+                        key.code_segment.0,
+                        self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize].base
+                    );
                     let config = crate::jit_abi::machine::access_config(
                         crate::legacy::physical_mask(context.generation),
                         ROUTED,
@@ -3262,6 +3268,7 @@ fn tier_up(
             return None;
         }
     };
+    let guest = crate::GuestUnit::machine(ir, key.code_segment.0, physical);
     if vm.machine_jit == MachineJitMode::Off {
         let request = crate::TierUpRequest {
             precise_split_stores: vm.precise_split_stores,
@@ -3273,6 +3280,7 @@ fn tier_up(
             guest_base: vm.mem.guest_base(),
             spans: sources.clone(),
             epoch: id,
+            guest,
         };
         match vm.backend.tier_up_async(request) {
             crate::TierUpSubmit::Queued => {
@@ -3308,7 +3316,9 @@ fn tier_up(
     if crate::churn::on() {
         crate::churn::note(crate::churn::Event::Requested);
     }
-    let compiled = vm.backend.materialize_machine(ir, vm.consistency, config);
+    let compiled = vm
+        .backend
+        .materialize_machine(ir, vm.consistency, config, guest);
     vm.cache.machine_request(id);
     vm.handle_smc(exit_word);
     let Some(entry) = compiled else {

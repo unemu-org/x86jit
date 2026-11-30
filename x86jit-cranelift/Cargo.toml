@@ -18,7 +18,7 @@ environment = ["x86jit-core/environment"]
 jit = ["dep:cranelift", "dep:cranelift-jit", "dep:cranelift-module", "dep:cranelift-native", "dep:memmap2", "dep:region", "dep:libc", "dep:wasmtime-jit-icache-coherence"]
 
 [dependencies]
-x86jit-core = { path = "../x86jit-core", version = "0.3.0", default-features = false }
+x86jit-core = { path = "../x86jit-core", version = "0.4.0", default-features = false }
 cranelift = { workspace = true, optional = true }
 cranelift-jit = { workspace = true, optional = true }
 cranelift-module = { workspace = true, optional = true }
@@ -31,7 +31,7 @@ wasmtime-jit-icache-coherence = { package = "wasmtime-internal-jit-icache-cohere
 
 [dev-dependencies]
 iced-x86 = { workspace = true, features = ["code_asm"] }
-x86jit-core = { path = "../x86jit-core", version = "0.3.0", default-features = false, features = ["test-hooks"] }
+x86jit-core = { path = "../x86jit-core", version = "0.4.0", default-features = false, features = ["test-hooks"] }
 # Cross-host machine-code witnesses; production builds retain the host ISA only.
 cranelift-codegen = { version = "=0.135.8", default-features = false, features = ["x86", "arm64"] }
 libc.workspace = true

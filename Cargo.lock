@@ -878,7 +878,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "x86jit-bench"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "iced-x86",
  "libc",
@@ -892,14 +892,14 @@ dependencies = [
 
 [[package]]
 name = "x86jit-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "iced-x86",
 ]
 
 [[package]]
 name = "x86jit-cranelift"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cranelift",
  "cranelift-codegen",
@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "x86jit-elf"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "goblin",
  "x86jit-core",
@@ -943,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "x86jit-tests"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flate2",
  "hex",

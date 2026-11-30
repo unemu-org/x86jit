@@ -418,6 +418,7 @@ pub trait Backend: Send + Sync {
         _ir: &IrBlock,
         _consistency: MemConsistency,
         _access_config: u64,
+        _guest: crate::GuestUnit,
     ) -> Option<CompiledPtr> {
         None
     }
@@ -453,6 +454,9 @@ pub struct TierUpRequest {
     /// Opaque request identity echoed in the completion. The dispatcher tracks
     /// this request's source spans and cancels it on overlapping invalidation.
     pub epoch: u64,
+    /// The unit's guest identity, which a backend copies into what its observers
+    /// see (decision-35 §5). It names the unit and never changes its code.
+    pub guest: crate::GuestUnit,
 }
 
 /// The IR unit a background tier-up compiles. Plain data across the [`Backend`]
@@ -4464,6 +4468,10 @@ fn resolve_attempt<const DEFAULT: bool>(
                 vm.cache.end_tier_up(key);
                 continue;
             };
+            let guest = match &unit {
+                TierUpUnit::Block(ir) => crate::GuestUnit::block(ir),
+                TierUpUnit::Region(region) => crate::GuestUnit::region(region),
+            };
             let req = TierUpRequest {
                 precise_split_stores: vm.precise_split_stores,
                 mxcsr_mode: key.mxcsr_mode,
@@ -4474,6 +4482,7 @@ fn resolve_attempt<const DEFAULT: bool>(
                 guest_base: vm.mem.guest_base(),
                 spans,
                 epoch: request_id,
+                guest,
             };
             let submitted = {
                 let _section =

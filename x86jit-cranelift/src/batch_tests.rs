@@ -10,6 +10,7 @@ fn fixture() -> (Memory, TierUpRequest) {
     mem.write_bytes(0x1000, &[0xb8, 7, 0, 0, 0, 0xf4]).unwrap();
     let ir = lift_block(&mem, FetchAddr::flat(0x1000), CpuMode::Long64).unwrap();
     let req = TierUpRequest {
+        guest: x86jit_core::GuestUnit::block(&ir),
         pc: 0x1000,
         mxcsr_mode: 0,
         unit: TierUpUnit::Block(Arc::new(ir)),
@@ -1016,6 +1017,7 @@ fn machine_fixture(epoch: u64) -> TierUpRequest {
         cpl: 0,
         paging_enabled: false,
     });
+    req.guest = GuestUnit::machine(&ir, 0, 0x1000);
     req.unit = TierUpUnit::Block(Arc::new(ir));
     req.epoch = epoch;
     req

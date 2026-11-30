@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/unemu-org/x86jit"
@@ -50,10 +50,10 @@ libc = "0.2"
 # is what keeps `cargo deny check bans` from reading these as wildcard dependencies.
 # `x86jit-tests` carries one for the second reason only: it is `publish = false`, so
 # a downstream that wants its `reference` helper needs a git dependency.
-x86jit-core = { path = "x86jit-core", version = "0.3.0" }
-x86jit-cranelift = { path = "x86jit-cranelift", version = "0.3.0" }
-x86jit-elf = { path = "x86jit-elf", version = "0.3.0" }
-x86jit-tests = { path = "x86jit-tests", version = "0.3.0" }
+x86jit-core = { path = "x86jit-core", version = "0.4.0" }
+x86jit-cranelift = { path = "x86jit-cranelift", version = "0.4.0" }
+x86jit-elf = { path = "x86jit-elf", version = "0.4.0" }
+x86jit-tests = { path = "x86jit-tests", version = "0.4.0" }
 
 # Tests run on the dev profile, the workspace at `opt-level 0`. The dependencies that
 # do work at run time are optimized: the decoder, Cranelift and the JIT module, their

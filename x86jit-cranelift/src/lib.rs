@@ -41,6 +41,7 @@ mod codegen;
 mod embedder_tests;
 #[cfg(feature = "environment")]
 mod environment;
+pub mod jitdump;
 mod libcalls;
 mod lock_telemetry;
 mod memory_stats;
@@ -71,11 +72,12 @@ use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Linkage, Module, ModuleError, ModuleReloc};
 
 use x86jit_core::cache::CompiledPtr;
+use x86jit_core::code_lifetime::{CodeUnit, UnitHold};
 use x86jit_core::jit_abi::{cpu_offsets, CpuOffsets, MAX_GUEST_ACCESS_DESCRIPTORS};
 use x86jit_core::x87::{FpMem, RawFpMem};
 use x86jit_core::GuestTrapSite;
 use x86jit_core::{
-    Backend, CachedBlock, IrBlock, IrRegion, MemConsistency, RegionCaps, ShutdownError,
+    Backend, CachedBlock, GuestUnit, IrBlock, IrRegion, MemConsistency, RegionCaps, ShutdownError,
     ShutdownReport, TierUpFinished, TierUpRequest, TierUpSubmit, TierUpUnit,
 };
 
@@ -3138,19 +3140,20 @@ fn lock_recovering<'a, T>(m: &'a std::sync::Mutex<T>, what: &str) -> std::sync::
 }
 
 /// Kind of compiled translation unit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompiledCodeKind {
-    Block,
-    Region,
-}
+pub use x86jit_core::GuestUnitKind as CompiledCodeKind;
 
 /// Published executable host range and the guest entry that produced it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CompiledCode {
     pub host_start: usize,
     pub host_len: u32,
+    /// The decode address: an offset into CS for a Machine unit, whose linear
+    /// address is `guest.linear`.
     pub guest_rip: u64,
     pub kind: CompiledCodeKind,
+    /// The unit's guest identity, as the compile request carried it.
+    pub guest: GuestUnit,
 }
 
 type Observer<T> = Arc<dyn Fn(T) + Send + Sync>;
@@ -3557,9 +3560,20 @@ struct PendingCode {
     instructions: Vec<x86jit_core::fault::InstructionFaultInfo>,
     guest_rip: u64,
     kind: CompiledCodeKind,
+    guest: GuestUnit,
 }
 
-type Publication<T> = Result<(T, Option<CompiledCode>), CompileError>;
+type Publication<T> = Result<(T, Option<Published>), CompileError>;
+
+/// A published unit whose observers have not been told yet.
+struct Published {
+    unit: CodeUnit,
+    code: CompiledCode,
+    /// Taken before registration when a lifecycle observer is installed, and
+    /// kept until its Publish callback returns: no other thread, and no
+    /// reentrant collection, can retire and release the unit under it.
+    hold: Option<UnitHold>,
+}
 
 /// The translation of a unit's IR into CLIF, given its builder, helpers and
 /// link-slot allocator; returns the guest RIP of each source location.
@@ -3571,6 +3585,7 @@ type Translate<'a> = Box<
 struct UnitSource<'a> {
     // Observer metadata follows the real guest entry, before any source location.
     kind: CompiledCodeKind,
+    guest: GuestUnit,
     guest_rip: u64,
     mxcsr_mode: u32,
     instructions: Vec<x86jit_core::fault::InstructionFaultInfo>,
@@ -3587,6 +3602,7 @@ struct Generated {
     instructions: Vec<x86jit_core::fault::InstructionFaultInfo>,
     guest_rip: u64,
     kind: CompiledCodeKind,
+    guest: GuestUnit,
     mxcsr_mode: u32,
 }
 
@@ -4437,6 +4453,7 @@ impl Shared {
     ) -> Result<T, CompileError> {
         let source = self.block_source(
             ir,
+            GuestUnit::block(ir),
             consistency,
             mmio,
             guest_base,
@@ -4446,9 +4463,11 @@ impl Shared {
         self.define_with_fault_info(source, finish)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn block_source<'a>(
         &'a self,
         ir: &'a IrBlock,
+        guest: GuestUnit,
         consistency: MemConsistency,
         mmio: Option<(u64, u64)>,
         guest_base: u64,
@@ -4461,6 +4480,7 @@ impl Shared {
         let icount_on = self.icount_on();
         Ok(UnitSource {
             kind: CompiledCodeKind::Block,
+            guest,
             guest_rip: ir.guest_start,
             mxcsr_mode,
             instructions: x86jit_core::fault::InstructionFaultInfo::for_block_with_split_stores(
@@ -4529,6 +4549,7 @@ impl Shared {
     ) -> Result<T, CompileError> {
         let source = self.region_source(
             region,
+            GuestUnit::region(region),
             consistency,
             mmio,
             guest_base,
@@ -4538,9 +4559,11 @@ impl Shared {
         self.define_with_fault_info(source, finish)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn region_source<'a>(
         &'a self,
         region: &'a IrRegion,
+        guest: GuestUnit,
         consistency: MemConsistency,
         mmio: Option<(u64, u64)>,
         guest_base: u64,
@@ -4553,6 +4576,7 @@ impl Shared {
         let icount_on = self.icount_on();
         Ok(UnitSource {
             kind: CompiledCodeKind::Region,
+            guest,
             guest_rip: region.entry,
             mxcsr_mode,
             instructions: region
@@ -4589,11 +4613,13 @@ impl Shared {
     fn compile_machine(
         &self,
         ir: &IrBlock,
+        guest: GuestUnit,
         consistency: MemConsistency,
         access_config: u64,
     ) -> Result<CompiledPtr, CompileError> {
         self.compile_machine_with(
             ir,
+            guest,
             consistency,
             access_config,
             self.foreground_publication(),
@@ -4624,17 +4650,19 @@ impl Shared {
     fn compile_machine_with<T>(
         &self,
         ir: &IrBlock,
+        guest: GuestUnit,
         consistency: MemConsistency,
         access_config: u64,
         finish: impl FnOnce(&Self, &mut Jit, PendingCode) -> Publication<T>,
     ) -> Result<T, CompileError> {
-        let source = self.machine_source(ir, consistency, access_config)?;
+        let source = self.machine_source(ir, guest, consistency, access_config)?;
         self.define_with_fault_info(source, finish)
     }
 
     fn machine_source<'a>(
         &'a self,
         ir: &'a IrBlock,
+        guest: GuestUnit,
         consistency: MemConsistency,
         access_config: u64,
     ) -> Result<UnitSource<'a>, CompileError> {
@@ -4653,9 +4681,15 @@ impl Shared {
         }
         let owned = x86jit_core::jit_abi::machine::direct_block(ir)
             .then(|| x86jit_core::jit_abi::machine::direct_unit_ir(ir));
+        // The request names the IR it carries (decision-35 §5).
+        debug_assert_eq!(
+            (guest.context, guest.decode_ip),
+            (ir.legacy_context, ir.guest_start)
+        );
         check_compile_allowed()?;
         Ok(UnitSource {
             kind: CompiledCodeKind::Block,
+            guest,
             guest_rip: owned.as_ref().unwrap_or(ir).guest_start,
             mxcsr_mode: 0,
             instructions: Vec::new(),
@@ -4683,9 +4717,16 @@ impl Shared {
             + 'a,
     ) -> Result<CompiledPtr, CompileError> {
         check_compile_allowed()?;
+        let mut guest = GuestUnit::region(&IrRegion {
+            entry: guest_rip,
+            blocks: Vec::new(),
+            has_loop: false,
+        });
+        guest.kind = kind;
         self.define_with_fault_info(
             UnitSource {
                 kind,
+                guest,
                 guest_rip,
                 mxcsr_mode,
                 instructions: Vec::new(),
@@ -4781,6 +4822,7 @@ impl Shared {
     ) -> Result<Generated, CompileError> {
         let UnitSource {
             kind,
+            guest,
             guest_rip,
             mxcsr_mode,
             instructions,
@@ -5159,6 +5201,7 @@ impl Shared {
             instructions,
             guest_rip,
             kind,
+            guest,
             mxcsr_mode,
         })
     }
@@ -5183,6 +5226,7 @@ impl Shared {
             instructions,
             guest_rip,
             kind,
+            guest,
             mxcsr_mode: _,
         } = generated;
         let ctx = &*spent.insert(ctx);
@@ -5272,6 +5316,7 @@ impl Shared {
                 instructions,
                 guest_rip,
                 kind,
+                guest,
             },
         )
     }
@@ -5315,13 +5360,13 @@ impl Shared {
     fn finalized_entry(jit: &mut Jit, code: &PendingCode) -> CompiledPtr {
         let address = jit.module.get_finalized_function(code.id);
         let unit = match jit.module.get_finalized_function_generation(code.id) {
-            Some(generation) => x86jit_core::code_lifetime::CodeUnit {
+            Some(generation) => CodeUnit {
                 generation,
                 host_start: address as usize,
                 host_len: code.code_len,
             },
             // The system provider retains code and has no per-extent identity.
-            None => x86jit_core::code_lifetime::CodeUnit::new(address as usize, code.code_len),
+            None => CodeUnit::new(address as usize, code.code_len),
         };
         let slots = jit
             .pending_slots
@@ -5338,6 +5383,7 @@ impl Shared {
                         host_len: code.code_len,
                         guest_rip: code.guest_rip,
                         kind: code.kind,
+                        guest: code.guest,
                     },
                     slots,
                 }
@@ -5351,7 +5397,7 @@ impl Shared {
         &self,
         entry: CompiledPtr,
         code: PendingCode,
-    ) -> Result<(CompiledPtr, CompiledCode), CompileError> {
+    ) -> Result<(CompiledPtr, Published), CompileError> {
         check_compile_allowed()?;
         let PendingCode {
             id: _,
@@ -5363,6 +5409,7 @@ impl Shared {
             instructions,
             guest_rip,
             kind,
+            guest,
         } = code;
         #[cfg(test)]
         let fail_registration = self.fail_compile_stage.load(Ordering::Relaxed) == 3;
@@ -5388,32 +5435,41 @@ impl Shared {
         {
             return self.exhaust_code_space().ok_or(CompileError::Unavailable);
         }
-        let entry = if entry.generation() == 0 {
-            self.lifetime.register(entry, code_len).entry()
+        let unit = if entry.generation() == 0 {
+            CodeUnit::new(entry.0 as usize, code_len)
         } else {
-            let unit = x86jit_core::code_lifetime::CodeUnit {
+            CodeUnit {
                 generation: entry.generation(),
                 host_start: entry.0 as usize,
                 host_len: code_len,
-            };
-            // SAFETY: finalized_entry obtained this fresh provider-owned identity;
-            // each PendingCode is consumed exactly once, after registration.
-            unsafe { self.lifetime.register_unit(unit) };
-            entry
+            }
         };
+        let observed = self.lifecycle_observer.lock().unwrap().is_some();
+        let hold = observed.then(|| self.lifetime.hold(unit.generation));
+        // SAFETY: the identity is new, or finalized_entry obtained it fresh from
+        // the provider; each PendingCode is consumed exactly once, after
+        // registration.
+        unsafe { self.lifetime.register_unit(unit) };
         Ok((
-            entry,
-            CompiledCode {
-                host_start: entry.0 as usize,
-                host_len: code_len,
-                guest_rip,
-                kind,
+            unit.entry(),
+            Published {
+                unit,
+                code: CompiledCode {
+                    host_start: entry.0 as usize,
+                    host_len: code_len,
+                    guest_rip,
+                    kind,
+                    guest,
+                },
+                hold,
             },
         ))
     }
 
-    fn observe(&self, code: CompiledCode) {
-        if let Some(unit) = self.lifetime.unit_at(code.host_start) {
+    fn observe(&self, published: Published) {
+        let Published { unit, code, hold } = published;
+        if hold.is_some() {
+            let _publishing = reclamation::Publishing::enter(unit);
             Self::notify_observer(
                 &self.lifecycle_observer,
                 CodeLifecycleEvent {
@@ -5423,6 +5479,7 @@ impl Shared {
                 },
             );
         }
+        drop(hold);
         Self::notify_observer(&self.observer, code);
     }
 
@@ -5536,11 +5593,12 @@ impl Shared {
         if let (Some(config), TierUpUnit::Block(ir)) =
             (Self::machine_request_config(req), &req.unit)
         {
-            return self.machine_source(ir, req.consistency, config);
+            return self.machine_source(ir, req.guest, req.consistency, config);
         }
         match &req.unit {
             TierUpUnit::Block(ir) => self.block_source(
                 ir,
+                req.guest,
                 req.consistency,
                 req.mmio,
                 req.guest_base,
@@ -5549,6 +5607,7 @@ impl Shared {
             ),
             TierUpUnit::Region(region) => self.region_source(
                 region,
+                req.guest,
                 req.consistency,
                 req.mmio,
                 req.guest_base,
@@ -6089,11 +6148,12 @@ impl Backend for JitBackend {
         ir: &IrBlock,
         consistency: MemConsistency,
         access_config: u64,
+        guest: GuestUnit,
     ) -> Option<CompiledPtr> {
         self.ensure_maintenance();
         let _time_compile = x86jit_core::time_stats::ForegroundCompileTimer::enter();
         self.shared
-            .compile_machine(ir, consistency, access_config)
+            .compile_machine(ir, guest, consistency, access_config)
             .ok()
     }
 
@@ -6910,6 +6970,7 @@ mod tests {
             CpuMode::Long64,
         )
         .expect("lift the block");
+        let guest = GuestUnit::block(&ir);
         TierUpRequest {
             precise_split_stores: false,
             mxcsr_mode: 0,
@@ -6920,6 +6981,7 @@ mod tests {
             guest_base: 0,
             spans: vec![(ENTRY, CODE.len() as u32)],
             epoch: 0,
+            guest,
         }
     }
 
