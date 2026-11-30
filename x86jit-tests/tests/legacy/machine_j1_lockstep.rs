@@ -864,6 +864,9 @@ pub(crate) fn add(total: &mut MachineJitCounters, c: MachineJitCounters) {
     }
     total.compiled_retired_cpl3 += c.compiled_retired_cpl3;
     total.paged_entries += c.paged_entries;
+    for (t, s) in total.chained_defers.iter_mut().zip(c.chained_defers) {
+        *t += s;
+    }
 }
 
 pub(crate) const MODES: [MachineJitMode; 4] = [

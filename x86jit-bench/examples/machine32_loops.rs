@@ -4,6 +4,7 @@
 //! protected16 paths only); the default is I80386.
 //! farcall uses MACHINE32_FAR_INTERVAL guest instructions per call (default 25).
 //! farseg reloads DS/ES and calls far in protected16 or paged V86.
+//! popds (Segmented paths) chains into a block whose POP DS defers.
 //! segmix mirrors a PC-class embedder's 16-bit protected and V86 body: per 25
 //! retired, one DS and one ES reload, a near and a far CALL/RET pair (the far
 //! callee in a second code segment) and three memory operands.
@@ -104,7 +105,7 @@ const PATHS: [&str; 28] = [
     "machine-protected32seg-bg",
     "machine-paged-v86-bg",
 ];
-const WORKS: [&str; 7] = [
+const WORKS: [&str; 8] = [
     "register",
     "memory",
     "callret",
@@ -112,6 +113,7 @@ const WORKS: [&str; 7] = [
     "farcall",
     "segmix",
     "cr3switch",
+    "popds",
 ];
 
 fn cr3_interval() -> u64 {
@@ -160,6 +162,12 @@ fn code(work: &str, real: bool) -> Vec<u8> {
             0xf6,
             0xf4,
         ],
+        // xj-to9.108: PUSH DS; INC A; JMP next; next: INC B; POP DS; DEC DI;
+        // JNZ start. The JMP chains into the block whose POP DS defers (a
+        // segment load) under the identity its slot was filled with
+        // (decision-34 §7, J5a note 8). Segmented paths only; the same bytes
+        // in 16- and 32-bit code.
+        "popds" => vec![0x1e, 0x40, 0xeb, 0x00, 0x43, 0x1f, 0x4f, 0x75, 0xf7, 0xf4],
         // CALL sub; DEC DI; JNZ start; HLT; sub: INC A; RET.
         "callret" if real => vec![0xe8, 4, 0, 0x4f, 0x75, 0xfa, 0xf4, 0x40, 0xc3],
         "callret" => vec![0xe8, 4, 0, 0, 0, 0x4f, 0x75, 0xf8, 0xf4, 0x40, 0xc3],
@@ -558,6 +566,7 @@ fn main() {
                 let seg16 = path.contains("protected16") || path.contains("paged16");
                 let seg32 = path.contains("32seg");
                 if ((base_work == "farseg" || base_work == "segmix") && !seg16 && !seg32 && !v86)
+                    || (base_work == "popds" && !seg16 && !seg32)
                     || (base_work == "segmix" && sliced)
                     || (base_work == "cr3switch"
                         && (!path.starts_with("machine-paged32") || path.contains("-cpl3")))
@@ -633,6 +642,7 @@ fn main() {
                     "farcall" => farcall_interval(),
                     "segmix" => 25,
                     "cr3switch" => 7,
+                    "popds" => 7,
                     _ => 5,
                 }) * n
                     // Three more at each CR3 load.

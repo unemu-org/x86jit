@@ -131,6 +131,12 @@ pub struct MachineJitCounters {
     pub no_unit_retired: [u64; NO_UNITS],
     /// Steps compiled string singletons took (xj-to9.76), one per element.
     pub string_steps: u64,
+    /// DEFERs in a chained Segmented block (decision-34 §7, J5a note 8):
+    /// whose rest the interpreter walked in the same turn, every proof of
+    /// it the live caches' (`stale_proofs`), and those that ended the turn
+    /// at the deferred instruction instead. Counted only with test-hooks;
+    /// zero without.
+    pub chained_defers: [u64; 2],
 }
 
 /// Entry refusals (`MachineJitCounters::refusals`): E2's class tests, then
@@ -1311,6 +1317,38 @@ fn fill_slot(
         });
 }
 
+/// Decision-34 §7 (J5a note 8): whether the rest of a chained Segmented
+/// block's IR, from its deferred instruction `c` on, holds a segment proof
+/// the live cache no longer gives. The slot's IR was lifted under the caches
+/// of the turn that filled it, and what its lift bakes of them is exactly its
+/// `SegmentedAddress` proofs (`flat32::specialize_segments`): an unpaged
+/// lift's of every segment, a paged lift's of CS and SS
+/// (`paging::State::baked`), none of a segment an earlier instruction of
+/// the block reloads. CS cannot change in a chain and the key flags are the
+/// edge's. Walking an IR whose remaining proofs equal the live ones is
+/// equivalent to walking the IR a resolve would lift now.
+#[cold]
+#[inline(never)]
+fn stale_proofs(cpu: &CpuState, ir: &IrBlock, c: u64) -> bool {
+    ir.ops[machine_jit::instruction_op(ir, c)..]
+        .iter()
+        .any(|op| match *op {
+            IrOp::Legacy(crate::legacy::LegacyOp::SegmentedAddress {
+                segment,
+                access,
+                proof,
+                ..
+            }) => {
+                proof
+                    != crate::legacy::SegmentAccessProof::new(
+                        cpu.legacy.segments[segment as usize],
+                        access,
+                    )
+            }
+            _ => false,
+        })
+}
+
 /// The bytes a compiled unit of `ir` depends on: its bus span minus the live
 /// fields it reads live (decision-27 §3.1), so a store absorbed by a field
 /// keeps the unit.
@@ -2125,15 +2163,31 @@ impl Vcpu {
         // turn, which the unit's key does not name; the caches may have
         // changed since (a segment load, a task's other stack). Its compiled
         // code read them live, but its baked SS proof (and an unpaged lift's
-        // DS, ES, FS and GS proofs) need not hold now, so the interpreter does
-        // not walk its rest. The completed prefix ends the turn at the
+        // DS, ES, FS and GS proofs) need not hold now. When a proof of its
+        // rest differs from the live one (`stale_proofs`), the interpreter
+        // does not walk that rest: the completed prefix ends the turn at the
         // deferred instruction, and the next turn resolves the block there
-        // under the live identity.
-        if code == RET_MACHINE_DEFER && context.segment_class == crate::SegmentClass::Segmented {
+        // under the live identity. Otherwise the rest is walked in this turn.
+        if code == RET_MACHINE_DEFER
+            && context.segment_class == crate::SegmentClass::Segmented
+            && stale_proofs(&self.cpu, &last, ordinal & !HELPER_DEFER)
+        {
             let result = self.chained_defer(&last, ordinal);
             self.count_privilege(paged, cpl, before);
             return Some((result, Some(Chain { prefix, ir: last })));
         }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if code == RET_MACHINE_DEFER && context.segment_class == crate::SegmentClass::Segmented {
+            let execution = self.legacy_execution.as_mut().unwrap();
+            execution.machine_jit.counters().chained_defers[0] += 1;
+        }
+        // xj-to9.76: no chain enters a string singleton (`STRING_EDGE` equals
+        // no chain's edge), whose deferred element would walk the slot's IR
+        // (`string_result`) as a stale chained DEFER would.
+        assert!(
+            code != RET_MACHINE_STRING,
+            "a chain entered a string singleton"
+        );
         // §4.4: a DEFER's suffix serves its transfers for the last block.
         if let Some(hook) = hook {
             hook.advance(&last, 0);
@@ -2151,10 +2205,11 @@ impl Vcpu {
         Some((result, Some(Chain { prefix, ir: last })))
     }
 
-    /// `RET_MACHINE_DEFER` at `ordinal` of a chained Segmented block (decision-34
-    /// §7, J5a): its `ordinal` completed instructions end the turn, with RIP
-    /// at the deferred instruction, as a STOP does; nothing of that
-    /// instruction committed (decision-30 §3).
+    /// `RET_MACHINE_DEFER` at `ordinal` of a chained Segmented block whose
+    /// rest holds a proof the live caches no longer give (decision-34 §7,
+    /// J5a note 8, `stale_proofs`): its `ordinal` completed instructions end
+    /// the turn, with RIP at the deferred instruction, as a STOP does;
+    /// nothing of that instruction committed (decision-30 §3).
     #[cold]
     #[inline(never)]
     fn chained_defer(&mut self, ir: &IrBlock, ordinal: u64) -> Compiled {
@@ -2183,6 +2238,10 @@ impl Vcpu {
         counters.defers_at_zero += u64::from(c == 0);
         counters.compiled_retired += c;
         census(counters, CHAIN_END_DEFER);
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            counters.chained_defers[1] += 1;
+        }
         Compiled::Done {
             count: c,
             stop: true,

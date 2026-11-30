@@ -231,8 +231,12 @@ Decision-31's chains apply unchanged inside a code segment:
   target unit's key therefore names the same CS cache as the source's: the slot was filled from a
   turn under the source's CS.
 - **Segment loads end chains** (BOUNDARY_CONTEXT, §5), so the dispatcher's identity is never
-  stale when it next resolves. The data-segment lowering does not depend on the identity, so this
-  is a bookkeeping rule, not a correctness one.
+  stale when it next resolves. Compiled code reads the data and stack caches live, so for
+  compiled code this is a bookkeeping rule. It is not one for a chained block's IR: the slot holds
+  the IR of the turn that filled it, whose baked SS proof (and, unpaged, DS, ES, FS and GS proofs)
+  describe that turn's caches, and a DEFER in the chained block walks the rest of that IR. A
+  chained DEFER therefore walks on only while every proof of that rest is the one the live cache
+  gives, and otherwise ends the turn at the deferred instruction (J5a notes 8 and 9).
 - **SS loads, the STI and MOV SS shadows, and V86 POPF and STI** end turns as they do today
   (decision-31 chain-end reasons).
 
@@ -667,7 +671,8 @@ question.
    Flat32's IR bakes no cache that varies, so J2-J4 never met it. Now a DEFER in a chained
    Segmented block ends the turn with its completed prefix and RIP at the deferred instruction
    (`Vcpu::chained_defer`, as a STOP does), and the next turn resolves the block there under
-   the live identity. The witness (`a_chained_block_defers_under_the_live_segment_caches`):
+   the live identity (since note 9 only when a proof of the rest is stale). The witness
+   (`a_chained_block_defers_under_the_live_segment_caches`):
    a routine called under one SS, then under a second SS with ESP 00508E7Eh (SP past the first
    one's limit, the upper half non-zero), whose chained block pops AX and DX compiled and
    defers at POP DS; the same after a DS reload, deferring at a locked XCHG, which exchanged
@@ -683,3 +688,40 @@ question.
    `a_16_bit_stack_ignores_the_upper_halves_of_esp_and_ebp` runs PUSH and POP of every data
    segment register, POP r16, near CALL and RET, RETF imm, [BP+x], [BP+SI] and ENTER/LEAVE
    with ESP's and EBP's upper halves non-zero under SS.B = 0, expand-up and expand-down.
+9. **A chained DEFER walks on under unchanged proofs (xj-to9.108).** Note 8 ended the turn at
+   every chained Segmented DEFER, stale or not, so a hot loop whose chained block holds a POP
+   DS, a MOV Sreg or a locked operand paid a second turn, a resolve and a walk of the deferred
+   rest on every iteration. What a Segmented lift bakes of the data and stack caches is exactly
+   its `SegmentedAddress` proofs (`flat32::specialize_segments`: an unpaged lift's of every
+   segment, a paged lift's of CS and SS, none of a segment an earlier instruction of the block
+   reloads), and the interpreter's walk of such an operand reads only the proof. The dispatcher
+   now compares each proof of the rest, from the deferred instruction on, with the one the live
+   cache gives (`stale_proofs`, cold, after the chain's guard is dropped: it reads the IR the
+   turn holds, not the slot's descriptor) and ends the turn only when one differs; otherwise
+   the rest is walked in the turn as for any DEFER. CS cannot change in a chain, and the key
+   flags are the edge's. A paged DS reload therefore walks on (its lift checks DS live) and an
+   unpaged one ends the turn. Measured (release, macOS arm64, host instructions per step,
+   median of rounds 2-4 of 2 M iterations), the new `popds` workload (PUSH DS; INC AX; JMP
+   next; next: INC BX; POP DS; DEC DI; JNZ, the JMP chaining into the deferring block):
+   `machine-protected16-bg` 891.9 -> 775.6 (−13.0 %), `machine-paged16-cpl3-bg` 1163.0 ->
+   1026.2 (−11.8 %), `machine-protected32seg-bg` 897.1 -> 780.6 (−13.0 %); interpreted
+   `machine-protected16` and `machine-paged16-cpl3` unchanged. The register, memory and callret
+   cells of every Segmented, Flat32, real16 and big-real `-bg` path within ±0.01 %. A first cut
+   that kept the caches in `MachineTarget` and tested them before the guard dropped raised every
+   compiled `-bg` cell by 0.2 host instructions per step (one more instruction in the chain
+   loop, from register allocation), as note 5's first cut did. A chained string result, which
+   the edge already excludes (`STRING_EDGE`), is now a release check. Witnesses:
+   `a_chained_block_defers_under_the_live_segment_caches` and
+   `a_chained_pop_ds_reads_the_selector_from_the_live_stack` assert per variant (model, paged,
+   CPL, data or upper half) that a chained DEFER ended its turn (`chained_defers[1]`), but the
+   paged DS reload, which asserts none did; each such variant fails when the rest is walked
+   instead (checked by reverting the end of the turn: 36 of 36 fail, the four paged DS reloads
+   and the eight one-stack variants pass).
+   `a_chained_defer_walks_on_under_an_unchanged_identity`: six calls through a chained block
+   deferring at POP DS on one stack walk on in the turn
+   (`chained_defers[0]` > 0, none ended) and the same block after MOV SS to another stack ends
+   it, unpaged and paged, CPL 0 and 3, on the 386 and 486, in lockstep.
+   `a_stale_proof_after_the_deferred_instruction_ends_the_turn`: after an ES reload (base 6000h
+   to 6004h) a chained XCHG defers under a DS proof that holds while the only stale proof is a
+   later MOV's ES one; unpaged the turn ends, paged (ES checked live) it walks on. It fails in
+   lockstep when only the deferred instruction's proofs are tested.

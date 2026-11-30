@@ -1766,7 +1766,7 @@ pub(crate) fn expand_up_access(
 
 /// A protected operand's inclusive offset range and wrapping linear base.
 /// The retained context stamp guards the entire source cache (decision-27).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SegmentAccessProof {
     lower: u64,
     upper: u32,

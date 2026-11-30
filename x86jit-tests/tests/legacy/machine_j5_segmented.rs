@@ -1460,46 +1460,196 @@ fn second_stack_program(rpl: u16, data: bool) -> Vec<u8> {
 /// in, not under the one the slot's IR was lifted with: POP DS at SP 8E7Eh
 /// is within SS2's limit (80386 PRM §17.1.3; SDM Vol 2B POP, "Operation"),
 /// and an XCHG after a DS reload exchanges through the new DS cache (an
-/// unpaged lift bakes the data caches too).
+/// unpaged lift bakes the data caches too). Each variant asserts that a
+/// chained DEFER ended its turn on the changed identity
+/// (`chained_defers[1]`), and each fails when the rest is walked instead
+/// (xj-to9.108), but the paged DS reload: its identity names CS and SS only,
+/// and the rest is walked in the turn (decision-34 §7, J5a note 8).
 #[test]
 fn a_chained_block_defers_under_the_live_segment_caches() {
-    let mut forced = MachineJitCounters::default();
     for (model, data) in MODELS.into_iter().flat_map(|m| [(m, false), (m, true)]) {
         for paged in [false, true] {
             for (name, setup) in setups(paged) {
                 let rpl = if setup.user { 3 } else { 0 };
                 let code = second_stack_program(rpl, data);
-                let second = |vm: &Vm, cpu: &mut Vcpu| {
-                    let dpl = u16::from(cpu.cpu.legacy.cpl) << 5;
-                    fixture::descriptor(vm, GDT + u64::from(SS2), 0x7000, 0xffff, 0x93 | dpl);
-                };
-                for (subject, chain_off) in SUBJECTS {
-                    let setup = Setup { chain_off, ..setup };
-                    for budget in [1u64, 7, 1000] {
-                        let what = format!(
-                            "second stack data={data} {name} {model:?} {subject:?} chain_off={chain_off} budget={budget}"
-                        );
-                        let (c, stop) = run(
-                            model,
-                            &code,
-                            ENV,
-                            setup,
-                            subject,
-                            &mut |_| budget,
-                            &second,
-                            &what,
-                        );
-                        ended(&stop, setup, &what);
-                        if subject == Subject::Mode(MachineJitMode::Forced) && !chain_off {
-                            add(&mut forced, c);
-                        }
-                    }
+                let what = format!("second stack data={data} {name} {model:?}");
+                let forced = chained_defer_variant(model, &code, setup, &second_stack, &what);
+                // A paged identity names CS and SS only (`paging::State::baked`):
+                // after a DS reload the slot's IR checks DS live, and its rest
+                // is walked in the turn. Every other variant changed what the
+                // slot's IR baked, and its DEFER ended the turn.
+                if data && paged {
+                    assert_eq!(forced.chained_defers[1], 0, "{what}: {forced:?}");
+                } else {
+                    assert!(forced.chained_defers[1] > 0, "{what}: {forced:?}");
                 }
+                // The calls before the change defer under the slot's identity.
+                assert!(forced.chained_defers[0] > 0, "{what}: {forced:?}");
+                assert!(forced.compiled_retired > 0, "{what}: {forced:?}");
             }
         }
     }
-    assert!(forced.chained > 0, "{forced:?}");
-    assert!(forced.compiled_retired > 0, "{forced:?}");
+}
+
+/// [`SS2`]'s descriptor at the CPL.
+fn second_stack(vm: &Vm, cpu: &mut Vcpu) {
+    let dpl = u16::from(cpu.cpu.legacy.cpl) << 5;
+    fixture::descriptor(vm, GDT + u64::from(SS2), 0x7000, 0xffff, 0x93 | dpl);
+}
+
+/// One variant of a chained-defer witness: `code` with `extra` in lockstep
+/// under every subject, chains on and off, at budgets 1, 7 and 1000; the
+/// Forced counters with chains on.
+fn chained_defer_variant(
+    model: CpuModel,
+    code: &[u8],
+    setup: Setup,
+    extra: &dyn Fn(&Vm, &mut Vcpu),
+    what: &str,
+) -> MachineJitCounters {
+    let mut forced = MachineJitCounters::default();
+    for (subject, chain_off) in SUBJECTS {
+        let setup = Setup { chain_off, ..setup };
+        for budget in [1u64, 7, 1000] {
+            let what = format!("{what} {subject:?} chain_off={chain_off} budget={budget}");
+            let (c, stop) = run(
+                model,
+                code,
+                ENV,
+                setup,
+                subject,
+                &mut |_| budget,
+                extra,
+                &what,
+            );
+            ended(&stop, setup, &what);
+            if subject == Subject::Mode(MachineJitMode::Forced) && !chain_off {
+                add(&mut forced, c);
+            }
+        }
+    }
+    forced
+}
+
+/// Six calls of `b: push ds; push dx; push ax; pop ax; pop dx; pop ds; ret`
+/// through `a: add ax, 1; jmp b` on one stack: the shape of
+/// [`second_stack_program`] without the stack change.
+fn one_stack_program() -> Vec<u8> {
+    let mut a = CodeAssembler::new(16).unwrap();
+    let mut top = a.create_label();
+    let mut sub = a.create_label();
+    let mut next = a.create_label();
+    a.mov(cx, 6u32).unwrap();
+    a.set_label(&mut top).unwrap();
+    a.call(sub).unwrap();
+    a.loop_(top).unwrap();
+    a.hlt().unwrap();
+    a.set_label(&mut sub).unwrap();
+    a.add(ax, 1).unwrap();
+    a.jmp(next).unwrap();
+    a.set_label(&mut next).unwrap();
+    a.push(ds).unwrap();
+    a.push(dx).unwrap();
+    a.push(ax).unwrap();
+    a.pop(ax).unwrap();
+    a.pop(dx).unwrap();
+    a.pop(ds).unwrap();
+    a.ret().unwrap();
+    a.assemble(ENTRY).unwrap()
+}
+
+/// Decision-34 §7 (J5a note 8): a DEFER in a chained Segmented block whose
+/// slot was filled under the live identity walks the rest of its block in
+/// the same turn (`chained_defers[0]`), and none ends a turn
+/// (`chained_defers[1]`): the POP DS reloads the same cache. After MOV SS to
+/// another stack ([`second_stack_program`]) the same DEFER ends the turn.
+/// Both in lockstep with the interpreter, unpaged and paged, CPL 0 and 3.
+#[test]
+fn a_chained_defer_walks_on_under_an_unchanged_identity() {
+    for model in MODELS {
+        for paged in [false, true] {
+            for (name, setup) in setups(paged) {
+                let what = format!("one stack {name} {model:?}");
+                let forced =
+                    chained_defer_variant(model, &one_stack_program(), setup, &nothing, &what);
+                assert!(forced.chained_defers[0] > 0, "{what}: {forced:?}");
+                assert_eq!(forced.chained_defers[1], 0, "{what}: {forced:?}");
+                let rpl = if setup.user { 3 } else { 0 };
+                let what = format!("changed stack {name} {model:?}");
+                let forced = chained_defer_variant(
+                    model,
+                    &second_stack_program(rpl, false),
+                    setup,
+                    &second_stack,
+                    &what,
+                );
+                assert!(forced.chained_defers[1] > 0, "{what}: {forced:?}");
+            }
+        }
+    }
+}
+
+/// `call a` three times, then MOV ES to the second [`MANY`] selector (base
+/// 6004h, ES's was 6000h), a store of 1234h at ES:[10h] and three more
+/// calls; `a: add ax, 1; jmp b`, `b: inc bx; xchg [10h], ax; mov si,
+/// es:[10h]; add di, si; ret`. The JMP chains A into B; the XCHG defers (a
+/// locked operand) under a DS proof that still holds, and the only stale
+/// proof of the rest is the later MOV's ES one.
+fn later_stale_program(rpl: u16) -> Vec<u8> {
+    let mut a = CodeAssembler::new(16).unwrap();
+    let mut first = a.create_label();
+    let mut second = a.create_label();
+    let mut sub = a.create_label();
+    let mut next = a.create_label();
+    a.mov(cx, 3u32).unwrap();
+    a.set_label(&mut first).unwrap();
+    a.call(sub).unwrap();
+    a.loop_(first).unwrap();
+    a.mov(dx, u32::from((MANY + 8) | rpl)).unwrap();
+    a.mov(es, dx).unwrap();
+    a.mov(word_ptr(0x10).es(), 0x1234u32).unwrap();
+    a.mov(cx, 3u32).unwrap();
+    a.set_label(&mut second).unwrap();
+    a.call(sub).unwrap();
+    a.loop_(second).unwrap();
+    a.hlt().unwrap();
+    a.set_label(&mut sub).unwrap();
+    a.add(ax, 1).unwrap();
+    a.jmp(next).unwrap();
+    a.set_label(&mut next).unwrap();
+    a.inc(bx).unwrap();
+    a.xchg(word_ptr(0x10), ax).unwrap();
+    a.mov(si, word_ptr(0x10).es()).unwrap();
+    a.add(di, si).unwrap();
+    a.ret().unwrap();
+    a.assemble(ENTRY).unwrap()
+}
+
+/// Decision-34 §7 (J5a note 9): `stale_proofs` tests every proof of the
+/// rest a chained DEFER would walk, not only the deferred instruction's. An
+/// unpaged lift baked ES, so after the ES reload the chained XCHG's DEFER
+/// ends the turn, and the later MOV reads ES:[10h] at the new base (SDM
+/// Vol 3A §3.4.3: a segment register load replaces the cache). A paged lift
+/// checks ES live, and the rest is walked in the turn. In lockstep,
+/// unpaged and paged, CPL 0 and 3, on the 386 and 486.
+#[test]
+fn a_stale_proof_after_the_deferred_instruction_ends_the_turn() {
+    for model in MODELS {
+        for paged in [false, true] {
+            for (name, setup) in setups(paged) {
+                let rpl = if setup.user { 3 } else { 0 };
+                let what = format!("later stale {name} {model:?}");
+                let forced =
+                    chained_defer_variant(model, &later_stale_program(rpl), setup, &nothing, &what);
+                if paged {
+                    assert_eq!(forced.chained_defers[1], 0, "{what}: {forced:?}");
+                } else {
+                    assert!(forced.chained_defers[1] > 0, "{what}: {forced:?}");
+                }
+                assert!(forced.chained_defers[0] > 0, "{what}: {forced:?}");
+            }
+        }
+    }
 }
 
 /// A third stack segment: base 10000h, limit FFFFh.
@@ -1543,49 +1693,32 @@ fn pop_ds_routine_program(rpl: u16, upper: u32) -> Vec<u8> {
 /// read its selector at the old stack's address, found zero and loaded a
 /// null DS. Unpaged and paged, CPL 0 and 3, ESP's upper half zero and
 /// 0050h; DS must be the pushed selector (SDM Vol 2B POP, "Operation").
+/// Each variant asserts that a chained DEFER ended its turn
+/// (`chained_defers[1]`), and each fails when the rest is walked instead.
 #[test]
 fn a_chained_pop_ds_reads_the_selector_from_the_live_stack() {
-    let mut forced = MachineJitCounters::default();
     for model in MODELS {
         for paged in [false, true] {
             for (name, setup) in setups(paged) {
                 let rpl = if setup.user { 3 } else { 0 };
                 for upper in [0u32, 0x0050_0000] {
                     let code = pop_ds_routine_program(rpl, upper);
-                    let stacks = |vm: &Vm, cpu: &mut Vcpu| {
-                        let dpl = u16::from(cpu.cpu.legacy.cpl) << 5;
-                        let cache = &mut cpu.cpu.legacy.segments[SegmentId::Ss as usize];
-                        cache.base = 0xc000;
-                        cache.limit = 0xffff;
-                        fixture::descriptor(vm, GDT + u64::from(SS), 0xc000, 0xffff, 0x93 | dpl);
-                        fixture::descriptor(vm, GDT + u64::from(SS3), 0x1_0000, 0xffff, 0x93 | dpl);
-                    };
-                    for (subject, chain_off) in SUBJECTS {
-                        let setup = Setup { chain_off, ..setup };
-                        for budget in [1u64, 7, 1000] {
-                            let what = format!(
-                                "pop ds {name} {model:?} upper={upper:#x} {subject:?} chain_off={chain_off} budget={budget}"
-                            );
-                            let (c, stop) = run(
-                                model,
-                                &code,
-                                ENV,
-                                setup,
-                                subject,
-                                &mut |_| budget,
-                                &stacks,
-                                &what,
-                            );
-                            ended(&stop, setup, &what);
-                            if subject == Subject::Mode(MachineJitMode::Forced) && !chain_off {
-                                add(&mut forced, c);
-                            }
-                        }
-                    }
+                    let what = format!("pop ds {name} {model:?} upper={upper:#x}");
+                    let forced = chained_defer_variant(model, &code, setup, &pop_ds_stacks, &what);
+                    assert!(forced.chained_defers[1] > 0, "{what}: {forced:?}");
+                    assert!(forced.compiled_retired > 0, "{what}: {forced:?}");
                 }
             }
         }
     }
-    assert!(forced.chained > 0, "{forced:?}");
-    assert!(forced.compiled_retired > 0, "{forced:?}");
+}
+
+/// SS at base C000h, limit FFFFh, and [`SS3`]'s descriptor, at the CPL.
+fn pop_ds_stacks(vm: &Vm, cpu: &mut Vcpu) {
+    let dpl = u16::from(cpu.cpu.legacy.cpl) << 5;
+    let cache = &mut cpu.cpu.legacy.segments[SegmentId::Ss as usize];
+    cache.base = 0xc000;
+    cache.limit = 0xffff;
+    fixture::descriptor(vm, GDT + u64::from(SS), 0xc000, 0xffff, 0x93 | dpl);
+    fixture::descriptor(vm, GDT + u64::from(SS3), 0x1_0000, 0xffff, 0x93 | dpl);
 }
