@@ -95,8 +95,12 @@ fn segment_classes_keep_their_singleton_refusals() {
                 );
             }
             if matches!(name, "pushf" | "popf" | "string") {
-                assert_eq!(c.entries, 0, "{shape} {name}: {c:?}");
-                assert!(turns > 0, "{shape} {name}");
+                if shape == "paged-v86" && name != "string" {
+                    assert!(c.entries > 0, "{shape} {name}: {c:?}");
+                } else {
+                    assert_eq!(c.entries, 0, "{shape} {name}: {c:?}");
+                    assert!(turns > 0, "{shape} {name}");
+                }
             }
         }
     }

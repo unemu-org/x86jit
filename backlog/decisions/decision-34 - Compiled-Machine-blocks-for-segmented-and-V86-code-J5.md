@@ -997,3 +997,15 @@ Decision-30 §3 lists LEAVE as compiled. The notes above that leave it interpret
 admitted Segmented and Direct blocks no longer hold for LEAVE: its stack offset is masked by
 the stack width of the context (SS.B), the read precedes both register writes, and every
 refusal defers to the interpreter (xj-to9.129). ENTER stays a defer.
+
+## Implementation note (2026-12-01, J5c remaining segmix cost)
+
+**MEASURED:** `machine-paged-v86-bg` segmix is about 423 host instructions per
+retired instruction against the stage's 400 ceiling. Removing one of its two
+inline MOV segment reloads measured 422.97 → 422.70; removing both, and hence
+their native boundary and redispatch, measured 378.83. Roughly 1,100 host
+instructions per loop remain attributable to reloads and boundary redispatch;
+reaching 400 requires saving about 575 per loop. MOV/POP segment cache writes
+already inline; dispatcher re-entry remains work (xj-to9.137). The maintainer
+accepted a ceiling of 430 for this cell on 2026-12-01; the rest of the stage is
+unchanged.

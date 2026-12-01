@@ -4668,8 +4668,9 @@ impl Shared {
     ) -> Result<UnitSource<'a>, CompileError> {
         // Flat32 (decision-30, decision-32), real-mode Direct blocks of the
         // 80386 and the Intel486 (decision-34 §2, J5d), their unpaged
-        // Checked blocks, big real and V86 (J5e), and their protected-mode
-        // Segmented blocks, paged or not (J5a).
+        // Checked blocks, big real and V86 (J5e), paged V86 ordinary blocks
+        // and flag singletons (J5c), and protected-mode Segmented blocks,
+        // paged or not (J5a).
         if ir
             .legacy_context
             .is_none_or(|c| c.segment_class != x86jit_core::SegmentClass::Flat32)

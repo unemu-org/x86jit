@@ -125,7 +125,10 @@ impl World {
     }
 
     fn build(&self) -> (Vm, Vcpu) {
-        let mut vm = Vm::new(VmConfig::flat(MEMORY as u64));
+        self.build_on(Vm::new(VmConfig::flat(MEMORY as u64)))
+    }
+
+    fn build_on(&self, mut vm: Vm) -> (Vm, Vcpu) {
         vm.set_cpu_model(self.model);
         if let Some(page) = self.mmio_page {
             let at = page as usize * 0x1000;
@@ -740,5 +743,126 @@ fn a_v86_iret_at_iopl_3_matches_the_transaction_path() {
         world.v86 = vec![0x6a, 0x02, 0x0e, 0x68, 0x07, 0x00, 0xcf, 0x43, 0xeb, 0xf6];
         world.eflags = 0x23002;
         parity(&world, &stepwise());
+    }
+}
+
+/// Decision-34 §6: V86 -> ring 0 -> V86, including denied INT and
+/// IOPL-sensitive instructions, IRQ and TF boundaries (SDM Vol 3B
+/// §§23.2.7, 23.3.1.1; 80386 PRM §§15.3.2, 15.4).
+#[test]
+fn compiled_paged_v86_monitor_round_trips_match_the_interpreter() {
+    use super::machine_j1_lockstep::{same, same_memory, Subject};
+    use x86jit_core::MachineJitMode;
+    use x86jit_cranelift::JitBackend;
+    for model in [CpuModel::I80386, CpuModel::I80486Dx] {
+        for iopl in [0, 3] {
+            for (variant, subject) in [
+                Subject::Mode(MachineJitMode::Forced),
+                Subject::Mode(MachineJitMode::Delayed(2)),
+                Subject::Background(2),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut world = World::new(model, true);
+                // INC BX; CLI; STI; INT 21h; PUSHF; POPF; JMP back.
+                // The monitor skips two-byte instructions, so CLI/STI and
+                // flag transfers are padded with NOPs for denied delivery.
+                world.v86 = vec![
+                    0x43, 0xfa, 0x90, 0xfb, 0x90, 0xcd, 0x21, 0x9c, 0x90, 0x9d, 0x90, 0xff, 0x06,
+                    0, 0, 0xeb, 0xef,
+                ];
+                // The monitor changes a data PTE and a PDE's table frame.
+                // Variant 0 keeps stale entries, 1 uses INVLPG, 2 switches
+                // CR3 between two directories (SDM Vol 3A §§5.10.2, 5.10.4).
+                let mut a = iced_x86::code_asm::CodeAssembler::new(32).unwrap();
+                use iced_x86::code_asm::{byte_ptr, cr3, dword_ptr, eax};
+                a.push(eax).unwrap();
+                a.xor(dword_ptr(PT + 4 * 0x51), 0x1000).unwrap();
+                a.mov(eax, cr3).unwrap();
+                a.xor(dword_ptr(eax), 0x5a000).unwrap();
+                if variant == 1 {
+                    a.invlpg(byte_ptr(0x51000)).unwrap();
+                }
+                if variant == 2 {
+                    a.xor(eax, 0x5000).unwrap();
+                    a.mov(cr3, eax).unwrap();
+                }
+                a.pop(eax).unwrap();
+                world.monitor = monitor(&a.assemble(0).unwrap());
+                world.eflags = 0x20202 | (iopl << 12);
+                let mut ms = [subject, Subject::Mode(MachineJitMode::Off)].map(|mode| {
+                    let mut vm = Vm::with_backend(
+                        VmConfig::flat(MEMORY as u64),
+                        Box::new(JitBackend::new()),
+                    );
+                    match mode {
+                        Subject::Mode(mode) => vm.set_machine_jit_for_test(mode),
+                        Subject::Background(t1) => {
+                            vm.set_machine_jit_for_test(MachineJitMode::Off);
+                            vm.set_tier_up_after(Some(t1));
+                            vm.set_tier_up_background(true);
+                        }
+                    }
+                    let (vm, cpu) = world.build_on(vm);
+                    let mut table = vec![0; 4096];
+                    vm.read_bytes(PT, &mut table).unwrap();
+                    vm.write_bytes(0x58000, &table).unwrap();
+                    vm.write_bytes(0x4000, &0x2027u32.to_le_bytes()).unwrap();
+                    (vm, cpu)
+                });
+                // Enter a publication before TF can keep later turns interpreted.
+                // Every wait turn still compares the complete machines.
+                if matches!(subject, Subject::Background(_)) {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    loop {
+                        let results = ms.each_mut().map(|(vm, cpu)| {
+                            cpu.run_steps(vm, 64, StepOptions::default()).unwrap()
+                        });
+                        assert_eq!(format!("{:?}", results[0]), format!("{:?}", results[1]));
+                        same(&ms[0].1, &ms[1].1, "V86 publication wait");
+                        same_memory(
+                            &ms[0].0,
+                            &ms[1].0,
+                            &[(0, MEMORY as u64)],
+                            "V86 publication RAM",
+                        );
+                        if ms[0].1.machine_jit_counters_for_test().compiled_retired > 0 {
+                            break;
+                        }
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "{model:?} {iopl}: no background publication entered"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                for call in 0..96 {
+                    if call == 32 {
+                        for (_, cpu) in &mut ms {
+                            cpu.inject_irq(0x20);
+                        }
+                    }
+                    if call == 64 {
+                        for (_, cpu) in &mut ms {
+                            cpu.cpu.rflags_system |= 1 << 8;
+                        }
+                    }
+                    let budget = call % 32 + 1;
+                    let results = ms.each_mut().map(|(vm, cpu)| {
+                        cpu.run_steps(vm, budget, StepOptions::default()).unwrap()
+                    });
+                    assert_eq!(format!("{:?}", results[0]), format!("{:?}", results[1]));
+                    same(&ms[0].1, &ms[1].1, "V86 monitor boundary");
+                    same_memory(
+                        &ms[0].0,
+                        &ms[1].0,
+                        &[(0, MEMORY as u64)],
+                        "V86 monitor frame and A/D",
+                    );
+                }
+                assert!(ms[0].1.machine_jit_counters_for_test().compiled_retired > 0);
+            }
+        }
     }
 }

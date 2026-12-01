@@ -5609,7 +5609,7 @@ pub(super) fn access_operand(
     )
 }
 
-/// [`execute_flat32`] of a protected (non-V86) block, entered at the
+/// [`execute_flat32`] of a protected or V86 block, entered at the
 /// instruction whose `InsnStart` is op `from`: the walk after a compiled
 /// paged block deferred it (decision-32 §3).
 #[allow(clippy::too_many_arguments)]
@@ -5626,9 +5626,24 @@ pub(crate) fn execute_flat32_from<const ROUTED: bool, const ORDER: u8>(
     tlb: &std::cell::RefCell<Tlb>,
     from: usize,
 ) -> Progress {
-    debug_assert!(ir
+    if ir
         .legacy_context
-        .is_some_and(|c| c.regime != legacy::MachineRegime::Virtual8086));
+        .is_some_and(|c| c.regime == legacy::MachineRegime::Virtual8086)
+    {
+        return execute_ordinary_from::<ROUTED, ORDER, true>(
+            ir,
+            insns,
+            cpu,
+            memory,
+            scratch,
+            limit,
+            exit_word,
+            task_switch,
+            retry,
+            tlb,
+            from,
+        );
+    }
     execute_ordinary_from::<ROUTED, ORDER, false>(
         ir,
         insns,

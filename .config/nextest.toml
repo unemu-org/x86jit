@@ -38,6 +38,10 @@ threads-required = 2
 filter = 'test(=machine_page_chains::self_device_and_second_vcpu_writes_to_the_chained_target)'
 threads-required = 2
 
+[[profile.default.overrides]]
+filter = 'test(=machine_j5c_v86::self_alias_device_and_second_vcpu_smc_keep_device_positions)'
+threads-required = 2
+
 # BEGIN generated fast-tier filter
 # Written by `python3 -B scripts/test-tiers.py sync` from .config/slow-tests.txt;
 # edit the list, not this block.

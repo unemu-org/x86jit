@@ -229,7 +229,7 @@ pub(crate) fn direct_unit_ir(ir: &IrBlock) -> IrBlock {
     }
 }
 
-/// An op a compiled Machine block of an unpaged Checked block lowers
+/// An op a compiled Machine block of a Checked block lowers
 /// (decision-34 §3, J5e), besides the Flat32 set of [`lowered_op`]. Every
 /// data, stack and code-segment operand of a Checked lift is a live
 /// `Address` check (xj-to9.103: the Checked lift bakes no cache), lowered
@@ -246,8 +246,10 @@ pub(crate) fn direct_unit_ir(ir: &IrBlock) -> IrBlock {
 /// Exceptions"). In V86 an IN or OUT carries its I/O permission bitmap
 /// test (`Privileged`, never lowered: V86 consults the TSS bitmap and not
 /// IOPL, SDM Vol 1 §20.5.2 pp. 20-4-5, 80386 PRM §8.3.2 pp. 8-5-6), and
-/// CLI, STI, PUSHF, POPF, INT n and IRET are blocks of their own outside
-/// the ordinary walk (`BlockWalk::for_checked`), so none of them compiles.
+/// CLI, STI, PUSHF and POPF compile only as paged IOPL-3 singletons
+/// (decision-34 §6). An IOPL-sensitive instruction in a multi-instruction
+/// block defers, preserving its interpreted walk and device positions.
+/// INT n, IRET and port transfers stay interpreted.
 /// A DS, ES, FS or GS load lowers inline (J5b, `load_op`): `reload_real`'s
 /// base in big real mode, `reload_virtual8086`'s cache in V86.
 pub(crate) fn checked_op(op: &IrOp, v86: bool) -> bool {
@@ -256,18 +258,19 @@ pub(crate) fn checked_op(op: &IrOp, v86: bool) -> bool {
         IrOp::Legacy(L::LoadSegment { .. }) => load_op(op),
         IrOp::PortIo { size, .. } => !v86 && matches!(size, 1 | 2 | 4),
         IrOp::SetIf { value: false } => !v86,
-        IrOp::Legacy(L::Flat32Address { .. } | L::SegmentedAddress { .. }) => false,
+        IrOp::Legacy(L::Flat32Address { .. } | L::SegmentedAddress { .. } | L::Leave { .. }) => {
+            false
+        }
         _ => lowered_op(op),
     }
 }
 
-/// Whether a block is an unpaged Checked block a compiled Machine block may
-/// run (decision-34 §2, J5e): big real mode (CR0.PE clear with a cache kept
+/// Whether a block is a Checked block a compiled Machine block may
+/// run (decision-34 §2, J5c/J5e): big real mode (CR0.PE clear with a cache kept
 /// from protected mode, or a reset fetch) or unpaged V86, on the 80386 or
-/// the Intel486, whose first instruction the lowering completes. The
-/// dispatcher admits it only on its ordinary walk (`BlockWalk::Direct`,
-/// which `BlockWalk::for_checked` gives a block of `checked_ordinary` ops);
-/// the one-instruction Checked blocks take the Checked or Protected walk and
+/// the Intel486, or paged V86, whose first instruction the lowering completes. The
+/// dispatcher admits its ordinary Direct or Paged walk, and the paged V86
+/// IOPL-3 singletons (`system_singleton`). Other Checked or Protected walks
 /// stay interpreted. The 80286 stays interpreted (decision-23 §8).
 #[inline]
 pub(crate) fn checked_block(ir: &IrBlock) -> bool {
@@ -278,7 +281,7 @@ pub(crate) fn checked_block(ir: &IrBlock) -> bool {
     c.segment_class == crate::SegmentClass::Checked
         && (v86 || c.regime == crate::MachineRegime::Real)
         && c.generation == crate::CpuGeneration::I386
-        && !c.paging_enabled
+        && (!c.paging_enabled || v86)
         && {
             let ops = match ir.ops.first() {
                 Some(IrOp::InsnStart { .. }) => &ir.ops[1..],
@@ -289,6 +292,7 @@ pub(crate) fn checked_block(ir: &IrBlock) -> bool {
                 .position(|op| matches!(op, IrOp::InsnStart { .. }))
                 .unwrap_or(ops.len());
             lowered_checked_instruction(&ops[..end], v86)
+                || v86 && c.paging_enabled && system_singleton(ir)
         }
 }
 
@@ -365,18 +369,23 @@ pub(crate) fn system_op(op: &IrOp) -> bool {
 }
 
 /// Whether a block outside the ordinary walk is one instruction a compiled
-/// Machine block completes (xj-to9.79): a CLI, STI, IN, OUT, PUSHF or POPF of
-/// Flat32 protected-mode code, its ops lowered under the compiled-fallibility
-/// rule. PUSHF and POPF only at CPL 0 with a 32-bit stack: their stack
+/// Machine block completes: CLI, STI, IN, OUT, PUSHF or POPF of Flat32
+/// protected-mode code, or CLI, STI, PUSHF or POPF of paged V86 code
+/// (decision-34 §6), under the compiled-fallibility rule. PUSHF and POPF only at CPL 0 with a 32-bit stack: their stack
 /// operand is `SS:ESP` with SS flat (`SegmentClass::Flat32`), and at CPL 0
 /// no alignment check applies (SDM Vol 3A §7.15, Event 17, p. 7-53).
+/// V86 uses live SS and the lifted alignment gate, before its stack access.
 pub(crate) fn system_singleton(ir: &IrBlock) -> bool {
     let Some(context) = ir.legacy_context else {
         return false;
     };
+    let v86 = context.regime == crate::MachineRegime::Virtual8086
+        && context.paging_enabled
+        && context.generation == crate::CpuGeneration::I386;
     if ir.icount != 1
-        || context.segment_class != crate::SegmentClass::Flat32
-        || context.regime != crate::MachineRegime::Protected
+        || !(v86
+            || context.segment_class == crate::SegmentClass::Flat32
+                && context.regime == crate::MachineRegime::Protected)
     {
         return false;
     }
@@ -384,7 +393,17 @@ pub(crate) fn system_singleton(ir: &IrBlock) -> bool {
         Some(IrOp::InsnStart { .. }) => &ir.ops[1..],
         _ => &ir.ops[..],
     };
-    let stack = context.cpl == 0 && context.stack_address_bits == 32;
+    let stack = v86 || context.cpl == 0 && context.stack_address_bits == 32;
+    if v86 {
+        return ops.iter().any(|op| {
+            matches!(
+                op,
+                IrOp::Legacy(L::Privileged {
+                    kind: legacy::PrivilegeCheck::Iopl
+                })
+            )
+        }) && lowered_instruction(ops);
+    }
     ops.iter().any(system_op)
         && ops
             .iter()
@@ -527,7 +546,7 @@ pub(crate) fn popf(cpu: &mut CpuState, image: u32, size: u8) -> u64 {
     let before = cpu.rflags_system;
     let interrupts = cpu.flags.if_;
     let loaded = privilege::load_flags(cpu, crate::CpuGeneration::I386, image);
-    debug_assert!(loaded.is_ok(), "a Flat32 flag load cannot fault");
+    debug_assert!(loaded.is_ok(), "an admitted flag load cannot fault");
     let changed = before ^ cpu.rflags_system;
     let context = if changed & 0x7000 != 0 {
         BOUNDARY_CONTEXT
@@ -644,8 +663,9 @@ pub(crate) fn lowered_direct_instruction(ops: &[IrOp], shared: bool) -> bool {
     lowered_instruction_with(ops, |op| direct_op(op, shared))
 }
 
-/// [`lowered_instruction`] for an instruction of an unpaged Checked block
-/// (`checked_block`): its ops are [`checked_op`]s, under the same rule.
+/// [`lowered_instruction`] for an ordinary instruction of a Checked block
+/// (`checked_block`), including paged V86: its ops are [`checked_op`]s,
+/// under the same rule. Paged V86 flag singletons use [`lowered_instruction`].
 pub(crate) fn lowered_checked_instruction(ops: &[IrOp], v86: bool) -> bool {
     lowered_instruction_with(ops, |op| checked_op(op, v86))
 }

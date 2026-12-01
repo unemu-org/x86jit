@@ -98,3 +98,5 @@ mod machine_rewrite_churn;
 
 mod machine_page_chains;
 mod machine_store_filter;
+
+mod machine_j5c_v86;

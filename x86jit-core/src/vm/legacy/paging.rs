@@ -1188,10 +1188,11 @@ impl State {
                 self.blocks.remove_unpublished(&key);
                 self.last = None;
                 let ir = retry_instruction(&ir, cpu.rip);
-                let ordinary = ordinary && ordinary_block(context, &ir);
+                let ordinary =
+                    ordinary && ordinary_block(context, &ir, vm.machine_compile_requested);
                 return Ok((ir, ordinary));
             }
-            let ordinary = ordinary && ordinary_block(context, &ir);
+            let ordinary = ordinary && ordinary_block(context, &ir, vm.machine_compile_requested);
             let mut registration = None;
             if !vm.cache.register_private_sources(generation, || {
                 registration = Some(vm.mem.register_code_sources(&sources));
@@ -1274,12 +1275,13 @@ fn new_paging_state(paging: &mut Option<Box<State>>) {
 }
 
 /// Whether a paged block takes the ordinary Flat32, Segmented or V86 walk.
-fn ordinary_block(context: MachineContext, ir: &IrBlock) -> bool {
+fn ordinary_block(context: MachineContext, ir: &IrBlock, compiling: bool) -> bool {
     ordinary_context(context)
         && crate::interp::legacy::paged_ordinary(ir)
-        // Flat32 system helpers retain their accepted singleton compiled
-        // boundary. The interpreter still selects the proof's ordinary walk.
-        && !(context.segment_class == crate::SegmentClass::Flat32
+        // Decision-34 §6: compiling V86 VMs isolate flag instructions;
+        // interpreter-only VMs retain their ordinary blocks and walk.
+        && !((context.segment_class == crate::SegmentClass::Flat32
+            || compiling && context.regime == MachineRegime::Virtual8086)
             && ir.ops.iter().any(|op| {
                 matches!(op, IrOp::Legacy(
                     crate::legacy::LegacyOp::Flags { .. }
@@ -1292,7 +1294,8 @@ fn ordinary_block(context: MachineContext, ir: &IrBlock) -> bool {
 
 /// Paged contexts whose ordinary instructions share blocks. V86 addresses
 /// are live paragraph arithmetic (`legacy::virtual8086_access`), so it needs
-/// no segment proof; its sensitive instructions stay singletons.
+/// no segment proof. Compiling VMs isolate its sensitive instructions;
+/// interpreter-only VMs keep ordinary blocks.
 fn ordinary_context(context: MachineContext) -> bool {
     matches!(
         context.segment_class,
@@ -1398,8 +1401,9 @@ fn lift_body<const CAPTURE: bool>(
         let ordinary = blocks
             && ordinary_context(context)
             && crate::interp::legacy::paged_ordinary(&instruction);
-        // Flat32 system helpers have a singleton compiled boundary.
-        let singleton = context.segment_class == crate::SegmentClass::Flat32
+        // Decision-34 §6: retain interpreter-only V86 block shapes.
+        let singleton = (context.segment_class == crate::SegmentClass::Flat32
+            || vm.machine_compile_requested && context.regime == MachineRegime::Virtual8086)
             && instruction.ops.iter().any(|op| {
                 matches!(
                     op,
@@ -2553,9 +2557,12 @@ impl Execution {
         if !matches!(
             class,
             crate::SegmentClass::Segmented | crate::SegmentClass::Flat32
-        ) {
+        ) && context.regime != MachineRegime::Virtual8086
+        {
             return false;
         }
+        // V86 inline loads install fixed caches (80386 PRM §15.1.2),
+        // preserving the class and every live-segment identity input.
         // This is the completed DS/ES/FS/GS boundary of the selected unit.
         // Equal contribution bits also preserve the Flat32 D/B key inputs.
         debug_assert_eq!(
@@ -2866,6 +2873,116 @@ mod tests {
         cpu.cpu.flags.if_ = false;
         cpu.set_a20_enabled(true);
         (vm, cpu)
+    }
+
+    #[test]
+    fn v86_flag_splits_leave_interpreter_only_ir_byte_equal() {
+        use crate::legacy::SegmentCache;
+        for model in [crate::CpuModel::I80386, crate::CpuModel::I80486Dx] {
+            for sensitive in [
+                &[0xfa][..],
+                &[0xfb],
+                &[0x9c],
+                &[0x9d],
+                &[0x66, 0x9c],
+                &[0x66, 0x9d],
+            ] {
+                for compiling in [false, true] {
+                    let (mut vm, mut cpu) = paged_writers(model);
+                    vm.set_machine_jit_for_test(if compiling {
+                        super::super::MachineJitMode::Forced
+                    } else {
+                        super::super::MachineJitMode::Off
+                    });
+                    cpu.cpu = crate::CpuState::legacy_real_entry([0x400, 0, 0, 0x800, 0, 0]);
+                    for (i, cache) in cpu.cpu.legacy.segments.iter_mut().enumerate() {
+                        *cache = SegmentCache {
+                            base: if i == 0 {
+                                0x4000
+                            } else if i == 3 {
+                                0x8000
+                            } else {
+                                0
+                            },
+                            limit: 0xffff,
+                            attributes: if i == 0 { 0x9b } else { 0x93 },
+                            ..Default::default()
+                        };
+                    }
+                    cpu.cpu.legacy.cr0 = 0x80000001;
+                    cpu.cpu.legacy.cr3 = 0x1000;
+                    cpu.cpu.legacy.cpl = 3;
+                    cpu.cpu.rflags_system = (1 << 17) | 0x3000;
+                    cpu.cpu.gpr[4] = 0x800;
+                    let mut code = vec![0x40];
+                    code.extend_from_slice(sensitive);
+                    code.extend_from_slice(&[0x43, 0xeb, 0]);
+                    vm.write_bytes(0x4000, &code).unwrap();
+                    let context = derive_legacy_context(model.legacy_model(), &cpu.cpu).unwrap();
+                    let mut state = State::default();
+                    let exit = AtomicU64::new(0);
+                    let (ir, ordinary) = state
+                        .resolve(
+                            &vm,
+                            &mut cpu.cpu,
+                            model.legacy_model(),
+                            context,
+                            1,
+                            &exit,
+                            true,
+                            None,
+                        )
+                        .unwrap();
+                    assert!(ordinary);
+                    if compiling {
+                        assert_eq!((ir.icount, ir.guest_len), (1, 1));
+                        cpu.cpu.rip = 1;
+                        let (single, ordinary) = state
+                            .resolve(
+                                &vm,
+                                &mut cpu.cpu,
+                                model.legacy_model(),
+                                context,
+                                1,
+                                &exit,
+                                true,
+                                None,
+                            )
+                            .unwrap();
+                        assert_eq!(
+                            (single.icount, single.guest_len as usize),
+                            (1, sensitive.len())
+                        );
+                        assert!(!ordinary, "a V86 flag singleton uses the protected walk");
+                    } else {
+                        assert_eq!((ir.icount, ir.guest_len as usize), (4, code.len()));
+                        let mut expected = Vec::new();
+                        for ip in [0, 1, 1 + sensitive.len(), 2 + sensitive.len()] {
+                            cpu.cpu.rip = ip as u64;
+                            let single = state
+                                .resolve(
+                                    &vm,
+                                    &mut cpu.cpu,
+                                    model.legacy_model(),
+                                    context,
+                                    1,
+                                    &exit,
+                                    false,
+                                    None,
+                                )
+                                .unwrap()
+                                .0;
+                            assert_eq!(single.icount, 1);
+                            expected.extend_from_slice(&single.ops);
+                        }
+                        assert_eq!(
+                            format!("{:?}", ir.ops).as_bytes(),
+                            format!("{expected:?}").as_bytes()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // The counters the loop keeps: data A and B, SI (far calls), DI (INT

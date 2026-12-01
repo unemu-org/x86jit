@@ -45,13 +45,14 @@ pub(crate) struct MachineLowering {
     /// A real-mode Direct block (decision-34 §3, J5d): its instructions are
     /// classified by `lowered_direct_instruction`.
     direct: bool,
-    /// An unpaged Checked block (decision-34 §3, J5e): its instructions are
+    /// A Checked block (decision-34 §3, J5c/J5e): its instructions are
     /// classified by `lowered_checked_instruction`, its `Address` checks are
     /// the live rule of its regime, and a taken Jcc or checked LOOP target
     /// is checked against the live CS cache.
     checked: bool,
     /// A Checked block of the V86 regime (`virtual8086_access`).
     v86: bool,
+    single: bool,
     /// A protected-mode Segmented block (decision-34 §3, J5a): its
     /// instructions are classified by `lowered_segmented_instruction`, its
     /// data and stack operands are checked against the live cache
@@ -91,6 +92,7 @@ impl MachineLowering {
             v86: ir
                 .legacy_context
                 .is_some_and(|c| c.regime == x86jit_core::legacy::MachineRegime::Virtual8086),
+            single: ir.icount == 1,
             segmented: abi::segmented_block(ir),
             shared: abi::shared_walk(ir),
             flat: ir
@@ -167,6 +169,7 @@ impl Translator<'_, '_> {
             abi::lowered_direct_instruction(&body[..end], machine.shared)
         } else if machine.checked {
             abi::lowered_checked_instruction(&body[..end], machine.v86)
+                || machine.v86 && machine.single && abi::lowered_instruction(&body[..end])
         } else if machine.segmented {
             abi::lowered_segmented_instruction(&body[..end])
         } else {
@@ -279,7 +282,7 @@ impl Translator<'_, '_> {
                 self.machine_defer_if(deferred);
                 Some(false)
             }
-            // Decision-34 §3 (J5e): every operand check of an unpaged Checked
+            // Decision-34 §3 (J5c/J5e): every operand check of a Checked
             // block, the interpreter's function of its regime
             // (`machine_real_address`, `machine_v86_address`).
             IrOp::Legacy(LegacyOp::Address {
@@ -1228,8 +1231,8 @@ impl Translator<'_, '_> {
         self.write_gpr(RBP, value, size);
     }
 
-    /// PUSHF/PUSHFD at CPL 0 with a 32-bit flat stack (SDM Vol 2B §4.3
-    /// PUSHF): the interpreter's image (`machine_pushf`), stored at
+    /// PUSHF/PUSHFD with a flat stack or V86 SS (SDM Vol 2B §4.3
+    /// PUSHF; Vol 3B §23.2.7): the interpreter's image (`machine_pushf`), stored at
     /// ESP - size, then ESP written, its only commit after the store.
     fn machine_pushf(&mut self, size: u8) {
         self.sync_guest_fault_state();
@@ -1237,13 +1240,19 @@ impl Translator<'_, '_> {
         let image = self.builder.inst_results(call)[0];
         let esp = self.read_gpr(RSP);
         let sp = self.builder.ins().iadd_imm_s(esp, -i64::from(size));
-        let sp = self.builder.ins().band_imm_s(sp, 0xffff_ffff);
-        self.machine_stack_check(sp, size);
+        let stack_bytes = self.machine.as_ref().unwrap().stack_bytes;
+        let mask = if stack_bytes == 2 {
+            0xffff
+        } else {
+            0xffff_ffff
+        };
+        let sp = self.builder.ins().band_imm_s(sp, mask);
+        let address = self.machine_flags_address(sp, size);
         let config = self.machine.as_ref().unwrap().config;
         let stopped = if config & abi::CONFIG_ROUTED == 0 {
-            self.machine_inline_store(sp, image, size, config)
+            self.machine_inline_store(address, image, size, config)
         } else {
-            self.machine_helper_store(sp, image, size, config)
+            self.machine_helper_store(address, image, size, config)
         };
         let machine = self.machine.as_mut().unwrap();
         machine.stored = true;
@@ -1251,22 +1260,28 @@ impl Translator<'_, '_> {
         let before = self.builder.use_var(stop);
         let after = self.builder.ins().bor(before, stopped);
         self.builder.def_var(stop, after);
-        self.write_gpr(RSP, sp, 4);
+        self.write_gpr(RSP, sp, stack_bytes);
     }
 
-    /// POPF/POPFD at CPL 0 with a 32-bit flat stack (SDM Vol 2B §4.3
-    /// POPF): the read at ESP, the interpreter's flag load
+    /// POPF/POPFD with a flat stack or V86 SS (SDM Vol 2B §4.3
+    /// POPF; Vol 3B §23.2.7): the read at ESP, the interpreter's flag load
     /// (`machine_popf`), then ESP + size. A load that set IF, changed a
     /// system flag or IOPL returns `RET_MACHINE_BOUNDARY` with its outcome.
     fn machine_popf(&mut self, size: u8) {
         let esp = self.read_gpr(RSP);
-        let sp = self.builder.ins().band_imm_s(esp, 0xffff_ffff);
-        self.machine_stack_check(sp, size);
+        let stack_bytes = self.machine.as_ref().unwrap().stack_bytes;
+        let mask = if stack_bytes == 2 {
+            0xffff
+        } else {
+            0xffff_ffff
+        };
+        let sp = self.builder.ins().band_imm_s(esp, mask);
+        let address = self.machine_flags_address(sp, size);
         let config = self.machine.as_ref().unwrap().config;
         let image = if config & abi::CONFIG_ROUTED == 0 {
-            self.machine_inline_load(sp, size, config)
+            self.machine_inline_load(address, size, config)
         } else {
-            self.machine_helper_load(sp, size, config)
+            self.machine_helper_load(address, size, config)
         };
         self.sync_guest_fault_state();
         let width = self.iconst(u64::from(size));
@@ -1276,14 +1291,25 @@ impl Translator<'_, '_> {
         );
         let status = self.builder.inst_results(call)[0];
         let next = self.builder.ins().iadd_imm_s(sp, i64::from(size));
-        let next = self.builder.ins().band_imm_s(next, 0xffff_ffff);
-        self.write_gpr(RSP, next, 4);
+        let next = self.builder.ins().band_imm_s(next, mask);
+        self.write_gpr(RSP, next, stack_bytes);
         let boundary = self.builder.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
         let bits = self.builder.ins().band_imm_s(
             status,
             (abi::BOUNDARY_ARM_STI | abi::BOUNDARY_CONTEXT) as i64,
         );
         self.machine_boundary_if(boundary, bits);
+    }
+
+    /// SDM Vol 3B §23.2.7; 80386 PRM §15.1.2: V86 flag transfers
+    /// use the live SS paragraph and the whole-operand 64 KiB bound.
+    fn machine_flags_address(&mut self, sp: Value, size: u8) -> Value {
+        if self.machine.as_ref().unwrap().v86 {
+            self.machine_v86_address(x86jit_core::legacy::SegmentId::Ss, sp, size)
+        } else {
+            self.machine_stack_check(sp, size);
+            sp
+        }
     }
 
     /// A static exit (decision-31 §2.1): RIP holds the target; chain through
@@ -1308,8 +1334,10 @@ impl Translator<'_, '_> {
     /// reselects before the next turn, or proves its selected identity
     /// unchanged by comparing it with the live state.
     fn machine_context_exit(&mut self) {
-        let bits = if self.machine.as_ref().unwrap().checked {
-            // Reduced Checked stamps omit caches that can change the class.
+        let machine = self.machine.as_ref().unwrap();
+        let bits = if machine.checked && !machine.paged {
+            // Unpaged Checked reloads can change the class. Paged V86
+            // reloads install its fixed caches and preserve its class.
             abi::BOUNDARY_CONTEXT
         } else {
             abi::BOUNDARY_CONTEXT | abi::BOUNDARY_SEGMENT_LOAD

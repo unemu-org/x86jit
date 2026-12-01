@@ -105,7 +105,7 @@ fn published(
 fn published_machine_units_name_their_linear_address_and_context() {
     type Tweak = fn(&Vm, &mut Vcpu);
     let plain: Tweak = |_, _| {};
-    let cases: [(&str, &str, SegmentClass, u32, u64, Setup, Tweak); 10] = [
+    let cases: [(&str, &str, SegmentClass, u32, u64, Setup, Tweak); 11] = [
         (
             "flat",
             "pm32 r0 ",
@@ -194,6 +194,15 @@ fn published_machine_units_name_their_linear_address_and_context() {
             0x800,
             0x1000,
             UNPAGED,
+            v86,
+        ),
+        (
+            "paged v86",
+            "v86 r3 pg ",
+            SegmentClass::Checked,
+            0x800,
+            0x1000,
+            PAGED_USER,
             v86,
         ),
     ];

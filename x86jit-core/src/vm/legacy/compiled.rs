@@ -642,6 +642,7 @@ enum Admission {
     Direct,
     Segmented,
     Other,
+    Checked,
 }
 
 /// A block's compiled entry as this vCPU caches it: the slot a proof or a
@@ -1346,6 +1347,29 @@ fn block_bus(
 #[inline(always)]
 fn checked_page(cpu: &CpuState, ir: &IrBlock) -> bool {
     (code_linear(cpu, ir.guest_start & 0xffff_ffff) & 0xfff) + u64::from(ir.guest_len) <= 0x1000
+}
+
+/// Decision-34 §2: Checked ordinary blocks and paged V86 flag
+/// singletons. The memo records the IR's lowering classification; the walk
+/// and single-page checks still belong to this entry.
+#[inline(never)]
+fn checked_admitted(
+    cpu: &CpuState,
+    ir: &Arc<IrBlock>,
+    walk: BlockWalk,
+    paged: bool,
+    singleton: bool,
+    state: &State,
+) -> bool {
+    let walked = if paged {
+        matches!(walk, BlockWalk::Paged) || singleton
+    } else {
+        matches!(walk, BlockWalk::Direct)
+    };
+    walked
+        && checked_page(cpu, ir)
+        && (!paged || cpu.rflags_system & 0x3000 == 0x3000 || !machine_jit::system_singleton(ir))
+        && (state.admitted_ir(ir, Admission::Checked) || machine_jit::checked_block(ir))
 }
 
 /// Decision-34 §2 (J5a): whether a Segmented block is admitted: on its
@@ -2099,14 +2123,18 @@ impl Vcpu {
         // takes (`direct_ordinary_admitted`).
         let direct = context.segment_class == crate::SegmentClass::Direct
             && direct_admitted(&self.cpu, ir, walk, &execution.machine_jit);
-        // Decision-34 §2 (J5e): an unpaged Checked block, big real or V86,
-        // on its ordinary walk (`BlockWalk::for_checked`), whose bytes lie
-        // in one linear page (`checked_page`).
-        let checked = !paged
-            && matches!(walk, BlockWalk::Direct)
-            && context.segment_class != crate::SegmentClass::Flat32
-            && machine_jit::checked_block(ir)
-            && checked_page(&self.cpu, ir);
+        // Decision-34 §2: Checked ordinary blocks, including paged V86
+        // (J5c), and its admitted IOPL-3 singletons. Every unit lies in
+        // one linear page (`checked_page`, `paged_entry`).
+        let checked = context.segment_class == crate::SegmentClass::Checked
+            && checked_admitted(
+                &self.cpu,
+                ir,
+                walk,
+                paged,
+                singleton,
+                &execution.machine_jit,
+            );
         // Decision-34 §2 (J5a): a protected-mode Segmented block on the
         // 80386 or the Intel486 at CPL 0 or 3 (`segmented_block`, which
         // reads the context's CPL), on its ordinary walk: unpaged the
@@ -2988,10 +3016,11 @@ impl Vcpu {
             crate::vm::device::advance_armed(c);
         }
         let from = machine_jit::instruction_op(ir, c);
-        // Decision-34 (J5e): an unpaged Checked block's rest takes its
+        // Decision-34 (J5e, J5c): a Checked block's rest takes its
         // ordinary walk (`execute_instructions_from`, the V86 pass in V86),
-        // which serves a port in process inside the block as the compiled
-        // IN or OUT would (`BlockPass::port`).
+        // including paged V86. Unpaged Checked blocks may serve a port in
+        // process inside the block (`BlockPass::port`); paged V86 port
+        // instructions stay interpreted singletons.
         // A Direct block's (J5b) takes the ordinary walk as well; its IN and
         // OUT always defer.
         let checked = ir
@@ -3003,7 +3032,10 @@ impl Vcpu {
         // xj-to9.79: a singleton outside the ordinary walk takes the walk the
         // dispatcher gives it (`BlockWalk::Protected`), which raises the
         // #GP, consults the I/O bitmap and issues the port exit itself.
-        if !checked && !direct && ir.icount == 1 && !machine_jit::ordinary_walk(ir) {
+        if !direct
+            && ir.icount == 1
+            && (machine_jit::system_singleton(ir) || !checked && !machine_jit::ordinary_walk(ir))
+        {
             let suffix = if context.paging_enabled {
                 // A compiled string resumes after filling its missing view
                 // entry; only the deferred element belongs to this suffix.
@@ -3731,6 +3763,8 @@ fn acquire_machine_entry<const ROUTED: bool, const ORDER: u8>(
         Admission::Direct
     } else if machine_jit::segmented_block(ir) {
         Admission::Segmented
+    } else if machine_jit::checked_block(ir) {
+        Admission::Checked
     } else {
         Admission::Other
     };
@@ -3778,7 +3812,9 @@ pub(super) fn capture_context(enabled: bool, context: MachineContext) -> bool {
     enabled
         && context.generation == crate::CpuGeneration::I386
         && matches!(context.cpl, 0 | 3)
-        && (context.segment_class != crate::SegmentClass::Checked || !context.paging_enabled)
+        && (context.segment_class != crate::SegmentClass::Checked
+            || !context.paging_enabled
+            || context.regime == crate::MachineRegime::Virtual8086)
 }
 
 #[cold]
