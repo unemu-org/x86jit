@@ -22,6 +22,8 @@ use x86jit_core::jit_abi::{
 };
 use x86jit_core::legacy::LegacyOp;
 
+const RBP: usize = 5;
+
 /// `Flags::if_` in `CpuState`.
 const IF_FLAG: i32 = (std::mem::offset_of!(x86jit_core::CpuState, flags)
     + std::mem::offset_of!(x86jit_core::Flags, if_)) as i32;
@@ -67,6 +69,7 @@ pub(crate) struct MachineLowering {
     /// `BOUNDARY_CONTEXT`, as the interpreted walk reports the context
     /// change where the block ends, and so ends any chain (§7).
     loaded: bool,
+    stack_bytes: u8,
 }
 
 impl MachineLowering {
@@ -93,6 +96,7 @@ impl MachineLowering {
                 .legacy_context
                 .is_some_and(|c| c.segment_class == x86jit_core::SegmentClass::Flat32),
             loaded: false,
+            stack_bytes: ir.legacy_context.unwrap().stack_address_bits / 8,
         }
     }
 }
@@ -775,6 +779,10 @@ impl Translator<'_, '_> {
                 }
                 Some(false)
             }
+            IrOp::Legacy(LegacyOp::Leave { size }) => {
+                self.machine_leave(*size);
+                Some(false)
+            }
             IrOp::Legacy(LegacyOp::Flags { size, pop: false }) => {
                 self.machine_pushf(*size);
                 Some(false)
@@ -1173,6 +1181,45 @@ impl Translator<'_, '_> {
             .ins()
             .icmp_imm_s(IntCC::UnsignedGreaterThan, sp, last as i64);
         self.machine_defer_if(deferred);
+    }
+
+    // SDM Vol 2A §3.3 LEAVE: SS.B selects the stack offset width,
+    // independently of the operand size. Keep both commits after the read,
+    // as the interpreted helper does (decision-30 §3).
+    fn machine_leave(&mut self, size: u8) {
+        use x86jit_core::{legacy::SegmentId, AccessKind};
+        let machine = self.machine.as_ref().unwrap();
+        // Checked blocks hold no LEAVE (`checked_ordinary`).
+        debug_assert!(!machine.checked);
+        let (direct, segmented, stack_bytes, config) = (
+            machine.direct,
+            machine.segmented,
+            machine.stack_bytes,
+            machine.config,
+        );
+        let bp = self.read_gpr(RBP);
+        let mask = if stack_bytes == 2 {
+            0xffff
+        } else {
+            0xffff_ffff
+        };
+        let offset = self.builder.ins().band_imm_s(bp, mask);
+        let address = if direct {
+            self.machine_v86_address(SegmentId::Ss, offset, size)
+        } else if segmented {
+            self.machine_segmented_address(SegmentId::Ss, offset, size, AccessKind::Read)
+        } else {
+            self.machine_stack_check(offset, size);
+            offset
+        };
+        let value = if config & abi::CONFIG_ROUTED == 0 {
+            self.machine_inline_load(address, size, config)
+        } else {
+            self.machine_helper_load(address, size, config)
+        };
+        let next = self.builder.ins().iadd_imm_s(offset, i64::from(size));
+        self.write_gpr(RSP, next, stack_bytes);
+        self.write_gpr(RBP, value, size);
     }
 
     /// PUSHF/PUSHFD at CPL 0 with a 32-bit flat stack (SDM Vol 2B §4.3

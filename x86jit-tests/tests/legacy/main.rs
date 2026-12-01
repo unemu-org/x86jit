@@ -77,6 +77,7 @@ mod machine_chain_ir;
 mod machine_churn_census;
 mod machine_determinism;
 mod machine_entry_admission;
+mod machine_entry_refusals;
 mod machine_flag_elision;
 mod machine_flag_reuse;
 mod machine_game_census;

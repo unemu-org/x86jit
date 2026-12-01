@@ -29,6 +29,8 @@ pub(crate) fn lowered_op(op: &IrOp) -> bool {
         // the interpreter's, found by the J1 lockstep, so it stays interpreted.
         IrOp::DoubleShift { size, .. } => *size == 4,
         IrOp::Div { size, .. } => width(size),
+        // Decision-30 §3: LEAVE checks and reads the stack before either commit.
+        IrOp::Legacy(L::Leave { size }) => matches!(size, 2 | 4),
         IrOp::Add { .. }
         | IrOp::Adc { .. }
         | IrOp::Sub { .. }
@@ -566,6 +568,7 @@ fn fallible(op: &IrOp) -> bool {
                         ..
                     }
                     | L::LoadSegment { .. }
+                    | L::Leave { .. }
             )
             | IrOp::PortIo { .. }
     ) || string_op(op)
@@ -757,7 +760,7 @@ pub(crate) fn take_defer_cause(ir: &IrBlock, ordinal: u64, cpu: &CpuState) -> u8
     } else if ops.iter().any(|op| {
         matches!(
             op,
-            IrOp::Legacy(L::Address { .. } | L::SegmentedAddress { .. })
+            IrOp::Legacy(L::Address { .. } | L::SegmentedAddress { .. } | L::Leave { .. })
         )
     }) {
         CAUSE_SEGMENT
@@ -1253,6 +1256,16 @@ mod tests {
                 access: crate::AccessKind::Read,
             }),
         ]));
+    }
+
+    #[test]
+    fn leave_is_fallible_and_commits_after_its_read() {
+        let leave = || IrOp::Legacy(L::Leave { size: 2 });
+        assert!(lowered_instruction(&[leave()]));
+        assert!(lowered_segmented_instruction(&[leave()]));
+        assert!(!lowered_instruction(&[write_eax(), leave()]));
+        assert!(!lowered_instruction(&[leave(), load()]));
+        assert!(!lowered_instruction(&[IrOp::Legacy(L::Leave { size: 8 })]));
     }
 
     /// Decision-34 §3 (J5a): a Segmented operand check is an op that can

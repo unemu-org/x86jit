@@ -1742,3 +1742,261 @@ fn pop_ds_stacks(vm: &Vm, cpu: &mut Vcpu) {
     fixture::descriptor(vm, GDT + u64::from(SS), 0xc000, 0xffff, 0x93 | dpl);
     fixture::descriptor(vm, GDT + u64::from(SS3), 0x1_0000, 0xffff, 0x93 | dpl);
 }
+
+// Decision-30 §3 includes LEAVE. Decision-34 keeps the ordinary-walk
+// requirement: unpaged Segmented LEAVE remains an interpreted singleton.
+#[test]
+fn leave_entry_matches_the_interpreter_at_every_budget() {
+    for model in MODELS {
+        for code32 in [false, true] {
+            for (stack32, stack_down) in STACKS {
+                let env = Env {
+                    code32,
+                    stack32,
+                    stack_down,
+                    ..ENV
+                };
+                let (_, _, _, top) = stack(env);
+                for size in [2, 4] {
+                    let mut code = vec![];
+                    if (size == 4) != code32 {
+                        code.push(0x66);
+                    }
+                    code.extend([0xc9, 0xf4]);
+                    for paged in [false, true] {
+                        for (name, setup) in setups(paged) {
+                            for budget in 1..=8 {
+                                let extra = |vm: &Vm, cpu: &mut Vcpu| {
+                                    // Nonzero upper EBP and ESP distinguish stack width
+                                    // from operand width (SDM Vol 2A §3.3 LEAVE).
+                                    cpu.cpu.gpr[5] = top | if stack32 { 0 } else { 0x1234_0000 };
+                                    cpu.cpu.gpr[4] |= if stack32 { 0 } else { 0x5678_0000 };
+                                    vm.write_bytes(0x7f00, &0x8765_4321u32.to_le_bytes())
+                                        .unwrap();
+                                };
+                                let what = format!(
+                                    "leave {model:?} {env:?} size={size} {name} budget={budget}"
+                                );
+                                let (c, stop) = run(
+                                    model,
+                                    &code,
+                                    env,
+                                    setup,
+                                    Subject::Mode(MachineJitMode::Forced),
+                                    &mut |_| budget,
+                                    &extra,
+                                    &what,
+                                );
+                                ended(&stop, setup, &what);
+                                assert_eq!(
+                                    c.entries,
+                                    u64::from(paged && budget > 1),
+                                    "{what}: {c:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn leave_limits_and_pages_defer_before_either_register_commit() {
+    use super::machine_j1_lockstep::{NOT_PRESENT, SUPERVISOR};
+    for model in MODELS {
+        for (stack32, stack_down) in STACKS {
+            let env = Env {
+                stack32,
+                stack_down,
+                ..ENV
+            };
+            let (_, limit, _, top) = stack(env);
+            let bound = if stack32 { u32::MAX } else { 0xffff };
+            for size in [2u8, 4] {
+                let code = if size == 2 {
+                    vec![0xc9, 0xf4]
+                } else {
+                    vec![0x66, 0xc9, 0xf4]
+                };
+                let offsets = if stack_down {
+                    [limit, bound - u32::from(size) + 2]
+                } else {
+                    [limit - u32::from(size) + 2, bound]
+                };
+                for (name, setup) in setups(true) {
+                    for (offset, page) in offsets
+                        .into_iter()
+                        .map(|o| (u64::from(o), None))
+                        .chain([(top, Some(NOT_PRESENT)), (top, Some(SUPERVISOR))])
+                    {
+                        if page == Some(SUPERVISOR) && !setup.user {
+                            continue;
+                        }
+                        for budget in 1..=8 {
+                            let extra = |_: &Vm, cpu: &mut Vcpu| {
+                                cpu.cpu.gpr[5] = offset | if stack32 { 0 } else { 0x1234_0000 };
+                                if let Some(page) = page {
+                                    cpu.cpu.legacy.segments[3].base =
+                                        (page as u32).wrapping_sub(offset as u32);
+                                }
+                            };
+                            let what = format!("leave fault {model:?} {env:?} size={size} {name} offset={offset:x} page={page:?} budget={budget}");
+                            let (c, stop) = run(
+                                model,
+                                &code,
+                                env,
+                                setup,
+                                Subject::Mode(MachineJitMode::Forced),
+                                &mut |_| budget,
+                                &extra,
+                                &what,
+                            );
+                            if page.is_some() {
+                                assert!(
+                                    matches!(
+                                        stop,
+                                        StepStop::Exit(Exit::Exception { vector: 14, .. })
+                                    ),
+                                    "{what}: {stop:?}"
+                                );
+                            } else {
+                                fault(&stop, 12, &what);
+                            }
+                            if budget > 1 {
+                                assert!(c.compiled > 0 && c.helper_defers > 0, "{what}: {c:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn leave_warm_loops_retire_compiled_with_live_stack_segments() {
+    for model in MODELS {
+        for code32 in [false, true] {
+            for (stack32, stack_down) in STACKS {
+                let env = Env {
+                    code32,
+                    stack32,
+                    stack_down,
+                    ..ENV
+                };
+                let mut a = assembler(env);
+                let mut top = a.create_label();
+                a.mov(cx, 12u32).unwrap();
+                a.set_label(&mut top).unwrap();
+                if code32 {
+                    a.push(ebp).unwrap();
+                    a.mov(ebp, esp).unwrap();
+                } else if stack32 {
+                    a.push(bp).unwrap();
+                    a.mov(ebp, esp).unwrap();
+                } else {
+                    a.push(bp).unwrap();
+                    a.mov(bp, sp).unwrap();
+                }
+                a.leave().unwrap();
+                a.dec(cx).unwrap();
+                a.jne(top).unwrap();
+                a.hlt().unwrap();
+                let code = a.assemble(ENTRY).unwrap();
+                for (name, setup) in setups(true) {
+                    for budget in 1..=12 {
+                        let what = format!("leave loop {model:?} {env:?} {name} budget={budget}");
+                        let extra = |_: &Vm, cpu: &mut Vcpu| {
+                            if !stack32 {
+                                cpu.cpu.gpr[4] |= 0x5678_0000;
+                                cpu.cpu.gpr[5] = 0x1234_0000;
+                            }
+                        };
+                        let (c, stop) = run(
+                            model,
+                            &code,
+                            env,
+                            setup,
+                            Subject::Mode(MachineJitMode::Forced),
+                            &mut |_| budget,
+                            &extra,
+                            &what,
+                        );
+                        ended(&stop, setup, &what);
+                        if budget >= 6 {
+                            assert!(c.compiled_retired >= 24, "{what}: {c:?}");
+                            assert_eq!(c.unconditional_defers, 0, "{what}: {c:?}");
+                            assert!(c.helper_defers <= 2, "{what}: {c:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn leave_rechecks_a_reloaded_stack_limit_with_a_warm_translation() {
+    use super::machine_j1_lockstep::{machine, same, same_memory, SPANS};
+    use x86jit_core::StepOptions;
+    use x86jit_cranelift::JitBackend;
+    for model in MODELS {
+        for (stack32, stack_down) in STACKS {
+            let env = Env {
+                stack32,
+                stack_down,
+                ..ENV
+            };
+            let (_, _, _, top) = stack(env);
+            for (_, setup) in setups(true) {
+                for budget in 1..=8 {
+                    let code = [0xc9, 0xf4];
+                    let (avm, mut a) = machine(
+                        JitBackend::new(),
+                        model,
+                        &code,
+                        Subject::Mode(MachineJitMode::Forced),
+                        setup,
+                        7,
+                    );
+                    let (bvm, mut b) = machine(
+                        JitBackend::new(),
+                        model,
+                        &code,
+                        Subject::Mode(MachineJitMode::Off),
+                        setup,
+                        7,
+                    );
+                    for (vm, cpu) in [(&avm, &mut a), (&bvm, &mut b)] {
+                        segmented(vm, cpu, env);
+                        cpu.cpu.gpr[5] = top;
+                        let saved = cpu.cpu.clone();
+                        for _ in 0..3 {
+                            cpu.cpu = saved.clone();
+                            cpu.run_steps(vm, 2, StepOptions::default()).unwrap();
+                        }
+                        cpu.cpu = saved;
+                        cpu.cpu.legacy.segments[3].limit = if stack_down {
+                            top as u32
+                        } else {
+                            top as u32 - 1
+                        };
+                    }
+                    assert!(a.machine_jit_counters_for_test().compiled_retired > 0);
+                    let ar = a.run_steps(&avm, budget, StepOptions::default()).unwrap();
+                    let br = b.run_steps(&bvm, budget, StepOptions::default()).unwrap();
+                    let what = format!(
+                        "warm leave {model:?} {env:?} user={} budget={budget}",
+                        setup.user
+                    );
+                    assert_eq!(format!("{ar:?}"), format!("{br:?}"), "{what}");
+                    fault(ar.stop(), 12, &what);
+                    same(&a, &b, &what);
+                    same_memory(&avm, &bvm, &SPANS, &what);
+                }
+            }
+        }
+    }
+}

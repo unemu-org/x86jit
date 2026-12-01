@@ -1092,3 +1092,29 @@ fn real_mode_rewrites_are_counted_by_the_census() {
         }
     }
 }
+
+#[test]
+fn leave_retires_compiled_on_the_ordinary_direct_walk() {
+    let code = looped(16, |a| {
+        a.push(bp).unwrap();
+        a.mov(bp, sp).unwrap();
+        a.leave().unwrap();
+    });
+    for model in MODELS {
+        for budget in 1..=12 {
+            let c = run(
+                model,
+                "leave",
+                &code,
+                Subject::Mode(MachineJitMode::Forced),
+                PLAIN,
+                3,
+                &mut |_| budget,
+                "leave",
+            );
+            if budget >= 6 {
+                assert!(c.compiled_retired >= 40, "{model:?} budget={budget}: {c:?}");
+            }
+        }
+    }
+}

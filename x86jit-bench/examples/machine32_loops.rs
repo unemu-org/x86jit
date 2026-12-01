@@ -110,7 +110,7 @@ const PATHS: [&str; 28] = [
     "machine-protected32seg-bg",
     "machine-paged-v86-bg",
 ];
-const WORKS: [&str; 9] = [
+const WORKS: [&str; 10] = [
     "register",
     "memory",
     "callret",
@@ -120,6 +120,7 @@ const WORKS: [&str; 9] = [
     "cr3switch",
     "popds",
     "segload",
+    "leave",
 ];
 
 fn cr3_interval() -> u64 {
@@ -150,6 +151,8 @@ fn code(work: &str, real: bool) -> Vec<u8> {
     match work {
         // INC A; ADD B,A; XOR D,B; DEC DI; JNZ start.
         "register" => vec![0x40, 0x01, 0xc3, 0x31, 0xda, 0x4f, 0x75, 0xf8, 0xf4],
+        // PUSH BP; MOV BP,SP; LEAVE; INC A; DEC DI; JNZ start.
+        "leave" => vec![0x55, 0x89, 0xe5, 0xc9, 0x40, 0x4f, 0x75, 0xf8, 0xf4],
         // Same effects, four redundant segment prefixes: isolates fetch-length cost.
         "register-pad" => vec![
             0x2e, 0x40, 0x2e, 0x01, 0xc3, 0x2e, 0x31, 0xda, 0x2e, 0x4f, 0x75, 0xf4, 0xf4,
@@ -666,6 +669,7 @@ fn main() {
                     "segload" => 7,
                     "cr3switch" => 7,
                     "popds" => 7,
+                    "leave" => 6,
                     _ => 5,
                 }) * n
                     // Three more at each CR3 load.

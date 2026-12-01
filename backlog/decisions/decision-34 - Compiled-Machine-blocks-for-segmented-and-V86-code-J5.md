@@ -990,3 +990,10 @@ Recorded while implementing J5b (bead xj-to9.100), after J5d, J5e and J5a. It co
    in the slow list; `test-tiers.py sync` generates the nextest change. No files outside the
    allowed scope are changed, and no accepted rule is amended. The performance gates in
    notes 5 and 6 remain unmet; this is a partial candidate, not a completed gate landing.
+
+## Note (2026-12-01, accepted by the maintainer): LEAVE compiles in Segmented and Direct blocks
+
+Decision-30 §3 lists LEAVE as compiled. The notes above that leave it interpreted in
+admitted Segmented and Direct blocks no longer hold for LEAVE: its stack offset is masked by
+the stack width of the context (SS.B), the read precedes both register writes, and every
+refusal defers to the interpreter (xj-to9.129). ENTER stays a defer.
