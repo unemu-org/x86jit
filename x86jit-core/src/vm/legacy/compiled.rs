@@ -635,8 +635,9 @@ enum Request {
     Failed,
 }
 
-/// How a block's unit was admitted, as the slot remembers it: an answer that
-/// depends on the block's IR only. The slot's live tests still run every turn.
+/// How a slot's block was admitted when the slot was made: an answer that
+/// depends on the block's IR only, so it holds in every epoch and before the
+/// block has a unit. The turn's live tests still run every turn.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Admission {
     Direct,
@@ -885,13 +886,18 @@ fn save_victim(victims: &mut Option<Box<[Option<Slot>]>>, slot: &mut Option<Slot
         victims.get_or_insert_with(|| (0..VICTIM_SETS * VICTIM_WAYS).map(|_| None).collect());
     let set = victim_set(slot.as_ref().unwrap().ir.as_ptr());
     let ways = &mut victims[set..set + VICTIM_WAYS];
-    prune(ways);
-    let (way, least) = ways
-        .iter()
-        .enumerate()
-        .map(|(i, way)| (i, way.as_ref().map_or(0, victim_value)))
-        .min_by_key(|&(_, value)| value)
-        .unwrap();
+    // One visit per way: a kept slot's value reads its block's reference
+    // counts, and zero is a dropped block's (`prune`).
+    let (mut way, mut least) = (0, u32::MAX);
+    for (i, kept) in ways.iter_mut().enumerate() {
+        let value = kept.as_ref().map_or(0, victim_value);
+        if value == 0 {
+            *kept = None;
+        }
+        if value < least {
+            (way, least) = (i, value);
+        }
+    }
     if value >= least {
         ways[way] = slot.take();
     }
@@ -1041,13 +1047,9 @@ impl State {
         else {
             return false;
         };
-        slot.admission == admission
-            && std::ptr::eq(slot.ir.as_ptr(), Arc::as_ptr(ir))
-            && slot.entry.is_some_and(|(_, epoch)| {
-                self.lifetime
-                    .as_ref()
-                    .is_some_and(|lifetime| lifetime.epoch() == epoch)
-            })
+        // The slot's weak reference keeps its block's address from being
+        // reused, and a shared block is immutable.
+        slot.admission == admission && std::ptr::eq(slot.ir.as_ptr(), Arc::as_ptr(ir))
     }
 }
 
@@ -1582,15 +1584,13 @@ fn fill_slot(
             edge_key(fill.flags, linear, key.physical_pc)
         },
     };
-    let slot = fill.slot as *const AtomicU64;
-    let _ = vm
-        .cache
-        .publish_machine_target_if_current(fill.epoch, key, target, |target| {
-            // SAFETY: the slot belongs to a unit live in `fill.epoch`, which is
-            // current under the lifetime's lock: no retirement has cleared and
-            // released it.
-            unsafe { (*slot).store(target, Ordering::Release) };
-        });
+    // SAFETY: the slot is live whenever `fill.epoch` is current. Its unit ran
+    // under a guard of that epoch, and releasing the unit needs its retirement,
+    // which advances the epoch.
+    let _ = unsafe {
+        vm.cache
+            .publish_machine_target_if_current(fill.epoch, key, target, fill.slot)
+    };
 }
 
 /// Decision-34 §7 (J5a note 8): whether the rest of a chained Segmented
@@ -2279,7 +2279,15 @@ impl Vcpu {
                 state.memo[index] = Some(kept.unwrap_or_else(|| Slot {
                     ir: Arc::downgrade(ir),
                     entry: None,
-                    admission: Admission::Other,
+                    admission: if direct {
+                        Admission::Direct
+                    } else if segmented {
+                        Admission::Segmented
+                    } else if checked {
+                        Admission::Checked
+                    } else {
+                        Admission::Other
+                    },
                     hot: 0,
                     request: Request::None,
                     delay: match vm.machine_jit {
@@ -3759,15 +3767,6 @@ fn acquire_machine_entry<const ROUTED: bool, const ORDER: u8>(
     };
     counters.compiled += u64::from(compiled);
     slot.entry = Some((found, epoch));
-    slot.admission = if machine_jit::direct_block(ir) {
-        Admission::Direct
-    } else if machine_jit::segmented_block(ir) {
-        Admission::Segmented
-    } else if machine_jit::checked_block(ir) {
-        Admission::Checked
-    } else {
-        Admission::Other
-    };
     slot.bus = physical;
     #[cfg(feature = "test-hooks")]
     if let Some(churn) = churn_census.as_deref_mut() {

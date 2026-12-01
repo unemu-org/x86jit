@@ -505,6 +505,7 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         Some(image.clone())
     }
 
+    #[inline(never)]
     pub(super) fn insert_image(
         &mut self,
         key: K,
@@ -576,6 +577,7 @@ impl<K: ProofKey, V> ProofMap<K, V> {
     /// visits every proof and drops a quarter of the bound or the budget,
     /// each in time proportional to its registration: a constant cost per
     /// insert, amortized.
+    #[inline(never)]
     pub(super) fn make_room(
         &mut self,
         bound: usize,

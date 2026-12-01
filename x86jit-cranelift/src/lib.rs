@@ -6339,9 +6339,10 @@ impl Backend for JitBackend {
         // Zero every link slot so no surviving block chains into a unit an SMC
         // invalidation just dropped. Over-invalidation (all slots, not only
         // the victims') is deliberate: invalidation is rare, and a cleared slot
-        // simply re-links via `RET_LINK` on its next traversal. Relaxed stores pair
-        // with the dispatcher's relaxed fill; compiled-code reads see 0 or a valid
-        // entry. Runs under the compiler mutex, off the hot path.
+        // simply re-links via `RET_LINK` on its next traversal. A fill
+        // (`CodeLifetime::fill`) is a Release store, for the descriptor behind it; a
+        // zero publishes nothing, so Relaxed suffices and compiled-code reads see 0
+        // or a valid target. Runs under the compiler mutex, off the hot path.
         // Do not use `Shared::jit`: nothing has been compiled if the module was
         // never built, so there are no slots to clear and no reason to build it here.
         for mode in [0, 1] {

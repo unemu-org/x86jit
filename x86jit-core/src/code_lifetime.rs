@@ -5,6 +5,7 @@
 
 use crate::cache::{CachedBlock, CompiledPtr};
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
@@ -60,39 +61,260 @@ struct PublishedUnit {
 }
 
 #[derive(Default)]
-#[allow(clippy::vec_box)] // Descriptor addresses are loaded by generated code.
 struct State {
     live: HashMap<usize, PublishedUnit>,
     #[cfg(test)]
     slot_clear_passes: u64,
+    /// The epoch current when a revocation last cleared slots.
+    #[cfg(test)]
+    slots_cleared_at: u64,
     retired: Vec<RetiredCodeUnit>,
     retired_by_generation: HashMap<u64, usize>,
     retirement_cursor: usize,
     /// Units whose publication is being observed ([`CodeLifetime::hold`]).
     held: Vec<u64>,
-    slots: Vec<Weak<AtomicU64>>,
+    slots: SlotIndex,
     participants: Vec<Weak<AtomicU64>>,
-    descriptors: Vec<Box<[u64; 2]>>,
-    retired_descriptors: Vec<(u64, Box<[u64; 2]>)>,
-    // Allocated by the first Machine link-slot publication: a domain that
-    // never chains Machine code keeps its base layout and allocates nothing.
-    machine: Option<Box<MachineTargets>>,
+    /// Descriptors no slot holds, each with the epoch at which the last slot
+    /// that could hold it was cleared or refilled: freed after that grace.
+    retired_descriptors: Vec<(u64, Descriptor)>,
+    // Live and retired descriptors: IBTC, Machine targets.
+    ibtc_descriptors: usize,
+    machine_targets: usize,
+    // Reused by `MachineDropBatch::revoke_units`.
+    revoking: Vec<CompiledPtr>,
 }
 
 impl State {
-    fn machine_retired(&self) -> bool {
-        self.machine
-            .as_ref()
-            .is_some_and(|machine| !machine.retired.is_empty())
+    fn count(&mut self, descriptor: &Descriptor, up: bool) {
+        let count = match descriptor {
+            Descriptor::Ibtc(_) => &mut self.ibtc_descriptors,
+            Descriptor::Machine(_) => &mut self.machine_targets,
+        };
+        *count = if up { *count + 1 } else { *count - 1 };
     }
 }
 
-/// Machine target descriptors: published, and retired awaiting grace.
+/// What a filled slot points to, when it does not hold an entry address
+/// itself. Boxed: generated code loads the address.
+enum Descriptor {
+    Ibtc(Box<[u64; 2]>),
+    Machine(Box<MachineTarget>),
+}
+
+impl Descriptor {
+    fn address(&self) -> u64 {
+        match self {
+            Self::Ibtc(d) => &**d as *const [u64; 2] as u64,
+            Self::Machine(d) => &**d as *const MachineTarget as u64,
+        }
+    }
+}
+
+const NO_SLOT: u32 = u32::MAX;
+
+/// Nodes one registration examines for dead slots: a dead one is freed within
+/// `nodes / PRUNE_STEP` further registrations, so the index stays proportional
+/// to the live slots and no single operation scans it.
+const PRUNE_STEP: usize = 2;
+
+/// Dead registrations one descriptor collection looks for.
+const COLLECT_PRUNE: usize = 64;
+
+/// Units dropped at once from which, when they are most of the live ones, one
+/// pass over every slot serves instead of one list per unit.
+const BULK_REVOCATION: usize = 32;
+
+struct SlotNode {
+    /// Dangling in a free node.
+    slot: Weak<AtomicU64>,
+    /// The entry address of the unit the slot was last filled with, whose list
+    /// this node is on; 0 while the slot is empty.
+    target: usize,
+    prev: u32,
+    next: u32,
+    descriptor: Option<Descriptor>,
+}
+
+/// Every registered slot, and for every entry address the slots that were last
+/// filled with it. Under the registry lock like the fills and the revocations:
+///
+/// - **No fill is missed.** Generated code never writes a slot. Every fill
+///   (a compile worker's or another vCPU's publication, a `RET_LINK` or IBTC
+///   refill) goes through [`CodeLifetime::fill`], which under this lock checks
+///   the epoch and that the target is live and not suspended, links the node
+///   and stores the slot. A revocation holds the same lock, so a fill either
+///   precedes it and is on the target's list, or follows it and finds the
+///   advanced epoch and the changed state. A registration alone publishes
+///   nothing: the new slot is empty and its unit not yet entered.
+/// - **No wrong slot is cleared.** A node is on the list of its `target` only:
+///   a refill moves it under the same lock before it stores, so the list of
+///   the earlier target no longer names the slot.
+/// - **Order.** A revocation clears the unit's slots (SeqCst), then advances
+///   the epoch, then changes the unit's state, as a pass over every slot does
+///   in the same place: a participant in the new epoch cannot load the entry
+///   from a slot, and the ticket's epoch pins one that did earlier.
+/// - **Memory.** One node per registered slot plus pruned ones awaiting reuse;
+///   a `Weak` keeps a dead slot's address from being registered again before
+///   its node is pruned.
 #[derive(Default)]
-#[allow(clippy::vec_box)] // Descriptor addresses are loaded by generated code.
-struct MachineTargets {
-    published: Vec<Box<MachineTarget>>,
-    retired: Vec<(u64, Box<MachineTarget>)>,
+struct SlotIndex {
+    nodes: Vec<SlotNode>,
+    free: Vec<u32>,
+    by_address: HashMap<usize, u32, BuildHasherDefault<crate::cache::cache_hash::BlockHasher>>,
+    heads: HashMap<usize, u32, BuildHasherDefault<crate::cache::cache_hash::BlockHasher>>,
+    prune_at: usize,
+    /// Descriptors a refill or a dead slot left, until the next revocation
+    /// stamps them: only an epoch advance orders a slot's store before the
+    /// participants that enter after it.
+    superseded: Vec<Descriptor>,
+    /// Slots the revocations visited.
+    #[cfg(test)]
+    visits: u64,
+}
+
+impl SlotIndex {
+    fn register(&mut self, slot: &Arc<AtomicU64>) {
+        self.prune(PRUNE_STEP);
+        let address = Arc::as_ptr(slot) as usize;
+        if self.by_address.contains_key(&address) {
+            return;
+        }
+        let node = SlotNode {
+            slot: Arc::downgrade(slot),
+            target: 0,
+            prev: NO_SLOT,
+            next: NO_SLOT,
+            descriptor: None,
+        };
+        let at = match self.free.pop() {
+            Some(at) => {
+                self.nodes[at as usize] = node;
+                at
+            }
+            None => {
+                let at = u32::try_from(self.nodes.len()).expect("link slots exhausted");
+                assert_ne!(at, NO_SLOT, "link slots exhausted");
+                self.nodes.push(node);
+                at
+            }
+        };
+        self.by_address.insert(address, at);
+    }
+
+    fn unlink(&mut self, at: u32) {
+        let node = &mut self.nodes[at as usize];
+        let (target, prev, next) = (node.target, node.prev, node.next);
+        if target == 0 {
+            return;
+        }
+        node.target = 0;
+        node.prev = NO_SLOT;
+        node.next = NO_SLOT;
+        if next != NO_SLOT {
+            self.nodes[next as usize].prev = prev;
+        }
+        if prev != NO_SLOT {
+            self.nodes[prev as usize].next = next;
+        } else if next != NO_SLOT {
+            self.heads.insert(target, next);
+        } else {
+            self.heads.remove(&target);
+        }
+    }
+
+    fn link(&mut self, at: u32, target: usize) {
+        debug_assert_ne!(target, 0);
+        let head = self.heads.insert(target, at).unwrap_or(NO_SLOT);
+        if head != NO_SLOT {
+            self.nodes[head as usize].prev = at;
+        }
+        let node = &mut self.nodes[at as usize];
+        node.target = target;
+        node.prev = NO_SLOT;
+        node.next = head;
+    }
+
+    fn release(&mut self, at: u32) {
+        self.unlink(at);
+        let node = &mut self.nodes[at as usize];
+        let slot = std::mem::take(&mut node.slot);
+        self.superseded.extend(node.descriptor.take());
+        self.by_address.remove(&(slot.as_ptr() as usize));
+        self.free.push(at);
+    }
+
+    /// Examine up to `count` nodes, in rotation, and free the dead ones.
+    fn prune(&mut self, count: usize) {
+        for _ in 0..count.min(self.nodes.len()) {
+            if self.prune_at >= self.nodes.len() {
+                self.prune_at = 0;
+            }
+            let at = self.prune_at;
+            self.prune_at += 1;
+            if self.nodes[at].slot.strong_count() == 0 && !self.is_free(at as u32) {
+                self.release(at as u32);
+            }
+        }
+        if self.by_address.is_empty() {
+            debug_assert!(self.heads.is_empty());
+            self.nodes = Vec::new();
+            self.free = Vec::new();
+        }
+    }
+
+    fn is_free(&self, at: u32) -> bool {
+        std::ptr::eq(
+            self.nodes[at as usize].slot.as_ptr(),
+            Weak::<AtomicU64>::new().as_ptr(),
+        )
+    }
+
+    /// Empty the slots that hold `target`, taking their descriptors.
+    fn clear_target(&mut self, target: usize) -> bool {
+        let Some(mut at) = self.heads.remove(&target) else {
+            return false;
+        };
+        while at != NO_SLOT {
+            #[cfg(test)]
+            {
+                self.visits += 1;
+            }
+            let node = &mut self.nodes[at as usize];
+            debug_assert_eq!(node.target, target);
+            let next = node.next;
+            node.target = 0;
+            node.prev = NO_SLOT;
+            node.next = NO_SLOT;
+            self.superseded.extend(node.descriptor.take());
+            if let Some(slot) = node.slot.upgrade() {
+                slot.store(0, Ordering::SeqCst);
+            }
+            at = next;
+        }
+        true
+    }
+
+    /// Empty every slot, and prune the dead ones.
+    fn clear_all(&mut self) {
+        self.heads.clear();
+        for at in 0..self.nodes.len() {
+            let node = &mut self.nodes[at];
+            node.target = 0;
+            node.prev = NO_SLOT;
+            node.next = NO_SLOT;
+            self.superseded.extend(node.descriptor.take());
+            if let Some(slot) = node.slot.upgrade() {
+                #[cfg(test)]
+                {
+                    self.visits += 1;
+                }
+                slot.store(0, Ordering::SeqCst);
+            } else if !self.is_free(at as u32) {
+                self.release(at as u32);
+            }
+        }
+    }
 }
 
 /// What a filled Machine link slot points to (decision-31 §2.2): the
@@ -131,7 +353,10 @@ pub struct CodeLifetime {
 pub(crate) struct MachineDropBatch<'a> {
     domain: &'a CodeLifetime,
     state: Option<std::sync::MutexGuard<'a, State>>,
+    // Before the last advance of this batch.
     epoch: Option<u64>,
+    // Every slot was cleared, and none can be filled while the batch lives.
+    all: bool,
     retired: bool,
 }
 
@@ -142,15 +367,53 @@ impl<'a> MachineDropBatch<'a> {
             .get_or_insert_with(|| domain.state.lock().unwrap())
     }
 
-    pub(crate) fn revoke(&mut self) -> u64 {
-        if let Some(epoch) = self.epoch {
-            return epoch;
+    /// Clear every slot: what the mutation invalidates is not a set of units.
+    pub(crate) fn revoke(&mut self) {
+        if !self.all {
+            self.all = true;
+            let domain = self.domain;
+            domain.clear_slots(self.state());
+            self.epoch = Some(domain.advance());
         }
-        let domain = self.domain;
-        domain.clear_slots(self.state());
-        let epoch = domain.advance();
-        self.epoch = Some(epoch);
-        epoch
+    }
+
+    /// Advance the epoch, unless a revocation of this batch did: resolutions
+    /// and predictions made before the mutation are refused.
+    pub(crate) fn advance(&mut self) {
+        if self.epoch.is_none() {
+            let domain = self.domain;
+            domain.retire_descriptors(self.state());
+            self.epoch = Some(domain.advance());
+        }
+    }
+
+    /// Revoke the units of every compiled block before the first change: one
+    /// epoch advance for all of them.
+    pub(crate) fn revoke_units<'b>(&mut self, blocks: impl Iterator<Item = &'b CachedBlock>) {
+        let mut entries = std::mem::take(&mut self.state().revoking);
+        for block in blocks {
+            if let CachedBlock::Compiled { entry } = block {
+                entries.push(*entry);
+            }
+        }
+        if !entries.is_empty() {
+            let domain = self.domain;
+            let cleared = domain.clear_targets(self.state(), &entries);
+            // Clear precedes advance: a slot emptied after this batch's
+            // advance needs another one, so that no participant of the new
+            // epoch can have loaded it.
+            if cleared || self.epoch.is_none() {
+                domain.retire_descriptors(self.state());
+                self.epoch = Some(domain.advance());
+            }
+        }
+        entries.clear();
+        self.state().revoking = entries;
+    }
+
+    fn revoke_unit(&mut self, entry: CompiledPtr) -> u64 {
+        self.revoke_units(std::iter::once(&CachedBlock::Compiled { entry }));
+        self.epoch.expect("a revocation advanced the epoch")
     }
 
     pub(crate) fn suspend(&mut self, entry: CompiledPtr) -> bool {
@@ -179,7 +442,7 @@ impl<'a> MachineDropBatch<'a> {
             return false;
         };
         if !unit.suspended {
-            self.revoke();
+            self.revoke_unit(entry);
             self.state().live.get_mut(&start).unwrap().suspended = true;
         }
         true
@@ -187,8 +450,17 @@ impl<'a> MachineDropBatch<'a> {
 
     pub(crate) fn remove_publications<'b>(
         &mut self,
-        blocks: impl Iterator<Item = &'b CachedBlock>,
+        blocks: impl Iterator<Item = &'b CachedBlock> + Clone,
     ) {
+        // A drop of interpreted blocks only names no unit.
+        if !blocks
+            .clone()
+            .any(|block| matches!(block, CachedBlock::Compiled { .. }))
+        {
+            return;
+        }
+        // Also the units that keep another publication, and untracked entries.
+        self.revoke_units(blocks.clone());
         for block in blocks {
             let CachedBlock::Compiled { entry } = block else {
                 continue;
@@ -205,7 +477,7 @@ impl<'a> MachineDropBatch<'a> {
             assert_ne!(unit.publications, 0);
             unit.publications -= 1;
             if unit.publications == 0 {
-                let epoch = self.revoke();
+                let epoch = self.revoke_unit(*entry);
                 let unit = self.state().live.remove(&start).unwrap();
                 let index = self.state().retired.len();
                 self.state()
@@ -356,6 +628,7 @@ impl CodeLifetime {
             domain: self,
             state: None,
             epoch: None,
+            all: false,
             retired: false,
         }
     }
@@ -363,6 +636,68 @@ impl CodeLifetime {
     #[cfg(test)]
     pub(crate) fn slot_clear_passes_for_test(&self) -> u64 {
         self.state.lock().unwrap().slot_clear_passes
+    }
+
+    /// Slots visited by revocations.
+    #[cfg(test)]
+    pub(crate) fn slot_visits_for_test(&self) -> u64 {
+        self.state.lock().unwrap().slots.visits
+    }
+
+    /// The whole index against the slots: every nonzero slot is on the list of
+    /// the entry it holds, every list names a live, unsuspended unit (or an
+    /// untracked entry), and no node is lost.
+    #[cfg(test)]
+    pub(crate) fn check_slots_for_test(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        let slots = &state.slots;
+        let mut listed = std::collections::HashSet::new();
+        for (&target, &head) in &slots.heads {
+            assert!(
+                state.live.get(&target).is_none_or(|u| !u.suspended),
+                "a suspended unit is reachable from a slot"
+            );
+            assert!(
+                state.live.contains_key(&target) || !self.require_generation,
+                "a retired unit is reachable from a slot"
+            );
+            let (mut at, mut prev) = (head, NO_SLOT);
+            while at != NO_SLOT {
+                let node = &slots.nodes[at as usize];
+                assert_eq!((node.target, node.prev), (target, prev));
+                assert!(listed.insert(at));
+                (prev, at) = (at, node.next);
+            }
+        }
+        let mut free = 0;
+        for (at, node) in slots.nodes.iter().enumerate() {
+            let at = at as u32;
+            assert_eq!(node.target != 0, listed.contains(&at));
+            assert!(node.descriptor.is_none() || node.target != 0);
+            if slots.is_free(at) {
+                free += 1;
+                assert_eq!(node.target, 0);
+                continue;
+            }
+            assert_eq!(slots.by_address[&(node.slot.as_ptr() as usize)], at);
+            let value = node.slot.upgrade().map_or(0, |s| s.load(Ordering::SeqCst));
+            if value != 0 {
+                let held = match &node.descriptor {
+                    None => value as usize,
+                    Some(descriptor) => {
+                        assert_eq!(descriptor.address(), value);
+                        match descriptor {
+                            Descriptor::Ibtc(d) => d[1] as usize,
+                            Descriptor::Machine(d) => d.entry.0 as usize,
+                        }
+                    }
+                };
+                assert_eq!(held, node.target, "a slot is indexed under its entry");
+            }
+        }
+        assert_eq!(free, slots.free.len());
+        assert_eq!(free + slots.by_address.len(), slots.nodes.len());
+        slots.nodes.len()
     }
 
     pub(crate) fn reactivate(&self, entry: CompiledPtr) -> bool {
@@ -398,34 +733,58 @@ impl CodeLifetime {
 
     /// Register the stable slot before generated code can load its address.
     pub fn register_slot(&self, slot: &Arc<AtomicU64>) {
-        self.state.lock().unwrap().slots.push(Arc::downgrade(slot));
+        self.state.lock().unwrap().slots.register(slot);
+    }
+
+    /// Stamp the descriptors no slot holds any more with the epoch that the
+    /// caller advances next, under the same lock.
+    fn retire_descriptors(&self, state: &mut State) {
+        let epoch = self.epoch();
+        let State {
+            slots,
+            retired_descriptors,
+            ..
+        } = state;
+        retired_descriptors.extend(slots.superseded.drain(..).map(|d| (epoch, d)));
+        if !retired_descriptors.is_empty() {
+            self.maintenance.notify_all();
+        }
     }
 
     fn clear_slots(&self, state: &mut State) {
         #[cfg(test)]
         {
             state.slot_clear_passes += 1;
+            state.slots_cleared_at = self.epoch();
         }
+        state.slots.clear_all();
+        self.retire_descriptors(state);
+    }
 
-        let epoch = self.epoch();
-        state
-            .retired_descriptors
-            .extend(state.descriptors.drain(..).map(|d| (epoch, d)));
-        if let Some(machine) = &mut state.machine {
-            let MachineTargets { published, retired } = &mut **machine;
-            retired.extend(published.drain(..).map(|d| (epoch, d)));
+    /// Empty the slots that hold any of `entries` ([`SlotIndex`]); whether any
+    /// did. A bulk drop takes one pass over every slot instead.
+    fn clear_targets(&self, state: &mut State, entries: &[CompiledPtr]) -> bool {
+        if entries.len() >= BULK_REVOCATION && entries.len() * 2 > state.live.len() {
+            self.clear_slots(state);
+            return true;
         }
-        if !state.retired_descriptors.is_empty() || state.machine_retired() {
-            self.maintenance.notify_all();
-        }
-        state.slots.retain(|weak| {
-            if let Some(slot) = weak.upgrade() {
-                slot.store(0, Ordering::SeqCst);
-                true
-            } else {
-                false
+        let mut cleared = false;
+        for entry in entries {
+            let start = entry.0 as usize;
+            // A later unit at the address is not this one's.
+            if state
+                .live
+                .get(&start)
+                .is_none_or(|u| u.unit.generation == entry.generation())
+            {
+                cleared |= state.slots.clear_target(start);
             }
-        });
+        }
+        #[cfg(test)]
+        if cleared {
+            state.slots_cleared_at = self.epoch();
+        }
+        cleared
     }
 
     pub(crate) fn publish_if_current(&self, epoch: u64, publish: impl FnOnce()) -> bool {
@@ -443,21 +802,83 @@ impl CodeLifetime {
         }
     }
 
-    pub(crate) fn publish_entry_if_current(
+    /// Publish a link slot's target: the only writer of nonzero slot values.
+    /// Under the registry lock, and only while `epoch` is current and `entry`
+    /// live, the slot is indexed under `entry` and stored. No revocation clears
+    /// an unregistered slot, so it takes only an entry that is never revoked.
+    ///
+    /// # Safety
+    /// `slot` is the address of an `AtomicU64` that is live whenever `epoch` is
+    /// current: it is not read or written otherwise.
+    unsafe fn fill(
         &self,
         epoch: u64,
         entry: CompiledPtr,
-        publish: impl FnOnce(),
+        slot: u64,
+        descriptor: impl FnOnce() -> Option<Descriptor>,
     ) -> bool {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if self.epoch() != epoch || !self.matches(&state, entry) {
             return false;
         }
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(publish));
-        drop(state);
-        match result {
-            Ok(()) => true,
-            Err(payload) => std::panic::resume_unwind(payload),
+        let start = entry.0 as usize;
+        let at = state.slots.by_address.get(&(slot as usize)).copied();
+        let descriptor = descriptor();
+        if at.is_none() && (descriptor.is_some() || state.live.contains_key(&start)) {
+            return false;
+        }
+        let value = descriptor
+            .as_ref()
+            .map_or(start as u64, Descriptor::address);
+        if let Some(descriptor) = &descriptor {
+            state.count(descriptor, true);
+        }
+        if let Some(at) = at {
+            let slots = &mut state.slots;
+            slots.unlink(at);
+            slots.link(at, start);
+            let old = std::mem::replace(&mut slots.nodes[at as usize].descriptor, descriptor);
+            slots.superseded.extend(old);
+        }
+        // SAFETY: the caller's: `epoch` is current, and stays so under the
+        // lock. Release: a reader depends on the descriptor
+        // behind the pointer (an entry address needs no ordering).
+        unsafe { (*(slot as *const AtomicU64)).store(value, Ordering::Release) };
+        true
+    }
+
+    /// Publish a direct edge's slot with an entry address.
+    ///
+    /// # Safety
+    /// As [`Self::fill`].
+    pub(crate) unsafe fn publish_link_if_current(
+        &self,
+        epoch: u64,
+        entry: CompiledPtr,
+        slot: u64,
+    ) -> bool {
+        // SAFETY: the caller's.
+        unsafe { self.fill(epoch, entry, slot, || None) }
+    }
+
+    /// Publish an indirect site's slot with a new immutable `{target, entry}`
+    /// descriptor, owned by the execution domain even when its cache is
+    /// destroyed while an older participant is still active.
+    ///
+    /// # Safety
+    /// As [`Self::fill`].
+    pub unsafe fn publish_ibtc_if_current(
+        &self,
+        epoch: u64,
+        entry: CompiledPtr,
+        target: u64,
+        slot: u64,
+    ) -> bool {
+        // SAFETY: the caller's.
+        unsafe {
+            self.fill(epoch, entry, slot, || {
+                Some(Descriptor::Ibtc(Box::new([target, entry.0 as u64])))
+            })
         }
     }
 
@@ -466,17 +887,22 @@ impl CodeLifetime {
     }
 
     fn retire_many(&self, state: &mut State, starts: impl IntoIterator<Item = usize>) {
-        let units: Vec<_> = starts
+        let entries: Vec<_> = starts
             .into_iter()
-            .filter_map(|start| state.live.remove(&start))
+            .filter_map(|start| state.live.get(&start).map(|u| u.unit.entry()))
             .collect();
-        if units.is_empty() {
+        if entries.is_empty() {
             return;
         }
         // Cache publication locks exclude pointer resolution/publication while
         // shared links are cleared. Old execution participants may still follow
         // a previously loaded pointer; their epoch pins this generation.
-        self.clear_slots(state);
+        self.clear_targets(state, &entries);
+        let units: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| state.live.remove(&(entry.0 as usize)))
+            .collect();
+        self.retire_descriptors(state);
         let epoch = self.advance();
         self.maintenance.notify_all();
         for unit in units {
@@ -588,19 +1014,14 @@ impl CodeLifetime {
 
     pub fn has_pending_reclamation(&self) -> bool {
         let state = self.state.lock().unwrap();
-        !state.retired.is_empty()
-            || !state.retired_descriptors.is_empty()
-            || state.machine_retired()
+        !state.retired.is_empty() || !state.retired_descriptors.is_empty()
     }
 
     /// Park without polling while idle; pending grace periods are retried at
     /// `interval`. Retirement and shutdown notify under the same state mutex.
     pub fn wait_for_reclamation(&self, stop: &AtomicBool, interval: std::time::Duration) -> bool {
         let mut state = self.state.lock().unwrap();
-        while state.retired.is_empty()
-            && state.retired_descriptors.is_empty()
-            && !state.machine_retired()
-        {
+        while state.retired.is_empty() && state.retired_descriptors.is_empty() {
             if stop.load(Ordering::Acquire) {
                 return false;
             }
@@ -732,55 +1153,30 @@ impl CodeLifetime {
         complete
     }
 
-    /// Cold descriptor allocation; ownership follows the execution domain even
-    /// when its cache is destroyed while an older participant is still active.
-    pub fn alloc_ibtc_descriptor(&self, target: u64, entry: CompiledPtr) -> u64 {
-        let descriptor = Box::new([target, entry.0 as u64]);
-        let address = &*descriptor as *const [u64; 2] as u64;
-        self.state.lock().unwrap().descriptors.push(descriptor);
-        address
-    }
-
     /// Publish a Machine link slot's target descriptor (decision-31 §2.2),
-    /// cold, as [`Self::alloc_ibtc_descriptor`]: owned by the execution
-    /// domain and retired with the IBTC descriptors. Under the registry lock,
-    /// and only while `epoch` is current and `entry` live, the descriptor is
-    /// registered and `store` runs with its address, which it must publish
-    /// with a `Release` store. A refused publication registers nothing: the
-    /// descriptor is dropped here, not kept until the next retirement.
-    pub(crate) fn publish_machine_target_if_current(
+    /// cold, as [`Self::publish_ibtc_if_current`]. A refused publication
+    /// registers nothing: the target is dropped here.
+    ///
+    /// # Safety
+    /// As [`Self::fill`].
+    pub(crate) unsafe fn publish_machine_target_if_current(
         &self,
         epoch: u64,
         entry: CompiledPtr,
         target: MachineTarget,
-        store: impl FnOnce(u64),
+        slot: u64,
     ) -> bool {
-        let mut state = self.state.lock().unwrap();
-        if self.epoch() != epoch || !self.matches(&state, entry) {
-            return false;
-        }
-        let descriptor = Box::new(target);
-        let address = &*descriptor as *const MachineTarget as u64;
-        state
-            .machine
-            .get_or_insert_with(Box::default)
-            .published
-            .push(descriptor);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store(address)));
-        drop(state);
-        match result {
-            Ok(()) => true,
-            Err(payload) => std::panic::resume_unwind(payload),
+        // SAFETY: the caller's.
+        unsafe {
+            self.fill(epoch, entry, slot, || {
+                Some(Descriptor::Machine(Box::new(target)))
+            })
         }
     }
 
     /// Machine target descriptors, published and awaiting grace.
     pub fn machine_target_count(&self) -> usize {
-        let state = self.state.lock().unwrap();
-        state
-            .machine
-            .as_ref()
-            .map_or(0, |machine| machine.published.len() + machine.retired.len())
+        self.state.lock().unwrap().machine_targets
     }
 
     /// Collect immutable descriptors (IBTC and Machine targets) only after
@@ -788,10 +1184,10 @@ impl CodeLifetime {
     /// pointers has left execution.
     pub fn collect_ibtc_descriptors(&self) {
         let mut state = self.state.lock().unwrap();
-        if state.retired_descriptors.is_empty() && !state.machine_retired() {
+        if state.retired_descriptors.is_empty() {
             return;
         }
-        state.slots.retain(|slot| slot.strong_count() != 0);
+        state.slots.prune(COLLECT_PRUNE);
         let oldest = state
             .participants
             .iter()
@@ -799,19 +1195,19 @@ impl CodeLifetime {
             .map(|p| p.load(Ordering::SeqCst))
             .filter(|e| *e != 0)
             .min();
-        state
-            .retired_descriptors
-            .retain(|(epoch, _)| oldest.is_some_and(|old| old <= *epoch));
-        if let Some(machine) = &mut state.machine {
-            machine
-                .retired
-                .retain(|(epoch, _)| oldest.is_some_and(|old| old <= *epoch));
-        }
+        let mut retired = std::mem::take(&mut state.retired_descriptors);
+        retired.retain(|(epoch, descriptor)| {
+            let keep = oldest.is_some_and(|old| old <= *epoch);
+            if !keep {
+                state.count(descriptor, false);
+            }
+            keep
+        });
+        state.retired_descriptors = retired;
     }
 
     pub fn ibtc_descriptor_count(&self) -> usize {
-        let state = self.state.lock().unwrap();
-        state.descriptors.len() + state.retired_descriptors.len()
+        self.state.lock().unwrap().ibtc_descriptors
     }
 
     pub fn unit_at(&self, address: usize) -> Option<CodeUnit> {
@@ -932,6 +1328,25 @@ mod tests {
         CachedBlock::Compiled { entry }
     }
 
+    fn at(slot: &Arc<AtomicU64>) -> u64 {
+        Arc::as_ptr(slot) as u64
+    }
+
+    fn link(
+        cache: &TranslationCache,
+        epoch: u64,
+        entry: CompiledPtr,
+        slot: &Arc<AtomicU64>,
+    ) -> bool {
+        // SAFETY: `slot` is live.
+        unsafe { cache.publish_link_if_current(epoch, entry, at(slot)) }
+    }
+
+    fn ibtc(domain: &CodeLifetime, entry: CompiledPtr, slot: &Arc<AtomicU64>) -> bool {
+        // SAFETY: `slot` is live.
+        unsafe { domain.publish_ibtc_if_current(domain.epoch(), entry, 0x2000, at(slot)) }
+    }
+
     fn key(start: u64) -> BlockKey {
         BlockKey::new(start, CpuMode::Long64)
     }
@@ -949,20 +1364,15 @@ mod tests {
         let held = participant.enter();
         cache.invalidate_overlapping(0x2000, 0x2010, || {});
         assert_ne!(held.epoch(), cache.epoch());
-        let slot = AtomicU64::new(0);
-        assert!(!cache.publish_entry_if_current(cache.epoch(), entry, || {
-            slot.store(entry.0 as u64, Ordering::Release);
-        }));
+        let slot = Arc::new(AtomicU64::new(0));
+        domain.register_slot(&slot);
+        assert!(!link(&cache, cache.epoch(), entry, &slot));
         let replacement = compiled(&domain, 0x1000);
-        assert!(!cache.publish_entry_if_current(cache.epoch(), entry, || {
-            slot.store(entry.0 as u64, Ordering::Release);
-        }));
+        assert!(!link(&cache, cache.epoch(), entry, &slot));
         let CachedBlock::Compiled { entry: current } = replacement else {
             unreachable!()
         };
-        assert!(cache.publish_entry_if_current(cache.epoch(), current, || {
-            slot.store(current.0 as u64, Ordering::Release);
-        }));
+        assert!(link(&cache, cache.epoch(), current, &slot));
         assert_eq!(slot.load(Ordering::Acquire), 0x1000);
     }
 
@@ -1010,7 +1420,9 @@ mod tests {
         let CachedBlock::Compiled { entry } = block.clone() else {
             unreachable!()
         };
-        domain.alloc_ibtc_descriptor(0x2000, entry);
+        let slot = Arc::new(AtomicU64::new(0));
+        domain.register_slot(&slot);
+        assert!(ibtc(&domain, entry, &slot));
         domain.flush_predictions();
         rx.recv_timeout(Duration::from_secs(2)).unwrap();
         // A descriptor-only retirement must wake maintenance as well as a unit.
@@ -1037,8 +1449,8 @@ mod tests {
         domain.register_slot(&slot);
         let mut participant = domain.participant();
         let held = participant.enter();
-        let address = cache.alloc_ibtc_descriptor(0x2000, entry);
-        slot.store(address, Ordering::Release);
+        assert!(ibtc(&domain, entry, &slot));
+        let address = slot.load(Ordering::Acquire);
         drop(cache);
         assert_eq!(slot.load(Ordering::SeqCst), 0);
         domain.collect_ibtc_descriptors();
@@ -1049,8 +1461,12 @@ mod tests {
         domain.collect_ibtc_descriptors();
         assert_eq!(domain.ibtc_descriptor_count(), 0);
         let capacity = domain.state.lock().unwrap().retired_descriptors.capacity();
+        let block = compiled(&domain, 0x3000);
+        let CachedBlock::Compiled { entry } = block else {
+            unreachable!()
+        };
         for _ in 0..64 {
-            domain.alloc_ibtc_descriptor(0x2000, entry);
+            assert!(ibtc(&domain, entry, &slot));
             domain.flush_predictions();
             domain.collect_ibtc_descriptors();
             assert_eq!(domain.ibtc_descriptor_count(), 0);
@@ -1244,8 +1660,12 @@ mod tests {
         let domain = Arc::new(CodeLifetime::default());
         let cache = TranslationCache::with_code_lifetime(Some(domain.clone()));
         let block = compiled(&domain, 0x1000);
-        let slot = Arc::new(AtomicU64::new(0x1000));
+        let CachedBlock::Compiled { entry } = block.clone() else {
+            unreachable!()
+        };
+        let slot = Arc::new(AtomicU64::new(0));
         domain.register_slot(&slot);
+        assert!(link(&cache, domain.epoch(), entry, &slot));
         cache.insert(key(0x2000), block.clone(), vec![(0x2000, 16)], |_| {});
         cache.insert(key(0x3000), block.clone(), vec![(0x3000, 16)], |_| {});
         domain.discard(&block);
@@ -1254,10 +1674,10 @@ mod tests {
         assert_eq!(
             slot.load(Ordering::SeqCst),
             0,
-            "invalidation conservatively flushes shared predictions"
+            "a dropped key's unit loses its links, published elsewhere or not"
         );
         let epoch = domain.epoch();
-        assert!(cache.publish_if_current(epoch, || slot.store(0x1000, Ordering::SeqCst)));
+        assert!(link(&cache, epoch, entry, &slot));
         let mut participant = domain.participant();
         let guard = participant.enter();
         cache.invalidate_overlapping(0x3000, 0x3010, || {});
@@ -1265,7 +1685,8 @@ mod tests {
         assert_eq!(slot.load(Ordering::SeqCst), 0);
         let ticket = domain.retired_units()[0];
         assert!(!domain.execution_complete(ticket));
-        assert!(!cache.publish_if_current(epoch, || panic!("stale slot fill")));
+        assert!(!cache.publish_if_current(epoch, || panic!("stale publication")));
+        assert!(!link(&cache, epoch, entry, &slot));
         drop(guard);
         assert!(domain.execution_complete(ticket));
     }
@@ -1307,5 +1728,326 @@ mod tests {
         drop(cache);
         assert!(domain.live_units().is_empty());
         assert_eq!(domain.retired_units().len(), 1);
+    }
+
+    fn entry_of(block: &CachedBlock) -> CompiledPtr {
+        let CachedBlock::Compiled { entry } = block else {
+            unreachable!()
+        };
+        *entry
+    }
+
+    #[test]
+    fn a_refilled_slot_belongs_to_its_last_target_only() {
+        let domain = Arc::new(CodeLifetime::managed());
+        let [a, b] = [0x1000, 0x2000].map(|start| compiled(&domain, start));
+        let (first, second) = (entry_of(&a), entry_of(&b));
+        let slots: Vec<_> = (0..3).map(|_| Arc::new(AtomicU64::new(0))).collect();
+        for slot in &slots {
+            domain.register_slot(slot);
+            assert!(ibtc(&domain, first, slot));
+        }
+        // The middle of the list moves to the other unit.
+        assert!(ibtc(&domain, second, &slots[1]));
+        let kept = slots[1].load(Ordering::SeqCst);
+        domain.check_slots_for_test();
+        domain.discard(&a);
+        assert_eq!(slots[0].load(Ordering::SeqCst), 0);
+        assert_eq!(slots[1].load(Ordering::SeqCst), kept);
+        assert_eq!(slots[2].load(Ordering::SeqCst), 0);
+        domain.check_slots_for_test();
+        // The other unit's descriptor outlives the collection that frees the
+        // cleared and the superseded ones.
+        assert_eq!(domain.ibtc_descriptor_count(), 4);
+        domain.collect_ibtc_descriptors();
+        assert_eq!(domain.ibtc_descriptor_count(), 1);
+        // SAFETY: the slot still publishes the descriptor.
+        assert_eq!(unsafe { *(kept as *const [u64; 2]) }, [0x2000, 0x2000]);
+        domain.discard(&b);
+        assert_eq!(slots[1].load(Ordering::SeqCst), 0);
+        domain.collect_ibtc_descriptors();
+        assert_eq!(domain.ibtc_descriptor_count(), 0);
+    }
+
+    #[test]
+    fn a_superseded_descriptor_waits_for_the_next_revocation_and_grace() {
+        let domain = Arc::new(CodeLifetime::managed());
+        let [a, b] = [0x1000, 0x2000].map(|start| compiled(&domain, start));
+        let slot = Arc::new(AtomicU64::new(0));
+        domain.register_slot(&slot);
+        let mut participant = domain.participant();
+        let guard = participant.enter();
+        assert!(ibtc(&domain, entry_of(&a), &slot));
+        assert!(ibtc(&domain, entry_of(&b), &slot));
+        domain.collect_ibtc_descriptors();
+        assert_eq!(domain.ibtc_descriptor_count(), 2);
+        domain.discard(&a);
+        domain.collect_ibtc_descriptors();
+        assert_eq!(domain.ibtc_descriptor_count(), 2, "the participant pins it");
+        drop(guard);
+        domain.collect_ibtc_descriptors();
+        assert_eq!(domain.ibtc_descriptor_count(), 1);
+    }
+
+    #[test]
+    fn a_fill_resolved_before_a_suspension_is_refused_after_the_revival() {
+        let domain = Arc::new(CodeLifetime::managed());
+        let entry = entry_of(&compiled(&domain, 0x1000));
+        let slot = Arc::new(AtomicU64::new(0));
+        domain.register_slot(&slot);
+        let resolved = domain.epoch();
+        assert!(domain.machine_drop_batch().suspend(entry));
+        assert!(domain.reactivate(entry));
+        // SAFETY: `slot` is live.
+        unsafe {
+            assert!(!domain.publish_link_if_current(resolved, entry, at(&slot)));
+            assert_eq!(slot.load(Ordering::SeqCst), 0);
+            assert!(domain.publish_link_if_current(domain.epoch(), entry, at(&slot)));
+        }
+    }
+
+    #[test]
+    fn a_batch_advances_again_after_clearing_slots_past_its_first_advance() {
+        let domain = Arc::new(CodeLifetime::managed());
+        let entries = [0x1000, 0x2000, 0x3000].map(|s| entry_of(&compiled(&domain, s)));
+        let slots = [0; 2].map(|_| Arc::new(AtomicU64::new(0)));
+        for (slot, entry) in slots.iter().zip(entries) {
+            domain.register_slot(slot);
+            assert!(ibtc(&domain, entry, slot));
+        }
+        let epoch = domain.epoch();
+        let mut batch = domain.machine_drop_batch();
+        for (entry, advances) in entries.into_iter().zip([1, 2, 2]) {
+            assert!(batch.suspend(entry));
+            // The third unit is in no slot: nothing to order.
+            assert_eq!(domain.epoch(), epoch + advances);
+        }
+        drop(batch);
+        domain.check_slots_for_test();
+    }
+
+    /// Every revocation clears before it advances: a participant of the new
+    /// epoch loads no cleared entry, which the ticket would not pin for it.
+    #[test]
+    fn slots_are_cleared_in_the_epoch_the_revocation_ends() {
+        type Revoke = fn(&Arc<CodeLifetime>, &CachedBlock);
+        let revocations: [(&str, Revoke); 5] = [
+            ("suspend", |d, b| {
+                assert!(d.machine_drop_batch().suspend(entry_of(b)))
+            }),
+            ("batch", |d, b| {
+                d.machine_drop_batch().revoke_units(std::iter::once(b))
+            }),
+            ("retire", |d, b| d.discard(b)),
+            ("flush", |d, _| d.flush_predictions()),
+            ("all", |d, _| {
+                d.machine_drop_batch().revoke();
+            }),
+        ];
+        for (name, revoke) in revocations {
+            let domain = Arc::new(CodeLifetime::managed());
+            let block = compiled(&domain, 0x1000);
+            let slot = Arc::new(AtomicU64::new(0));
+            domain.register_slot(&slot);
+            assert!(ibtc(&domain, entry_of(&block), &slot));
+            let epoch = domain.epoch();
+            revoke(&domain, &block);
+            assert_eq!(slot.load(Ordering::SeqCst), 0, "{name}");
+            assert_eq!(domain.epoch(), epoch + 1, "{name}");
+            let state = domain.state.lock().unwrap();
+            assert_eq!(state.slots_cleared_at, epoch, "{name}");
+            // The descriptor's and the unit's grace cover that epoch, not more.
+            assert_eq!(state.retired_descriptors[0].0, epoch, "{name}");
+            if name == "retire" {
+                assert_eq!(state.retired[0].epoch, epoch);
+            }
+        }
+    }
+
+    #[test]
+    fn dropping_an_interpreted_block_advances_the_epoch_and_keeps_the_links() {
+        let domain = Arc::new(CodeLifetime::managed());
+        let cache = TranslationCache::with_code_lifetime(Some(domain.clone()));
+        let block = compiled(&domain, 0x1000);
+        let slot = Arc::new(AtomicU64::new(0));
+        domain.register_slot(&slot);
+        assert!(link(&cache, domain.epoch(), entry_of(&block), &slot));
+        cache.insert(key(0x2000), block, vec![(0x2000, 16)], |_| {});
+        let interpreted = CachedBlock::Interpreted(Arc::new(crate::IrBlock {
+            mode: CpuMode::Long64,
+            legacy_context: None,
+            guest_start: 0x3000,
+            guest_len: 16,
+            icount: 1,
+            temp_count: 0,
+            ops: Vec::new(),
+            link_exit: false,
+        }));
+        cache.insert(key(0x3000), interpreted, vec![(0x3000, 16)], |_| {});
+        let epoch = domain.epoch();
+        cache.invalidate_overlapping(0x3000, 0x3010, || {});
+        assert_eq!(domain.epoch(), epoch + 1);
+        assert_eq!(slot.load(Ordering::SeqCst), 0x1000);
+    }
+
+    #[test]
+    fn an_unregistered_slot_takes_no_revocable_unit() {
+        let domain = Arc::new(CodeLifetime::default());
+        let unit = entry_of(&compiled(&domain, 0x1000));
+        let slot = Arc::new(AtomicU64::new(0));
+        let raw = CompiledPtr::new(0x2000 as *const u8);
+        let epoch = domain.epoch();
+        // SAFETY: `slot` is live.
+        unsafe {
+            assert!(!domain.publish_link_if_current(epoch, unit, at(&slot)));
+            assert!(!domain.publish_ibtc_if_current(epoch, raw, 0, at(&slot)));
+            assert!(domain.publish_link_if_current(epoch, raw, at(&slot)));
+        }
+        assert_eq!(slot.load(Ordering::SeqCst), 0x2000);
+    }
+
+    #[test]
+    fn dead_slots_are_pruned_in_constant_steps_and_the_index_stays_bounded() {
+        let domain = CodeLifetime::managed();
+        let unit = compiled(&domain, 0x1000);
+        let mut live = std::collections::VecDeque::new();
+        for _ in 0..20_000 {
+            let slot = Arc::new(AtomicU64::new(0));
+            domain.register_slot(&slot);
+            assert!(ibtc(&domain, entry_of(&unit), &slot));
+            live.push_back(slot);
+            if live.len() > 100 {
+                live.pop_front();
+            }
+        }
+        assert!(domain.check_slots_for_test() < 400);
+        let visits = domain.slot_visits_for_test();
+        domain.discard(&unit);
+        assert!(domain.slot_visits_for_test() - visits < 400);
+        live.clear();
+        for _ in 0..400 {
+            domain.register_slot(&Arc::new(AtomicU64::new(0)));
+        }
+        assert!(domain.check_slots_for_test() < 400);
+    }
+
+    /// Slots are registered, filled, refilled and dropped by four threads while
+    /// two suspend, revive, retire and replace units, one at a time or in bulk.
+    /// At no point is a suspended or retired unit's entry in a slot.
+    #[test]
+    fn no_revoked_entry_is_reachable_while_slots_are_filled_concurrently() {
+        const UNITS: usize = 24;
+        const ROUNDS: usize = if cfg!(debug_assertions) { 1500 } else { 6000 };
+        let domain = Arc::new(CodeLifetime::managed());
+        let block = |i: usize| compiled(&domain, 0x10000 + i * 0x100);
+        let units: Vec<_> = (0..UNITS).map(|i| Mutex::new(block(i))).collect();
+        let shared: Vec<_> = (0..32).map(|_| Arc::new(AtomicU64::new(0))).collect();
+        for slot in &shared {
+            domain.register_slot(slot);
+        }
+        let stop = AtomicBool::new(false);
+        let draw = |seed: &mut u64| {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            (*seed >> 16) as usize
+        };
+        std::thread::scope(|scope| {
+            for thread in 0..4u64 {
+                let (domain, units, shared, stop) = (&domain, &units, &shared, &stop);
+                scope.spawn(move || {
+                    let mut seed = 0x9e37_79b9 + thread;
+                    let mut own = Vec::new();
+                    let mut entries: Vec<_> =
+                        units.iter().map(|u| entry_of(&u.lock().unwrap())).collect();
+                    let mut participant = domain.participant();
+                    while !stop.load(Ordering::Relaxed) {
+                        let guard = participant.enter();
+                        // Mostly stale entries: their units are suspended,
+                        // revived, retired or replaced meanwhile.
+                        let i = draw(&mut seed) % UNITS;
+                        if draw(&mut seed) % 4 == 0 {
+                            entries[i] = entry_of(&units[i].lock().unwrap());
+                        }
+                        let entry = entries[i];
+                        let epoch = match draw(&mut seed) % 2 {
+                            0 => guard.epoch(),
+                            _ => domain.epoch(),
+                        };
+                        let slot = &shared[draw(&mut seed) % shared.len()];
+                        // SAFETY: registered slots this scope keeps alive.
+                        unsafe {
+                            if draw(&mut seed) % 2 == 0 {
+                                domain.publish_link_if_current(epoch, entry, at(slot));
+                            } else {
+                                domain.publish_ibtc_if_current(epoch, entry, 0x2000, at(slot));
+                            }
+                        }
+                        if own.len() < 16 {
+                            let slot = Arc::new(AtomicU64::new(0));
+                            domain.register_slot(&slot);
+                            own.push(slot);
+                        }
+                        let at_own = draw(&mut seed) % own.len();
+                        // SAFETY: as above.
+                        unsafe {
+                            domain.publish_link_if_current(epoch, entry, at(&own[at_own]));
+                        }
+                        if draw(&mut seed) % 8 == 0 {
+                            own.swap_remove(at_own);
+                        }
+                        drop(guard);
+                        if draw(&mut seed) % 64 == 0 {
+                            domain.collect_ibtc_descriptors();
+                        }
+                    }
+                });
+            }
+            let mutators: Vec<_> = (0..2u64)
+                .map(|thread| {
+                    let (domain, units, shared, block) = (&domain, &units, &shared, &block);
+                    scope.spawn(move || {
+                        let mut seed = 0x1234_5678 + thread;
+                        for round in 0..ROUNDS {
+                            let i = draw(&mut seed) % UNITS;
+                            let mut unit = units[i].lock().unwrap();
+                            let entry = entry_of(&unit);
+                            let holds = || {
+                                shared
+                                    .iter()
+                                    .any(|slot| slot.load(Ordering::SeqCst) == entry.0 as u64)
+                            };
+                            match draw(&mut seed) % 4 {
+                                0 => {
+                                    domain.discard(&unit);
+                                    assert!(!holds(), "retired");
+                                    *unit = block(i);
+                                }
+                                1 => domain.flush_predictions(),
+                                _ => {
+                                    let epoch = domain.epoch();
+                                    assert!(domain.machine_drop_batch().suspend(entry));
+                                    assert!(domain.epoch() > epoch);
+                                    for _ in 0..4 {
+                                        assert!(!holds(), "suspended");
+                                        std::hint::spin_loop();
+                                    }
+                                    assert!(domain.reactivate(entry));
+                                }
+                            }
+                            drop(unit);
+                            if round % 16 == 0 {
+                                domain.check_slots_for_test();
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for mutator in mutators {
+                mutator.join().unwrap();
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert!(domain.check_slots_for_test() < 256);
     }
 }

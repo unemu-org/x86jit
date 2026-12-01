@@ -1331,6 +1331,8 @@ fn lift(
     }
 }
 
+// Out of line: a lift in `resolve_cold` gives the proof hit its stack frame.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn lift_body<const CAPTURE: bool>(
     vm: &Vm,

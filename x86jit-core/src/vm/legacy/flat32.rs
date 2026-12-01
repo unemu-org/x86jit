@@ -371,6 +371,8 @@ impl State {
     }
 }
 
+// Out of line: a lift in `resolve` gives the proof hit its stack frame.
+#[inline(never)]
 fn lift<const CAPTURE: bool>(
     vm: &Vm,
     cpu: &CpuState,

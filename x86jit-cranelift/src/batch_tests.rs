@@ -830,8 +830,16 @@ fn repeated_automatic_reclamation_bounds_all_metadata_including_ibtc() {
                 let mut participant = jit.shared.lifetime.participant();
                 let held = participant.enter();
                 let slot = jit.shared.jit(0).functions[&entry.generation()].slots[0].clone();
-                let descriptor = jit.shared.lifetime.alloc_ibtc_descriptor(0x1000, entry);
-                slot.store(descriptor, Ordering::Release);
+                // SAFETY: the unit's registered slot.
+                assert!(unsafe {
+                    jit.shared.lifetime.publish_ibtc_if_current(
+                        held.epoch(),
+                        entry,
+                        0x1000,
+                        std::sync::Arc::as_ptr(&slot) as u64,
+                    )
+                });
+                let descriptor = slot.load(Ordering::Acquire);
                 jit.shared.lifetime.discard(&block);
                 assert_eq!(slot.load(Ordering::SeqCst), 0);
                 assert_eq!(jit.memory_stats().code_ibtc_descriptors, 1);

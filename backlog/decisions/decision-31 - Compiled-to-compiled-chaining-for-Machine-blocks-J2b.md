@@ -133,7 +133,7 @@ unchanged on the last block. A chain that ends before t is a completion of cur a
 
 **2.4 Filling a slot.** On `RET_LINK` the turn keeps `fill = (slot, target, flags, epoch)`, the
 epoch read before anything is resolved. The next turn publishes a descriptor for the unit it
-enters, through `publish_entry_if_current` (`code_lifetime.rs:207`), only if `linked` survived
+enters, through `publish_machine_target_if_current` (`code_lifetime.rs`), only if `linked` survived
 that turn's boundary (no event, service, exit or drain), the unit's IP is `target` and its key
 flags equal `flags`. Any other outcome drops `fill`. A retirement in between fails the epoch
 test, so a slot a retirement cleared is never refilled with a dead entry (Application's
@@ -404,7 +404,7 @@ Recorded while implementing J2b (bead xj-to9.54). None changes an answered quest
    with the vCPU's retired count after the chain. The next compiled entry takes it, and
    publishes it only when the retired count is unchanged, the block starts at the target and
    its key flags equal the fill's; the epoch is tested under the lifetime's lock
-   (`publish_entry_if_current`). A turn that delivered an event or ran a service step moves
+   (`publish_machine_target_if_current`). A turn that delivered an event or ran a service step moves
    the IP or nothing that the successor key depends on (§2.5); each run starts without one.
 4. **Descriptors.** `code_lifetime::MachineTarget` holds the entry, the block, its count and
    its key flags; the block's `link_exit` is read from the block. Descriptors are retired with

@@ -2844,6 +2844,9 @@ std::thread_local! {
     static LIFT_SCRATCH: std::cell::RefCell<Vec<IrOp>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+// Out of line, with the lift it calls: a resolver that inlines them gives its
+// proof hits their stack frame.
+#[inline(never)]
 fn with_lift_scratch<T>(lift: impl FnOnce(&mut Vec<IrOp>) -> T) -> T {
     // Fetch policy callbacks may reenter a different vCPU on this thread.
     // Keep no TLS borrow across the lift or its callbacks.
@@ -6431,25 +6434,23 @@ impl Vcpu {
                                     }
                                     match resolved {
                                         Ok(CachedBlock::Compiled { entry, .. }) => {
-                                            // SAFETY: `link_slot` is a live `Arc<AtomicU64>`
-                                            // in the JIT arena. Relaxed store: another vcpu
-                                            // reading the slot sees 0 or a valid entry, never a
-                                            // torn value (aligned u64); it pairs with the
-                                            // backend's `invalidate_links` clear.
                                             let slot = ctx.link_slot;
                                             let _section = EngineSection::enter(
                                                 exit_word,
                                                 &self.engine_sections,
                                                 CriticalSectionKind::Publish,
                                             );
-                                            let published = vm.cache.publish_entry_if_current(
-                                                since_epoch,
-                                                entry,
-                                                || unsafe {
-                                                    (*(slot as *const AtomicU64))
-                                                        .store(entry.0 as u64, Ordering::Relaxed)
-                                                },
-                                            );
+                                            // SAFETY: `link_slot` is a live `Arc<AtomicU64>`
+                                            // in the JIT arena, whose unit this execution pins.
+                                            // Another vcpu reading the slot sees 0 or a valid
+                                            // entry, never a torn value (aligned u64).
+                                            let published = unsafe {
+                                                vm.cache.publish_link_if_current(
+                                                    since_epoch,
+                                                    entry,
+                                                    slot,
+                                                )
+                                            };
                                             drop(_section);
                                             if !published {
                                                 // Invalidated under us. Publishing now would
@@ -6574,31 +6575,21 @@ impl Vcpu {
                                                     &self.engine_sections,
                                                     CriticalSectionKind::Publish,
                                                 );
-                                                let desc = vm
-                                                    .cache
-                                                    .alloc_ibtc_descriptor(self.cpu.rip, entry);
-                                                // SAFETY: `slot` is a live `Box<AtomicU64>` in
-                                                // the JIT arena; the published descriptor is
-                                                // immutable and retained through execution grace.
-                                                // Release (not Relaxed): unlike the RET_LINK
-                                                // slot — a single scalar entry — this publishes
-                                                // a POINTER to a multi-field {target, entry}
-                                                // payload, so the payload's writes must be
-                                                // ordered-visible before the pointer. Release
-                                                // here pairs with the reader's address
-                                                // dependency (the compiled `ibtc_or_miss` loads
-                                                // the descriptor fields *through* this pointer),
-                                                // giving release/consume ordering; a plain
-                                                // Relaxed store would let a weakly-ordered host
-                                                // (AArch64) expose the pointer before the fields.
-                                                let published = vm.cache.publish_entry_if_current(
-                                                    since_epoch,
-                                                    entry,
-                                                    || unsafe {
-                                                        (*(slot as *const AtomicU64))
-                                                            .store(desc, Ordering::Release)
-                                                    },
-                                                );
+                                                // SAFETY: `slot` is a live `Arc<AtomicU64>` in
+                                                // the JIT arena, whose unit this execution pins;
+                                                // the published descriptor is immutable and
+                                                // retained through execution grace. The store is
+                                                // a Release one: the compiled `ibtc_or_miss`
+                                                // loads the descriptor fields *through* this
+                                                // pointer (`publish_ibtc_if_current`).
+                                                let published = unsafe {
+                                                    vm.cache.publish_ibtc_if_current(
+                                                        since_epoch,
+                                                        entry,
+                                                        self.cpu.rip,
+                                                        slot,
+                                                    )
+                                                };
                                                 if !published {
                                                     // Invalidated under us — see RET_LINK.
                                                     break (cur, code);

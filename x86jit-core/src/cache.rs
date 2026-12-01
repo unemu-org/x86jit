@@ -88,6 +88,12 @@ pub(crate) struct MachineBlockKey {
     pub(crate) code_segment: (u32, u32, u16),
 }
 
+// The maps of Machine units are probed on every entry the per-vCPU memo does
+// not hold and on every drop; their keys are the engine's own values, as the
+// dispatch map's (`cache_hash`). The derived `Hash` covers every field.
+type MachineHasher = std::hash::BuildHasherDefault<cache_hash::BlockHasher>;
+type MachineMap<V> = HashMap<MachineBlockKey, V, MachineHasher>;
+
 /// A compiled entry address and its allocation generation.
 ///
 /// Manually `Send + Sync`: compiled code is read-only and executable from any
@@ -453,32 +459,32 @@ fn table_bytes<T>(capacity: usize) -> u64 {
     (buckets * (std::mem::size_of::<T>() + 1) + 16) as u64
 }
 
-struct PageMembership<K = BlockKey> {
-    entries: HashMap<K, PageSpans>,
+struct PageMembership<K, S> {
+    entries: HashMap<K, PageSpans, S>,
     bytes: u64,
 }
 
 /// The byte coverage of one key namespace's units: Application units under
 /// [`BlockKey`], compiled Machine units under [`MachineBlockKey`]
 /// (decision-30 §2), in two instances under the one spans lock.
-struct SourceIndex<K = BlockKey> {
+struct SourceIndex<K = BlockKey, S = std::hash::RandomState> {
     coverage: CoverageIndex,
     allocation_bytes: u64,
     units_bytes: u64,
     pages_bytes: u64,
-    units: HashMap<K, Vec<(u64, u32)>>,
-    pages: HashMap<u64, PageMembership<K>>,
+    units: HashMap<K, Vec<(u64, u32)>, S>,
+    pages: HashMap<u64, PageMembership<K, S>, S>,
 }
 
-impl<K> Default for SourceIndex<K> {
+impl<K, S: Default> Default for SourceIndex<K, S> {
     fn default() -> Self {
         Self {
             coverage: CoverageIndex::default(),
             allocation_bytes: 0,
             units_bytes: 0,
             pages_bytes: 0,
-            units: HashMap::new(),
-            pages: HashMap::new(),
+            units: HashMap::default(),
+            pages: HashMap::default(),
         }
     }
 }
@@ -539,25 +545,25 @@ struct SharedMachineProof {
 struct MachineSpans {
     shared_images: HashMap<BlockKey, SharedMachineProof>,
     shared_image_bytes: u64,
-    cached: SourceIndex<MachineBlockKey>,
-    pending_sources: SourceIndex<MachineBlockKey>,
-    pending: HashMap<MachineBlockKey, PendingTierUp>,
-    interpreter_only: HashSet<MachineBlockKey>,
-    pending_bytes: HashMap<MachineBlockKey, Arc<MachineLiftImage>>,
-    unit_bytes: HashMap<MachineBlockKey, Arc<MachineLiftImage>>,
+    cached: SourceIndex<MachineBlockKey, MachineHasher>,
+    pending_sources: SourceIndex<MachineBlockKey, MachineHasher>,
+    pending: MachineMap<PendingTierUp>,
+    interpreter_only: HashSet<MachineBlockKey, MachineHasher>,
+    pending_bytes: MachineMap<Arc<MachineLiftImage>>,
+    unit_bytes: MachineMap<Arc<MachineLiftImage>>,
     // The block a published or suspect unit was compiled from, when it reads
     // a field live (`target_ir`): its sources leave the field out.
-    unit_irs: HashMap<MachineBlockKey, Arc<IrBlock>>,
-    suspect: SourceIndex<MachineBlockKey>,
+    unit_irs: MachineMap<Arc<IrBlock>>,
+    suspect: SourceIndex<MachineBlockKey, MachineHasher>,
     suspect_order: std::collections::BTreeMap<u64, MachineBlockKey>,
-    suspect_age: HashMap<MachineBlockKey, u64>,
+    suspect_age: MachineMap<u64>,
     next_suspect: u64,
     // Each cache owner charges the full allocation, of a byte image or of a
     // unit's block; sharing can only lower retained memory relative to this
     // conservative weight.
     snapshot_bytes: u64,
     #[cfg(feature = "test-hooks")]
-    missing_images: HashMap<MachineBlockKey, &'static str>,
+    missing_images: MachineMap<&'static str>,
 }
 
 impl MachineSpans {
@@ -590,7 +596,7 @@ impl MachineSpans {
     /// `None` when `entry` is not `key`'s unit.
     fn target_ir(
         &self,
-        map: &HashMap<MachineBlockKey, CachedBlock>,
+        map: &MachineMap<CachedBlock>,
         key: &MachineBlockKey,
         entry: CompiledPtr,
         lookup: &Arc<IrBlock>,
@@ -747,7 +753,7 @@ fn span_pages(start: u64, len: u32) -> std::ops::RangeInclusive<u64> {
         ..=(start.saturating_add(u64::from(len).saturating_sub(1)) >> crate::memory::CODE_PAGE_BITS)
 }
 
-impl<K: Copy + Eq + std::hash::Hash> SourceIndex<K> {
+impl<K: Copy + Eq + std::hash::Hash, S: std::hash::BuildHasher + Clone> SourceIndex<K, S> {
     fn bytes(&self) -> u64 {
         self.coverage.bytes + self.allocation_bytes + self.units_bytes + self.pages_bytes
     }
@@ -789,7 +795,7 @@ impl<K: Copy + Eq + std::hash::Hash> SourceIndex<K> {
             .max(table_bytes::<(K, Vec<(u64, u32)>)>(self.units.capacity()));
         self.pages_bytes = self
             .pages_bytes
-            .max(table_bytes::<(u64, PageMembership<K>)>(
+            .max(table_bytes::<(u64, PageMembership<K, S>)>(
                 self.pages.capacity(),
             ));
     }
@@ -912,7 +918,7 @@ impl<K: Copy + Eq + std::hash::Hash> SourceIndex<K> {
         // Single-page scans cannot encounter the same unit twice. Initialize
         // the de-duplication set only when a multi-page scan finds a victim.
         let mut seen = None;
-        let mut collect = |page: u64, entries: &HashMap<K, PageSpans>| {
+        let mut collect = |page: u64, entries: &HashMap<K, PageSpans, S>| {
             let base = page << crate::memory::CODE_PAGE_BITS;
             let start = lo.saturating_sub(base);
             let end = hi.saturating_sub(base).min(4096);
@@ -1103,14 +1109,14 @@ impl RewriteHistory {
 #[derive(Default)]
 struct MachineCache {
     rewrites: std::sync::OnceLock<Box<RewriteHistory>>,
-    map: RwLock<HashMap<MachineBlockKey, CachedBlock>>,
-    requests: Mutex<HashMap<u64, MachineBlockKey>>,
+    map: RwLock<MachineMap<CachedBlock>>,
+    requests: Mutex<HashMap<u64, MachineBlockKey, MachineHasher>>,
     published: AtomicU64,
     inflight: AtomicU64,
     #[cfg(feature = "test-hooks")]
     revalidation_lookups: AtomicU64,
     #[cfg(feature = "test-hooks")]
-    retired_diagnostics: Mutex<HashMap<MachineBlockKey, &'static str>>,
+    retired_diagnostics: Mutex<MachineMap<&'static str>>,
 }
 
 // Generation advances a `WrittenLog` retains: far more than one vCPU's
@@ -1434,30 +1440,15 @@ impl TranslationCache {
         true
     }
 
-    /// Allocate an immutable IBTC descriptor `{target, entry}` (R4) and return its
-    /// stable heap address for the compiled code to load. The descriptor is never
-    /// mutated (a new target gets a new descriptor). Execution grace after slot
-    /// clearing protects every reader before reclamation. The pointer publication
-    /// into the slot must be a **`Release`** store (see
-    /// the `RET_IBTC_MISS` site in `vm.rs`): the two field writes above happen-before
-    /// the pointer becomes visible, pairing with the reader's address dependency
-    /// (release/consume). A `Relaxed` publish would let a weakly-ordered host expose
-    /// the pointer before the `{target, entry}` fields — a torn payload, not just a
-    /// torn scalar.
-    pub fn alloc_ibtc_descriptor(&self, target: u64, entry: CompiledPtr) -> u64 {
-        let addr = self.code_lifetime().alloc_ibtc_descriptor(target, entry);
-        self.ibtc_filled.fetch_add(1, Ordering::Relaxed);
-        addr
-    }
-
     /// IBTC descriptors published (the R4 "fires" counter).
     pub fn ibtc_filled(&self) -> u64 {
         self.ibtc_filled.load(Ordering::Relaxed)
     }
 
-    /// Publish something — a link slot, an IBTC descriptor — only if the invalidation
-    /// epoch has not moved since it was resolved (R1). Returns `false` without
-    /// publishing if it has.
+    /// Publish something only if the invalidation epoch has not moved since it was
+    /// resolved (R1). Returns `false` without publishing if it has. Link slots have
+    /// their own publications below, under the same rules: the registry indexes them
+    /// by their target.
     ///
     /// The window this closes: a vcpu resolves an address to a compiled entry, and
     /// between the resolve returning and the slot store another vcpu drops that
@@ -1487,34 +1478,75 @@ impl TranslationCache {
             .publish_if_current(since_epoch, publish)
     }
 
-    /// Validate the target generation under the retirement lock before exposing
-    /// any link or descriptor. A current epoch alone cannot validate a private
-    /// prediction obtained before that epoch.
+    /// Publish a direct edge's link slot. Validates the target generation under the
+    /// retirement lock before exposing it: a current epoch alone cannot validate a
+    /// private prediction obtained before that epoch.
+    ///
+    /// # Safety
+    /// `slot` is the address of an `AtomicU64` that is live whenever `since_epoch`
+    /// is current.
     #[must_use]
-    pub fn publish_entry_if_current(
+    pub(crate) unsafe fn publish_link_if_current(
         &self,
         since_epoch: u64,
         entry: CompiledPtr,
-        publish: impl FnOnce(),
+        slot: u64,
     ) -> bool {
         let _spans = self.spans.write().unwrap();
         let _publication = self.map.publication();
-        self.code_lifetime()
-            .publish_entry_if_current(since_epoch, entry, publish)
+        // SAFETY: the caller's.
+        unsafe {
+            self.code_lifetime()
+                .publish_link_if_current(since_epoch, entry, slot)
+        }
     }
 
-    /// [`Self::publish_entry_if_current`] for a Machine link slot: the
-    /// target descriptor is registered only when the publication is allowed
-    /// (decision-31 §2.4), and `store` receives its address. `target` is the
-    /// descriptor of `key`'s unit as the filling turn resolved it; its block
-    /// becomes the one the unit's chained DEFER must walk
-    /// (`MachineSpans::target_ir`).
-    pub(crate) fn publish_machine_target_if_current(
+    /// [`Self::publish_link_if_current`] for an indirect site (R4): a new immutable
+    /// `{target, entry}` descriptor, whose address the compiled code loads. It is
+    /// never mutated (a new target gets a new descriptor); execution grace after the
+    /// slot is cleared protects every reader before reclamation. The pointer is
+    /// stored with **`Release`**: the two field writes happen-before it becomes
+    /// visible, pairing with the reader's address dependency (release/consume). A
+    /// `Relaxed` publish would let a weakly-ordered host expose the pointer before
+    /// the `{target, entry}` fields — a torn payload, not just a torn scalar.
+    ///
+    /// # Safety
+    /// As [`Self::publish_link_if_current`].
+    #[must_use]
+    pub(crate) unsafe fn publish_ibtc_if_current(
+        &self,
+        since_epoch: u64,
+        entry: CompiledPtr,
+        target: u64,
+        slot: u64,
+    ) -> bool {
+        let _spans = self.spans.write().unwrap();
+        let _publication = self.map.publication();
+        // SAFETY: the caller's.
+        let published = unsafe {
+            self.code_lifetime()
+                .publish_ibtc_if_current(since_epoch, entry, target, slot)
+        };
+        if published {
+            self.ibtc_filled.fetch_add(1, Ordering::Relaxed);
+        }
+        published
+    }
+
+    /// [`Self::publish_link_if_current`] for a Machine link slot: the target
+    /// descriptor is registered only when the publication is allowed
+    /// (decision-31 §2.4). `target` is the descriptor of `key`'s unit as the
+    /// filling turn resolved it; its block becomes the one the unit's chained
+    /// DEFER must walk (`MachineSpans::target_ir`).
+    ///
+    /// # Safety
+    /// As [`Self::publish_link_if_current`].
+    pub(crate) unsafe fn publish_machine_target_if_current(
         &self,
         since_epoch: u64,
         key: &MachineBlockKey,
         mut target: crate::code_lifetime::MachineTarget,
-        store: impl FnOnce(u64),
+        slot: u64,
     ) -> bool {
         // Exclusive, as every slot publication ([`Self::publish_if_current`]).
         #[allow(clippy::readonly_write_lock)]
@@ -1528,12 +1560,12 @@ impl TranslationCache {
         };
         target.ir = ir;
         let _publication = self.map.publication();
-        self.code_lifetime().publish_machine_target_if_current(
-            since_epoch,
-            target.entry,
-            target,
-            store,
-        )
+        let entry = target.entry;
+        // SAFETY: the caller's.
+        unsafe {
+            self.code_lifetime()
+                .publish_machine_target_if_current(since_epoch, entry, target, slot)
+        }
     }
 
     /// Execution and predictor lifetime shared with the compiling backend.
@@ -2153,7 +2185,7 @@ impl TranslationCache {
     fn retire_machine_unit(
         &self,
         machine: &mut MachineSpans,
-        map: &mut HashMap<MachineBlockKey, CachedBlock>,
+        map: &mut MachineMap<CachedBlock>,
         key: &MachineBlockKey,
     ) {
         let lifetime = self.code_lifetime();
@@ -2164,7 +2196,7 @@ impl TranslationCache {
     fn retire_machine_unit_in_batch(
         &self,
         machine: &mut MachineSpans,
-        map: &mut HashMap<MachineBlockKey, CachedBlock>,
+        map: &mut MachineMap<CachedBlock>,
         key: &MachineBlockKey,
         batch: &mut crate::code_lifetime::MachineDropBatch<'_>,
         defer_sources: bool,
@@ -2645,6 +2677,7 @@ impl TranslationCache {
             let mut map = self.machine_cache().map.write().unwrap();
             self.invalidation_blocks_dropped
                 .fetch_add(victims.len() as u64, Ordering::Relaxed);
+            batch.revoke_units(victims.iter().filter_map(|key| map.get(key)));
             let suspended: Vec<_> = if store {
                 victims.iter().map(|key| {
                     machine.unit_bytes.contains_key(key)
@@ -3479,8 +3512,11 @@ impl TranslationCache {
         }
         self.coverage_bytes
             .store(spans.coverage_bytes(), Ordering::Relaxed);
-        if CHILD || !victims.is_empty() || machine_victims || self.invalidate_pending_fetches {
+        if CHILD || self.invalidate_pending_fetches {
             batch.revoke();
+        } else if !victims.is_empty() || machine_victims {
+            // The victims' slots are clear; a block without a unit has none.
+            batch.advance();
         }
         drop(batch);
         on_write(
@@ -3635,7 +3671,7 @@ mod tests {
 
     #[test]
     fn compact_membership_checks_gaps_and_repeated_spans() {
-        let mut index = SourceIndex::default();
+        let mut index = <SourceIndex>::default();
         index.insert(k(0), vec![(10, 4), (100, 4), (10, 4)]);
         assert!(index.victims(50, 51).is_empty());
         assert_eq!(index.victims(103, 104), vec![k(0)]);
@@ -3646,7 +3682,7 @@ mod tests {
 
     #[test]
     fn index_memory_reclaims_full_membership_tables_after_removal() {
-        let mut index = SourceIndex::default();
+        let mut index = <SourceIndex>::default();
         for i in 0..1792 {
             index.insert(k(i), vec![(0, 1)]);
         }
@@ -3796,7 +3832,7 @@ mod tests {
 
     #[test]
     fn many_page_victims_are_emitted_once_per_unit() {
-        let mut index = SourceIndex::default();
+        let mut index = <SourceIndex>::default();
         let spans: Vec<_> = (1..=2048).rev().map(|page| (page * 4096 + 63, 2)).collect();
         index.insert(k(0x1000), spans.clone());
         index.insert(k(0x2000), spans);
@@ -3857,7 +3893,7 @@ mod tests {
             c.memory_stats().coverage_index_bytes,
             std::mem::size_of::<PageCoverage>() as u64
                 + table_bytes::<(BlockKey, Vec<(u64, u32)>)>(3)
-                + table_bytes::<(u64, PageMembership)>(3)
+                + table_bytes::<(u64, PageMembership<BlockKey, std::hash::RandomState>)>(3)
                 + table_bytes::<(BlockKey, PageSpans)>(3)
                 + std::mem::size_of::<(u64, u32)>() as u64
         );
@@ -4673,6 +4709,7 @@ mod tests {
             cache.machine_request(id);
             (entry, published)
         };
+        let slots = std::cell::RefCell::new(Vec::new());
         let fill = |cache: &TranslationCache, key, entry, lookup: &Arc<IrBlock>| {
             let target = crate::code_lifetime::MachineTarget {
                 entry,
@@ -4681,14 +4718,17 @@ mod tests {
                 flags: 0,
                 edge: 0,
             };
-            let mut stored = None;
-            let filled =
-                cache.publish_machine_target_if_current(cache.epoch(), key, target, |address| {
-                    // SAFETY: the registered descriptor is live in this epoch.
-                    let target =
-                        unsafe { &*(address as *const crate::code_lifetime::MachineTarget) };
-                    stored = Some(target.ir.clone());
-                });
+            let slot = Arc::new(AtomicU64::new(0));
+            lifetime.register_slot(&slot);
+            slots.borrow_mut().push(slot.clone());
+            let address = Arc::as_ptr(&slot) as u64;
+            // SAFETY: `slots` keeps the slot to the end of the test.
+            let filled = unsafe {
+                cache.publish_machine_target_if_current(cache.epoch(), key, target, address)
+            };
+            let stored = slot.load(Ordering::Acquire) as *const crate::code_lifetime::MachineTarget;
+            // SAFETY: a stored descriptor is live in this epoch.
+            let stored = unsafe { stored.as_ref() }.map(|target| target.ir.clone());
             assert_eq!(filled, stored.is_some());
             stored
         };
@@ -4800,6 +4840,104 @@ mod tests {
         assert_eq!(cache.memory_stats().compiled_entries, 0);
     }
 
+    fn at(slot: &Arc<AtomicU64>) -> u64 {
+        Arc::as_ptr(slot) as u64
+    }
+
+    #[test]
+    fn a_suspended_or_retired_unit_visits_only_its_own_slots() {
+        let lifetime = Arc::new(crate::code_lifetime::CodeLifetime::managed());
+        let cache = TranslationCache::with_code_lifetime(Some(lifetime.clone()));
+        let mut units = Vec::new();
+        for index in 0..256u64 {
+            let key = machine_key_for_test(0x10000 + index * 0x1000);
+            let entry = machine_publication(&cache, key, &[0x40, 0xeb, 0xfd]);
+            let slots: Vec<_> = (0..index % 4)
+                .map(|_| {
+                    let slot = Arc::new(AtomicU64::new(0));
+                    lifetime.register_slot(&slot);
+                    // SAFETY: a live registered slot.
+                    assert!(unsafe {
+                        cache.publish_link_if_current(lifetime.epoch(), entry, at(&slot))
+                    });
+                    slot
+                })
+                .collect();
+            units.push((key, entry, slots));
+        }
+        for victim in [3usize, 4, 5, 6, 7] {
+            let (key, entry, slots) = &units[victim];
+            let (visits, passes, epoch) = (
+                lifetime.slot_visits_for_test(),
+                lifetime.slot_clear_passes_for_test(),
+                lifetime.epoch(),
+            );
+            if victim == 7 {
+                cache.invalidate_overlapping(key.physical_pc, key.physical_pc + 1, || {});
+            } else {
+                cache.invalidate_written_recorded(key.physical_pc, key.physical_pc + 1, |_| {});
+            }
+            assert_eq!(lifetime.slot_visits_for_test() - visits, slots.len() as u64);
+            assert_eq!(lifetime.slot_clear_passes_for_test(), passes);
+            assert_eq!(lifetime.epoch(), epoch + 1);
+            assert!(slots.iter().all(|slot| slot.load(Ordering::SeqCst) == 0));
+            for slot in slots {
+                // SAFETY: a live registered slot.
+                assert!(!unsafe {
+                    cache.publish_link_if_current(lifetime.epoch(), *entry, at(slot))
+                });
+            }
+        }
+        for (index, (_, entry, slots)) in units.iter().enumerate() {
+            if !(3..=7).contains(&index) {
+                assert!(slots
+                    .iter()
+                    .all(|slot| slot.load(Ordering::SeqCst) == entry.0 as u64));
+            }
+        }
+        lifetime.check_slots_for_test();
+    }
+
+    #[test]
+    fn machine_key_hash_covers_every_compared_field() {
+        use std::hash::BuildHasher;
+        let hasher = MachineHasher::default();
+        let base = machine_key_for_test(0x1000);
+        let edits: [fn(&mut MachineBlockKey); 10] = [
+            |k| k.physical_pc ^= 1 << 12,
+            |k| k.decode_ip ^= 1,
+            |k| k.model_semantics_id ^= 1,
+            |k| k.flags ^= 1 << 13,
+            |k| k.mxcsr_mode ^= 1 << 13,
+            |k| k.guest_len += 1,
+            |k| k.icount += 1,
+            |k| k.code_segment.0 ^= 1 << 31,
+            |k| k.code_segment.1 ^= 1,
+            |k| k.code_segment.2 ^= 1 << 15,
+        ];
+        for edit in edits {
+            let mut key = base;
+            edit(&mut key);
+            assert_ne!(key, base);
+            assert_ne!(hasher.hash_one(key), hasher.hash_one(base));
+        }
+        // Page-aligned, dense and segment-shifted keys spread over the buckets.
+        for stride in [1, 3, 16, 4096] {
+            let mut buckets = [0; 4096];
+            let mut hashes = HashSet::new();
+            for i in 0..4096u64 {
+                let mut key = base;
+                key.physical_pc = 0x10000 + i * stride;
+                key.decode_ip = (key.physical_pc as u32).wrapping_add(0x8000_0000);
+                let hash = hasher.hash_one(key);
+                assert!(hashes.insert(hash));
+                buckets[hash as usize & 4095] += 1;
+            }
+            assert!(buckets.iter().filter(|&&n| n != 0).count() > 2300);
+            assert!(buckets.into_iter().max().unwrap() < 12);
+        }
+    }
+
     #[test]
     fn bulk_machine_drops_clear_slots_once() {
         for count in [32, MACHINE_SUSPECT_CAP + 8] {
@@ -4836,7 +4974,7 @@ mod tests {
     }
 
     #[test]
-    fn absorbed_fields_retire_many_model_variants_with_one_slot_clear() {
+    fn absorbed_fields_retire_many_model_variants_with_one_epoch_advance() {
         let lifetime = Arc::new(crate::code_lifetime::CodeLifetime::managed());
         let cache = TranslationCache::with_code_lifetime(Some(lifetime.clone()));
         let mut slots = Vec::new();
@@ -4862,18 +5000,26 @@ mod tests {
                 .entry();
             assert!(cache.publish_machine(key, CachedBlock::Compiled { entry }, None, id, |_| {}));
             cache.machine_request(id);
-            let slot = Arc::new(AtomicU64::new(1));
+            let slot = Arc::new(AtomicU64::new(0));
             lifetime.register_slot(&slot);
+            // SAFETY: a live registered slot.
+            assert!(unsafe { cache.publish_link_if_current(lifetime.epoch(), entry, at(&slot)) });
             slots.push(slot);
         }
+        let passes = lifetime.slot_clear_passes_for_test();
         cache.invalidate_written_recorded(0x10001, 0x10002, |_| {});
-        for slot in &slots {
-            slot.store(1, Ordering::Relaxed);
-        }
-        let before = lifetime.slot_clear_passes_for_test();
-        assert!(cache.absorb_written(0x10001, 0x10002));
-        assert_eq!(lifetime.slot_clear_passes_for_test() - before, 1);
+        assert_eq!(lifetime.slot_clear_passes_for_test() - passes, 1);
         assert!(slots.iter().all(|slot| slot.load(Ordering::Relaxed) == 0));
+        // Suspended units hold no slots: nothing is left to clear.
+        let (passes, visits) = (
+            lifetime.slot_clear_passes_for_test(),
+            lifetime.slot_visits_for_test(),
+        );
+        let epoch = lifetime.epoch();
+        assert!(cache.absorb_written(0x10001, 0x10002));
+        assert_eq!(lifetime.slot_clear_passes_for_test(), passes);
+        assert_eq!(lifetime.slot_visits_for_test(), visits);
+        assert_eq!(lifetime.epoch(), epoch + 1);
         assert_eq!(cache.memory_stats().compiled_entries, 0);
         assert!(lifetime.live_units().is_empty());
     }
@@ -5069,8 +5215,10 @@ mod tests {
         let _owner = &ir;
         let bytes = [0x40, 0xeb, 0xfd];
         let entry = machine_publication(&cache, key, &bytes);
-        let slot = Arc::new(AtomicU64::new(entry.0 as u64));
+        let slot = Arc::new(AtomicU64::new(0));
         lifetime.register_slot(&slot);
+        // SAFETY: a live registered slot.
+        assert!(unsafe { cache.publish_link_if_current(lifetime.epoch(), entry, at(&slot)) });
         let mut participant = lifetime.participant();
         let guard = participant.enter();
         let before = cache.proof_generation();
