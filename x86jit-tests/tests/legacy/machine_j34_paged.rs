@@ -609,7 +609,11 @@ fn cr3_loads_reuse_shared_units() {
         assert_eq!(few.compiled, many.compiled, "{model:?}: {few:?} {many:?}");
         assert!(many.compiled >= 6, "{model:?}: {many:?}");
         assert_eq!(many_lifts, few_lifts, "{model:?}: CR3 loads relifted");
-        assert!(many.paged_entries > 500, "{model:?}: {many:?}");
+        // Cross-page transfers enter without a new paged turn.
+        assert!(
+            many.paged_entries + many.cross_page_follows > 500,
+            "{model:?}: {many:?}"
+        );
     }
 }
 

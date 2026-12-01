@@ -89,6 +89,7 @@ REVIEWED_ENTRY_POINTS = {
         # rest takes the Shared walk of its Machine block.
         "interp::legacy::execute_shared",
         # The cfg(test) paged-selection witness constructs a Machine model.
+        # The cfg(test) fetch-entry witnesses construct Machine model state.
         "model::CpuModel",
     },
     # Device callback witnesses explicitly select Machine catalogue entries.

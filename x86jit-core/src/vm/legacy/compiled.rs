@@ -137,6 +137,8 @@ pub struct MachineJitCounters {
     /// at the deferred instruction instead. Counted only with test-hooks;
     /// zero without.
     pub chained_defers: [u64; 2],
+    /// Paged transfers validated by the cross-page fetch-TLB check.
+    pub cross_page_follows: u64,
 }
 
 /// Entry refusals (`MachineJitCounters::refusals`): E2's class tests, then
@@ -344,7 +346,7 @@ macro_rules! tally_no_unit {
 /// word, the execution epoch, the flags compare, an empty slot (`RET_LINK`),
 /// a return-ring miss, an unchained exit (`RET_CONTINUE`, or a `RET_CHAIN`
 /// with no chain started: chains off or the cold epilogue), DEFER, STOP, and
-/// a paged target outside the chain's page or frame (decision-32 §4).
+/// a paged target without a validated fetch translation (decision-32 §4).
 const CHAIN_END_BUDGET: usize = 0;
 const CHAIN_END_WORD: usize = 1;
 const CHAIN_END_EPOCH: usize = 2;
@@ -354,7 +356,7 @@ const CHAIN_END_RETURN_MISS: usize = 5;
 const CHAIN_END_UNCHAINED: usize = 6;
 const CHAIN_END_DEFER: usize = 7;
 const CHAIN_END_STOP: usize = 8;
-/// Decision-32 §4: a paged chain stays inside its first block's page.
+/// A paged target whose fetch translation was not validated.
 const CHAIN_END_PAGE: usize = 9;
 /// xj-to9.79: a CLI/STI or POPF whose outcome the next boundary must see
 /// (`RET_MACHINE_BOUNDARY`).
@@ -365,6 +367,10 @@ const CHAIN_END_STRING: usize = 11;
 /// The edge of a string singleton's link descriptor (`fill_slot`), which no
 /// chain's edge equals (`edge_key` sets no bit above 53).
 const STRING_EDGE: u64 = u64::MAX;
+/// Private segment result for an unequal edge, never a compiled-block code.
+const UNEQUAL_EDGE: u64 = u64::MAX;
+/// An invalid native return that must not be mistaken for `UNEQUAL_EDGE`.
+const INVALID_SEGMENT_RETURN: u64 = u64::MAX - 1;
 const CHAIN_ENDS: usize = 12;
 
 impl MachineJitCounters {
@@ -1474,6 +1480,53 @@ fn edge_key(flags: u32, linear: u64, bus: u64) -> u64 {
     u64::from(flags) | (paged * page)
 }
 
+/// Decision-32, proposed amendment of 2026-12-01: only the unequal-edge
+/// arm probes the vCPU's reconciled fetch TLB. Compiled helpers never refill
+/// it. Every descriptor was filled at an entry satisfying `paged_entry`,
+/// including its single-page condition. Require a previously fetched entry
+/// before checking rights, so even a refused edge changes no TLB marker.
+#[cold]
+#[inline(never)]
+fn paged_chain_target(
+    cpu: &CpuState,
+    paging: Option<&super::paging::State>,
+    target_edge: u64,
+    chain_edge: u64,
+    #[cfg(any(test, feature = "test-hooks"))] vm: &Vm,
+    #[cfg(any(test, feature = "test-hooks"))] counters: &mut MachineJitCounters,
+    #[cfg(any(test, feature = "test-hooks"))] budget_fits: bool,
+) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if vm.machine_page_chain_off {
+        return false;
+    }
+    const FLAGS: u64 = (1 << 14) - 1;
+    const PAGE: u64 = 0xf_ffff << 14;
+    if target_edge == STRING_EDGE
+        || target_edge & FLAGS != chain_edge & FLAGS
+        || chain_edge & (1 << 11) == 0
+        || target_edge & PAGE == chain_edge & PAGE
+    {
+        return false;
+    }
+    let Some(paging) = paging else { return false };
+    let linear = ((target_edge >> 14) as u32 & 0xf_ffff) << 12;
+    let mut tlb = paging.tlb.borrow_mut();
+    if crate::interp::legacy::paging::fetched_bus(cpu, &tlb, linear).is_none() {
+        return false;
+    }
+    let Some(physical) = tlb.fetch_hit(cpu, linear) else {
+        return false;
+    };
+    let bus = crate::legacy::physical_span(cpu, u32::MAX, u64::from(physical), 1).0;
+    let matches = bus >> 12 == target_edge >> 34;
+    #[cfg(any(test, feature = "test-hooks"))]
+    if matches && budget_fits {
+        counters.cross_page_follows += 1;
+    }
+    matches
+}
+
 /// Publish a `RET_LINK`'s slot with the unit this turn enters (decision-31
 /// §2.4): a descriptor, stored with Release under the lifetime's lock only
 /// while `fill.epoch` is current and `entry` live, so a slot that a
@@ -2441,6 +2494,7 @@ impl Vcpu {
                 remaining,
                 chain_flags,
                 chain_edge,
+                execution.paging.as_deref(),
                 &mut self.chained,
                 hook,
                 #[cfg(any(test, feature = "test-hooks"))]
@@ -3316,9 +3370,9 @@ impl Vcpu {
     }
 }
 
-// Image ownership and request arguments never enter this loop's register set.
-// The caller's guard pins every descriptor and unit until it clones the last IR.
-#[inline(never)]
+// Probe unequal edges after the equal-edge loop returns, so its current
+// target and prefix need not stay live across a probe inside that loop.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn run_machine_chain<'g>(
     cpu: &mut CpuState,
@@ -3329,6 +3383,122 @@ fn run_machine_chain<'g>(
     exit_word: &AtomicU64,
     remaining: u64,
     chain_flags: u32,
+    chain_edge: u64,
+    paging: Option<&super::paging::State>,
+    chained: &mut u64,
+    hook: Option<&crate::vm::device::InBlock>,
+    #[cfg(any(test, feature = "test-hooks"))] counters: &mut MachineJitCounters,
+    #[cfg(any(test, feature = "test-hooks"))] vm: &Vm,
+    #[cfg(any(test, feature = "test-hooks"))] retired: u64,
+) -> (u64, Option<&'g MachineTarget>, u64) {
+    let mut start: Option<&MachineTarget> = None;
+    let mut prefix = 0;
+    loop {
+        let first = start.map_or(ir, |t| &*t.ir);
+        let (code, last, local) = run_machine_chain_segment(
+            cpu,
+            ctx,
+            first,
+            guard,
+            lifetime,
+            exit_word,
+            remaining - prefix,
+            chain_edge,
+            chained,
+            hook,
+            #[cfg(any(test, feature = "test-hooks"))]
+            counters,
+            #[cfg(any(test, feature = "test-hooks"))]
+            vm,
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                retired + prefix
+            },
+        );
+        assert!(
+            code != INVALID_SEGMENT_RETURN,
+            "invalid compiled Machine return code"
+        );
+        prefix += local;
+        let cur = last.or(start);
+        if code != UNEQUAL_EDGE {
+            return (code, cur, prefix);
+        }
+        let code = RET_CHAIN;
+        // SAFETY: the segment loaded this descriptor under the same guard;
+        // `ctx` is per-vCPU and unchanged since that segment returned.
+        let t = unsafe { &*(ctx.next_entry as *const MachineTarget) };
+        let completed = cur.map_or(u64::from(ir.icount), |t| u64::from(t.icount));
+        let done = prefix + completed;
+        let fits = remaining - done >= u64::from(t.icount);
+        let matched = paged_chain_target(
+            cpu,
+            paging,
+            t.edge,
+            chain_edge,
+            #[cfg(any(test, feature = "test-hooks"))]
+            vm,
+            #[cfg(any(test, feature = "test-hooks"))]
+            counters,
+            #[cfg(any(test, feature = "test-hooks"))]
+            fits,
+        );
+        if !matched || !fits {
+            let reason = if matched {
+                CHAIN_END_BUDGET
+            } else if t.edge == STRING_EDGE {
+                CHAIN_END_STRING
+            } else if t.flags != chain_flags {
+                CHAIN_END_FLAGS
+            } else {
+                CHAIN_END_PAGE
+            };
+            #[cfg(any(test, feature = "test-hooks"))]
+            census(counters, reason);
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let _ = reason;
+            return (code, cur, prefix);
+        }
+        debug_assert_eq!(cpu.rip, t.ir.guest_start, "a chained block's entry");
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            counters.continues += 1;
+            counters.compiled_retired += completed;
+            counters.entries += 1;
+            counters.chained += 1;
+        }
+        if let Some(hook) = hook {
+            hook.advance(&t.ir, completed);
+        }
+        *chained += 1;
+        prefix = done;
+        start = Some(t);
+        ctx.machine_ordinal = 0;
+        debug_assert!(
+            !machine_jit::string_singleton(&t.ir),
+            "a chain entered a string singleton"
+        );
+        // SAFETY: the segment validated the word and epoch, the cold probe
+        // validated this fetch, and the same guard still pins the entry.
+        let code = unsafe { crate::jit_abi::call_block_in_mode(t.entry, cpu, ctx) };
+        if code != RET_CHAIN {
+            return (code, start, prefix);
+        }
+    }
+}
+
+// Image ownership and request arguments never enter this loop's register set.
+// The caller's guard pins every descriptor and unit until it clones the last IR.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_machine_chain_segment<'g>(
+    cpu: &mut CpuState,
+    ctx: &mut MemCtx,
+    ir: &IrBlock,
+    guard: &'g crate::code_lifetime::ExecutionGuard<'_>,
+    lifetime: &crate::code_lifetime::CodeLifetime,
+    exit_word: &AtomicU64,
+    remaining: u64,
     chain_edge: u64,
     chained: &mut u64,
     hook: Option<&crate::vm::device::InBlock>,
@@ -3363,13 +3533,7 @@ fn run_machine_chain<'g>(
         } else if lifetime.epoch() != epoch {
             Some(CHAIN_END_EPOCH)
         } else if t.edge != chain_edge {
-            Some(if t.edge == STRING_EDGE {
-                CHAIN_END_STRING
-            } else if t.flags != chain_flags {
-                CHAIN_END_FLAGS
-            } else {
-                CHAIN_END_PAGE
-            })
+            return (UNEQUAL_EDGE, cur, prefix);
         } else if remaining - done < u64::from(t.icount) {
             Some(CHAIN_END_BUDGET)
         } else {
@@ -3408,6 +3572,9 @@ fn run_machine_chain<'g>(
         // which the guard pins against reclamation.
         code = unsafe { crate::jit_abi::call_block_in_mode(t.entry, cpu, ctx) };
         if code != RET_CHAIN {
+            if code == UNEQUAL_EDGE {
+                return (INVALID_SEGMENT_RETURN, cur, prefix);
+            }
             break;
         }
     }
@@ -4249,5 +4416,127 @@ mod selection_tests {
             .segments
             .refresh(&cpu.cpu);
         assert!(!cpu.unchanged_paged_load_context(flat));
+    }
+}
+
+#[cfg(test)]
+mod page_chain_tests {
+    use super::{edge_key, paged_chain_target, STRING_EDGE};
+    use crate::{CpuModel, Prot, RegionKind, Vm, VmConfig};
+
+    #[test]
+    fn cross_page_edges_require_a_live_permitted_matching_frame() {
+        // SDM Vol 3A §§5.6, 5.10.2: cached page rights and translations;
+        // A20 is applied by the existing physical-span boundary.
+        let mut vm = Vm::new(VmConfig::flat(0x50000));
+        vm.set_cpu_model(CpuModel::I80486Dx);
+        vm.map(0, 0x50000, Prot::RWX, RegionKind::Ram).unwrap();
+        vm.write_bytes(0x1000, &0x2007u32.to_le_bytes()).unwrap();
+        vm.write_bytes(0x2018, &0x47003u32.to_le_bytes()).unwrap();
+        let mut cpu = vm.new_vcpu().cpu;
+        cpu.legacy.cr0 = 0x80000001;
+        cpu.legacy.cr3 = 0x1000;
+        let paging = crate::vm::legacy::paging::State::default();
+        let flags = (1 << 11) | (1 << 12);
+        let first = edge_key(flags, 0x1000, 0x1000);
+        let target = edge_key(flags, 0x6000, 0x47000);
+        let follows = |cpu: &crate::CpuState, target, first| {
+            paged_chain_target(
+                cpu,
+                Some(&paging),
+                target,
+                first,
+                &vm,
+                &mut Default::default(),
+                true,
+            )
+        };
+        assert!(!follows(&cpu, target, first), "missing fetch entry");
+        let wrote = std::cell::Cell::new(false);
+        crate::interp::legacy::paging::translate_fetch(
+            &mut cpu,
+            &vm.mem,
+            0x6000,
+            &wrote,
+            Some(&paging.tlb),
+        )
+        .unwrap();
+        assert!(follows(&cpu, target, first));
+        assert!(
+            !follows(&cpu, edge_key(flags, 0x6000, 0x46000), first),
+            "stale frame"
+        );
+        assert!(
+            !follows(&cpu, edge_key(flags, 0x104000, 0x47000), first),
+            "absent page"
+        );
+        assert!(!follows(&cpu, STRING_EDGE, first));
+        assert!(!follows(&cpu, target, first ^ (1 << 12)), "A20 flags");
+        assert!(
+            !follows(&cpu, target, edge_key(flags, 0x6000, 0x46000)),
+            "same page, another frame"
+        );
+        cpu.legacy.cpl = 3;
+        let user = flags | (3 << 9);
+        assert!(
+            !follows(
+                &cpu,
+                edge_key(user, 0x6000, 0x47000),
+                edge_key(user, 0x1000, 0x1000)
+            ),
+            "supervisor-only entry at CPL 3"
+        );
+        cpu.legacy.cpl = 0;
+        // A PTE edit alone leaves the cached frame usable; a CR3 change
+        // reconciled before entry empties that translation.
+        vm.write_bytes(0x2018, &0x46007u32.to_le_bytes()).unwrap();
+        assert!(follows(&cpu, target, first));
+        cpu.legacy.cr3 = 0x3000;
+        paging.tlb.borrow_mut().reconcile(&cpu);
+        assert!(!follows(&cpu, target, first), "CR3 flush");
+    }
+
+    #[test]
+    fn a_data_only_entry_is_not_marked_fetched_by_a_chain_probe() {
+        let mut vm = Vm::new(VmConfig::flat(0x50000));
+        vm.set_cpu_model(CpuModel::I80486Dx);
+        vm.map(0, 0x50000, Prot::RWX, RegionKind::Ram).unwrap();
+        vm.write_bytes(0x1000, &0x2007u32.to_le_bytes()).unwrap();
+        vm.write_bytes(0x2014, &0x5007u32.to_le_bytes()).unwrap();
+        vm.write_bytes(0x2018, &0x47007u32.to_le_bytes()).unwrap();
+        vm.write_bytes(0x5000, &[0xa1, 0x00, 0x60, 0x00, 0x00])
+            .unwrap();
+        let mut cpu = vm.new_vcpu();
+        cpu.cpu.rip = 0x5000;
+        cpu.cpu.legacy.cr0 = 0x80000001;
+        cpu.cpu.legacy.cr3 = 0x1000;
+        for (i, segment) in cpu.cpu.legacy.segments.iter_mut().enumerate() {
+            segment.base = 0;
+            segment.limit = u32::MAX;
+            segment.attributes = if i == 0 { 0x409b } else { 0x4093 };
+        }
+        cpu.run_steps(&vm, 1, crate::StepOptions::default())
+            .unwrap();
+        let paging = cpu
+            .legacy_execution
+            .as_ref()
+            .unwrap()
+            .paging
+            .as_deref()
+            .unwrap();
+        let flags = (1 << 11) | (1 << 12);
+        assert!(!paged_chain_target(
+            &cpu.cpu,
+            Some(paging),
+            edge_key(flags, 0x6000, 0x47000),
+            edge_key(flags, 0x5000, 0x5000),
+            &vm,
+            &mut Default::default(),
+            true,
+        ));
+        assert!(
+            crate::interp::legacy::paging::fetched_bus(&cpu.cpu, &paging.tlb.borrow(), 0x6000,)
+                .is_none()
+        );
     }
 }

@@ -95,3 +95,5 @@ mod machine_tier_stream;
 mod machine_unit_metadata;
 
 mod machine_rewrite_churn;
+
+mod machine_page_chains;

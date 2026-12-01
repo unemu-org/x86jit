@@ -752,6 +752,9 @@ pub struct Vm {
     /// block (decision-31 §8, the chain-off reference).
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) machine_chain_off: bool,
+    /// Test-only reference retaining decision-32 item 5's original page rule.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) machine_page_chain_off: bool,
     /// Test-only: unpaged Checked states lift one instruction per block and
     /// hand every port transfer off, as before xj-to9.103 (the lockstep
     /// reference).
@@ -1227,6 +1230,13 @@ impl Vm {
         self.machine_chain_off = !on;
     }
 
+    /// Test-only: retain the original first-page-only rule for paged chains.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_machine_page_chains_for_test(&mut self, on: bool) {
+        self.machine_page_chain_off = !on;
+    }
+
     /// Test-only (xj-to9.103): whether unpaged Checked states (big real,
     /// unpaged V86) lift multi-instruction blocks whose port transfers a
     /// device served in process completes in the block, or, off, one
@@ -1527,6 +1537,8 @@ impl Vm {
             #[cfg(any(test, feature = "test-hooks"))]
             machine_chain_off: self.machine_chain_off,
             #[cfg(any(test, feature = "test-hooks"))]
+            machine_page_chain_off: self.machine_page_chain_off,
+            #[cfg(any(test, feature = "test-hooks"))]
             checked_single: self.checked_single,
             tier_up_background: self.tier_up_background,
             tier_up_region_after: self.tier_up_region_after,
@@ -1602,6 +1614,8 @@ impl Vm {
             machine_compile_requested: machine_jit != legacy::MachineJitMode::Off,
             #[cfg(any(test, feature = "test-hooks"))]
             machine_chain_off: false,
+            #[cfg(any(test, feature = "test-hooks"))]
+            machine_page_chain_off: false,
             #[cfg(any(test, feature = "test-hooks"))]
             checked_single: false,
             tier_up_background: false,

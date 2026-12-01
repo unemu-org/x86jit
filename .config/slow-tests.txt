@@ -270,3 +270,4 @@ x86jit-tests::legacy machine_rewrite_churn::burst_shape::background_bursts_with_
 x86jit-tests::legacy machine_rewrite_churn::compatibility_identity::opcode_rewrites_measure_the_demoted_turn_cost
 x86jit-tests::legacy machine_rewrite_churn::opcode_rewrites_measure_the_demoted_turn_cost
 x86jit-tests::legacy machine_j5b_loads::an_interrupt_between_reload_turns_keeps_live_proofs
+x86jit-tests::legacy machine_page_chains::self_device_and_second_vcpu_writes_to_the_chained_target

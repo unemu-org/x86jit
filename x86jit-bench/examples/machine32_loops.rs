@@ -149,6 +149,25 @@ const STACK: u64 = 0x8000;
 
 fn code(work: &str, real: bool) -> Vec<u8> {
     match work {
+        // Optional paged chain cells: identical operations, one or two pages.
+        "page-pair" | "page-cross" => {
+            assert!(!real);
+            let offset = if work == "page-cross" { 0x1100 } else { 0x100 };
+            let mut a = iced_x86::code_asm::CodeAssembler::new(32).unwrap();
+            use iced_x86::code_asm::*;
+            a.inc(eax).unwrap();
+            a.add(ebx, eax).unwrap();
+            a.jmp(CODE + offset).unwrap();
+            let mut bytes = a.assemble(CODE).unwrap();
+            bytes.resize(offset as usize, 0xf4);
+            let mut a = CodeAssembler::new(32).unwrap();
+            a.xor(edx, ebx).unwrap();
+            a.dec(edi).unwrap();
+            a.jne(CODE).unwrap();
+            a.hlt().unwrap();
+            bytes.extend(a.assemble(CODE + offset).unwrap());
+            bytes
+        }
         // INC A; ADD B,A; XOR D,B; DEC DI; JNZ start.
         "register" => vec![0x40, 0x01, 0xc3, 0x31, 0xda, 0x4f, 0x75, 0xf8, 0xf4],
         // PUSH BP; MOV BP,SP; LEAVE; INC A; DEC DI; JNZ start.
@@ -229,7 +248,7 @@ fn setup(path: &str, work: &str) -> (Vm, x86jit_core::Vcpu) {
             VmConfig::flat(memory_size),
             Box::new(JitBackend::with_opt_level(OptLevel::Speed)),
         )
-    } else if path == "machine-protected32-jit" {
+    } else if path == "machine-protected32-jit" || path == "machine-paged32-jit" {
         #[allow(unused_mut)]
         let mut vm = Vm::with_backend(
             VmConfig::flat(memory_size),
@@ -663,6 +682,7 @@ fn main() {
                     );
                 }
                 let count = (match base_work {
+                    "page-pair" | "page-cross" => 6,
                     "farseg" => 8 + u64::from(sliced),
                     "farcall" => farcall_interval(),
                     "segmix" => 25,

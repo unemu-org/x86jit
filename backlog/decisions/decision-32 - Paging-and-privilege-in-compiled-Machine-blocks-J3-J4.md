@@ -544,3 +544,21 @@ chaining; J2b's chains carry over to paged code inside a page.
 
 What a store into a compiled unit's source bytes does, and what demotion gates, follow the
 decision-27 amendment of 2026-11-30 (suspect units).
+
+## Amendment (2026-12-01, accepted by the maintainer): cross-page compiled edges
+
+Replaces item 5 for edges between linear pages.
+
+When edge flags agree but linear pages differ, follow a target contained in one
+linear page only when the current vCPU's reconciled TLB holds its fetch translation,
+permitted at the current CPL, to the descriptor's bus frame. Probe only in the cold
+arm of the edge-key comparison; equal keys retain one 64-bit comparison. Compiled
+code and its helpers replace no TLB entries, so this check remains exact throughout
+the chain. A miss ends with reason `page` and lets the dispatcher validate and link.
+
+Keep links, the return ring, string exclusion, budget, exit word, epoch, device hook
+and A20 rules. A prediction retained across a CR3 change must match the current
+frame. Writes, demotion and retirement still terminate through the word and epoch
+checks before the target enters. Require the entry to have served a fetch already;
+a data-only entry returns to the dispatcher. Even a failed edge or exhausted budget
+then changes no fetched marker. A test-only switch retains item 5 for lockstep comparison.

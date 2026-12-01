@@ -109,8 +109,8 @@ pub struct MachineTarget {
     /// The successor's `MachineBlockKey::flags`.
     pub flags: u32,
     /// `flags`, and with paging on also the successor's linear page and bus
-    /// frame, which a paged chain must stay in (decision-32 §4): one compare
-    /// at a chain edge tests both.
+    /// frame (decision-32 §4): one compare tests both; an unequal page
+    /// requires the proposed amendment's fetch-TLB validation.
     pub edge: u64,
 }
 
