@@ -2442,6 +2442,7 @@ fn resolve_direct_uncached(
             let mut end = cpu.rip;
             let mut special = None;
             let mut strings = Vec::new();
+            let mut scratch = Vec::new();
             while decoder.can_decode() {
                 let position = decoder.position();
                 let insn = decoder.decode();
@@ -2466,12 +2467,17 @@ fn resolve_direct_uncached(
                 } else {
                     bytes
                 };
-                let reference = crate::lift::legacy::instruction_for_profile(
+                let reference = crate::lift::legacy::instruction_into(
                     reference_bytes,
                     insn.ip() as u32,
                     context,
                     profile,
                     crate::lift::legacy::alignment_mask(cpu),
+                    (context.generation == CpuGeneration::I386
+                        && !insn.is_invalid()
+                        && reference_bytes.len() == insn.len())
+                    .then_some(&insn),
+                    std::mem::take(&mut scratch),
                 );
                 let allowed = !insn.is_invalid()
                     && shared_instruction(&insn)
@@ -2498,6 +2504,10 @@ fn resolve_direct_uncached(
                     })
                 }) {
                     strings.push((insn.ip(), op.clone()));
+                }
+                if let Ok(instruction) = reference {
+                    scratch = instruction.ops;
+                    scratch.clear();
                 }
                 count += 1;
                 end = insn.ip() + insn.len() as u64;
@@ -2626,6 +2636,94 @@ fn direct_refusal(cpu: &CpuState, error: crate::lift::LiftError) -> Exit {
 fn fetch(vm: &Vm, cpu: &CpuState, context: MachineContext) -> Result<Vec<u8>, Exit> {
     fetch_watched(vm, cpu, context, cpu.rip, None, &[])
 }
+std::thread_local! {
+    static LIFT_SCRATCH: std::cell::RefCell<Vec<IrOp>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_lift_scratch<T>(lift: impl FnOnce(&mut Vec<IrOp>) -> T) -> T {
+    // Fetch policy callbacks may reenter a different vCPU on this thread.
+    // Keep no TLS borrow across the lift or its callbacks.
+    let mut scratch = LIFT_SCRATCH.with(|pool| std::mem::take(&mut *pool.borrow_mut()));
+    let result = lift(&mut scratch);
+    debug_assert!(scratch.is_empty());
+    LIFT_SCRATCH.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if scratch.capacity() > pool.capacity() {
+            *pool = scratch;
+        }
+    });
+    result
+}
+
+struct InstructionBytes {
+    bytes: [u8; 15],
+    len: usize,
+}
+
+impl InstructionBytes {
+    fn new(code: &[u8]) -> Self {
+        let mut bytes = [0; 15];
+        bytes[..code.len()].copy_from_slice(code);
+        Self {
+            bytes,
+            len: code.len(),
+        }
+    }
+}
+
+impl std::ops::Deref for InstructionBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+// Copy only within the already selected code page, segment and RAM region.
+// A partial or invalid decode retains incremental fetch and its fault order.
+fn fetch_snapshot(
+    vm: &Vm,
+    cpu: &CpuState,
+    context: MachineContext,
+    ip: u64,
+    bus: u64,
+    source: &crate::memory::LiftSource<'_>,
+) -> Option<(InstructionBytes, iced_x86::Instruction)> {
+    #[cfg(test)]
+    if vm.live_fields.incremental_fetch.load(Ordering::Relaxed) {
+        return None;
+    }
+    if context.generation != CpuGeneration::I386 || vm.mem.fetch_policy.is_some() {
+        return None;
+    }
+    let remaining = (u64::from(cpu.legacy.segments[0].limit) + 1).checked_sub(ip)?;
+    let limit = remaining.min(15).min(4096 - (bus & 4095)) as usize;
+    let limit = vm.mem.fetch_chunk_len(bus, limit).ok()?;
+    if limit == 0 {
+        return None;
+    }
+    source.watch(bus, limit);
+    let mut bytes = [0; 15];
+    let copied = vm.mem.fetch_code(bus, &mut bytes[..limit]).ok()?;
+    let mut decoder = Decoder::with_ip(
+        u32::from(context.default_operand_bits),
+        &bytes[..copied],
+        ip,
+        crate::model::decode::SYSTEM_DECODER_OPTIONS,
+    );
+    let insn = decoder.decode();
+    if insn.is_invalid() {
+        return None;
+    }
+    let bytes = InstructionBytes {
+        bytes,
+        len: insn.len(),
+    };
+    source.record(bus, &bytes);
+    #[cfg(test)]
+    vm.live_fields.snapshots.fetch_add(1, Ordering::Relaxed);
+    Some((bytes, insn))
+}
+
 /// Fetch the instruction at CS:IP. `expected` is the byte string this fetch
 /// returned before for the same decode inputs (IP, operand size, model), or
 /// empty: while the bytes read agree with it, its length is the stopping

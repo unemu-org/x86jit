@@ -886,17 +886,20 @@ impl State {
             // walks replace a fetched entry revalidates on its first hit.
             let validated = self.tlb.get_mut().generation;
             let baked = self.baked(cpu, context.segment_class);
-            let (ir, sources, pages) = lift(
-                vm,
-                cpu,
-                context,
-                &source,
-                &walk_wrote,
-                &self.tlb,
-                ordinary,
-                baked,
-                &mut live,
-            )
+            let (ir, sources, pages) = with_lift_scratch(|scratch| {
+                lift(
+                    vm,
+                    cpu,
+                    context,
+                    &source,
+                    &walk_wrote,
+                    &self.tlb,
+                    ordinary,
+                    baked,
+                    &mut live,
+                    scratch,
+                )
+            })
             .map_err(|mut exit| {
                 if walk_wrote.get() {
                     if let Exit::UnmappedMemory {
@@ -1062,6 +1065,7 @@ fn lift(
     // The segments whose caches the identity names (`State::baked`).
     baked: u8,
     live: &mut super::live::Plan,
+    scratch: &mut Vec<IrOp>,
 ) -> Result<Lifted, Exit> {
     let mut cursor = cpu.clone();
     let linear = cpu.legacy.segments[0].base.wrapping_add(cpu.rip as u32);
@@ -1077,7 +1081,7 @@ fn lift(
             }
         }
         let fetched = fetch(vm, &mut cursor, context, source, walk_wrote, tlb);
-        let (bytes, spans, fetched_pages) = match fetched {
+        let (bytes, spans, fetched_pages, decoded) = match fetched {
             Ok(fetched) => fetched,
             Err(exit) => return block.map(|b| (b, sources, pages)).ok_or(exit),
         };
@@ -1100,6 +1104,12 @@ fn lift(
             crate::lift::legacy::alignment_mask(&cursor),
             bus,
             live,
+            decoded.as_ref(),
+            if block.is_none() {
+                Vec::with_capacity(64)
+            } else {
+                std::mem::take(scratch)
+            },
         ) {
             Ok(ir) => ir,
             Err(error) => {
@@ -1126,20 +1136,23 @@ fn lift(
                 pages.push(page);
             }
         }
-        let mut decoder = Decoder::with_ip(
-            u32::from(context.default_operand_bits),
-            &bytes,
-            cursor.rip,
-            crate::model::decode::SYSTEM_DECODER_OPTIONS,
-        );
-        let insn = decoder.decode();
+        let insn = decoded.unwrap_or_else(|| {
+            Decoder::with_ip(
+                u32::from(context.default_operand_bits),
+                &bytes,
+                cursor.rip,
+                crate::model::decode::SYSTEM_DECODER_OPTIONS,
+            )
+            .decode()
+        });
         cursor.rip += u64::from(instruction.guest_len);
         reloaded = loads;
         if let Some(block) = &mut block {
             block.guest_len += instruction.guest_len;
             block.icount += 1;
             block.temp_count = block.temp_count.max(instruction.temp_count);
-            block.ops.extend(instruction.ops);
+            block.ops.append(&mut instruction.ops);
+            *scratch = instruction.ops;
         } else {
             block = Some(instruction);
         }
@@ -1156,7 +1169,12 @@ fn lift(
 /// A lifted block, its ordered bus spans and its code pages: each page's
 /// first fetched byte, linear and as translated (`Proof::pages`).
 type Lifted = (IrBlock, Vec<(u64, u32)>, Vec<(u32, u64)>);
-type Fetched = (Vec<u8>, Vec<(u64, u32)>, Vec<(u32, u64)>);
+type Fetched = (
+    InstructionBytes,
+    Vec<(u64, u32)>,
+    Vec<(u32, u64)>,
+    Option<iced_x86::Instruction>,
+);
 
 /// Whether every code page of a proof still translates its first fetched
 /// byte `linear` to the bus address `bus` it was fetched from: through a
@@ -1203,7 +1221,7 @@ fn fetch(
     tlb: &std::cell::RefCell<crate::interp::legacy::paging::Tlb>,
 ) -> Result<Fetched, Exit> {
     let ip = cpu.rip;
-    let mut bytes = Vec::with_capacity(15);
+    let mut bytes = Vec::new();
     let mut sources: Vec<(u64, u32)> = Vec::new();
     let mut pages: Vec<(u32, u64)> = Vec::new();
     // 80386 PRM §9.8.13 p. 9-17; Intel486 PRM §9.9.13 p. 9-21:
@@ -1222,6 +1240,18 @@ fn fetch(
         } else {
             crate::legacy::physical_span(cpu, u32::MAX, linear, 1).0
         };
+        if i == 0 {
+            if let Some((bytes, insn)) = fetch_snapshot(vm, cpu, context, ip, bus, source) {
+                let len = bytes.len() as u32;
+                if context.paging_enabled {
+                    pages.push((linear as u32, bus));
+                }
+                return Ok((bytes, vec![(bus, len)], pages, Some(insn)));
+            }
+        }
+        if i == 0 {
+            bytes.reserve(15);
+        }
         // Only a translated fetch has pages to revalidate.
         if context.paging_enabled
             && pages
@@ -1284,7 +1314,7 @@ fn fetch(
             break;
         }
     }
-    Ok((bytes, sources, pages))
+    Ok((InstructionBytes::new(&bytes), sources, pages, None))
 }
 
 impl Vcpu {

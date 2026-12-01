@@ -70,6 +70,10 @@ const REFUSED: u32 = u32::MAX;
 
 #[derive(Default)]
 pub(crate) struct LiveFields {
+    #[cfg(test)]
+    pub(super) incremental_fetch: AtomicBool,
+    #[cfg(test)]
+    pub(super) snapshots: std::sync::atomic::AtomicU64,
     table: Mutex<Table>,
     /// Set by the first private proof lift: until then no write is counted
     /// (Real16, twenty-bit and Application code never lift such proofs).
@@ -365,9 +369,19 @@ impl LiveFields {
         alignment_mask: bool,
         bus: impl Fn(u32) -> u64,
         plan: &mut Plan,
+        decoded: Option<&iced_x86::Instruction>,
+        values: Vec<crate::IrOp>,
     ) -> Result<IrBlock, LiftError> {
         let plain = || {
-            crate::lift::legacy::instruction_for_profile(code, ip, context, profile, alignment_mask)
+            crate::lift::legacy::instruction_into(
+                code,
+                ip,
+                context,
+                profile,
+                alignment_mask,
+                decoded,
+                values,
+            )
         };
         if !self.armed.load(Ordering::Relaxed) {
             self.armed.store(true, Ordering::Relaxed);

@@ -200,7 +200,9 @@ impl State {
             let source = crate::memory::LiftSource::new(&vm.mem);
             let permit = vm.mem.fetch_permit();
             let mut live = super::live::Plan::default();
-            let ir = lift(vm, cpu, context, &source, &mut live)?;
+            let (ir, proved_ordinary) =
+                with_lift_scratch(|scratch| lift(vm, cpu, context, &source, &mut live, scratch))?;
+            debug_assert_eq!(proved_ordinary, ordinary(&ir, context));
             if !source.validate() || permit.as_ref().is_some_and(|p| !p.is_current()) {
                 #[cfg(feature = "test-hooks")]
                 {
@@ -222,7 +224,11 @@ impl State {
                 let walk = walk(&ir, context);
                 return Ok((ir, walk));
             }
-            let walk = walk(&ir, context);
+            let walk = if proved_ordinary {
+                BlockWalk::Direct
+            } else {
+                walk(&ir, context)
+            };
             #[cfg(test)]
             vm.after_source_read();
             vm.handle_smc(exit_word);
@@ -239,31 +245,36 @@ impl State {
                 }
                 continue;
             }
-            let mut sources = Vec::new();
-            for offset in 0..ir.guest_len {
-                // The model's bus mask, as fetch used it: an 80286 CS.base + IP
-                // past FFFFFFh wraps to the first megabyte (I286 PRM §6.4 p. 6-6).
-                let (physical, _) = crate::legacy::physical_span(
+            // The lift stays on one linear page, except a straddling first
+            // instruction. Bus discontinuities are page-aligned.
+            let mut spans = [(0, 0); 2];
+            let mut span_count = 0;
+            let mut offset = 0;
+            while offset < ir.guest_len {
+                let linear = cpu.legacy.segments[0]
+                    .base
+                    .wrapping_add((cpu.rip + u64::from(offset)) as u32);
+                let chunk = (ir.guest_len - offset).min(u32::from(u8::MAX)) as u8;
+                let (physical, len) = crate::legacy::physical_span(
                     cpu,
                     crate::legacy::physical_mask(context.generation),
-                    u64::from(
-                        cpu.legacy.segments[0]
-                            .base
-                            .wrapping_add((cpu.rip + u64::from(offset)) as u32),
-                    ),
-                    1,
+                    u64::from(linear),
+                    chunk,
                 );
-                if let Some((start, len)) = sources.last_mut() {
-                    if *start + u64::from(*len) == physical {
-                        *len += 1;
-                        continue;
-                    }
+                if span_count != 0
+                    && spans[span_count - 1].0 + u64::from(spans[span_count - 1].1) == physical
+                {
+                    spans[span_count - 1].1 += u32::from(len);
+                } else {
+                    spans[span_count] = (physical, u32::from(len));
+                    span_count += 1;
                 }
-                sources.push((physical, 1u32));
+                offset += u32::from(len);
             }
+            let sources = &spans[..span_count];
             let mut registration = None;
             if !vm.cache.register_private_sources(generation, || {
-                registration = Some(vm.mem.register_code_sources(&sources));
+                registration = Some(vm.mem.register_code_sources(sources));
             }) || permit.as_ref().is_some_and(|p| !p.is_current())
             {
                 #[cfg(feature = "test-hooks")]
@@ -277,7 +288,7 @@ impl State {
             let mut ir = ir;
             // The lift's spare capacity would count against the budget.
             ir.ops.shrink_to_fit();
-            let weight = weight(&ir, &key, &sources);
+            let weight = weight(&ir, &key, sources);
             if self
                 .blocks
                 .make_room(MAX_PROOFS, MAX_PROOF_BYTES, weight, why!(Bound), |proof| {
@@ -299,7 +310,7 @@ impl State {
                     permit,
                     _registration: registration.unwrap(),
                 },
-                &sources,
+                sources,
                 weight,
             );
             self.last = Some((Arc::as_ptr(&ir) as usize, self.blocks.version()));
@@ -314,7 +325,8 @@ fn lift(
     context: MachineContext,
     source: &crate::memory::LiftSource<'_>,
     live: &mut super::live::Plan,
-) -> Result<IrBlock, Exit> {
+    scratch: &mut Vec<IrOp>,
+) -> Result<(IrBlock, bool), Exit> {
     let mut ip = cpu.rip;
     let mut block: Option<IrBlock> = None;
     // A block never crosses a linear page; a straddling first instruction
@@ -326,11 +338,34 @@ fn lift(
         // Do not speculatively fetch a successor across this page. A first
         // instruction may straddle and is fetched incrementally as Checked.
         if ip != cpu.rip && ip + 15 > page_end {
-            return Ok(block.unwrap());
+            return Ok((block.unwrap(), true));
         }
-        let bytes = match fetch_watched(vm, cpu, context, ip, Some(source), &[]) {
-            Ok(bytes) => bytes,
-            Err(exit) => return block.ok_or(exit),
+        let snapshot = crate::legacy::access(
+            cpu,
+            context.generation,
+            SegmentId::Cs,
+            ip,
+            1,
+            crate::AccessKind::Execute,
+        )
+        .ok()
+        .and_then(|linear| {
+            let bus = crate::legacy::physical_span(
+                cpu,
+                crate::legacy::physical_mask(context.generation),
+                linear,
+                1,
+            )
+            .0;
+            fetch_snapshot(vm, cpu, context, ip, bus, source)
+        });
+        let (bytes, decoded) = if let Some((bytes, insn)) = snapshot {
+            (bytes, Some(insn))
+        } else {
+            match fetch_watched(vm, cpu, context, ip, Some(source), &[]) {
+                Ok(bytes) => (InstructionBytes::new(&bytes), None),
+                Err(exit) => return block.map(|ir| (ir, true)).ok_or(exit),
+            }
         };
         // Each byte's bus address, as fetch and the registered sources use it.
         let bus = |offset: u32| {
@@ -354,24 +389,36 @@ fn lift(
             crate::lift::legacy::alignment_mask(cpu),
             bus,
             live,
+            decoded.as_ref(),
+            if block.is_none() {
+                Vec::with_capacity(64)
+            } else {
+                std::mem::take(scratch)
+            },
         ) {
             Ok(ir) => ir,
-            Err(error) => return block.ok_or_else(|| direct_refusal(cpu, error)),
+            Err(error) => {
+                return block
+                    .map(|ir| (ir, true))
+                    .ok_or_else(|| direct_refusal(cpu, error))
+            }
         };
         let loads = specialize_segments(&mut instruction, cpu, reloaded, u8::MAX);
         let ordinary = ordinary(&instruction, context);
         if !ordinary || ip + u64::from(instruction.guest_len) > page_end {
             if let Some(block) = block.take() {
-                return Ok(block);
+                return Ok((block, true));
             }
         }
-        let mut decoder = Decoder::with_ip(
-            u32::from(context.default_operand_bits),
-            &bytes,
-            ip,
-            crate::model::decode::SYSTEM_DECODER_OPTIONS,
-        );
-        let insn = decoder.decode();
+        let insn = decoded.unwrap_or_else(|| {
+            Decoder::with_ip(
+                u32::from(context.default_operand_bits),
+                &bytes,
+                ip,
+                crate::model::decode::SYSTEM_DECODER_OPTIONS,
+            )
+            .decode()
+        });
         ip += u64::from(instruction.guest_len);
         reloaded = loads;
         if let Some(block) = &mut block {
@@ -379,7 +426,8 @@ fn lift(
             block.icount += 1;
             // Temporaries never escape an instruction; reuse its local slots.
             block.temp_count = block.temp_count.max(instruction.temp_count);
-            block.ops.extend(instruction.ops);
+            block.ops.append(&mut instruction.ops);
+            *scratch = instruction.ops;
         } else {
             block = Some(instruction);
         }
@@ -388,7 +436,7 @@ fn lift(
             || ip >= page_end
             || block.as_ref().unwrap().icount == 32
         {
-            return Ok(block.unwrap());
+            return Ok((block.unwrap(), ordinary));
         }
     }
 }
@@ -402,19 +450,20 @@ fn lift(
 /// specialized: a paged Segmented identity names the CS and SS caches
 /// alone (xj-to9.104), so its DS, ES, FS and GS operands keep the live
 /// access.
-/// Returns `reloaded` extended by this instruction's own loads.
+/// Segmented blocks extend `reloaded` by this instruction's own loads;
+/// other classes retain the input mask because they bake no segment proof.
 pub(super) fn specialize_segments(ir: &mut IrBlock, cpu: &CpuState, reloaded: u8, baked: u8) -> u8 {
+    if ir
+        .legacy_context
+        .is_none_or(|c| c.segment_class != crate::SegmentClass::Segmented)
+    {
+        return reloaded;
+    }
     let loads = ir.ops.iter().fold(reloaded, |mask, op| match op {
         IrOp::Legacy(op) => crate::interp::legacy::data_segment_load(op)
             .map_or(mask, |segment| mask | (1 << segment as u8)),
         _ => mask,
     });
-    if ir
-        .legacy_context
-        .is_none_or(|c| c.segment_class != crate::SegmentClass::Segmented)
-    {
-        return loads;
-    }
     for op in &mut ir.ops {
         if let IrOp::Legacy(crate::legacy::LegacyOp::Address {
             dst,
@@ -446,6 +495,196 @@ pub(super) fn specialize_segments(ir: &mut IrBlock, cpu: &CpuState, reloaded: u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cold_machine(class: u8, code: &[u8], incremental: bool) -> (Vm, Vcpu) {
+        let mut vm = Vm::new(crate::VmConfig::flat(0x20000));
+        vm.set_cpu_model(crate::CpuModel::I80386);
+        vm.set_exception_delivery(crate::ExceptionDelivery::Outward);
+        vm.map(0, 0x20000, crate::Prot::RWX, crate::RegionKind::Ram)
+            .unwrap();
+        vm.write_bytes(0x1000, code).unwrap();
+        vm.live_fields
+            .incremental_fetch
+            .store(incremental, Ordering::Relaxed);
+        let mut cpu = vm.new_vcpu();
+        cpu.cpu = CpuState::legacy_real_entry([0; 6]);
+        cpu.cpu.rip = 0x1000;
+        cpu.cpu.gpr[1] = 3;
+        cpu.cpu.gpr[4] = 0x7000;
+        if class != 0 {
+            cpu.cpu.legacy.cr0 = if class >= 2 { 0x80000001 } else { 1 };
+            cpu.cpu.legacy.cr3 = 0x8000;
+            cpu.cpu.legacy.cpl = if class >= 2 { 3 } else { 0 };
+            let cpl = cpu.cpu.legacy.cpl;
+            cpu.cpu.cs = 8 | u16::from(cpl);
+            cpu.cpu.ds = 16 | u16::from(cpl);
+            cpu.cpu.es = cpu.cpu.ds;
+            cpu.cpu.ss = cpu.cpu.ds;
+            for (i, cache) in cpu.cpu.legacy.segments.iter_mut().enumerate() {
+                cache.base = 0;
+                cache.limit = if class == 3 { 0xffff } else { u32::MAX };
+                cache.attributes = (if i == 0 { 0x9b } else { 0x93 })
+                    | (u16::from(cpl) << 5)
+                    | if class == 3 { 0 } else { 0x4000 };
+                cache.unusable = 0;
+            }
+        }
+        if class >= 2 {
+            // SDM Vol 3A §4.3: ordinary 32-bit paging, user R/W mappings.
+            vm.write_bytes(0x8000, &0x9007u32.to_le_bytes()).unwrap();
+            for page in 0..32u32 {
+                vm.write_bytes(
+                    0x9000 + u64::from(page * 4),
+                    &((page * 4096) | 7).to_le_bytes(),
+                )
+                .unwrap();
+            }
+        }
+        (vm, cpu)
+    }
+
+    fn cold_equal(a: (&Vm, &Vcpu), b: (&Vm, &Vcpu)) {
+        assert_eq!(format!("{:?}", a.1.cpu), format!("{:?}", b.1.cpu));
+        assert_eq!(a.1.retired_instructions(), b.1.retired_instructions());
+        let mut left = vec![0; 0x20000];
+        let mut right = left.clone();
+        a.0.read_bytes(0, &mut left).unwrap();
+        b.0.read_bytes(0, &mut right).unwrap();
+        assert_eq!(left, right);
+    }
+
+    #[test]
+    fn cold_snapshots_match_incremental_fetch_at_every_budget_and_edit() {
+        // Same engine contract under both fetch paths: markers, exact budgets,
+        // source invalidation, retained segments, fault metadata and A/D images.
+        for class in 0..4 {
+            let code: &[u8] = if class == 0 || class == 3 {
+                b"\x40\x01\x06\x00\x60\x49\x75\xf8\xeb\xfe"
+            } else {
+                b"\x40\x01\x05\x00\x60\x00\x00\x49\x75\xf6\xeb\xfe"
+            };
+            for budget in 1..=16 {
+                let (vm, mut cpu) = cold_machine(class, code, false);
+                let (reference, mut other) = cold_machine(class, code, true);
+                for turn in 0..4 {
+                    if turn == 1 {
+                        // A block already executed once, patched at its first byte.
+                        vm.write_bytes(0x1000, b"\x43").unwrap();
+                        reference.write_bytes(0x1000, b"\x43").unwrap();
+                    }
+                    if turn == 2 {
+                        cpu.cpu.legacy.segments[1].base = 0x100;
+                        other.cpu.legacy.segments[1].base = 0x100;
+                    }
+                    if turn == 3 {
+                        // SDM Vol 3A §7.15, #GP; §4.7, #PF: fault a data
+                        // operand after a completed instruction, on a warm proof.
+                        if class >= 2 {
+                            vm.write_bytes(0x9018, &[0; 4]).unwrap();
+                            reference.write_bytes(0x9018, &[0; 4]).unwrap();
+                            vm.write_bytes(0xa000, &0x9007u32.to_le_bytes()).unwrap();
+                            reference
+                                .write_bytes(0xa000, &0x9007u32.to_le_bytes())
+                                .unwrap();
+                            cpu.cpu.legacy.cr3 = 0xa000;
+                            other.cpu.legacy.cr3 = 0xa000;
+                        } else {
+                            cpu.cpu.legacy.segments[1].limit = 0x5fff;
+                            other.cpu.legacy.segments[1].limit = 0x5fff;
+                        }
+                    }
+                    cpu.cpu.rip = 0x1000;
+                    other.cpu.rip = 0x1000;
+                    let a = cpu.run_steps(&vm, budget, StepOptions::default()).unwrap();
+                    let b = other
+                        .run_steps(&reference, budget, StepOptions::default())
+                        .unwrap();
+                    assert_eq!(
+                        format!("{a:?}"),
+                        format!("{b:?}"),
+                        "class {class}, budget {budget}, turn {turn}"
+                    );
+                    cold_equal((&vm, &cpu), (&reference, &other));
+                }
+                if class != 0 {
+                    assert_ne!(vm.live_fields.snapshots.load(Ordering::Relaxed), 0);
+                }
+                assert_eq!(reference.live_fields.snapshots.load(Ordering::Relaxed), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn cold_snapshot_limits_keep_incremental_fault_positions() {
+        for class in 0..4 {
+            for (at, code) in [
+                (0x1fff, &b"\xb8\x34\x12\x78\x56"[..]),
+                (0x1fffe, &b"\xb8\x34"[..]),
+                (0x1000, &b"\x0f\xff"[..]),
+                (0x1000, &b"\xb8\x34\x12\x78\x56"[..]),
+                (0xffff, &b"\xb8\x34\x12\x78\x56"[..]),
+            ] {
+                let (vm, mut cpu) = cold_machine(class, b"", false);
+                let (reference, mut other) = cold_machine(class, b"", true);
+                vm.write_bytes(at, code).unwrap();
+                reference.write_bytes(at, code).unwrap();
+                if class >= 2 && at == 0x1fff {
+                    // Adjacent linear code pages need not have adjacent frames
+                    // (SDM Vol 3A §4.3). Only the consumed page may be copied.
+                    for memory in [&vm, &reference] {
+                        memory
+                            .write_bytes(0x9008, &0x14007u32.to_le_bytes())
+                            .unwrap();
+                        memory.write_bytes(0x14000, &code[1..]).unwrap();
+                    }
+                }
+                cpu.cpu.rip = at;
+                other.cpu.rip = at;
+                if at == 0x1000 && code[0] == 0xb8 {
+                    cpu.cpu.legacy.segments[0].limit = at as u32 + 1;
+                    other.cpu.legacy.segments[0].limit = at as u32 + 1;
+                }
+                let a = cpu.run_steps(&vm, 2, StepOptions::default()).unwrap();
+                let b = other
+                    .run_steps(&reference, 2, StepOptions::default())
+                    .unwrap();
+                assert_eq!(
+                    format!("{a:?}"),
+                    format!("{b:?}"),
+                    "class {class}, at {at:x}"
+                );
+                cold_equal((&vm, &cpu), (&reference, &other));
+            }
+        }
+    }
+
+    #[test]
+    fn two_cold_vcpus_observe_a_patch_before_replay() {
+        for class in 0..4 {
+            let (vm, mut first) = cold_machine(class, b"\x40\xeb\xfd", false);
+            let mut second = vm.new_vcpu();
+            second.cpu = first.cpu.clone();
+            for round in 0..2 {
+                if round == 1 {
+                    vm.write_bytes(0x1000, b"\x43").unwrap();
+                }
+                std::thread::scope(|scope| {
+                    for cpu in [&mut first, &mut second] {
+                        let vm = &vm;
+                        scope.spawn(move || {
+                            let run = cpu.run_steps(vm, 100, StepOptions::default()).unwrap();
+                            assert_eq!(run.steps(), 100);
+                            assert!(matches!(run.stop(), StepStop::Exit(Exit::BudgetExhausted)));
+                            assert_eq!(cpu.cpu.rip, 0x1000);
+                            assert_eq!(cpu.cpu.gpr[0], 50);
+                            assert_eq!(cpu.cpu.gpr[3], 50 * round);
+                            assert_eq!(cpu.retired_instructions(), 100 * (round + 1));
+                        });
+                    }
+                });
+            }
+        }
+    }
 
     #[test]
     fn flat32_proof_publishes_and_reuses_multi_instruction_ir() {

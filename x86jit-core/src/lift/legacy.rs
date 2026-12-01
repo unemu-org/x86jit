@@ -5,6 +5,13 @@ use crate::legacy::{
     SelectorDestination, SystemRegister,
 };
 
+std::thread_local! {
+    // The factory allocates both usage vectors even when info_options omits
+    // their contents. No callback or recursive lift runs while it is borrowed.
+    static INSTRUCTION_INFO: std::cell::RefCell<iced_x86::InstructionInfoFactory> =
+        std::cell::RefCell::new(iced_x86::InstructionInfoFactory::new());
+}
+
 struct Ops {
     values: Vec<IrOp>,
     context: MachineContext,
@@ -588,15 +595,72 @@ fn instruction_with(
     alignment_mask: bool,
     live: Option<Box<LiveRequest>>,
 ) -> Result<IrBlock, LiftError> {
-    let mut decoder = Decoder::with_ip(
-        u32::from(context.default_operand_bits),
+    instruction_into_with(
         code,
-        u64::from(ip),
-        // 80386 PRM §17 MOV to/from Special Registers, p. 17-111:
-        // recognize the test-register MOV encodings.
-        crate::model::decode::decoder_options_for_generation(context.generation),
-    );
-    let mut insn = decoder.decode();
+        ip,
+        context,
+        profile,
+        alignment_mask,
+        live,
+        None,
+        Vec::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn instruction_into(
+    code: &[u8],
+    ip: u32,
+    context: MachineContext,
+    profile: &'static crate::ModelProfile,
+    alignment_mask: bool,
+    decoded: Option<&Instruction>,
+    values: Vec<IrOp>,
+) -> Result<IrBlock, LiftError> {
+    instruction_into_with(
+        code,
+        ip,
+        context,
+        profile,
+        alignment_mask,
+        None,
+        decoded,
+        values,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn instruction_into_with(
+    code: &[u8],
+    ip: u32,
+    context: MachineContext,
+    profile: &'static crate::ModelProfile,
+    alignment_mask: bool,
+    live: Option<Box<LiveRequest>>,
+    decoded: Option<&Instruction>,
+    mut values: Vec<IrOp>,
+) -> Result<IrBlock, LiftError> {
+    debug_assert!(values.is_empty());
+    if decoded.is_some() {
+        values.reserve(16);
+    }
+    let (mut insn, decode_error) = if let Some(insn) = decoded {
+        debug_assert!(!insn.is_invalid());
+        debug_assert_eq!(insn.ip(), u64::from(ip));
+        debug_assert_eq!(insn.len(), code.len());
+        (*insn, iced_x86::DecoderError::None)
+    } else {
+        let mut decoder = Decoder::with_ip(
+            u32::from(context.default_operand_bits),
+            code,
+            u64::from(ip),
+            // 80386 PRM §17 MOV to/from Special Registers, p. 17-111:
+            // recognize the test-register MOV encodings.
+            crate::model::decode::decoder_options_for_generation(context.generation),
+        );
+        let insn = decoder.decode();
+        (insn, decoder.last_error())
+    };
     let mut locked_mov = false;
     if insn.is_invalid() && profile.quirks.lock_data_movement {
         locked_mov = match relock(&mut insn, code, ip, context, profile) {
@@ -612,7 +676,7 @@ fn instruction_with(
         CpuMode::Compat32
     };
     let mut ops = Ops {
-        values: Vec::new(),
+        values,
         context,
         profile,
         live,
@@ -643,7 +707,7 @@ fn instruction_with(
     if insn.is_invalid() || matches!(action, crate::model::decode::DecodeAction::Absent(_)) {
         let overlong_286 = profile.max_insn_len == Some(10)
             && code.len() == 10
-            && decoder.last_error() == iced_x86::DecoderError::NoMoreBytes
+            && decode_error == iced_x86::DecoderError::NoMoreBytes
             && !profile.isa.unavailable_prefix(code);
         if matches!(action, crate::model::decode::DecodeAction::Absent(None)) {
             return Err(refill_unsupported_bytes(
@@ -700,18 +764,35 @@ fn instruction_with(
         }
         // Decoder access intent includes RMW operands, which require a writable
         // segment type (SDM Vol 3A §6.4).
-        let mut factory = iced_x86::InstructionInfoFactory::new();
-        let info = factory.info(&insn);
-        let writing = (0..insn.op_count()).any(|i| {
-            insn.op_kind(i) == OpKind::Memory
-                && matches!(
-                    info.op_access(i),
-                    iced_x86::OpAccess::Write
-                        | iced_x86::OpAccess::CondWrite
-                        | iced_x86::OpAccess::ReadWrite
-                        | iced_x86::OpAccess::ReadCondWrite
-                )
-        });
+        let stack_store = matches!(insn.mnemonic(), Mnemonic::Push | Mnemonic::Call);
+        let from_decoder = || {
+            INSTRUCTION_INFO.with(|factory| {
+                let mut factory = factory.borrow_mut();
+                let info = factory.info_options(
+                    &insn,
+                    iced_x86::InstructionInfoOptions::NO_REGISTER_USAGE
+                        | iced_x86::InstructionInfoOptions::NO_MEMORY_USAGE,
+                );
+                (0..insn.op_count()).any(|i| {
+                    insn.op_kind(i) == OpKind::Memory
+                        && matches!(
+                            info.op_access(i),
+                            iced_x86::OpAccess::Write
+                                | iced_x86::OpAccess::CondWrite
+                                | iced_x86::OpAccess::ReadWrite
+                                | iced_x86::OpAccess::ReadCondWrite
+                        )
+                })
+            })
+        };
+        let writing = insn.op_kinds().any(|kind| kind == OpKind::Memory) && {
+            if !stack_store && ops.values.iter().any(|op| matches!(op, IrOp::Store { .. })) {
+                debug_assert!(from_decoder());
+                true
+            } else {
+                from_decoder()
+            }
+        };
         let mut pop_stack = insn.mnemonic() == Mnemonic::Pop;
         // SDM Vol 2A §3.3 ARPL p. 3-75: its write is conditional;
         // AdjustRpl checks write permission only in the raising branch.
@@ -733,9 +814,7 @@ fn instruction_with(
                 if *access == crate::AccessKind::Execute {
                     continue;
                 }
-                if *segment == SegmentId::Ss
-                    && matches!(insn.mnemonic(), Mnemonic::Push | Mnemonic::Call)
-                {
+                if *segment == SegmentId::Ss && stack_store {
                     continue;
                 }
                 *access = operand_access;
@@ -1211,6 +1290,12 @@ pub(super) fn direct_address(
 }
 
 fn direct_addresses(ops: &mut Vec<IrOp>, tg: &mut TempGen, context: MachineContext, ip: u64) {
+    if !ops
+        .iter()
+        .any(|op| matches!(op, IrOp::Legacy(L::Address { .. })))
+    {
+        return;
+    }
     let mut result = Vec::with_capacity(ops.len());
     for op in ops.drain(..) {
         if let IrOp::Legacy(L::Address {

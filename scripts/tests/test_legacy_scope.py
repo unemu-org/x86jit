@@ -168,6 +168,8 @@ REVIEWED_ENTRY_POINTS = {
         "interp::legacy::tasks", "lift::i8086::CONTEXT", "lift::i8086::word_bus",
         "lift::legacy::alias_context",
         "lift::legacy::instruction_for_profile", "lift::legacy::shared_helper", "model::CpuModel",
+        # The same Machine-only Direct validation, reusing its decoded instruction.
+        "lift::legacy::instruction_into",
         # CR0.AM for the Machine resolvers' instruction_for_profile lifts.
         "lift::legacy::alignment_mask",
         "model::decode", "vm::i8086::resolve",
@@ -203,7 +205,7 @@ REVIEWED_ENTRY_POINTS = {
     "x86jit-core/src/vm/legacy/live.rs": {
         # Live instruction fields (xj-to9.46): called only by the Flat32,
         # Segmented and paged Machine proof lifts; its witnesses select models.
-        "lift::legacy::instruction_for_profile", "lift::legacy::live_fields",
+        "lift::legacy::instruction_into", "lift::legacy::live_fields",
         "lift::legacy::live_instruction", "model::CpuModel", "model::ModelProfile",
     },
     "x86jit-core/src/vm/legacy/diag.rs": {
