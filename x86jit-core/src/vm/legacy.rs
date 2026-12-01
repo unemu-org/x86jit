@@ -4436,7 +4436,7 @@ impl Vcpu {
     }
 
     // Profile constants keep compiled chaining free of interpreted context checks.
-    #[inline(always)]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_dispatch<
         const ROUTED: bool,

@@ -2615,7 +2615,6 @@ impl Memory {
         self.drain_dispatch_smc(word, invalidate);
     }
 
-    #[cold]
     #[inline(never)]
     fn drain_dispatch_smc(&self, word: &AtomicU64, invalidate: impl FnOnce(&[(u64, u64)])) {
         let notices = DISPATCH_DIRTY | crate::child::DISPATCH_CHILD_DIRTY;
@@ -2645,6 +2644,7 @@ impl Memory {
 
     // Caller holds dispatch_words through any invalidation and acknowledgement.
     // `ranges` is empty; the queue keeps its buffer's capacity in exchange.
+    #[inline(always)]
     fn take_dirty_code_locked(&self, ranges: &mut Vec<(u64, u64)>) {
         debug_assert!(ranges.is_empty());
         // Something's dirty: claim it. A racing vcpu may have drained it already.
@@ -2652,24 +2652,30 @@ impl Memory {
             std::mem::swap(&mut *self.dirty.lock().unwrap(), ranges);
         }
         if self.child_dispatch.dirty.swap(false, Ordering::AcqRel) {
-            let aliases = self.code_aliases.lock().unwrap();
-            let mut journals = self.child_writes.lock().unwrap();
-            journals.retain(|journal| {
-                if let Some(writes) = journal.upgrade() {
-                    writes.drain(|page| {
-                        let lo = page << CODE_PAGE_BITS;
-                        ranges.extend(aliases.written_ranges_with_retired(
-                            lo,
-                            lo + CODE_PAGE_SIZE,
-                            &aliases.retired_aliases,
-                        ));
-                    });
-                    true
-                } else {
-                    false
-                }
-            });
+            self.take_dirty_child_code_locked(ranges);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_dirty_child_code_locked(&self, ranges: &mut Vec<(u64, u64)>) {
+        let aliases = self.code_aliases.lock().unwrap();
+        let mut journals = self.child_writes.lock().unwrap();
+        journals.retain(|journal| {
+            if let Some(writes) = journal.upgrade() {
+                writes.drain(|page| {
+                    let lo = page << CODE_PAGE_BITS;
+                    ranges.extend(aliases.written_ranges_with_retired(
+                        lo,
+                        lo + CODE_PAGE_SIZE,
+                        &aliases.retired_aliases,
+                    ));
+                });
+                true
+            } else {
+                false
+            }
+        });
     }
 
     /// Highest mapped guest address (exclusive end of the top region) at or below

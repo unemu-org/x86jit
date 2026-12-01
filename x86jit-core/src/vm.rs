@@ -1805,7 +1805,7 @@ impl Vm {
             .snapshot(take, self.live_fields.table_sizes())
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn handle_smc(&self, word: &AtomicU64) {
         self.mem.dispatch_smc(word, |dirty| {
             // Once a private proof exists, record the written bytes, so
