@@ -4637,6 +4637,9 @@ impl Shared {
             return None;
         };
         let context = ir.legacy_context?;
+        if let Some(config) = req.machine_config {
+            return Some(config);
+        }
         let order = match req.consistency {
             MemConsistency::Fast => 0,
             MemConsistency::AcqRel => 1,
@@ -6979,6 +6982,7 @@ mod tests {
         .expect("lift the block");
         let guest = GuestUnit::block(&ir);
         TierUpRequest {
+            machine_config: None,
             precise_split_stores: false,
             mxcsr_mode: 0,
             pc: ENTRY,

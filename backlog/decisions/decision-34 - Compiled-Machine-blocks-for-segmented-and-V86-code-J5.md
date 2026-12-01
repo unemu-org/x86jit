@@ -240,6 +240,18 @@ Decision-31's chains apply unchanged inside a code segment:
 - **SS loads, the STI and MOV SS shadows, and V86 POPF and STI** end turns as they do today
   (decision-31 chain-end reasons).
 
+**2026-12-01 — accepted by the maintainer 2026-12-01.** MOV/POP DS, ES,
+FS and GS in paged V86 and real-mode Direct units preserve the ordinary chain
+edge, including when the load is the last instruction. With A20 off a Direct unit
+keeps the boundary: its raw bus walk depends on every selector, and A20 is in the
+unit key. The load explicitly tests the block class; a debug assertion checks the resulting canonical cache. These
+loads retain paragraph bases and fixed bounds (SDM Vol 3B §§23.1.1, 23.2),
+and paged V86 retains the live-segment identity (decision-20, 2026-12-01
+amendment). Checked real states, retained or unreal caches, protected states,
+far-pointer loads, CS/SS loads, far transfers, IRET and shadows keep their
+existing boundaries. Ordinary epoch, budget, dispatch-word, interrupt and hook
+checks apply to the preserved edge. This narrows §5 and invariant 2 below.
+
 ### 8. Determinism invariants
 
 These carry over from J1-J4 and are checked by the same lockstep (state including every segment

@@ -160,7 +160,7 @@ pub(super) struct State {
     // live-segment identity's lockstep witnesses
     // (`Vcpu::set_complete_paged_identity_for_test`).
     #[cfg(feature = "test-hooks")]
-    test_complete: bool,
+    pub(super) test_complete: bool,
 }
 
 struct LaneSlot {

@@ -7104,6 +7104,25 @@ mod tests {
     }
 
     #[test]
+    fn raw_direct_depends_on_a20_and_every_selector() {
+        for enabled in [false, true] {
+            for segment in 0..6 {
+                for selector in [0xf000, 0xf001, 0xffff] {
+                    let mut selectors = [0; 6];
+                    selectors[segment] = selector;
+                    let mut cpu = CpuState::legacy_real_entry(selectors);
+                    cpu.legacy.a20_enabled = u8::from(enabled);
+                    assert_eq!(
+                        super::raw_direct(&cpu),
+                        enabled || selector <= 0xf000,
+                        "A20={enabled} segment={segment} selector={selector:04x}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn cached_direct_bus_revalidates_selectors_and_a20() {
         // SDM Vol 3A §11.7.13.4; decision-22 §3: the board gate masks bit 20;
         // entry edits must invalidate both context and bus-derived metadata.

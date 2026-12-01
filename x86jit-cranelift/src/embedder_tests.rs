@@ -156,6 +156,7 @@ fn embedder_observer_sees_blocks_and_background_regions() {
     .unwrap();
     let handle = jit.tier_up_handle();
     let request = TierUpRequest {
+        machine_config: None,
         guest: x86jit_core::GuestUnit::region(&region),
         precise_split_stores: false,
         mxcsr_mode: 0,
@@ -377,6 +378,7 @@ fn review_observer_panic_does_not_strand_background_queue() {
     let mem = memory(&[0xf4]);
     let ir = Arc::new(lift_block(&mem, FetchAddr::flat(0x1000), CpuMode::Long64).unwrap());
     let request = || TierUpRequest {
+        machine_config: None,
         guest: x86jit_core::GuestUnit::block(&ir),
         precise_split_stores: false,
         mxcsr_mode: 0,
@@ -510,6 +512,7 @@ fn review_panic_payload_drop_keeps_worker_alive() {
     let mem = memory(&[0xf4]);
     let ir = Arc::new(lift_block(&mem, FetchAddr::flat(0x1000), CpuMode::Long64).unwrap());
     let request = || TierUpRequest {
+        machine_config: None,
         guest: x86jit_core::GuestUnit::block(&ir),
         precise_split_stores: false,
         mxcsr_mode: 0,
@@ -568,6 +571,7 @@ fn review_observer_capture_drop_keeps_worker_alive() {
     let mem = memory(&[0xf4]);
     let ir = Arc::new(lift_block(&mem, FetchAddr::flat(0x1000), CpuMode::Long64).unwrap());
     let request = || TierUpRequest {
+        machine_config: None,
         guest: x86jit_core::GuestUnit::block(&ir),
         precise_split_stores: false,
         mxcsr_mode: 0,

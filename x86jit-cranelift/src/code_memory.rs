@@ -2729,6 +2729,7 @@ mod tests {
         let used = memory.regions[0].used;
         let allocations = memory.allocations.len();
         let request = || x86jit_core::TierUpRequest {
+            machine_config: None,
             guest: x86jit_core::GuestUnit::block(&ir),
             precise_split_stores: false,
             mxcsr_mode: 0,

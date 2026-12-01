@@ -10,6 +10,7 @@ fn fixture() -> (Memory, TierUpRequest) {
     mem.write_bytes(0x1000, &[0xb8, 7, 0, 0, 0, 0xf4]).unwrap();
     let ir = lift_block(&mem, FetchAddr::flat(0x1000), CpuMode::Long64).unwrap();
     let req = TierUpRequest {
+        machine_config: None,
         guest: x86jit_core::GuestUnit::block(&ir),
         pc: 0x1000,
         mxcsr_mode: 0,

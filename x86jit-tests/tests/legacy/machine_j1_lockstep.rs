@@ -903,6 +903,7 @@ pub(crate) fn add(total: &mut MachineJitCounters, c: MachineJitCounters) {
         *t += s;
     }
     total.chained += c.chained;
+    total.chained_loads += c.chained_loads;
     for (t, s) in total.chain_ends.iter_mut().zip(c.chain_ends) {
         *t += s;
     }

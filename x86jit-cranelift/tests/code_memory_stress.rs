@@ -434,6 +434,7 @@ fn worker_creation_failures_never_publish() {
             });
             assert_eq!(
                 jit.tier_up_async(TierUpRequest {
+                    machine_config: None,
                     guest: x86jit_core::GuestUnit::block(&ir),
                     pc: PC,
                     mxcsr_mode: 0,
@@ -478,6 +479,7 @@ fn background_completion_rejection_during_smc() {
             let ir = lift_block(&vm.mem, FetchAddr::flat(PC), CpuMode::Long64).unwrap();
             assert_eq!(
                 vm.backend.tier_up_async(TierUpRequest {
+                    machine_config: None,
                     guest: x86jit_core::GuestUnit::block(&ir),
                     pc: PC,
                     mxcsr_mode: 0,

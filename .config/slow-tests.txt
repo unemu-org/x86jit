@@ -274,3 +274,6 @@ x86jit-tests::legacy machine_page_chains::self_device_and_second_vcpu_writes_to_
 x86jit-tests::legacy legacy_paged_segment_identity::leaving::embedder_edits_between_slices_match_the_complete_identity
 x86jit-tests::legacy machine_store_filter::stores_at_every_edge_of_a_code_byte_range
 x86jit-tests::legacy legacy_paged_insns::far_access_faults_match_transactions_at_every_budget
+x86jit-tests::legacy machine_j5c_v86::paragraph_load_forms_cover_every_selector_and_a20_wrap
+x86jit-tests::legacy machine_j5c_v86::paragraph_load_boundaries_observe_irq_nmi_and_tf
+x86jit-tests::legacy legacy_paged_insns::metadata_matches_scans_at_every_budget

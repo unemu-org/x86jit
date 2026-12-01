@@ -181,8 +181,14 @@ fn paged_selection_random_slices_match_complete_in_both_tiers() {
                     }
                 }
                 assert!(ended);
-                assert!(skipped > 10, "{model:?} {mode:?} v86={v86}: {skipped}");
-                if mode == MachineJitMode::Forced && !v86 {
+                if mode == MachineJitMode::Forced && v86 {
+                    // Canonical reload chains no longer request reselection
+                    // (decision-34 §7); require the continuation instead.
+                    assert!(a.machine_jit_counters_for_test().chained_loads > 0);
+                } else {
+                    assert!(skipped > 10, "{model:?} {mode:?} v86={v86}: {skipped}");
+                }
+                if mode == MachineJitMode::Forced {
                     let counts = a.machine_jit_counters_for_test();
                     assert!(
                         counts.compiled_retired > 50,

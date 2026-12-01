@@ -1053,6 +1053,17 @@ pub fn shared_walk(ir: &crate::ir::IrBlock) -> bool {
     crate::interp::legacy::machine_jit::shared_walk(ir)
 }
 
+/// Decision-34 §7: the block class and regime that preserve load identity.
+pub fn stable_load_context(context: crate::MachineContext) -> bool {
+    crate::interp::legacy::machine_jit::stable_load_context(context)
+}
+
+/// Whether this instruction holds a MOV/POP data-segment load, excluding
+/// far-pointer forms (decision-34 §7).
+pub fn plain_segment_load(ops: &[IrOp]) -> bool {
+    crate::interp::legacy::machine_jit::plain_segment_load(ops)
+}
+
 /// Whether a Machine block is a real-mode Direct block (decision-34 §2,
 /// J5d), whose instructions [`lowered_direct_instruction`] classifies.
 pub fn direct_block(ir: &crate::ir::IrBlock) -> bool {
@@ -2029,6 +2040,10 @@ impl Fences {
 /// The access configuration's routing bit: set, compiled accesses always
 /// call the helpers (no inline path).
 pub const CONFIG_ROUTED: u64 = 1 << 32;
+
+/// A20 was enabled in the unit key. Direct reloads may preserve their
+/// chain only when they cannot change `raw_direct` (decision-34 §7).
+pub const CONFIG_A20_ENABLED: u64 = 1 << 35;
 
 #[cfg(test)]
 mod tests {

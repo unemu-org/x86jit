@@ -552,6 +552,7 @@ fn units_retired_by_other_threads_keep_their_bytes_while_published() {
     for epoch in 0..ROUNDS * UNITS {
         let ir = &blocks[(epoch % UNITS) as usize];
         let request = || TierUpRequest {
+            machine_config: None,
             precise_split_stores: false,
             mxcsr_mode: 0,
             pc: ir.guest_start,

@@ -139,6 +139,9 @@ pub struct MachineJitCounters {
     pub chained_defers: [u64; 2],
     /// Paged transfers validated by the cross-page fetch-TLB check.
     pub cross_page_follows: u64,
+    /// MOV/POP data-segment loads whose completed unit chained onward.
+    /// Counted only with test-hooks; zero without.
+    pub chained_loads: u64,
 }
 
 /// Entry refusals (`MachineJitCounters::refusals`): E2's class tests, then
@@ -2092,6 +2095,16 @@ impl Vcpu {
             .compiling
             .as_deref_mut()
             .and_then(|state| state.fill.take());
+        // The complete-stamp test reference names data selectors, so it
+        // cannot preserve identity across these loads. Keep its interpreted
+        // reload boundary while the live-identity subject exercises chaining.
+        #[cfg(feature = "test-hooks")]
+        if context.paging_enabled
+            && execution.paging.as_deref().is_some_and(|p| p.test_complete)
+            && machine_jit::continuing_loads(ir, u64::from(ir.icount)) != 0
+        {
+            return None;
+        }
         // E2: the admitted class (decision-32 §2): Flat32 at CPL 0 or 3, the
         // unpaged ordinary walk or the paged one. CPL 1 and 2 stay
         // interpreted (Q5). E3-E5: no boundary is due inside the block. E6: no
@@ -2510,6 +2523,8 @@ impl Vcpu {
         // running block's target; `None` for the first block, which `ir`
         // names.
         let chain = code == RET_CHAIN && !boundary.compiled_epilogue && chains(vm);
+        #[cfg(feature = "test-hooks")]
+        let chain = chain && !execution.paging.as_deref().is_some_and(|p| p.test_complete);
         if code == RET_CHAIN && !chain {
             census(counters, CHAIN_END_UNCHAINED);
         }
@@ -2768,6 +2783,16 @@ impl Vcpu {
         exit_word: &AtomicU64,
     ) -> Compiled {
         let n = u64::from(ir.icount);
+        #[cfg(debug_assertions)]
+        machine_jit::assert_canonical_loads(
+            &self.cpu,
+            ir,
+            if matches!(code, RET_MACHINE_STOP | RET_MACHINE_DEFER) {
+                ordinal & !HELPER_DEFER
+            } else {
+                n
+            },
+        );
         let counters = self
             .legacy_execution
             .as_mut()
@@ -3506,6 +3531,8 @@ fn run_machine_chain<'g>(
             counters.compiled_retired += completed;
             counters.entries += 1;
             counters.chained += 1;
+            counters.chained_loads +=
+                machine_jit::continuing_loads(cur.map_or(ir, |t| &*t.ir), completed);
         }
         if let Some(hook) = hook {
             hook.advance(&t.ir, completed);
@@ -3553,6 +3580,8 @@ fn run_machine_chain_segment<'g>(
     let mut code = RET_CHAIN;
     loop {
         let completed = cur.map_or(n, |t| u64::from(t.icount));
+        #[cfg(debug_assertions)]
+        machine_jit::assert_canonical_loads(cpu, cur.map_or(ir, |t| &*t.ir), completed);
         debug_assert!(
             static_successor(cur.map_or(ir, |t| &*t.ir), cpu.rip),
             "a chained block completed at {:#x}, no successor of its block",
@@ -3594,6 +3623,8 @@ fn run_machine_chain_segment<'g>(
             counters.compiled_retired += completed;
             counters.entries += 1;
             counters.chained += 1;
+            counters.chained_loads +=
+                machine_jit::continuing_loads(cur.map_or(ir, |t| &*t.ir), completed);
         }
         // §4.4: the in-block device hook follows the running block.
         if let Some(hook) = hook {
@@ -3743,7 +3774,11 @@ fn acquire_machine_entry<const ROUTED: bool, const ORDER: u8>(
             crate::legacy::physical_mask(context.generation),
             ROUTED,
             ORDER,
-        );
+        ) | if cpu.legacy.a20_enabled != 0 {
+            crate::jit_abi::machine::CONFIG_A20_ENABLED
+        } else {
+            0
+        };
         let Some(unit) = tier_up(
             vm,
             ir,
@@ -3970,6 +4005,7 @@ fn tier_up(
     let guest = crate::GuestUnit::machine(ir, key.code_segment.0, physical);
     if vm.machine_jit == MachineJitMode::Off {
         let request = crate::TierUpRequest {
+            machine_config: Some(config),
             precise_split_stores: vm.precise_split_stores,
             mxcsr_mode: key.mxcsr_mode,
             pc: physical,

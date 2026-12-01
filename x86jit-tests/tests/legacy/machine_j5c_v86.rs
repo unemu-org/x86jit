@@ -117,23 +117,19 @@ fn ordinary_forms_and_inline_loads_at_every_budget() {
                         StepStop::Exit(Exit::BudgetExhausted)
                     ));
                 }
-                let boundary = x86jit_core::MachineJitCounters::CHAIN_END_NAMES
-                    .iter()
-                    .position(|name| *name == "boundary")
-                    .unwrap();
                 // A publication may initially cover only blocks without loads.
-                // Wait for the load boundary itself, rather than a fixed delay.
+                // Wait for a chain after a load, rather than a fixed delay.
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
                 loop {
                     step(&mut ms, 4096);
                     let c = ms[0].1.machine_jit_counters_for_test();
-                    if c.entries > 0 && c.compiled_retired > 0 && c.chain_ends[boundary] > 0 {
+                    if c.entries > 0 && c.compiled_retired > 0 && c.chained_loads > 0 {
                         break;
                     }
                     assert!(
                         matches!(subject, Subject::Background(_))
                             && std::time::Instant::now() < deadline,
-                        "{model:?} {subject:?}: no compiled load boundary: {c:?}"
+                        "{model:?} {subject:?}: no compiled load continuation: {c:?}"
                     );
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
@@ -497,6 +493,8 @@ fn self_alias_device_and_second_vcpu_smc_keep_device_positions() {
         for writer in 0..3 {
             let code = at(0, |a| {
                 a.inc(ax).unwrap();
+                a.mov(si, ds).unwrap();
+                a.mov(ds, si).unwrap();
                 a.jmp(0xb000u64).unwrap();
             });
             let target = at(0xb000, |a| {
@@ -524,6 +522,9 @@ fn self_alias_device_and_second_vcpu_smc_keep_device_positions() {
                 assert!(matches!(warm.stop(), StepStop::Exit(Exit::BudgetExhausted)));
                 if index == 0 {
                     assert!(cpu.machine_jit_counters_for_test().entries > 0);
+                    if writer != 0 {
+                        assert!(cpu.machine_jit_counters_for_test().chained_loads > 0);
+                    }
                 }
                 if writer != 0 {
                     handler.patch = Some(0x1000);
@@ -900,4 +901,538 @@ fn natural_flag_singletons_keep_device_positions() {
             0
         );
     }
+}
+
+// SDM Vol 3B §§23.1.1, 23.2: MOV/POP paragraph loads preserve Direct
+// and V86 caches. The clean RAM image permits every paragraph operand.
+fn paragraph_pair(model: CpuModel, subject: Subject, code: &[u8], v86: bool, a20: bool) -> Pair {
+    static RAM: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let ram = RAM.get_or_init(|| {
+        // Fold every bus-address byte into the value: in particular, every
+        // byte differs from its alias with address bit 20 inverted.
+        (0..0x120000u32)
+            .map(|bus| (bus ^ (bus >> 8) ^ (bus >> 16)) as u8)
+            .collect()
+    });
+    assert_ne!(&ram[0x10..0x12], &ram[0x100010..0x100012]);
+    [subject, Subject::Mode(MachineJitMode::Off)].map(|mode| {
+        let mut vm = Vm::with_backend(
+            x86jit_core::VmConfig::flat(0x120000),
+            Box::new(JitBackend::new()),
+        );
+        vm.map(
+            0,
+            0x120000,
+            x86jit_core::Prot::RWX,
+            x86jit_core::RegionKind::Ram,
+        )
+        .unwrap();
+        vm.set_cpu_model(model);
+        vm.set_exception_delivery(x86jit_core::ExceptionDelivery::Outward);
+        match mode {
+            Subject::Mode(mode) => vm.set_machine_jit_for_test(mode),
+            Subject::Background(t1) => {
+                vm.set_machine_jit_for_test(MachineJitMode::Off);
+                vm.set_tier_up_after(Some(t1));
+                vm.set_tier_up_background(true);
+            }
+        }
+        vm.write_bytes(0, ram).unwrap();
+        vm.write_bytes(0x1000, code).unwrap();
+        let mut cpu = vm.new_vcpu();
+        cpu.cpu =
+            x86jit_core::CpuState::legacy_real_entry([0x100, 0x600, 0x600, 0x800, 0x600, 0x600]);
+        cpu.cpu.gpr[4] = 0x800;
+        cpu.set_a20_enabled(a20);
+        if v86 {
+            vm.write_bytes(0x3000, &0x4007u32.to_le_bytes()).unwrap();
+            for page in 0..0x120u32 {
+                vm.write_bytes(
+                    0x4000 + u64::from(page) * 4,
+                    &((page << 12) | 7).to_le_bytes(),
+                )
+                .unwrap();
+            }
+            cpu.cpu.legacy.cr0 = 0x8000_0001;
+            cpu.cpu.legacy.cr3 = 0x3000;
+            cpu.cpu.legacy.cpl = 3;
+            cpu.cpu.rflags_system = (1 << 17) | (3 << 12);
+        }
+        (vm, cpu)
+    })
+}
+
+fn paragraph_load_boundaries(counts: &x86jit_core::MachineJitCounters) -> u64 {
+    let at = x86jit_core::MachineJitCounters::CHAIN_END_NAMES
+        .iter()
+        .position(|name| *name == "boundary")
+        .unwrap();
+    counts.chain_ends[at]
+}
+
+fn paragraph_program(exhaustive: bool) -> Vec<u8> {
+    at(0, |a| {
+        let mut top = a.create_label();
+        a.set_label(&mut top).unwrap();
+        for (reg, id) in [
+            (ds, SegmentId::Ds),
+            (es, SegmentId::Es),
+            (fs, SegmentId::Fs),
+            (gs, SegmentId::Gs),
+        ] {
+            for form in 0..3 {
+                match form {
+                    0 => a.mov(reg, ax).unwrap(),
+                    1 => {
+                        a.mov(word_ptr(0x10).ss(), ax).unwrap();
+                        a.mov(reg, word_ptr(0x10).ss()).unwrap();
+                    }
+                    _ => {
+                        a.push(ax).unwrap();
+                        a.pop(reg).unwrap();
+                    }
+                }
+                a.mov(dx, reg).unwrap();
+                let mem = |offset| match id {
+                    SegmentId::Ds => word_ptr(offset).ds(),
+                    SegmentId::Es => word_ptr(offset).es(),
+                    SegmentId::Fs => word_ptr(offset).fs(),
+                    _ => word_ptr(offset).gs(),
+                };
+                a.add(bx, mem(0x20)).unwrap();
+                let mut next = a.create_label();
+                a.jmp(next).unwrap();
+                a.set_label(&mut next).unwrap();
+                a.add(cx, mem(0x22)).unwrap();
+            }
+        }
+        if exhaustive {
+            a.inc(ax).unwrap();
+        }
+        a.jmp(top).unwrap();
+    })
+}
+
+#[test]
+fn paragraph_load_forms_chain_with_live_operands_and_monitor_edits() {
+    let code = paragraph_program(false);
+    for model in MODELS {
+        for subject in SUBJECTS {
+            for v86 in [false, true] {
+                for a20 in [false, true] {
+                    let mut ms = paragraph_pair(model, subject, &code, v86, a20);
+                    for budget in 1u64..=96 {
+                        // Embedder edits between runs must invalidate any
+                        // prior assumption about the selector/cache pair.
+                        for (vm, cpu) in &mut ms {
+                            for id in [SegmentId::Ds, SegmentId::Es, SegmentId::Fs, SegmentId::Gs] {
+                                segment(cpu, id, 0x900 + budget as u16);
+                            }
+                            cpu.cpu.gpr[0] = [0, 1, 0x600, 0xf800, 0xffff][budget as usize % 5];
+                            if v86 && budget.is_multiple_of(7) {
+                                // SDM Vol 3A §4.10.4.1: reload CR3 to
+                                // observe the monitor's changed data PTE.
+                                let frame = if budget.is_multiple_of(2) {
+                                    0x7000u32
+                                } else {
+                                    0x6000
+                                };
+                                vm.write_bytes(0x4018, &(frame | 7).to_le_bytes()).unwrap();
+                                cpu.cpu.legacy.cr3 = if cpu.cpu.legacy.cr3 == 0x3000 {
+                                    0x5000
+                                } else {
+                                    0x3000
+                                };
+                                vm.write_bytes(0x5000, &0x4007u32.to_le_bytes()).unwrap();
+                            }
+                        }
+                        step(&mut ms, budget);
+                    }
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    loop {
+                        step(&mut ms, 4096);
+                        let counts = ms[0].1.machine_jit_counters_for_test();
+                        let completed = if v86 || a20 {
+                            counts.chained_loads
+                        } else {
+                            assert_eq!(counts.chained_loads, 0);
+                            paragraph_load_boundaries(&counts)
+                        };
+                        if completed > 12 {
+                            break;
+                        }
+                        assert!(
+                            matches!(subject, Subject::Background(_))
+                                && std::time::Instant::now() < deadline
+                        );
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn paragraph_load_forms_cover_every_selector_and_a20_wrap() {
+    let code = paragraph_program(true);
+    // Four groups of MOV register (5), MOV memory (6), POP (6),
+    // followed by INC AX and the back edge: 70 instructions per selector.
+    let per_selector = 70;
+    for v86 in [false, true] {
+        for a20 in [false, true] {
+            let mut ms = paragraph_pair(CpuModel::I80386, SUBJECTS[0], &code, v86, a20);
+            for _ in 0..256 {
+                step(&mut ms, per_selector * 256);
+            }
+            assert_eq!(ms[0].1.cpu.gpr[0], 0);
+            let counts = ms[0].1.machine_jit_counters_for_test();
+            if v86 || a20 {
+                assert!(counts.chained_loads > 65536);
+            } else {
+                assert_eq!(counts.chained_loads, 0);
+                assert!(paragraph_load_boundaries(&counts) > 65536);
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_real_loads_keep_the_context_boundary() {
+    let code = at(0, |a| {
+        a.mov(ds, ax).unwrap();
+        a.mov(bx, word_ptr(0x20)).unwrap();
+        a.jmp(0u64).unwrap();
+    });
+    for model in MODELS {
+        // Retained attributes, unreal limit and non-paragraph base must
+        // each keep Checked's boundary, even though the load repairs base.
+        for kind in 0..3 {
+            let mut ms = paragraph_pair(model, SUBJECTS[0], &code, false, true);
+            step(&mut ms, 128);
+            for (_, cpu) in &mut ms {
+                cpu.cpu.rip = 0;
+                let cache = &mut cpu.cpu.legacy.segments[SegmentId::Ds as usize];
+                match kind {
+                    0 => cache.attributes = 0x4093,
+                    1 => cache.limit = 0x1ffff,
+                    _ => cache.base = 0x6010,
+                }
+                cpu.cpu.gpr[0] = 0x601;
+            }
+            step(&mut ms, 128);
+            let boundary = x86jit_core::MachineJitCounters::CHAIN_END_NAMES
+                .iter()
+                .position(|name| *name == "boundary")
+                .unwrap();
+            let counts = ms[0].1.machine_jit_counters_for_test();
+            assert!(counts.chain_ends[boundary] > 0, "{kind}: {counts:?}");
+        }
+    }
+}
+
+#[test]
+fn a_last_instruction_paragraph_load_keeps_its_fallthrough_edge() {
+    for (reg, id) in [
+        (ds, SegmentId::Ds),
+        (es, SegmentId::Es),
+        (fs, SegmentId::Fs),
+        (gs, SegmentId::Gs),
+    ] {
+        for form in 0..3 {
+            let load = at(0, |a| match form {
+                0 => a.mov(reg, ax).unwrap(),
+                1 => a.mov(reg, word_ptr(0x10).ss()).unwrap(),
+                _ => a.pop(reg).unwrap(),
+            });
+            let start = 0x1000 - load.len() as u64;
+            let tail = at(0x1000, |a| {
+                let mem = match id {
+                    SegmentId::Ds => word_ptr(0x20).ds(),
+                    SegmentId::Es => word_ptr(0x20).es(),
+                    SegmentId::Fs => word_ptr(0x20).fs(),
+                    _ => word_ptr(0x20).gs(),
+                };
+                a.add(bx, mem).unwrap();
+                a.jmp(start).unwrap();
+            });
+            let mut code = vec![0xf4; 0x1000];
+            code[start as usize..].copy_from_slice(&load);
+            code.extend(tail);
+            for v86 in [false, true] {
+                let mut ms = paragraph_pair(CpuModel::I80386, SUBJECTS[0], &code, v86, true);
+                for budget in 1..=16 {
+                    for (vm, cpu) in &mut ms {
+                        cpu.cpu.rip = start;
+                        cpu.cpu.gpr[0] = 0xffff;
+                        cpu.cpu.gpr[4] = 0x800;
+                        vm.write_bytes(0x8010, &0xffffu16.to_le_bytes()).unwrap();
+                        vm.write_bytes(0x8800, &[0xff; 64]).unwrap();
+                    }
+                    step(&mut ms, budget);
+                }
+                assert!(ms[0].1.machine_jit_counters_for_test().chained_loads > 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn paragraph_load_boundaries_observe_irq_nmi_and_tf() {
+    let code = paragraph_program(false);
+    for v86 in [false, true] {
+        for event in 0..3 {
+            for boundary in 0..=70 {
+                let mut ms = paragraph_pair(CpuModel::I80386, SUBJECTS[0], &code, v86, true);
+                step(&mut ms, 280);
+                for (_, cpu) in &mut ms {
+                    cpu.cpu.rip = 0;
+                }
+                step(&mut ms, boundary);
+                for (_, cpu) in &mut ms {
+                    match event {
+                        0 => {
+                            cpu.cpu.flags.if_ = true;
+                            cpu.inject_irq(0x80);
+                        }
+                        1 => cpu.nmi_line().unwrap().raise(),
+                        _ => cpu.cpu.rflags_system |= 1 << 8,
+                    }
+                }
+                step(&mut ms, 16);
+            }
+        }
+    }
+}
+
+#[test]
+fn paragraph_load_chains_keep_word_epoch_and_nmi_edge_checks() {
+    use x86jit_core::ChainEdgeAction;
+    let code = paragraph_program(false);
+    for v86 in [false, true] {
+        for action in [
+            ChainEdgeAction::ExitRequest,
+            ChainEdgeAction::NmiEdge,
+            ChainEdgeAction::CodeWrite(0x1000),
+            ChainEdgeAction::Retire,
+            ChainEdgeAction::CodeSpaceExhausted,
+        ] {
+            for edge in 0..12 {
+                let mut ms = paragraph_pair(CpuModel::I80386, SUBJECTS[0], &code, v86, true);
+                step(&mut ms, 280);
+                let start = ms[0].1.retired_instructions();
+                Vcpu::raise_at_chain_edge_for_test(edge, action);
+                let ar = ms[0]
+                    .1
+                    .run_steps(&ms[0].0, 1000, StepOptions::default())
+                    .unwrap();
+                let raised = Vcpu::chain_edge_raised_at_for_test().expect("a load chain edge");
+                let before = ms[1]
+                    .1
+                    .run_steps(&ms[1].0, raised - start, StepOptions::default())
+                    .unwrap();
+                match action {
+                    ChainEdgeAction::ExitRequest => ms[1].1.exit_request().request_exit(),
+                    ChainEdgeAction::NmiEdge => ms[1].1.nmi_line().unwrap().raise(),
+                    _ => {}
+                }
+                let after = ms[1]
+                    .1
+                    .run_steps(&ms[1].0, 1000 - (raised - start), StepOptions::default())
+                    .unwrap();
+                assert_eq!(ar.steps(), before.steps() + after.steps());
+                assert_eq!(format!("{:?}", ar.stop()), format!("{:?}", after.stop()));
+                same(&ms[0].1, &ms[1].1, "load chain edge");
+                same_memory(&ms[0].0, &ms[1].0, &[(0, 0x120000)], "load chain edge RAM");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_fault_after_a_paragraph_load_keeps_its_position_and_metadata() {
+    // SDM Vol 3B §23.2; Vol 3A §§4.7, 4.8: whole-operand limits
+    // precede translation; #PF publishes CR2 and the access error code.
+    let code = at(0, |a| {
+        a.mov(ds, ax).unwrap();
+        let mut next = a.create_label();
+        a.jmp(next).unwrap();
+        a.set_label(&mut next).unwrap();
+        a.mov(bx, word_ptr(esi)).unwrap();
+        a.jmp(0u64).unwrap();
+    });
+    for model in MODELS {
+        for v86 in [false, true] {
+            for page_fault in [false, true] {
+                if page_fault && !v86 {
+                    continue;
+                }
+                for budget in 1..=8 {
+                    let mut ms = paragraph_pair(model, SUBJECTS[0], &code, v86, true);
+                    for (_, cpu) in &mut ms {
+                        cpu.cpu.gpr[0] = 0x600;
+                        cpu.cpu.gpr[6] = 0x20;
+                    }
+                    step(&mut ms, 128);
+                    for (vm, cpu) in &mut ms {
+                        cpu.cpu.rip = 0;
+                        if page_fault {
+                            vm.write_bytes(0x4018, &0u32.to_le_bytes()).unwrap();
+                            vm.write_bytes(0x5000, &0x4007u32.to_le_bytes()).unwrap();
+                            cpu.cpu.legacy.cr3 = 0x5000;
+                        } else {
+                            cpu.cpu.gpr[6] = 0xffff;
+                        }
+                    }
+                    let mut stop = step(&mut ms, budget);
+                    if matches!(stop, StepStop::Exit(Exit::BudgetExhausted)) {
+                        stop = step(&mut ms, 8);
+                    }
+                    assert!(
+                        matches!(stop, StepStop::Exit(Exit::Exception { vector, .. })
+                        if vector == if page_fault { 14 } else { 13 })
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn far_pointer_loads_into_sp_keep_the_context_boundary() {
+    for v86 in [false, true] {
+        for form in 0..4 {
+            let code = at(0, |a| {
+                match form {
+                    0 => a.lds(sp, ptr(0x40)).unwrap(),
+                    1 => a.les(sp, ptr(0x40)).unwrap(),
+                    2 => a.lfs(sp, ptr(0x40)).unwrap(),
+                    _ => a.lgs(sp, ptr(0x40)).unwrap(),
+                }
+                a.jmp(0u64).unwrap();
+            });
+            let mut ms = paragraph_pair(CpuModel::I80386, SUBJECTS[0], &code, v86, true);
+            for (vm, _) in &ms {
+                vm.write_bytes(0x6040, &[0, 4, 0, 6]).unwrap();
+            }
+            step(&mut ms, 128);
+            let boundary = x86jit_core::MachineJitCounters::CHAIN_END_NAMES
+                .iter()
+                .position(|name| *name == "boundary")
+                .unwrap();
+            assert!(ms[0].1.machine_jit_counters_for_test().chain_ends[boundary] > 0);
+        }
+    }
+}
+
+#[test]
+fn operand_size_overrides_on_paragraph_loads_keep_live_selectors() {
+    // SDM Vol 2B §4.3 MOV, POP: the selector is 16 bits even with a
+    // 32-bit register source or a doubleword stack transfer.
+    for (reg, pop32, operand) in [
+        (ds, &[0x66, 0x1f][..], word_ptr(0x20).ds()),
+        (es, &[0x66, 0x07][..], word_ptr(0x20).es()),
+        (fs, &[0x66, 0x0f, 0xa1][..], word_ptr(0x20).fs()),
+        (gs, &[0x66, 0x0f, 0xa9][..], word_ptr(0x20).gs()),
+    ] {
+        let code = at(0, |a| {
+            a.mov(reg, eax).unwrap();
+            a.mov(dx, reg).unwrap();
+            a.add(bx, operand).unwrap();
+            let mut next = a.create_label();
+            a.jmp(next).unwrap();
+            a.set_label(&mut next).unwrap();
+            a.push(eax).unwrap();
+            a.db(pop32).unwrap();
+            a.mov(dx, reg).unwrap();
+            a.add(cx, operand).unwrap();
+            a.jmp(0u64).unwrap();
+        });
+        for model in MODELS {
+            for subject in SUBJECTS {
+                for v86 in [false, true] {
+                    for a20 in [false, true] {
+                        let mut ms = paragraph_pair(model, subject, &code, v86, a20);
+                        for budget in 1..=32 {
+                            for (_, cpu) in &mut ms {
+                                cpu.cpu.gpr[0] =
+                                    0xabcd_0000 | [0, 1, 0xfff0, 0xffff][budget as usize % 4];
+                            }
+                            step(&mut ms, budget);
+                        }
+                        step(&mut ms, 4096);
+                        let counts = ms[0].1.machine_jit_counters_for_test();
+                        if v86 || a20 {
+                            assert!(counts.chained_loads > 0);
+                        } else {
+                            assert_eq!(counts.chained_loads, 0);
+                            assert!(paragraph_load_boundaries(&counts) > 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn real_a20_reload_observes_the_masked_operand(deferred: bool) {
+    // SDM Vol 3B §23.1.1; Vol 3A §11.7.13.4: paragraph addressing
+    // precedes the board's address-bit-20 gate.
+    for (reg, operand) in [
+        (ds, word_ptr(0x20).ds()),
+        (es, word_ptr(0x20).es()),
+        (fs, word_ptr(0x20).fs()),
+        (gs, word_ptr(0x20).gs()),
+    ] {
+        let code = at(0, |a| {
+            a.mov(reg, ax).unwrap();
+            let mut next = a.create_label();
+            a.jmp(next).unwrap();
+            a.set_label(&mut next).unwrap();
+            if deferred {
+                a.inc(cx).unwrap();
+                a.shld(dx, cx, 3).unwrap();
+            }
+            a.mov(bx, operand).unwrap();
+            a.jmp(0u64).unwrap();
+        });
+        for warm_a20 in [false, true] {
+            let mut ms = paragraph_pair(CpuModel::I80386, SUBJECTS[0], &code, false, warm_a20);
+            for (vm, cpu) in &mut ms {
+                cpu.cpu.gpr[0] = 0x600;
+                vm.write_bytes(0x10, &0x1111u16.to_le_bytes()).unwrap();
+                vm.write_bytes(0x100010, &0x2222u16.to_le_bytes()).unwrap();
+            }
+            step(&mut ms, 1536);
+            let before = ms[0].1.machine_jit_counters_for_test();
+            assert!(before.entries > 0);
+            if deferred {
+                assert!(before.unconditional_defers > 0, "{before:?}");
+            }
+            for (_, cpu) in &mut ms {
+                cpu.cpu.rip = 0;
+                cpu.cpu.gpr[0] = 0xffff;
+                cpu.cpu.gpr[3] = 0;
+                cpu.set_a20_enabled(false);
+            }
+            step(&mut ms, if deferred { 5 } else { 3 });
+            assert_eq!(ms[0].1.cpu.gpr[3] as u16, 0x1111);
+            let after = ms[0].1.machine_jit_counters_for_test();
+            assert!(
+                after.entries > before.entries,
+                "a compiled reload: {after:?}"
+            );
+            assert!(paragraph_load_boundaries(&after) > paragraph_load_boundaries(&before));
+        }
+    }
+}
+
+#[test]
+fn a20_off_segment_reload_refreshes_the_next_shared_walk() {
+    real_a20_reload_observes_the_masked_operand(false);
+}
+
+#[test]
+fn a20_off_segment_reload_cannot_chain_into_a_raw_deferred_suffix() {
+    real_a20_reload_observes_the_masked_operand(true);
 }

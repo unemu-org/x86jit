@@ -457,6 +457,10 @@ pub struct TierUpRequest {
     /// The unit's guest identity, which a backend copies into what its observers
     /// see (decision-35 §5). It names the unit and never changes its code.
     pub guest: crate::GuestUnit,
+    /// Machine access configuration snapshotted from the unit's keyed state.
+    /// `None` reconstructs the legacy configuration, conservatively retaining
+    /// Direct reload boundaries when A20 is unknown.
+    pub machine_config: Option<u64>,
 }
 
 /// The IR unit a background tier-up compiles. Plain data across the [`Backend`]
@@ -4510,6 +4514,7 @@ fn resolve_attempt<const DEFAULT: bool>(
                 TierUpUnit::Region(region) => crate::GuestUnit::region(region),
             };
             let req = TierUpRequest {
+                machine_config: None,
                 precise_split_stores: vm.precise_split_stores,
                 mxcsr_mode: key.mxcsr_mode,
                 pc,

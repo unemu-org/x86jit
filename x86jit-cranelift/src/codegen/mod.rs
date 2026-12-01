@@ -466,7 +466,7 @@ fn translate_block_for_target(
         t.store_cpu(offsets.rip, end);
         if t.machine.is_some() {
             // Decision-31 §3: a Machine fall-through chains to its static
-            // target, or after a segment load ends its turn (decision-34 §5).
+            // target; loads requiring reselection end the turn (decision-34 §7).
             t.machine_fallthrough();
         } else {
             t.ret(RET_CONTINUE);

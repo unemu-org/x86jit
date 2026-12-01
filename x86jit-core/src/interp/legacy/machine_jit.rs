@@ -162,6 +162,84 @@ pub(crate) fn load_op(op: &IrOp) -> bool {
     matches!(op, IrOp::Legacy(op) if data_segment_load(op).is_some())
 }
 
+/// Decision-34 §7: only canonical paragraph contexts keep a load's chain.
+/// A real-mode cache retained from protected mode is Checked, even when
+/// its base happens to equal the selector's paragraph (SDM Vol 3B §23.1.1).
+pub(crate) fn stable_load_context(context: crate::MachineContext) -> bool {
+    matches!(
+        (
+            context.segment_class,
+            context.regime,
+            context.paging_enabled
+        ),
+        (
+            crate::SegmentClass::Direct,
+            crate::MachineRegime::Real,
+            false
+        ) | (
+            crate::SegmentClass::Checked,
+            crate::MachineRegime::Virtual8086,
+            true
+        )
+    )
+}
+
+/// MOV/POP data-segment loads. Far-pointer loads also commit a GPR after
+/// the cache; POP commits only SP. Those pointer forms keep their boundary.
+pub(crate) fn plain_segment_load(ops: &[IrOp]) -> bool {
+    let Some(at) = ops.iter().position(load_op) else {
+        return false;
+    };
+    // A far pointer reads its offset and selector separately, including
+    // when its GPR destination is SP (which POP also commits).
+    ops.iter()
+        .filter(|op| matches!(op, IrOp::Load { .. }))
+        .count()
+        <= 1
+        && !ops[at + 1..]
+            .iter()
+            .any(|op| matches!(op, IrOp::WriteReg { reg, .. } if *reg != crate::Reg::Rsp))
+}
+
+#[cfg(any(debug_assertions, test, feature = "test-hooks"))]
+pub(crate) fn continuing_loads(ir: &IrBlock, count: u64) -> u64 {
+    if !ir.legacy_context.is_some_and(stable_load_context) {
+        return 0;
+    }
+    ir.ops
+        .split(|op| matches!(op, IrOp::InsnStart { .. }))
+        .filter(|ops| !ops.is_empty())
+        .take(count as usize)
+        .filter(|ops| plain_segment_load(ops))
+        .count() as u64
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn assert_canonical_loads(cpu: &CpuState, ir: &IrBlock, count: u64) {
+    if continuing_loads(ir, count) == 0 {
+        return;
+    }
+    // SDM Vol 3B §§23.1.1, 23.2: paragraph bases and the fixed V86
+    // bounds. Direct's class additionally proves these real-mode caches.
+    for (segment, selector) in [
+        (SegmentId::Ds, cpu.ds),
+        (SegmentId::Es, cpu.es),
+        (SegmentId::Fs, cpu.fs),
+        (SegmentId::Gs, cpu.gs),
+    ] {
+        debug_assert_eq!(
+            cpu.legacy.segments[segment as usize],
+            legacy::SegmentCache {
+                base: u32::from(selector) << 4,
+                limit: 0xffff,
+                attributes: 0x93,
+                ..Default::default()
+            },
+            "a continuing data-segment load keeps the canonical cache"
+        );
+    }
+}
+
 /// Whether instructions `0..count` of `ir` hold a data-segment load: the
 /// loads a compiled block completed before it stopped or deferred at
 /// instruction `count`, after which the interpreted walk reports a context

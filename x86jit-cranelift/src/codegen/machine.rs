@@ -30,6 +30,9 @@ const IF_FLAG: i32 = (std::mem::offset_of!(x86jit_core::CpuState, flags)
 
 pub(crate) struct MachineLowering {
     config: u64,
+    a20_enabled: bool,
+    context: x86jit_core::MachineContext,
+    plain_segment_load: bool,
     /// The ordinal of the instruction being translated.
     ordinal: u64,
     started: bool,
@@ -65,10 +68,8 @@ pub(crate) struct MachineLowering {
     shared: bool,
     /// A Flat32 block, whose DS and ES loads must stay flat (J5b).
     flat: bool,
-    /// A DS, ES, FS or GS load has been lowered (decision-34 §5, J5b): every
-    /// completion of the block returns `RET_MACHINE_BOUNDARY` with
-    /// `BOUNDARY_CONTEXT`, as the interpreted walk reports the context
-    /// change where the block ends, and so ends any chain (§7).
+    /// A load requiring context reselection has been lowered (decision-34
+    /// §§5, 7). Canonical MOV/POP paragraph loads preserve the ordinary edge.
     loaded: bool,
     stack_bytes: u8,
     paged: bool,
@@ -79,8 +80,17 @@ impl MachineLowering {
         let stop = builder.declare_var(types::I8);
         let clear = builder.ins().iconst(types::I8, 0);
         builder.def_var(stop, clear);
+        let first_end = ir
+            .ops
+            .iter()
+            .skip(1)
+            .position(|op| matches!(op, IrOp::InsnStart { .. }))
+            .map_or(ir.ops.len(), |at| at + 1);
         Self {
-            config,
+            config: config & !abi::CONFIG_A20_ENABLED,
+            a20_enabled: config & abi::CONFIG_A20_ENABLED != 0,
+            context: ir.legacy_context.unwrap(),
+            plain_segment_load: abi::plain_segment_load(&ir.ops[..first_end]),
             ordinal: 0,
             started: false,
             stop,
@@ -164,6 +174,7 @@ impl Translator<'_, '_> {
             .iter()
             .position(|op| matches!(op, IrOp::InsnStart { .. }))
             .unwrap_or(body.len());
+        self.machine.as_mut().unwrap().plain_segment_load = abi::plain_segment_load(&body[..end]);
         let machine = self.machine.as_ref().unwrap();
         let lowered = if machine.direct {
             abi::lowered_direct_instruction(&body[..end], machine.shared)
@@ -481,7 +492,20 @@ impl Translator<'_, '_> {
                     );
                     self.machine_defer_if(deferred);
                 }
-                self.machine.as_mut().unwrap().loaded = true;
+                let machine = self.machine.as_mut().unwrap();
+                // The block's class is tested at the load: Checked real
+                // caches may retain limits/attributes (SDM Vol 3B §23.1.1),
+                // whereas Direct and paged V86 keep canonical paragraphs
+                // (SDM Vol 3B §23.2; decision-34 §7).
+                // With A20 off, a selector reload can invalidate the raw
+                // Shared walk, including a chained unit's deferred suffix.
+                // The keyed gate is snapshotted for both compilation paths.
+                if !abi::stable_load_context(machine.context)
+                    || !machine.plain_segment_load
+                    || (machine.direct && !machine.a20_enabled)
+                {
+                    machine.loaded = true;
+                }
                 Some(false)
             }
             // A live instruction field (decision-30 §5): one load of its bytes

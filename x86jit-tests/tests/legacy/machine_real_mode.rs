@@ -834,8 +834,8 @@ fn ordinary_real_mode_loops_run_compiled() {
 /// takes the ordinary Direct walk, and its compiled unit lowers the loads
 /// inline (`reload_real` on the 80386: base = selector << 4, the limit and
 /// attributes kept; SDM Vol 3B §23.1.1): only the final HLT stays
-/// interpreted, nothing defers, and each iteration's block completes with
-/// the context change (`RET_MACHINE_BOUNDARY`).
+/// interpreted, nothing defers, and the far-pointer forms retain their
+/// context boundary (decision-34 §7).
 #[test]
 fn real_mode_segment_loads_run_compiled() {
     let boundary = MachineJitCounters::CHAIN_END_NAMES

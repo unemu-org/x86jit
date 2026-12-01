@@ -10,7 +10,7 @@
 //! DX,DS; MOV DS,DX), on the real16, bigreal, protected16, paged16-cpl3 and
 //! protected32seg paths: a segment load inside the hot block (decision-34
 //! §5, J5b).
-//! segmix mirrors a PC-class embedder's 16-bit protected and V86 body: per 25
+//! segmix uses a 16-bit real, protected or V86 body: per 25
 //! retired, one DS and one ES reload, a near and a far CALL/RET pair (the far
 //! callee in a second code segment) and three memory operands.
 //! The 32seg paths run CS.D=1 code in 64 KiB segments with non-zero bases
@@ -299,7 +299,7 @@ fn setup(path: &str, work: &str) -> (Vm, x86jit_core::Vcpu) {
     vm.map(0, memory_size as usize, Prot::RWX, RegionKind::Ram)
         .unwrap();
     let bytes = if work == "segmix" {
-        if v86 {
+        if v86 || real {
             segmix_code((data >> 4) as u16, 0x1100, 16)
         } else {
             let rpl = if user { 3 } else { 0 };
@@ -603,7 +603,12 @@ fn main() {
                 let v86 = path.starts_with("machine-paged-v86");
                 let seg16 = path.contains("protected16") || path.contains("paged16");
                 let seg32 = path.contains("32seg");
-                if ((base_work == "farseg" || base_work == "segmix") && !seg16 && !seg32 && !v86)
+                let real_mix = base_work == "segmix" && path.starts_with("machine-real16");
+                if ((base_work == "farseg" || base_work == "segmix")
+                    && !seg16
+                    && !seg32
+                    && !v86
+                    && !real_mix)
                     || (base_work == "popds" && !seg16 && !seg32)
                     || (base_work == "segmix" && sliced)
                     || (base_work == "cr3switch"
