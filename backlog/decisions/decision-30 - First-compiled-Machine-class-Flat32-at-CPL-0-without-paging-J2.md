@@ -707,3 +707,38 @@ four workers.
 
 What a store into a compiled unit's source bytes does, and what demotion gates, follow the
 decision-27 amendment of 2026-11-30 (suspect units).
+
+## Amendment (2026-12-01, accepted by the maintainer, xj-to9.116): stores beside code queue no notice
+
+§4's store barrier and the interpreter's `Memory::note_write` treat a
+store into a code-tagged page as a code write: it queues the range and sets every dispatch
+word, and each vCPU then drains at its next turn. The drain is byte-exact, so a store into
+the page's data drops nothing, but it costs about 3,500 host instructions. The tag is one
+bit per page; what knows the bytes (the spans indexes' coverage, the private proof maps,
+the live fields) is behind locks that a drain takes, or private to another vCPU.
+
+- **Filter.** `Memory` keeps the code bytes of its tagged pages, one bit per byte
+  (`CodeCover`). A store that finds the page's tag set tests its own bytes there before it
+  queues a notice, and queues none when no byte is covered. The test is in `note_write`,
+  behind the tag test, so the interpreter, the operand view, `machine_note`, string runs,
+  embedder and device writes share it and a store into a page without code costs what it
+  did. The operand view and the paged lane also test it before the store, as a hint, to
+  keep their fast path beside code.
+- **Covered** is what each reader registers together with its page tag: proof sources;
+  shared blocks, pending requests, published and reactivated units; and the whole page
+  while a lift of it is in flight (its window), where a code alias is declared, where an
+  embedder calls `Memory::mark_code`, and everywhere under a fetch policy. Addresses are
+  bus addresses, after A20 and the model's mask, as tags are. A suspect is compared before
+  it is live again and needs no coverage; its bytes stay covered while the tag does.
+  Coverage is sticky until the page loses its tag, and pages that share a slot of the
+  table merge.
+- **Ordering.** A lift opens its window, fences (SeqCst) and then reads the bytes; a
+  store writes, fences and then reads the window, then the cover. One of the two sees the
+  other: the notice still rejects the lift's publication, or the lift read the new bytes.
+  Sources are covered before their window closes, and the store reads in the opposite
+  order. A store that misses a tag just set is the source barrier's case, unchanged. The
+  Real16 singleton fetch, which relied on the page's tag alone, now watches its bytes.
+- **Visible change.** `Memory::take_dirty_code` no longer names a page for a store that
+  changed no byte of an engine translation. Such a store also advances no generation and
+  is not counted toward a live field, so a field patched before its instruction was first
+  lifted is promoted one relift later.

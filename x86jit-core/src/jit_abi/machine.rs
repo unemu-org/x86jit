@@ -96,6 +96,13 @@ impl FastEntry {
         let word = unsafe { &*(self.tag_word as *const AtomicU64) };
         word.load(Ordering::Relaxed) & (1u64 << self.tag_bit) != 0
     }
+
+    /// Whether a store of `size` bytes at `address`, in this tagged page, may
+    /// write code (`Memory::near_code`).
+    #[inline(always)]
+    fn near_code(&self, memory: &crate::Memory, address: u64, size: u8) -> bool {
+        memory.near_code(u64::from(self.frame), address & 0xfff, u64::from(size))
+    }
 }
 
 /// Slots of the view: direct-mapped on the linear page's low bits.
@@ -743,7 +750,11 @@ impl OperandView {
             }
         }
         let entry = view.entries[index];
-        if !permits(&entry) || (write && entry.code_tagged()) {
+        if !permits(&entry) {
+            return None;
+        }
+        // A store beside the page's code may go through the view.
+        if write && entry.code_tagged() && entry.near_code(memory, linear, size) {
             return None;
         }
         count_view_hit();
@@ -1765,8 +1776,9 @@ fn served_element() -> Element {
 /// the view holds for this CPL, at most `left`, done in place on the host:
 /// 0 when the first element does not qualify. The source page needs a read
 /// tag; the destination page a write tag (RAM with a code-tag word and,
-/// paged, a write right and D set), no code tag set and no watched page in
-/// the memory, so a store needs no notice (`Memory::note_write`). Each tag
+/// paged, a write right and D set), no code tag set on it or no code in
+/// the run's bytes, and no watched page in the memory, so a store needs no
+/// notice (`Memory::note_write`). Each tag
 /// is read again after the run, as inline stores do, and a notice a racing
 /// tag or watch asks for is made for the run's bytes.
 #[allow(clippy::too_many_arguments)]
@@ -1834,11 +1846,11 @@ fn run(
         let code = |e: &FastEntry| unsafe {
             (*(e.tag_word as *const AtomicU64)).load(Ordering::Relaxed) >> e.tag_bit & 1 != 0
         };
-        if u64::from(tag(&e, write_tag)) != (di >> 12) + 1 || code(&e) {
+        if u64::from(tag(&e, write_tag)) != (di >> 12) + 1 {
             return 0;
         }
         n = n.min(in_page(di));
-        Some((e, e.addend.wrapping_add(di)))
+        Some((e, e.addend.wrapping_add(di), code(&e)))
     } else {
         None
     };
@@ -1854,6 +1866,13 @@ fn run(
             first
         }
     };
+    let written = |e: &FastEntry| (u64::from(e.frame) << 12) | (low(di) & 0xfff);
+    if let Some((e, _, true)) = &target {
+        // Beside the page's code, the run needs no notice either.
+        if memory.code_covered(written(e), bytes) {
+            return 0;
+        }
+    }
     // SDM Vol 3A §11.2.4 p. 11-14: the stores of a fast-string operation may be
     // performed out of order; the run is ordered against other accesses as
     // the helpers' accesses are (`interp::ordering`).
@@ -1863,8 +1882,10 @@ fn run(
     // both pages.
     unsafe {
         match (source, target) {
-            (Some(from), Some((_, to))) => movs(from, to, elem, n, back, memory.has_code_aliases()),
-            (None, Some((_, to))) => stos(low(to), cpu.gpr[0], elem, n),
+            (Some(from), Some((_, to, _))) => {
+                movs(from, to, elem, n, back, memory.has_code_aliases())
+            }
+            (None, Some((_, to, _))) => stos(low(to), cpu.gpr[0], elem, n),
             (Some(from), None) => {
                 let last = if back {
                     from.wrapping_sub(bytes - size)
@@ -1876,7 +1897,7 @@ fn run(
             (None, None) => unreachable!("a string with neither operand"),
         }
     }
-    if let Some((e, _)) = target {
+    if let Some((e, _, _)) = target {
         // As an inline store's barrier (`machine_note`): a code tag or a watch
         // that another thread set during the run is reported for its bytes.
         // SAFETY: as above.
@@ -1884,8 +1905,7 @@ fn run(
             (*(e.tag_word as *const AtomicU64)).load(Ordering::Relaxed) >> e.tag_bit & 1 != 0
         };
         if code || watch.load(Ordering::Relaxed) != 0 {
-            let physical = (u64::from(e.frame) << 12) | (low(di) & 0xfff);
-            memory.note_write(physical, bytes as usize);
+            memory.note_write(written(&e), bytes as usize);
         }
     }
     n

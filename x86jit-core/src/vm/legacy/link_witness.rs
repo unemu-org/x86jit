@@ -922,7 +922,9 @@ fn paged_links_survive_equal_fetch_mappings_and_disjoint_stores() {
                 state.tlb.get_mut().invalidate_page(0x2000);
             }
             4 => {
-                // Registered code is at 1000h; this write shares its page.
+                // Registered code is at 1000h; this write shares its page,
+                // and is drained (`CodeCover`).
+                vm.mem.set_code_filter_off_for_test(true);
                 vm.write_bytes(CODE + 0x800, &[0x5a]).unwrap();
                 vm.handle_smc(&cpu.exit_request.word);
             }

@@ -1782,7 +1782,13 @@ impl Vcpu {
         limit: u64,
         ordinary: bool,
     ) -> crate::interp::legacy::Progress {
-        let state = paging_state(&mut self.legacy_execution.as_mut().unwrap().paging);
+        let execution = self.legacy_execution.as_mut().unwrap();
+        // A bus handoff's retry owns only the iteration it interrupted
+        // (decision-16): the host may have rewritten the string since, and
+        // the drain at run entry cleared its notice. The next iteration is
+        // fetched, as an unpaged retry's is.
+        let retried = execution.instruction_retry.is_some();
+        let state = paging_state(&mut execution.paging);
         let generation = state.tlb.borrow().generation;
         let mut steps = 0;
         loop {
@@ -1800,6 +1806,7 @@ impl Vcpu {
                 self.cpu.finish_mmio_retry(None);
             }
             if !continuing
+                || retried
                 || steps >= limit
                 || self.exit_request.word.load(Ordering::Relaxed) != 0
                 || self

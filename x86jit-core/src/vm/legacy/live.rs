@@ -1873,6 +1873,8 @@ mod tests {
                 target(&vm, CODE, 0);
                 patcher(&vm, CODE + 0x100, CODE + 1);
                 byte_patcher(&vm, CODE + 0x200, CODE + 2);
+                // Only a store into lifted bytes is counted (`CodeCover`).
+                assert_eq!(run(&vm, &mut cpu, CODE), 0);
                 for value in [0x90f4_07b1, 0x90f4_07b0] {
                     patch(&vm, &mut cpu, CODE + 0x100, value);
                     assert_eq!(run(&vm, &mut cpu, CODE), value);
@@ -1905,6 +1907,8 @@ mod tests {
                 b.cpu = a.cpu.clone();
                 target(&vm, CODE, 0);
                 patcher(&vm, CODE + 0x100, CODE + 1);
+                // Only a store into lifted bytes is counted (`CodeCover`).
+                assert_eq!(run(&vm, &mut b, CODE), 0);
                 patch(&vm, &mut b, CODE + 0x100, 1);
                 assert_eq!(run(&vm, &mut a, CODE), 1);
                 patch(&vm, &mut b, CODE + 0x100, 2);
@@ -1928,6 +1932,8 @@ mod tests {
             let (vm, mut a) = machine(model, Class::Flat32, true, MEMORY);
             vm.write_bytes(CODE, b"\xb0\x00\xf4").unwrap();
             byte_patcher(&vm, CODE + 0x100, CODE + 1);
+            // Only a store into lifted bytes is counted (`CodeCover`).
+            assert_eq!(run(&vm, &mut a, CODE) & 0xff, 0);
             for value in [1, 2] {
                 patch(&vm, &mut a, CODE + 0x100, value);
                 assert_eq!(run(&vm, &mut a, CODE) & 0xff, value);
@@ -2049,6 +2055,8 @@ mod tests {
                 let (vm, mut cpu) = machine(model, class, true, MEMORY);
                 overlapped(&vm);
                 assert_eq!(run(&vm, &mut cpu, CODE + 3) & 0xff, 7);
+                // Only a store into lifted bytes is counted (`CodeCover`).
+                assert_eq!(run(&vm, &mut cpu, CODE), 0x07b0_0000);
                 for value in [1, 2] {
                     patch(&vm, &mut cpu, CODE + 0x100, value);
                     assert_eq!(run(&vm, &mut cpu, CODE), 0x07b0_0000 | value);
@@ -2091,6 +2099,8 @@ mod tests {
                 let mut b = vm.new_vcpu();
                 b.cpu = a.cpu.clone();
                 overlapped(&vm);
+                // Only a store into lifted bytes is counted (`CodeCover`).
+                assert_eq!(run(&vm, &mut a, CODE), 0x07b0_0000);
                 for value in [1, 2] {
                     patch(&vm, &mut a, CODE + 0x100, value);
                 }

@@ -97,3 +97,4 @@ mod machine_unit_metadata;
 mod machine_rewrite_churn;
 
 mod machine_page_chains;
+mod machine_store_filter;

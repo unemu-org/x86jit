@@ -1160,6 +1160,8 @@ mod tests {
             let after = warm(&mut execution, &vm, &mut cpu);
             assert!(fresh(&before, &after));
             // More advances than the record retains: their bytes are unknown.
+            // These bytes hold no code (`CodeCover`).
+            vm.mem.set_code_filter_off_for_test(true);
             for i in 0..300 {
                 vm.write_bytes(0x1c00 + i, &[0]).unwrap();
             }

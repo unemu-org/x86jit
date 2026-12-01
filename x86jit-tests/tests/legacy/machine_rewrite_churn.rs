@@ -759,7 +759,8 @@ fn neighboring_stores_measure_the_drain_premium() {
     let separate = outcome(Rewrite::NeighbourElsewhere, Bits(32));
     assert_eq!(adjacent.retired, separate.retired);
     assert_eq!(stores(&adjacent.census, "dropped a compiled unit"), 0);
-    assert!(adjacent.census.drains > 0);
+    // xj-to9.116: they change no code byte.
+    assert_eq!(adjacent.census.drains, 0);
     assert_eq!(separate.census.drains, 0);
 }
 
@@ -1643,8 +1644,9 @@ fn unpublished_lifts_never_request_machine_units() {
     }
 }
 
-/// Long bursts with a writer in another code segment. Data-only drains are
-/// interleaved with the burst, before the next request can reach T1 = 50.
+/// Long bursts with a writer in another code segment. Data stores on the
+/// burst's page are interleaved with it, before the next request can reach
+/// T1 = 50.
 mod burst_shape {
     use super::*;
     use std::sync::{mpsc, Mutex};
@@ -1984,12 +1986,17 @@ mod burst_shape {
         print!("{}", census.report(retired, count.compiled_retired));
         assert_eq!(diagnostic(&working_census, "capture/evicted"), 0);
         assert_eq!(census.lost, 0);
-        assert_eq!(census.stores.iter().sum::<u64>(), FRAMES as u64 * 1063);
+        // The stores into code: 140 template bytes and 16 patches a frame. The
+        // 256-word table, the 650 data stores and the dword before the entry
+        // queue no notice (`CodeCover`).
+        assert_eq!(census.stores.iter().sum::<u64>(), FRAMES as u64 * 156);
+        assert!(vm.mem.filtered_code_stores_for_test() >= FRAMES as u64 * 907);
         assert!(census.pages.get(&0x10).is_some_and(|p| p.published >= 6));
         assert_eq!(census.suspected, 18);
         assert_eq!(census.revalidated, 12);
-        assert_eq!(census.units[0], 14);
-        assert_eq!(census.units[3], 14);
+        // A data store ends no compiled block, so no unit starts after one.
+        assert_eq!(census.units[0], 13);
+        assert_eq!(census.units[3], 13);
         assert_eq!(census.units[5], 6);
         assert_eq!(diagnostic(&census, "image/request/attached"), 6);
         assert_eq!(diagnostic(&census, "image/key/model"), 0);

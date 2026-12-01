@@ -1055,6 +1055,9 @@ fn disjoint_guest_store_preserves_completion(different_page: bool) {
     vm.set_tier_up_after(Some(32));
     vm.set_tier_up_background(true);
     vm.map(0, 0x5000, Prot::RWX, RegionKind::Ram).unwrap();
+    // The drain of a store that changes no code byte, which the filter
+    // (`CodeCover`) would not queue.
+    vm.mem.set_code_filter_off_for_test(true);
     vm.write_bytes(CODE, &single_block()).unwrap();
     vm.write_bytes(0x3000, &[0xf4]).unwrap();
     let mut a = CodeAssembler::new(64).unwrap();

@@ -2,11 +2,13 @@
 
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use crate::ir::RmwOp;
 
+#[cfg(test)]
+mod cover_tests;
 mod sparse;
 pub use sparse::SparseError;
 
@@ -811,6 +813,8 @@ struct CodeAliases {
     // the last view drops: a child can pause before publishing its journal bit.
     retired_aliases: AliasRegistrations,
     retained_code: BTreeSet<u64>,
+    /// `Memory::code_cover`; changed under this lock.
+    cover: Arc<CodeCover>,
 }
 
 impl CodeAliases {
@@ -949,6 +953,8 @@ pub struct Memory {
     /// `guest_base >> CODE_PAGE_BITS`, including a partially backed first page.
     code_page: CodePages,
     code_aliases: Arc<Mutex<CodeAliases>>,
+    // The bytes of the tagged pages that hold code, for the store-site test.
+    code_cover: Arc<CodeCover>,
     // Any declaration is live: gates the walk's alias check of a store made
     // through `Memory` (`InterpreterMemory::note_unobserved_write`).
     code_aliases_declared: AtomicBool,
@@ -1049,6 +1055,275 @@ impl std::ops::Deref for CodePages {
     }
 }
 
+/// Which bytes of the tagged code pages hold code (xj-to9.116): consulted
+/// before a store into a tagged page queues a notice, so a store that
+/// changes no code byte queues none. Direct-mapped on the page number; pages
+/// that share a slot merge, and a byte once covered stays covered until
+/// the slot's last tagged page loses its tag. Both only add notices.
+///
+/// Covered is every byte range a reader registered with the page tag it
+/// relies on: the sources of private proofs (`register_code_sources`) and of
+/// shared blocks, pending requests and published or reactivated units
+/// (`mark_code_sources`) by byte; and whole, a page a lift in flight reads
+/// (`LiftSource::watch`, its window), one with a declared alias view and one
+/// marked by `Memory::mark_code`.
+///
+/// **Ordering.** All changes are made under the alias lock. A lift opens its
+/// window, executes a SeqCst fence, and only then reads the bytes. A
+/// store writes its bytes, executes a SeqCst fence, and only then reads the
+/// window, then the cover ([`Self::touches`]). By the store-buffering
+/// argument of `process_barrier` at least one side sees the other: either
+/// the store finds the window and queues the notice that rejects the lift's
+/// publication, or the lift reads the bytes the store wrote. The store pays
+/// the fence only on a page whose tag it saw set; one that misses a tag just
+/// set is the source barrier's case (`LiftSource::validate`), unchanged.
+/// A lift covers its sources before its window closes, and the store reads
+/// in the opposite order with Acquire, so a source passing from the window
+/// to the cover is seen in one of the two. A byte already covered needs no
+/// second fence: its setter fenced before it released the alias lock. A
+/// cleared slot means no page on it was tagged, when a store needs no
+/// notice either.
+pub(crate) struct CodeCover {
+    slots: Box<[CoverSlot]>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    off: AtomicBool,
+    #[cfg(any(test, feature = "test-hooks"))]
+    skipped: AtomicU64,
+}
+
+/// One slot's words: the `SUMMARY` granule mask, the `WHOLE` flag, the
+/// counts, and from `BYTES` one bit per covered byte, a word per granule;
+/// the summary names the granules whose word is not zero.
+type CoverSlot = [AtomicU64; COVER_WORDS];
+/// The in-flight lift pages on the slot, the open windows.
+const WINDOWS: usize = 0;
+const WHOLE: usize = 1;
+const SUMMARY: usize = 2;
+/// The tagged pages on the slot; only the alias lock's holder reads it.
+const TAGGED: usize = 3;
+const BYTES: usize = 4;
+const COVER_WORDS: usize = BYTES + 64;
+
+/// Slots of [`CodeCover`] at most: 16 MiB of code without a conflict, in
+/// 2.2 MiB committed as it is used.
+const COVER_SLOTS: u64 = 4096;
+/// `log2` of the granule: a page's granules are one mask word.
+const COVER_GRANULE_BITS: u32 = CODE_PAGE_BITS - 6;
+
+impl Default for CodeCover {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
+impl CodeCover {
+    /// For a guest span of `pages` pages.
+    fn new(pages: u64) -> Self {
+        let slots = pages.clamp(1, COVER_SLOTS).next_power_of_two() as usize;
+        let words = Box::into_raw(zeroed_words(slots * COVER_WORDS));
+        // SAFETY: the same allocation, regrouped: an array of words has their
+        // alignment, and `slots` arrays their total size.
+        let slots = unsafe {
+            Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                words.cast::<CoverSlot>(),
+                slots,
+            ))
+        };
+        Self {
+            slots,
+            #[cfg(any(test, feature = "test-hooks"))]
+            off: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-hooks"))]
+            skipped: AtomicU64::new(0),
+        }
+    }
+
+    #[inline(always)]
+    fn slot(&self, page: u64) -> &CoverSlot {
+        // SAFETY: the length is a power of two, so the index is below it.
+        unsafe {
+            self.slots
+                .get_unchecked(page as usize & (self.slots.len() - 1))
+        }
+    }
+
+    /// The first and last bytes, as page offsets, of `[lo, hi)` (not empty)
+    /// that lie in `page`.
+    #[inline(always)]
+    fn offsets(page: u64, lo: u64, hi: u64) -> (u64, u64) {
+        let start = page << CODE_PAGE_BITS;
+        let end = start | (CODE_PAGE_SIZE - 1);
+        (lo.max(start) - start, (hi - 1).min(end) - start)
+    }
+
+    /// The granules that the page offsets `first..=last` touch.
+    #[inline(always)]
+    fn granules(first: u64, last: u64) -> u64 {
+        let (first, last) = (first >> COVER_GRANULE_BITS, last >> COVER_GRANULE_BITS);
+        (u64::MAX >> (63 - (last - first))) << first
+    }
+
+    /// The bytes of granule `granule` that the page offsets `first..=last`
+    /// touch, as a mask of its byte word.
+    #[inline(always)]
+    fn byte_mask(granule: u64, first: u64, last: u64) -> u64 {
+        let start = granule << COVER_GRANULE_BITS;
+        let (first, last) = (first.max(start) - start, (last - start).min(63));
+        (u64::MAX >> (63 - (last - first))) << first
+    }
+
+    // Every writer below holds the alias lock.
+
+    /// Set `mask` in `word`; whether any of it was clear.
+    #[inline(always)]
+    fn publish(word: &AtomicU64, mask: u64) -> bool {
+        let old = word.load(Ordering::Relaxed);
+        let added = old & mask != mask;
+        if added {
+            word.store(old | mask, Ordering::Release);
+        }
+        added
+    }
+
+    /// Cover the bytes of `[lo, hi)` in `page`.
+    fn cover(&self, page: u64, lo: u64, hi: u64) {
+        let slot = self.slot(page);
+        let (first, last) = Self::offsets(page, lo, hi);
+        let mut granule = first >> COVER_GRANULE_BITS;
+        let mut added = false;
+        loop {
+            let mask = Self::byte_mask(granule, first, last);
+            added |= Self::publish(&slot[BYTES + (granule as usize & 63)], mask);
+            if granule >= last >> COVER_GRANULE_BITS {
+                break;
+            }
+            granule += 1;
+        }
+        if added {
+            Self::publish(&slot[SUMMARY], Self::granules(first, last));
+            fence(Ordering::SeqCst);
+        }
+    }
+
+    /// Cover every byte of `page`.
+    fn cover_page(&self, page: u64) {
+        if Self::publish(&self.slot(page)[WHOLE], 1) {
+            fence(Ordering::SeqCst);
+        }
+    }
+
+    /// Open a lift's window on `page`, before it reads the page's bytes.
+    #[inline(always)]
+    fn open_window(&self, page: u64) {
+        let windows = &self.slot(page)[WINDOWS];
+        windows.store(windows.load(Ordering::Relaxed) + 1, Ordering::Release);
+        fence(Ordering::SeqCst);
+    }
+
+    #[inline(always)]
+    fn close_window(&self, page: u64) {
+        let windows = &self.slot(page)[WINDOWS];
+        windows.store(windows.load(Ordering::Relaxed) - 1, Ordering::Release);
+    }
+
+    #[inline(always)]
+    fn tagged(&self, page: u64) {
+        let tagged = &self.slot(page)[TAGGED];
+        tagged.store(tagged.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+    }
+
+    /// Clear `page`'s tag bit `m` in `word`.
+    #[inline(always)]
+    fn untag(&self, page: u64, word: &AtomicU64, m: u64) {
+        if word.fetch_and(!m, Ordering::Relaxed) & m != 0 {
+            self.untagged(page);
+        }
+    }
+
+    fn untagged(&self, page: u64) {
+        let slot = self.slot(page);
+        let left = slot[TAGGED].load(Ordering::Relaxed) - 1;
+        slot[TAGGED].store(left, Ordering::Relaxed);
+        if left == 0 {
+            slot[WHOLE].store(0, Ordering::Relaxed);
+            let mut covered = slot[SUMMARY].load(Ordering::Relaxed);
+            slot[SUMMARY].store(0, Ordering::Relaxed);
+            while covered != 0 {
+                let granule = covered.trailing_zeros() as usize;
+                slot[BYTES + granule].store(0, Ordering::Relaxed);
+                covered &= covered - 1;
+            }
+        }
+    }
+
+    /// Whether the bytes `[lo, hi)` of one page, just written by this
+    /// thread, may hold code; the store-site test, after the page's tag was
+    /// seen set (see the type for the ordering).
+    #[inline(always)]
+    fn touches(&self, lo: u64, hi: u64) -> bool {
+        let slot = self.slot(lo >> CODE_PAGE_BITS);
+        // A notice is always safe, so this needs no order.
+        if slot[WINDOWS].load(Ordering::Relaxed) | slot[WHOLE].load(Ordering::Relaxed) != 0 {
+            return true;
+        }
+        self.touches_precise(slot, lo, hi)
+    }
+
+    // Out of line: a store into a page covered whole pays no frame for it.
+    #[inline(never)]
+    fn touches_precise(&self, slot: &CoverSlot, lo: u64, hi: u64) -> bool {
+        fence(Ordering::SeqCst);
+        let touched = self.overlaps(slot, lo, hi);
+        #[cfg(any(test, feature = "test-hooks"))]
+        if !touched {
+            self.skipped.fetch_add(1, Ordering::Relaxed);
+        }
+        touched
+    }
+
+    /// Test only: the filter is off.
+    #[inline(always)]
+    fn is_off(&self) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        return self.off.load(Ordering::Relaxed);
+        #[cfg(not(any(test, feature = "test-hooks")))]
+        false
+    }
+
+    /// [`Self::touches`] without its fence.
+    #[inline(always)]
+    fn overlaps(&self, slot: &CoverSlot, lo: u64, hi: u64) -> bool {
+        if self.is_off() {
+            return true;
+        }
+        let (first, last) = Self::offsets(lo >> CODE_PAGE_BITS, lo, hi);
+        // The window first: it closes only after the cover holds its sources.
+        let open = slot[WINDOWS].load(Ordering::Acquire) != 0;
+        #[cfg(test)]
+        if let Some(hook) = cover_tests::BETWEEN_READS.take() {
+            hook(self);
+        }
+        if open || slot[WHOLE].load(Ordering::Acquire) != 0 {
+            return true;
+        }
+        if first >> COVER_GRANULE_BITS == last >> COVER_GRANULE_BITS {
+            let granule = first >> COVER_GRANULE_BITS;
+            let word = slot[BYTES + (granule as usize & 63)].load(Ordering::Acquire);
+            return word & Self::byte_mask(granule, first, last) != 0;
+        }
+        let mut covered = slot[SUMMARY].load(Ordering::Acquire) & Self::granules(first, last);
+        while covered != 0 {
+            let granule = u64::from(covered.trailing_zeros());
+            let mask = Self::byte_mask(granule, first, last);
+            if slot[BYTES + granule as usize].load(Ordering::Acquire) & mask != 0 {
+                return true;
+            }
+            covered &= covered - 1;
+        }
+        false
+    }
+}
+
 /// Counted source tags for private proofs. Tracking storage can outlive Memory:
 /// a vCPU may be dropped after its VM, or reused with a different VM.
 pub(crate) struct CodeRegistration {
@@ -1076,7 +1351,7 @@ impl Drop for CodeRegistration {
                 {
                     let (w, m) = word_bit(page.wrapping_sub(self.base_page));
                     if let Some(word) = self.code_page.get(w) {
-                        word.fetch_and(!m, Ordering::Relaxed);
+                        aliases.cover.untag(page, word, m);
                     }
                 }
                 continue;
@@ -1093,7 +1368,7 @@ impl Drop for CodeRegistration {
                 if !aliases.retained_code.contains(&page) && !aliases.pages.contains_key(&page) {
                     let (w, m) = word_bit(page.wrapping_sub(self.base_page));
                     if let Some(word) = self.code_page.get(w) {
-                        word.fetch_and(!m, Ordering::Relaxed);
+                        aliases.cover.untag(page, word, m);
                     }
                 }
             }
@@ -1160,8 +1435,10 @@ impl<'a> LiftSource<'a> {
         let mut aliases = self.mem.code_aliases.lock().unwrap();
         for page in code_page_range(addr, len as u64) {
             if pages.insert(page) {
+                // Before the caller reads the bytes (`CodeCover`).
+                aliases.cover.open_window(page);
                 *aliases.lifting.entry(page).or_default() += 1;
-                self.mem.refresh_code_page(&aliases, page);
+                self.mem.tag_live_page(&aliases, page);
             }
         }
         // Also cover a transition owned by another lifter whose barrier has not
@@ -1235,6 +1512,7 @@ impl Drop for LiftSource<'_> {
         }
         let mut aliases = self.mem.code_aliases.lock().unwrap();
         for page in self.pages.get_mut().iter() {
+            aliases.cover.close_window(page);
             let count = aliases.lifting.get_mut(&page).unwrap();
             *count -= 1;
             if *count == 0 {
@@ -1291,7 +1569,10 @@ impl Memory {
             Owner::Sparse(reservation) => Some(self.sparse_committed(reservation.page as u64)),
             _ => None,
         };
-        let tracking = (self.code_page.len() + self.watch.watch.len() + self.watch.dirty.len())
+        let tracking = (self.code_page.len()
+            + self.code_cover.slots.len() * COVER_WORDS
+            + self.watch.watch.len()
+            + self.watch.dirty.len())
             * std::mem::size_of::<AtomicU64>();
         (reserved, committed, tracking as u64)
     }
@@ -1675,8 +1956,11 @@ impl Memory {
         let guest_base = backing.guest_base();
         let source_barrier = crate::process_barrier::ProcessBarrier::new();
         let code_page = CodePages::new(code_page);
-        let code_aliases = Mutex::new(CodeAliases::default());
-        let code_aliases = Arc::new(code_aliases);
+        let code_cover = Arc::new(CodeCover::new(code_page.len() as u64 * 64));
+        let code_aliases = Arc::new(Mutex::new(CodeAliases {
+            cover: code_cover.clone(),
+            ..CodeAliases::default()
+        }));
         Self {
             model,
             sparse: matches!(backing.owner, Owner::Sparse(_)),
@@ -1686,6 +1970,7 @@ impl Memory {
             trap_intervals: Vec::new(),
             code_page,
             code_aliases,
+            code_cover,
             code_aliases_declared: AtomicBool::new(false),
             code_tag_epoch: AtomicU64::new(0),
             code_barrier_epoch: AtomicU64::new(0),
@@ -1807,14 +2092,31 @@ impl Memory {
     /// (§10). Called through `&self` when a block is cached, so a later store to
     /// the page is caught. Idempotent.
     pub fn mark_code(&self, addr: u64, len: u32) {
+        self.mark_code_bytes::<false>(addr, len);
+    }
+
+    /// [`Self::mark_code`] for the source bytes `[addr, addr + len)` alone: a
+    /// later store into other bytes of these pages may go unreported
+    /// (`CodeCover`).
+    pub(crate) fn mark_code_sources(&self, addr: u64, len: u32) {
+        self.mark_code_bytes::<true>(addr, len);
+    }
+
+    fn mark_code_bytes<const PRECISE: bool>(&self, addr: u64, len: u32) {
+        let end = addr.saturating_add(u64::from(len.max(1)));
         let mut aliases = self.code_aliases.lock().unwrap();
         // The table covers the whole guest span, so every mappable page has a bit; a
         // page outside it no-ops (`code_page.get` → None) rather than aborting.
         for page in code_page_range(addr, len as u64) {
             let (w, _) = word_bit(page.wrapping_sub(self.guest_base >> CODE_PAGE_BITS));
             if self.code_page.get(w).is_some() {
+                if PRECISE {
+                    aliases.cover.cover(page, addr, end);
+                } else {
+                    aliases.cover.cover_page(page);
+                }
                 aliases.translated.insert(page);
-                self.refresh_code_page(&aliases, page);
+                self.tag_live_page(&aliases, page);
             }
         }
     }
@@ -1825,9 +2127,15 @@ impl Memory {
             .iter()
             .flat_map(|&(addr, len)| code_page_range(addr, u64::from(len)))
             .collect();
+        for &(addr, len) in sources {
+            let end = addr.saturating_add(u64::from(len.max(1)));
+            for page in code_page_range(addr, u64::from(len)) {
+                aliases.cover.cover(page, addr, end);
+            }
+        }
         for &page in &pages {
             *aliases.lifting.entry(page).or_default() += 1;
-            self.refresh_code_page(&aliases, page);
+            self.tag_live_page(&aliases, page);
         }
         CodeRegistration {
             code_page: self.code_page.owner.clone(),
@@ -1973,13 +2281,54 @@ impl Memory {
         true
     }
 
+    /// [`Self::refresh_code_page`] of a page its caller just gave an owner.
+    #[inline(always)]
+    fn tag_live_page(&self, aliases: &CodeAliases, page: u64) {
+        if aliases.pages.is_empty() {
+            self.tag_page(page);
+        } else {
+            self.refresh_code_page(aliases, page);
+        }
+    }
+
     fn refresh_code_page(&self, aliases: &CodeAliases, page: u64) {
         if aliases.pages.contains_key(&page) {
             self.refresh_code_aliases(aliases, &aliases.connected(page));
-        } else {
-            // Keep ordinary registration and coverage-miss clears allocation-free.
-            self.refresh_code_aliases(aliases, &[page]);
+        } else if aliases.translated.contains(&page)
+            || aliases.lifting.contains_key(&page)
+            || aliases.fetching.contains(&page)
+        {
+            // Ordinary registration and coverage-miss clears stay
+            // allocation-free (`refresh_code_aliases` for one page).
+            self.tag_page(page);
+        } else if !aliases.retained_code.contains(&page) {
+            let (w, m) = word_bit(page.wrapping_sub(self.guest_base >> CODE_PAGE_BITS));
+            if let Some(word) = self.code_page.get(w) {
+                self.code_cover.untag(page, word, m);
+            }
         }
+    }
+
+    /// Tag a page with an owner and no declared view; the alias lock is held.
+    #[inline]
+    fn tag_page(&self, page: u64) {
+        let (w, m) = word_bit(page.wrapping_sub(self.guest_base >> CODE_PAGE_BITS));
+        let Some(word) = self.code_page.get(w) else {
+            return;
+        };
+        // A set tag's setter widened the watermark in the same critical
+        // section, and it never narrows.
+        if word.load(Ordering::Relaxed) & m != 0 {
+            return;
+        }
+        word.fetch_or(m, Ordering::Release);
+        self.code_cover.tagged(page);
+        self.source_barrier
+            .tagged_pages
+            .fetch_add(1, Ordering::Relaxed);
+        // The tag before the watermark, as `refresh_code_aliases` orders them.
+        self.widen_code_range((page << CODE_PAGE_BITS) >> CODE_RANGE_BITS);
+        self.code_tag_epoch.fetch_add(1, Ordering::Release);
     }
 
     fn refresh_code_aliases<'p>(
@@ -1997,8 +2346,15 @@ impl Memory {
             let (w, m) = word_bit(page.wrapping_sub(self.guest_base >> CODE_PAGE_BITS));
             if let Some(word) = self.code_page.get(w) {
                 if live {
+                    // A store through one view reaches the code of another,
+                    // and a running block's own bytes: every page with a
+                    // declared view stays wholly covered.
+                    if aliases.pages.contains_key(&page) {
+                        self.code_cover.cover_page(page);
+                    }
                     if word.fetch_or(m, Ordering::Release) & m == 0 {
                         transitioned = true;
+                        self.code_cover.tagged(page);
                         self.source_barrier
                             .tagged_pages
                             .fetch_add(1, Ordering::Relaxed);
@@ -2009,7 +2365,7 @@ impl Memory {
                     // of another view whose own tag a drain has cleared.
                     && !aliases.pages.contains_key(&page)
                 {
-                    word.fetch_and(!m, Ordering::Relaxed);
+                    self.code_cover.untag(page, word, m);
                 }
             }
         }
@@ -2150,6 +2506,7 @@ impl Memory {
             let end_page = (lo + len) << (CODE_RANGE_BITS - CODE_PAGE_BITS);
             let first_word = ((first_page - base_page) >> 6) as usize;
             let end_word = end_page.saturating_sub(base_page).div_ceil(64) as usize;
+            let mut recount = Vec::new();
             // An empty watermark touches nothing. Otherwise only words in the code
             // extent are written, preserving lazy commit across a sparse guest span.
             for (i, word) in self
@@ -2166,10 +2523,24 @@ impl Memory {
                     .range(first..first + 64)
                     .chain(aliases.pages.range(first..first + 64).map(|(page, _)| page))
                     .fold(0, |mask, &page| mask | (1 << (page - first)));
-                word.fetch_and(retained, Ordering::Relaxed);
+                let mut cleared = word.fetch_and(retained, Ordering::Relaxed) & !retained;
+                while cleared != 0 {
+                    let page = first + u64::from(cleared.trailing_zeros());
+                    cleared &= cleared - 1;
+                    // Private proofs and lifts keep their coverage: their
+                    // pages are tagged again below, still counted here.
+                    if aliases.lifting.contains_key(&page) {
+                        recount.push(page);
+                    } else {
+                        self.code_cover.untagged(page);
+                    }
+                }
             }
             for &page in aliases.lifting.keys() {
                 self.refresh_code_page(&aliases, page);
+            }
+            for page in recount {
+                self.code_cover.untagged(page);
             }
         };
         if let Some(policy) = &self.fetch_policy {
@@ -2217,6 +2588,28 @@ impl Memory {
     #[cold]
     #[inline(never)]
     fn note_code_write_range(&self, addr: u64, len: usize, observer: &impl InterpreterMemory) {
+        // Within the one page whose tag the caller saw, with nothing watched.
+        let end = addr.saturating_add(len.max(1) as u64);
+        if (addr ^ (end - 1)) >> CODE_PAGE_BITS == 0
+            && self.watch.count.load(Ordering::Relaxed) == 0
+        {
+            if self.may_write_code(addr, end) {
+                self.note_code_write(addr, end, observer);
+            }
+            return;
+        }
+        self.note_code_write_pages(addr, len, observer);
+    }
+
+    /// Whether the bytes `[lo, hi)` of one tagged page, just written, need a
+    /// notice. Fetch approvals are page-wide (`Vm::handle_smc`).
+    #[inline(always)]
+    fn may_write_code(&self, lo: u64, hi: u64) -> bool {
+        self.code_cover.touches(lo, hi) || self.fetch_policy.is_some()
+    }
+
+    #[inline(never)]
+    fn note_code_write_pages(&self, addr: u64, len: usize, observer: &impl InterpreterMemory) {
         // Finish the whole range here so the non-code path need not preserve
         // addr/len across a cold call. Repeated watch marks are idempotent.
         let watched = self.watch.count.load(Ordering::Relaxed) != 0;
@@ -2226,7 +2619,9 @@ impl Memory {
                 let hi = addr
                     .saturating_add(len.max(1) as u64)
                     .min((page + 1) << CODE_PAGE_BITS);
-                self.note_code_write(lo, hi, observer);
+                if self.may_write_code(lo, hi) {
+                    self.note_code_write(lo, hi, observer);
+                }
             }
             if watched && self.watch.is_watched(page) {
                 self.watch.mark_dirty(page);
@@ -2472,6 +2867,43 @@ impl Memory {
         ))
     }
 
+    /// [`Self::code_covered`] by granule, for the interpreter's inline probe:
+    /// no call and no loop.
+    #[inline(always)]
+    pub(crate) fn near_code(&self, page: u64, offset: u64, size: u64) -> bool {
+        let slot = self.code_cover.slot(page);
+        let granules = CodeCover::granules(offset, offset + size - 1);
+        slot[SUMMARY].load(Ordering::Relaxed) & granules != 0
+            || slot[WINDOWS].load(Ordering::Relaxed) | slot[WHOLE].load(Ordering::Relaxed) != 0
+            || self.fetch_policy.is_some()
+            || self.code_cover.is_off()
+    }
+
+    /// Whether a store to `[bus, bus + size)`, inside one tagged page, may
+    /// write code (`CodeCover`): a hint before the store, which
+    /// [`Self::note_write`] tests again after it.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn code_covered(&self, bus: u64, size: u64) -> bool {
+        let slot = self.code_cover.slot(bus >> CODE_PAGE_BITS);
+        self.fetch_policy.is_some() || self.code_cover.overlaps(slot, bus, bus + size)
+    }
+
+    /// Queue a notice for every store into a code page again, as without the
+    /// coverage filter (xj-to9.116).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_code_filter_off_for_test(&self, off: bool) {
+        self.code_cover.off.store(off, Ordering::Relaxed);
+    }
+
+    /// Stores into a code page that queued no notice (xj-to9.116).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn filtered_code_stores_for_test(&self) -> u64 {
+        self.code_cover.skipped.load(Ordering::Relaxed)
+    }
+
     /// Whether page `p` currently backs translated code — the precise test behind the
     /// inline watermark, for callers that already know the exact page.
     pub fn is_code_page(&self, p: u64) -> bool {
@@ -2570,7 +3002,9 @@ impl Memory {
     }
 
     /// Drain the set of code pages written since the last call (§10). Empty and
-    /// lock-free in the common case (nothing self-modified).
+    /// lock-free in the common case (nothing self-modified). A store beside an
+    /// engine translation, in none of its bytes, may go unreported;
+    /// a page marked by [`Self::mark_code`] reports every store.
     pub fn take_dirty_code(&self) -> Vec<u64> {
         // Common case (nothing self-modified): shared loads, not a swap — the
         // latter takes the cache line exclusive on every dispatch even when clean.

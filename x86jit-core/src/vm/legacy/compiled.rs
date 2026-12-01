@@ -1688,7 +1688,7 @@ pub(super) fn drain(vm: &Vm, exit_word: &AtomicU64, sections: &AtomicU64) -> u64
             fin.epoch,
             |sp| {
                 for &(start, len) in sp {
-                    vm.mem.mark_code(start, len);
+                    vm.mem.mark_code_sources(start, len);
                 }
             },
         );
@@ -3856,7 +3856,7 @@ fn fresh_lookup(
     vm.cache
         .revalidate_machine_unit(&key, generation, ir, image, |sources| {
             for &(start, len) in sources {
-                vm.mem.mark_code(start, len);
+                vm.mem.mark_code_sources(start, len);
             }
         })
 }
@@ -3902,7 +3902,7 @@ fn tier_up(
     }
     let mark = |sp: &[(u64, u32)]| {
         for &(start, len) in sp {
-            vm.mem.mark_code(start, len);
+            vm.mem.mark_code_sources(start, len);
         }
     };
     let sources = unit_sources(ir, physical);

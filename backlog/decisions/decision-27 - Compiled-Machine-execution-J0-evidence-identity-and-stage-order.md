@@ -760,4 +760,4 @@ return-ring predictions keep the accepted rules: a drained store drops or breaks
   covers blocks that need a new compilation.
 
 Measurements: the commit that lands xj-to9.113 and its bead. Stores next to code are not
-part of this amendment (xj-to9.116).
+part of this amendment (xj-to9.116); decision-30's amendment of 2026-12-01 covers them.

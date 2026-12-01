@@ -266,8 +266,8 @@ fn lane_write<const ROUTED: bool, const ORDER: u8>(
 /// The window of one `tlb_lane` access: through a page the lane translated
 /// already, or one it translates as `plan` does, through `translate_linear`
 /// (a TLB hit, or a walk that sets A and fills the entry, as the transaction
-/// preview's walk would). The access must lie in one page and in RAM, and a
-/// write needs D already set and no registered code. Anything else, a fault
+/// preview's walk would). The access must lie in one page and in RAM, a
+/// write needs D already set, and a probe no registered code. Anything else, a fault
 /// included, is a miss: the lane replays on the transaction path, which
 /// repeats the same walks. A store needs no new translation: every lane
 /// probes its frame first. Host fault recovery is off (`tlb_lane_admits`),
@@ -377,7 +377,13 @@ fn lane_proof<const ROUTED: bool, const ORDER: u8>(
     let memory = &mem.raw().0;
     if part != size
         || memory.region_kind(bus, size) != Ok(crate::RegionKind::Ram)
-        || (write && memory.is_code_page(bus >> 12))
+        // A hint, so only before the lane's first store, which its probes
+        // precede: another vCPU can tag the page or open a lift's window
+        // (`CodeCover`) at any time. A store into code is observed and
+        // noted as it is made.
+        || (access == LaneAccess::Probe
+            && memory.is_code_page(bus >> 12)
+            && memory.code_covered(bus, u64::from(size)))
     {
         return None;
     }

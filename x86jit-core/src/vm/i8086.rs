@@ -738,7 +738,7 @@ pub(super) fn resolve(
                     return false;
                 }
                 for (start, len) in spans {
-                    vm.mem.mark_code(*start, *len);
+                    vm.mem.mark_code_sources(*start, *len);
                 }
                 true
             })

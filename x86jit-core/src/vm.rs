@@ -1190,7 +1190,7 @@ impl Vm {
                     return false;
                 }
                 for &(start, len) in spans {
-                    self.mem.mark_code(start, len);
+                    self.mem.mark_code_sources(start, len);
                 }
                 true
             })
@@ -4230,7 +4230,7 @@ fn drain_tier_up(vm: &Vm, exit_word: &AtomicU64, sections: &AtomicU64) {
             fin.epoch,
             |sp| {
                 for (start, len) in sp {
-                    vm.mem.mark_code(*start, *len);
+                    vm.mem.mark_code_sources(*start, *len);
                 }
             },
         );
@@ -4498,7 +4498,7 @@ fn resolve_attempt<const DEFAULT: bool>(
                 .cache
                 .prepare_tier_up(key, spans.clone(), generation, |sp| {
                     for &(start, len) in sp {
-                        vm.mem.mark_code(start, len);
+                        vm.mem.mark_code_sources(start, len);
                     }
                 })
             else {
@@ -4727,7 +4727,7 @@ fn resolve_uncached<const DEFAULT: bool>(
                             return false;
                         }
                         for (start, len) in sp {
-                            vm.mem.mark_code(*start, *len);
+                            vm.mem.mark_code_sources(*start, *len);
                         }
                         true
                     })
@@ -4744,7 +4744,7 @@ fn resolve_uncached<const DEFAULT: bool>(
                             {
                                 return false;
                             }
-                            vm.mem.mark_code(pc, len);
+                            vm.mem.mark_code_sources(pc, len);
                             true
                         })
                         .then_some(fallback)
@@ -4883,7 +4883,7 @@ fn finish_single(
         {
             return false;
         }
-        vm.mem.mark_code(start, len);
+        vm.mem.mark_code_sources(start, len);
         true
     };
     if vm

@@ -143,6 +143,10 @@ fn check_tree(dir: &Path, environment: &Path) {
             if !parent.exists() {
                 parent = path.parent().unwrap().join("lib.rs");
             }
+            if !parent.exists() {
+                // `dir.rs` beside `dir/`: the module's own file.
+                parent = path.parent().unwrap().with_extension("rs");
+            }
             let declaration = format!(
                 "#[cfg(test)]\nmod {};",
                 path.file_stem().unwrap().to_string_lossy()

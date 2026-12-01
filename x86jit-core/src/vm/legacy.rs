@@ -2688,7 +2688,7 @@ fn resolve_direct_uncached<const CAPTURE: bool>(
                 if let Some(ir) = special {
                     ir
                 } else {
-                    let bytes = fetch(vm, cpu, context)?;
+                    let bytes = fetch_watched(vm, cpu, context, cpu.rip, Some(&source), &[])?;
                     let instruction = crate::lift::legacy::instruction_for_profile(
                         &bytes,
                         cpu.rip as u32,
@@ -2749,7 +2749,7 @@ fn resolve_direct_uncached<const CAPTURE: bool>(
                 ir
             }
         } else {
-            let bytes = fetch(vm, cpu, context)?;
+            let bytes = fetch_watched(vm, cpu, context, cpu.rip, Some(&source), &[])?;
             let instruction = crate::lift::legacy::instruction_for_profile(
                 &bytes,
                 cpu.rip as u32,
@@ -2800,7 +2800,7 @@ fn resolve_direct_uncached<const CAPTURE: bool>(
                 return false;
             }
             for (start, len) in spans {
-                vm.mem.mark_code(*start, *len);
+                vm.mem.mark_code_sources(*start, *len);
             }
             true
         };
@@ -2840,9 +2840,6 @@ fn direct_refusal(cpu: &CpuState, error: crate::lift::LiftError) -> Exit {
     }
 }
 
-fn fetch(vm: &Vm, cpu: &CpuState, context: MachineContext) -> Result<Vec<u8>, Exit> {
-    fetch_watched(vm, cpu, context, cpu.rip, None, &[])
-}
 std::thread_local! {
     static LIFT_SCRATCH: std::cell::RefCell<Vec<IrOp>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -7239,7 +7236,7 @@ mod tests {
             key,
             CachedBlock::Interpreted(Arc::new(wrong)),
             vec![(0x1000, len)],
-            |_| vm.mem.mark_code(0x1000, len),
+            |_| vm.mem.mark_code_sources(0x1000, len),
         );
         cpu.cpu.rip = 0x1000;
         let exit_word = cpu.exit_request.word.clone();
