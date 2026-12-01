@@ -22,6 +22,9 @@
 //! it, so flat32 and paged32 device stores and loads are served from
 //! compiled code (decision-30 §4); `planar4` stores four bytes to the
 //! device per iteration from one block.
+//! Dense served cells: store8/store16/store32 and load8/load16/load32, N=3,
+//! in real16, flat32, paged32, paged32-cpl3, bigreal and unpaged v86.
+//! Use EXIT_PATH=handler; EXIT_JIT=1 also exercises compiled access helpers.
 //! EXIT_RAM=1 points the loop's accesses at RAM instead (no transfer is
 //! made; `exits` still counts the loop's accesses), the baseline a served
 //! access's cost is the difference from.
@@ -76,8 +79,16 @@ fn host_instructions() -> u64 {
 
 const CODE: u64 = 0x10000;
 const DEVICE: u64 = 0xa000;
-const MODES: [&str; 4] = ["real16", "flat32", "paged32", "seg16"];
-const WORKS: [&str; 10] = [
+const MODES: [&str; 7] = [
+    "real16",
+    "flat32",
+    "paged32",
+    "paged32-cpl3",
+    "bigreal",
+    "v86",
+    "seg16",
+];
+const WORKS: [&str; 16] = [
     "out",
     "in",
     "store",
@@ -88,6 +99,12 @@ const WORKS: [&str; 10] = [
     "rmw2",
     "unserved-out",
     "unserved-in",
+    "store8",
+    "store16",
+    "store32",
+    "load8",
+    "load16",
+    "load32",
 ];
 
 fn setup(mode: &str, work: &str, interval: usize, register: bool) -> (Vm, Vcpu) {
@@ -144,10 +161,25 @@ fn setup(mode: &str, work: &str, interval: usize, register: bool) -> (Vm, Vcpu) 
                 .unwrap();
         }
     }
-    let short = mode == "real16" || mode == "seg16";
+    let short = matches!(mode, "real16" | "seg16" | "bigreal" | "v86");
+    let paged = mode.starts_with("paged32");
+    let user = mode.ends_with("cpl3") || mode == "v86";
     // INC BX/EBX fillers; one device instruction, DEC DI/EDI, JNZ start.
     let mut code = vec![0x43; interval - 3];
+    if work.ends_with("16") != short && (work.ends_with("16") || work.ends_with("32")) {
+        code.push(0x66);
+    }
     match work {
+        // SDM Vol 2B §4.3 MOV; Vol 2A §2.1.1: operand-size override.
+        "store8" | "load8" | "store16" | "load16" | "store32" | "load32" => {
+            let opcode = match (work.starts_with("store"), work.ends_with('8')) {
+                (true, true) => 0x88,
+                (true, false) => 0x89,
+                (false, true) => 0x8a,
+                (false, false) => 0x8b,
+            };
+            code.extend([opcode, if short { 0x04 } else { 0x06 }]);
+        }
         "out" | "delivery" | "unserved-out" => code.extend([0xe6, 0x80]),
         "in" | "unserved-in" => code.extend([0xe4, 0x80]),
         "store" | "planar" => code.extend([0x88, if short { 0x04 } else { 0x06 }]),
@@ -173,12 +205,13 @@ fn setup(mode: &str, work: &str, interval: usize, register: bool) -> (Vm, Vcpu) 
     code.push((-(code.len() as i16 + 1)) as u8);
     code.push(0xf4);
     vm.write_bytes(CODE, &code).unwrap();
-    if mode == "paged32" {
-        vm.write_bytes(0x1000, &0x2003u32.to_le_bytes()).unwrap();
+    // 80386 PRM §5.2.4: both levels grant user read/write access.
+    if paged {
+        vm.write_bytes(0x1000, &0x2007u32.to_le_bytes()).unwrap();
         for page in 0..32u32 {
             vm.write_bytes(
                 0x2000 + u64::from(page * 4),
-                &((page * 4096) | 3).to_le_bytes(),
+                &((page * 4096) | 7).to_le_bytes(),
             )
             .unwrap();
         }
@@ -187,11 +220,25 @@ fn setup(mode: &str, work: &str, interval: usize, register: bool) -> (Vm, Vcpu) 
     if std::env::var_os("EXIT_LOG").is_some() {
         cpu.enable_delivery_log(64).unwrap();
     }
-    if mode == "real16" {
+    if matches!(mode, "real16" | "bigreal" | "v86") {
         cpu.cpu = CpuState::legacy_real_entry([0x1000, 0, 0, 0, 0, 0]);
+        if mode == "bigreal" {
+            for segment in &mut cpu.cpu.legacy.segments[1..] {
+                segment.limit = u32::MAX;
+            }
+        }
+        if mode == "v86" {
+            cpu.cpu.legacy.cr0 = 1;
+            cpu.cpu.legacy.cr3 = 0x1000;
+            cpu.cpu.legacy.cpl = 3;
+            // SDM Vol 1 §3.4.3: VM and IOPL in the configured flags image.
+            cpu.cpu.rflags_system |= (1 << 17) | (3 << 12);
+        }
     } else {
-        cpu.cpu.legacy.cr0 = if mode == "paged32" { 0x8000_0001 } else { 1 };
+        cpu.cpu.legacy.cr0 = if paged { 0x8000_0001 } else { 1 };
         cpu.cpu.legacy.cr3 = 0x1000;
+        cpu.cpu.legacy.cpl = if user { 3 } else { 0 };
+        cpu.cpu.rflags_system |= 3 << 12;
         for (i, segment) in cpu.cpu.legacy.segments.iter_mut().enumerate() {
             segment.base = if mode == "seg16" && i == 0 {
                 CODE as u32
@@ -199,8 +246,10 @@ fn setup(mode: &str, work: &str, interval: usize, register: bool) -> (Vm, Vcpu) 
                 0
             };
             segment.limit = if short { 0xffff } else { u32::MAX };
-            segment.attributes =
-                (if i == 0 { 0x9b } else { 0x93 }) | if short { 0 } else { 0x4000 };
+            // SDM Vol 3A §3.4.5: access byte and D/B descriptor flags.
+            segment.attributes = (if i == 0 { 0x9b } else { 0x93 })
+                | if short { 0 } else { 0x4000 }
+                | if user { 0x60 } else { 0 };
             segment.unusable = 0;
         }
     }
@@ -255,7 +304,7 @@ fn execute(
     while left != 0 {
         let batch = left.min(60000);
         left -= batch;
-        cpu.cpu.rip = if mode == "real16" || mode == "seg16" {
+        cpu.cpu.rip = if matches!(mode, "real16" | "seg16" | "bigreal" | "v86") {
             0
         } else {
             CODE
@@ -314,6 +363,12 @@ fn execute(
                 }
                 StepStop::Exit(Exit::BudgetExhausted) => {}
                 StepStop::Exit(Exit::Hlt) => break,
+                // SDM Vol 2A §3.2 HLT: CPL > 0 raises #GP(0).
+                StepStop::Exit(Exit::Exception { vector: 13, .. })
+                    if (mode.ends_with("cpl3") || mode == "v86") && cpu.reg(Reg::Rdi) == 0 =>
+                {
+                    break
+                }
                 stop => panic!("unexpected stop: {stop:?}"),
             }
         }
@@ -347,23 +402,28 @@ fn main() {
     let i286 = std::env::var("EXIT_MODEL").as_deref() == Ok("286");
     for round in 0..rounds {
         for mode in MODES {
-            if args.get(3).is_some_and(|s| s != mode) || (i286 && mode.contains("32")) {
+            if args.get(3).is_some_and(|s| s != mode)
+                || (i286 && (mode.contains("32") || matches!(mode, "bigreal" | "v86")))
+            {
                 continue;
             }
             for work in WORKS {
-                if args.get(4).is_some_and(|s| s != work) {
+                if args.get(4).is_some_and(|s| s != work) || (i286 && work.ends_with("32")) {
                     continue;
                 }
                 let unserved = work.starts_with("unserved");
-                let intervals: &[usize] = if work == "planar" {
-                    &[3, 4, 5]
-                } else if work == "planar4" {
-                    &[7, 10]
-                } else if work.starts_with("rmw") {
-                    &[4, 10]
-                } else {
-                    &[10, 25, 100]
-                };
+                let intervals: &[usize] =
+                    if work.ends_with('8') || work.ends_with("16") || work.ends_with("32") {
+                        &[3]
+                    } else if work == "planar" {
+                        &[3, 4, 5]
+                    } else if work == "planar4" {
+                        &[7, 10]
+                    } else if work.starts_with("rmw") {
+                        &[4, 10]
+                    } else {
+                        &[10, 25, 100]
+                    };
                 for &n in intervals {
                     // (handler, registered); rotated by round.
                     let mut paths = vec![(false, true), (true, true)];
@@ -388,7 +448,7 @@ fn main() {
                             &mut cpu,
                             mode,
                             work,
-                            100,
+                            10000,
                             false,
                             false,
                             completion_budget,
@@ -420,7 +480,15 @@ fn main() {
                         let host = host_instructions() - host;
                         let allocations = ALLOCATIONS.load(Ordering::Relaxed) - allocations;
                         let retired = cpu.retired_instructions() - retired;
-                        assert_eq!(retired, iterations * n as u64 + iterations.div_ceil(60000));
+                        assert_eq!(
+                            retired,
+                            iterations * n as u64
+                                + if mode.ends_with("cpl3") || mode == "v86" {
+                                    0
+                                } else {
+                                    iterations.div_ceil(60000)
+                                }
+                        );
                         let exits = counts.exits as f64;
                         println!(
                         "{path},{mode},{work},{n},{round},{retired},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3}",
@@ -458,7 +526,7 @@ fn census() {
         std::env::var("EXIT_MODEL").as_deref(),
         Ok("8088" | "8086" | "v20" | "v30")
     );
-    for mode in MODES {
+    for mode in ["real16", "flat32", "paged32", "seg16"] {
         if early && mode != "real16" {
             continue;
         }

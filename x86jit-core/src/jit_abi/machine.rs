@@ -82,6 +82,9 @@ pub struct FastEntry {
     /// the existing padding: compiled entry offsets and stride stay fixed.
     pub bus_read_tag: u32,
     pub bus_write_tag: u32,
+    /// Page checked against the backing or source TLB, including refusals.
+    /// Cleared with the access tags on mapping or translation changes.
+    pub checked_tag: u32,
 }
 
 impl FastEntry {
@@ -267,10 +270,16 @@ impl MachineTlb {
             return;
         }
         let page = linear >> 12;
+        if self.entries[page as usize % TLB_SLOTS].checked_tag == page + 1 {
+            return;
+        }
         let base = u64::from(page) << 12;
         let (frame, _) = crate::legacy::physical_span_with_gate(a20, mask, base, 1);
-        let slot = &mut self.entries[page as usize % TLB_SLOTS];
         let Some((host, writable)) = memory.fast_frame(frame) else {
+            self.entries[page as usize % TLB_SLOTS] = FastEntry {
+                checked_tag: page + 1,
+                ..FastEntry::default()
+            };
             return;
         };
         let tag = memory.code_tag_slot(frame >> 12);
@@ -280,7 +289,7 @@ impl MachineTlb {
             0
         };
         // No page protection exists with PG = 0: both privileges alike.
-        *slot = FastEntry {
+        self.entries[page as usize % TLB_SLOTS] = FastEntry {
             read_tag: page + 1,
             write_tag: write,
             addend: host.wrapping_sub(base),
@@ -291,6 +300,7 @@ impl MachineTlb {
             user_write_tag: write,
             bus_read_tag: if frame == base { page + 1 } else { 0 },
             bus_write_tag: if frame == base { write } else { 0 },
+            checked_tag: page + 1,
         };
     }
 
@@ -321,13 +331,25 @@ impl MachineTlb {
         tlb: &crate::interp::legacy::paging::Tlb,
         linear: u32,
     ) {
+        let page = linear >> 12;
+        if self.entries[page as usize % TLB_SLOTS].checked_tag == page + 1 {
+            return;
+        }
         let Some(rights) = crate::interp::legacy::paging::view_rights(cpu, tlb, linear) else {
+            // A later TLB fill logs this slot before the next probe.
+            self.entries[page as usize % TLB_SLOTS] = FastEntry {
+                checked_tag: page + 1,
+                ..FastEntry::default()
+            };
             return;
         };
-        let page = linear >> 12;
         let base = u64::from(page) << 12;
         let (frame, _) = crate::legacy::physical_span(cpu, u32::MAX, u64::from(rights.frame), 1);
         let Some((host, writable)) = memory.fast_frame(frame) else {
+            self.entries[page as usize % TLB_SLOTS] = FastEntry {
+                checked_tag: page + 1,
+                ..FastEntry::default()
+            };
             return;
         };
         let tag = memory.code_tag_slot(frame >> 12);
@@ -344,6 +366,7 @@ impl MachineTlb {
             user_write_tag: tag_of(writes && rights.user_write),
             bus_read_tag: 0,
             bus_write_tag: 0,
+            checked_tag: page + 1,
         };
         #[cfg(debug_assertions)]
         self.assert_subset(cpu, tlb);
@@ -560,6 +583,94 @@ impl OperandView {
     }
 
     #[inline(always)]
+    fn unpaged_entry<const ROUTED: bool>(
+        &self,
+        cpu: &CpuState,
+        memory: &crate::Memory,
+        mask: u32,
+        linear: u64,
+        size: u8,
+        write: bool,
+        reconciled: bool,
+    ) -> Option<(u64, u64)> {
+        if ROUTED || view_off() {
+            return None;
+        }
+        let page = (linear as u32) >> 12;
+        let tag = page + 1;
+        let eligible = || {
+            linear <= u64::from(u32::MAX)
+                && (linear & 0xfff) + u64::from(size) <= 0x1000
+                && cpu.mmio_parts_len == 0
+                && cpu.legacy.cr0 & PAGING == 0
+        };
+        let permits = |entry: &FastEntry| {
+            (if write {
+                entry.write_tag
+            } else {
+                entry.read_tag
+            }) == tag
+        };
+        let prove = |entry: &FastEntry| {
+            if !permits(entry) || !eligible() || (write && entry.code_tagged()) {
+                return None;
+            }
+            count_view_hit();
+            Some((
+                entry.addend.wrapping_add(linear),
+                (u64::from(entry.frame) << 12) | (linear & 0xfff),
+            ))
+        };
+        // SAFETY: this vCPU alone accesses the retained view storage.
+        let storage = unsafe { &mut *self.inner.get() };
+        if storage.active != 0 {
+            // SAFETY: the owner retains the interpreted or compiled cell.
+            let view = unsafe { &*(storage.active as *const MachineTlb) };
+            if reconciled
+                || (!view.paged && view.mask == mask && view.a20 == (cpu.legacy.a20_enabled != 0))
+            {
+                let entry = &view.entries[page as usize % TLB_SLOTS];
+                if permits(entry) {
+                    return prove(entry);
+                }
+                if entry.checked_tag == tag {
+                    return None;
+                }
+            }
+        }
+        if !eligible() {
+            return None;
+        }
+        prove(Self::unpaged_fill(
+            storage,
+            cpu,
+            memory,
+            mask,
+            linear as u32,
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unpaged_fill<'a>(
+        storage: &'a mut OperandStorage,
+        cpu: &CpuState,
+        memory: &crate::Memory,
+        mask: u32,
+        linear: u32,
+    ) -> &'a FastEntry {
+        let view = if storage.active == 0 {
+            Self::allocate(storage, cpu.legacy.a20_enabled != 0, mask, false)
+        } else {
+            // SAFETY: the vCPU retains this cell, with no other active borrow.
+            unsafe { &mut *(storage.active as *mut MachineTlb) }
+        };
+        view.reconcile(cpu.legacy.a20_enabled != 0, mask, false);
+        view.fill(cpu, memory, mask, linear);
+        &view.entries[(linear >> 12) as usize % TLB_SLOTS]
+    }
+
+    #[inline(always)]
     fn entry<const ROUTED: bool>(
         &self,
         cpu: &CpuState,
@@ -573,6 +684,10 @@ impl OperandView {
         reconciled: bool,
     ) -> Option<(u64, u64)> {
         debug_assert!((1..=8).contains(&size));
+        if tlb.is_none() {
+            return self
+                .unpaged_entry::<ROUTED>(cpu, memory, mask, linear, size, write, reconciled);
+        }
         if ROUTED
             || linear > u64::from(u32::MAX)
             || (linear & 0xfff) + u64::from(size) > 0x1000
@@ -618,6 +733,9 @@ impl OperandView {
             (false, true) => e.user_write_tag,
         } == tag;
         if !permits(&view.entries[index]) {
+            if view.entries[index].checked_tag == tag {
+                return None;
+            }
             if let Some(tlb) = tlb {
                 view.fill_from(cpu, memory, &tlb.borrow(), linear as u32);
             } else {
@@ -709,6 +827,25 @@ impl OperandView {
         Some(bus)
     }
 
+    /// A refusal can only select the ordinary access path. It grants no
+    /// memory access, so even an unreconciled hint is safe to use here.
+    #[inline(always)]
+    pub(crate) fn refused(&self, address: u64) -> bool {
+        if address > u64::from(u32::MAX) {
+            return false;
+        }
+        // SAFETY: this vCPU alone accesses the retained active cell.
+        let storage = unsafe { &*self.inner.get() };
+        if storage.active == 0 {
+            return false;
+        }
+        // SAFETY: the owner retains the interpreted or compiled cell.
+        let view = unsafe { &*(storage.active as *const MachineTlb) };
+        let page = (address >> 12) as u32;
+        let entry = &view.entries[page as usize % TLB_SLOTS];
+        entry.checked_tag == page + 1 && entry.read_tag == 0
+    }
+
     #[inline(always)]
     pub(crate) fn bus_entry<const ROUTED: bool>(
         &self,
@@ -743,7 +880,7 @@ impl OperandView {
         {
             // Keep the linear view's key. Only pages whose gated frame
             // equals their linear page receive bus-coordinate tags.
-            if view.paged {
+            if view.paged || (view.mask != 0 && view.entries[index].checked_tag == tag) {
                 return None;
             }
             // An attached compiled cell starts without an access key.
@@ -1832,6 +1969,64 @@ mod tests {
     use std::mem::{align_of, offset_of, size_of};
 
     #[test]
+    fn operand_refusals_follow_mapping_gate_and_slot_changes() {
+        use crate::{Prot, RegionKind, Vm, VmConfig};
+        let mut vm = Vm::new(VmConfig::flat(0x210000));
+        vm.map(0x5000, 0x1000, Prot::RW, RegionKind::Ram).unwrap();
+        vm.map(0x105000, 0x1000, Prot::RW, RegionKind::Trap)
+            .unwrap();
+        vm.map(0x205000, 0x1000, Prot::RW, RegionKind::Ram).unwrap();
+        vm.write_bytes(0x5000, &[17]).unwrap();
+        vm.write_bytes(0x205000, &[23]).unwrap();
+        let mut cpu = CpuState::default();
+        cpu.legacy.a20_enabled = 1;
+        let mut view = OperandView::default();
+        view.begin_memory(&vm.mem);
+        assert_eq!(view.read_bus::<false>(&vm.mem, 0x105000, 1), None);
+        assert!(view.refused(0x105000));
+        assert_eq!(
+            view.read::<false, 0>(&cpu, &vm.mem, None, 0xffff, 0x105000, 1, true, false),
+            Some(17)
+        );
+        assert_eq!(
+            view.read::<false, 0>(&cpu, &vm.mem, None, u32::MAX, 0x105000, 1, true, false),
+            None
+        );
+        for size in [1, 2, 4] {
+            assert_eq!(view.read_bus::<false>(&vm.mem, 0x105000, size), None);
+            assert_eq!(view.write_bus::<false>(&vm.mem, 0x105000, 7, size), None);
+        }
+        // A colliding page must replace the refusal, without granting the old page.
+        assert_eq!(view.read_bus::<false>(&vm.mem, 0x205000, 1), Some(23));
+        assert!(!view.refused(0x105000));
+        assert_eq!(view.read_bus::<false>(&vm.mem, 0x105000, 1), None);
+        // SDM Vol 3A §11.7.13.4: asserted A20M# clears physical bit 20.
+        cpu.legacy.a20_enabled = 0;
+        assert_eq!(
+            view.read::<false, 0>(&cpu, &vm.mem, None, u32::MAX, 0x105000, 1, true, false),
+            Some(17)
+        );
+        cpu.legacy.a20_enabled = 1;
+        view.prepare_unpaged(&cpu, u32::MAX);
+        assert_eq!(
+            view.read::<false, 0>(&cpu, &vm.mem, None, u32::MAX, 0x105000, 1, true, false),
+            None
+        );
+        for kind in [RegionKind::Ram, RegionKind::Trap, RegionKind::Ram] {
+            vm.unmap(0x105000, 0x1000).unwrap();
+            vm.map(0x105000, 0x1000, Prot::RW, kind).unwrap();
+            view.begin_memory(&vm.mem);
+            let ram = kind == RegionKind::Ram;
+            assert_eq!(view.read_bus::<false>(&vm.mem, 0x105000, 1).is_some(), ram);
+            assert_eq!(
+                view.write_bus::<false>(&vm.mem, 0x105000, 29, 1).is_some(),
+                ram
+            );
+            assert_eq!(view.refused(0x105000), !ram);
+        }
+    }
+
+    #[test]
     fn operand_view_bus_misses_preserve_gated_entries() {
         let mut vm = crate::Vm::new(crate::VmConfig::flat(0x10000));
         vm.map(0, 0x10000, crate::Prot::RWX, crate::RegionKind::Ram)
@@ -1920,6 +2115,7 @@ mod tests {
         assert_eq!(offset_of!(FastEntry, addend) as i32, ENTRY_ADDEND);
         assert_eq!(offset_of!(FastEntry, bus_read_tag), 40);
         assert_eq!(offset_of!(FastEntry, bus_write_tag), 44);
+        assert_eq!(offset_of!(FastEntry, checked_tag), 48);
         assert_eq!(offset_of!(FastEntry, tag_word) as i32, ENTRY_TAG_WORD);
         assert_eq!(offset_of!(FastEntry, frame) as i32, ENTRY_FRAME);
         assert_eq!(offset_of!(FastEntry, tag_bit) as i32, ENTRY_TAG_BIT);

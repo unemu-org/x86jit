@@ -547,3 +547,112 @@ fn real16_operands_and_interrupts_equal_the_old_path_286() {
         }
     }
 }
+
+#[test]
+fn device_refusals_do_not_survive_ram_replacement_on_two_vcpus() {
+    use x86jit_core::{
+        CpuState, DeviceContext, DeviceDirection, DeviceIo, DeviceRange, DeviceRequest,
+        DeviceResult, Prot, Reg, RegionKind, VmConfig,
+    };
+    struct Device {
+        calls: u64,
+        address: u64,
+        value: u64,
+    }
+    impl DeviceIo for Device {
+        fn access(&mut self, request: &DeviceRequest, _: &mut DeviceContext<'_>) -> DeviceResult {
+            assert_eq!(request.address, self.address);
+            assert_eq!(request.size, 1);
+            match request.direction {
+                DeviceDirection::Read => assert_eq!(request.instruction_ip, 0x1002),
+                DeviceDirection::Write => {
+                    assert_eq!(request.instruction_ip, 0x1000);
+                    assert_eq!(request.value, self.value);
+                }
+                direction => panic!("unexpected device direction: {direction:?}"),
+            }
+            self.calls += 1;
+            DeviceResult::Handled(0x35)
+        }
+    }
+    for jit in [MachineJitMode::Off, MachineJitMode::Forced] {
+        let mut vm = Vm::with_backend(VmConfig::flat(0x20000), Box::new(JitBackend::new()));
+        vm.set_cpu_model(CpuModel::I80386);
+        vm.set_machine_jit_for_test(jit);
+        vm.map(0x1000, 0x1000, Prot::RWX, RegionKind::Ram).unwrap();
+        vm.map(0x6000, 0x1000, Prot::RW, RegionKind::Trap).unwrap();
+        vm.register_device_range(DeviceRange::Mmio(0x6000..0x7000))
+            .unwrap();
+        // SDM Vol 2B §4.3 MOV; Vol 2A §3.2 JMP. Each vCPU owns distinct bytes.
+        // MOV [SI],AL; MOV BL,[SI]; JMP start.
+        vm.write_bytes(0x1000, &[0x88, 0x04, 0x8a, 0x1c, 0xeb, 0xfa])
+            .unwrap();
+        let mut cpus: Vec<_> = (0..2)
+            .map(|id| {
+                let mut cpu = vm.new_vcpu();
+                cpu.cpu = CpuState::legacy_real_entry([0; 6]);
+                cpu.set_reg(Reg::Rsi, 0x6000 + id * 8);
+                cpu.set_reg(Reg::Rax, 0x41 + id);
+                cpu
+            })
+            .collect();
+        for phase in 0..5 {
+            let ram = phase % 2 == 1;
+            if phase != 0 {
+                vm.unmap(0x6000, 0x1000).unwrap();
+                vm.map(
+                    0x6000,
+                    0x1000,
+                    Prot::RW,
+                    if ram {
+                        RegionKind::Ram
+                    } else {
+                        RegionKind::Trap
+                    },
+                )
+                .unwrap();
+            }
+            cpus = std::thread::scope(|scope| {
+                let handles: Vec<_> = cpus
+                    .into_iter()
+                    .enumerate()
+                    .map(|(id, mut cpu)| {
+                        let vm = &vm;
+                        scope.spawn(move || {
+                            cpu.cpu.rip = 0x1000;
+                            let before = cpu.retired_instructions();
+                            let mut device = Device {
+                                calls: 0,
+                                address: 0x6000 + id as u64 * 8,
+                                value: 0x41 + id as u64,
+                            };
+                            let mut steps = 0;
+                            for budget in [0, 1, 2, 7, 31, 1, 2, 7] {
+                                let result = cpu
+                                    .run_steps_with_devices(
+                                        vm,
+                                        budget,
+                                        StepOptions::default(),
+                                        Some(&mut device),
+                                    )
+                                    .unwrap()
+                                    .into_run();
+                                assert_eq!(result.steps(), budget);
+                                steps += budget;
+                                assert_eq!(cpu.retired_instructions() - before, steps);
+                            }
+                            assert_eq!(cpu.retired_instructions() - before, 51);
+                            assert_eq!(
+                                cpu.reg(Reg::Rbx),
+                                if ram { 0x41 + id as u64 } else { 0x35 }
+                            );
+                            assert_eq!(device.calls, if ram { 0 } else { 34 });
+                            cpu
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+        }
+    }
+}

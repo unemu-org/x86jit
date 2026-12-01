@@ -426,7 +426,7 @@ pub(super) fn fast_miss_exit(cpu: &CpuState) -> Exit {
     refusal(cpu, crate::UnsupportedSystemOperation::LegacyExecution)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Entry {
     page: u32,
     translation: Translation,
@@ -672,20 +672,20 @@ impl Tlb {
     /// A `tlb_lane` replays: restore the slots its translations changed.
     fn undo_lane(&mut self) {
         let saved = std::mem::take(&mut self.lane.saved);
-        let mut restored = false;
+        let mut changed = false;
         for (index, entry) in saved.into_iter().flatten().rev() {
-            self.entries[index] = entry;
-            restored = true;
+            changed |= std::mem::replace(&mut self.entries[index], entry) != entry;
+        }
+        // Decision-32 §3: a changed source flushes the view. Merely saving
+        // and restoring an unchanged slot has no translation to invalidate.
+        if changed {
+            self.view.flush();
         }
         #[cfg(feature = "test-hooks")]
         if self.generation != self.lane.generation {
             self.advances[Advance::LaneUndone as usize] += 1;
         }
         self.generation = self.lane.generation;
-        // A lane may have filled the shared view before restoring old entries.
-        if restored {
-            self.view.flush();
-        }
     }
 
     /// The valid entries, for the witnesses: slot, page, frame, PTE, rights
@@ -1086,7 +1086,7 @@ pub(crate) fn publish_cr2(cpu: &mut CpuState, exit: &Exit) {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Translation {
     physical: u32,
     bytes: u8,
@@ -6624,6 +6624,71 @@ mod tests {
             before_rollback,
             "a restored TLB entry replaces its lane fill"
         );
+    }
+
+    #[test]
+    fn operand_refusals_follow_tlb_remaps_and_rollback() {
+        use crate::jit_abi::machine::OperandView;
+        use crate::{Prot, RegionKind, Vm, VmConfig};
+        let mut vm = Vm::new(VmConfig::flat(0x10000));
+        vm.map(0x5000, 0x1000, Prot::RW, RegionKind::Ram).unwrap();
+        vm.map(0x6000, 0x1000, Prot::RW, RegionKind::Trap).unwrap();
+        vm.write_bytes(0x5000, &[31]).unwrap();
+        let mut cpu = CpuState::default();
+        cpu.legacy.a20_enabled = 1;
+        cpu.legacy.cr0 = 0x8000_0001;
+        let cell = std::cell::RefCell::new(Tlb::default());
+        cell.borrow_mut().reconcile(&cpu);
+        let put = |frame| {
+            cell.borrow_mut().insert(
+                0x8000,
+                Translation {
+                    physical: frame,
+                    bytes: 4,
+                    pte_address: 0x2000,
+                    pte: frame | PRESENT | WRITE | USER | ACCESSED | DIRTY,
+                },
+                PRESENT | WRITE | USER,
+                false,
+            )
+        };
+        let view = OperandView::default();
+        let read =
+            || view.read::<false, 0>(&cpu, &vm.mem, Some(&cell), u32::MAX, 0x8000, 1, true, false);
+        put(0x6000);
+        assert_eq!(read(), None);
+        assert!(view.refused(0x8000));
+        cell.borrow_mut().begin_lane(&cpu);
+        {
+            let mut tlb = cell.borrow_mut();
+            let index = Tlb::index(0x8000);
+            tlb.lane.saved[0] = Some((index, tlb.entries[index]));
+        }
+        cell.borrow_mut().undo_lane();
+        assert!(
+            cell.borrow().view_log_empty(),
+            "an unchanged slot must retain its refusal"
+        );
+        put(0x5000);
+        assert_eq!(read(), Some(31));
+        cell.borrow_mut().begin_lane(&cpu);
+        {
+            let mut tlb = cell.borrow_mut();
+            let index = Tlb::index(0x8000);
+            tlb.lane.saved[0] = Some((index, tlb.entries[index]));
+        }
+        put(0x6000);
+        assert_eq!(read(), None);
+        assert!(view.refused(0x8000));
+        cell.borrow_mut().undo_lane();
+        assert_eq!(read(), Some(31));
+        put(0x6000);
+        assert_eq!(read(), None);
+        cell.borrow_mut().load_cr3();
+        assert_eq!(read(), None);
+        assert!(view.refused(0x8000));
+        put(0x5000);
+        assert_eq!(read(), Some(31));
     }
 
     #[test]

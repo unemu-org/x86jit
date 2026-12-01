@@ -794,18 +794,13 @@ fn count_view_lane<const ROUTED: bool, const ORDER: u8>(mem: &impl LegacyMemory<
     let _ = mem;
 }
 
-#[inline(always)]
+#[inline(never)]
 fn view_read<const ROUTED: bool, const ORDER: u8>(
     cpu: &mut CpuState,
     mem: &impl LegacyMemory<ROUTED, ORDER>,
     addr: u64,
     size: u8,
 ) -> Option<u64> {
-    if !mem.paged() && !mem.prepared_view() {
-        cpu.machine_operand_view
-            .token()
-            .with(|view| view.prepare_unpaged(cpu, mem.physical_mask()));
-    }
     let value = cpu
         .machine_operand_view
         .token()
@@ -818,7 +813,7 @@ fn view_read<const ROUTED: bool, const ORDER: u8>(
                 addr,
                 size,
                 mem.supervisor() || cpu.legacy.cpl != 3,
-                mem.paged() && mem.prepared_view(),
+                mem.prepared_view(),
             )
         })
         .flatten()?;
@@ -829,7 +824,7 @@ fn view_read<const ROUTED: bool, const ORDER: u8>(
     Some(value)
 }
 
-#[inline(always)]
+#[inline(never)]
 fn view_write<const ROUTED: bool, const ORDER: u8>(
     cpu: &CpuState,
     mem: &impl LegacyMemory<ROUTED, ORDER>,
@@ -837,11 +832,6 @@ fn view_write<const ROUTED: bool, const ORDER: u8>(
     size: u8,
     value: u64,
 ) -> Option<()> {
-    if !mem.paged() && !mem.prepared_view() {
-        cpu.machine_operand_view
-            .token()
-            .with(|view| view.prepare_unpaged(cpu, mem.physical_mask()));
-    }
     let bus = cpu
         .machine_operand_view
         .token()
@@ -855,13 +845,30 @@ fn view_write<const ROUTED: bool, const ORDER: u8>(
                 size,
                 value,
                 mem.supervisor() || cpu.legacy.cpl != 3,
-                mem.paged() && mem.prepared_view(),
+                mem.prepared_view(),
             )
         })
         .flatten()?;
     count_view_lane(mem);
     mem.note_write(bus, size);
     Some(())
+}
+
+// A prepared block has already reconciled its unpaged access key. A cached
+// refusal can avoid the full probe; it can never grant a memory access.
+#[inline(always)]
+fn view_refused<const ROUTED: bool, const ORDER: u8>(
+    cpu: &CpuState,
+    mem: &impl LegacyMemory<ROUTED, ORDER>,
+    addr: u64,
+) -> bool {
+    if !mem.prepared_view() {
+        return false;
+    }
+    cpu.machine_operand_view
+        .token()
+        .with(|view| view.refused(addr))
+        == Some(true)
 }
 
 #[inline(always)]
@@ -873,6 +880,9 @@ fn read<const ROUTED: bool, const ORDER: u8>(
 ) -> Result<u64, Exit> {
     if mem.paged() {
         return paging::read(cpu, mem, addr, size, AccessKind::Read);
+    }
+    if cpu.mmio_retry_active || view_refused(cpu, mem, addr) {
+        return read_slow(cpu, mem, addr, size);
     }
     if let Some(value) = view_read(cpu, mem, addr, size) {
         return Ok(value);
@@ -1174,7 +1184,10 @@ fn write<const ROUTED: bool, const ORDER: u8>(
     if mem.paged() {
         return paging::write(cpu, mem, addr, size, value);
     }
-    if view_write(cpu, mem, addr, size, value).is_some() {
+    if !cpu.mmio_retry_active
+        && !view_refused(cpu, mem, addr)
+        && view_write(cpu, mem, addr, size, value).is_some()
+    {
         return Ok(());
     }
     write_slow(cpu, mem, addr, size, value)
@@ -3762,6 +3775,14 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
         }
         let access = matches!(op, IrOp::Load { .. } | IrOp::Store { .. });
         if let IrOp::Load { addr, size, .. } | IrOp::Store { addr, size, .. } = op {
+            if cpu
+                .machine_operand_view
+                .token()
+                .with(|view| view.refused(read_val(*addr, temps)))
+                == Some(true)
+            {
+                return self.abandon();
+            }
             let (tlb, ..) = self.tlb.expect("paged walk");
             let linear = read_val(*addr, temps);
             let Some(operand) = paging::access_operand(cpu, self.memory, tlb, linear, *size, write)

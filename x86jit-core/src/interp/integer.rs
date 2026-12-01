@@ -712,7 +712,7 @@ pub(crate) fn try_view_store<const ROUTED: bool, const ORDER: u8>(
     store_through_view(cpu, mem, temps, address, src, size)
 }
 
-#[inline(never)]
+#[inline(always)]
 fn store_through_view<const ROUTED: bool, const ORDER: u8>(
     cpu: &CpuState,
     mem: &Access<ROUTED, ORDER, impl InterpreterMemory>,
