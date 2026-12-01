@@ -957,6 +957,7 @@ struct MachineBoundary {
 struct DirectProofs {
     slots: [Option<(Arc<IrBlock>, BlockWalk)>; 8],
 }
+type LiftedDirect = (Arc<IrBlock>, Option<Arc<crate::cache::MachineLiftImage>>);
 impl DirectProofs {
     fn slot(ip: u64) -> usize {
         ((ip ^ (ip >> 4)) & 7) as usize
@@ -977,6 +978,96 @@ impl DirectProofs {
     }
 }
 
+struct MachineSource {
+    image: Option<Arc<crate::cache::MachineLiftImage>>,
+}
+
+struct ProofImages<'a> {
+    flat32: &'a flat32::State,
+    paging: Option<&'a paging::State>,
+    links: &'a links::Links,
+}
+impl ProofImages<'_> {
+    #[cold]
+    fn source(
+        &self,
+        vm: &Vm,
+        cpu: &CpuState,
+        context: MachineContext,
+        ir: &Arc<IrBlock>,
+        generation: u64,
+    ) -> Option<MachineSource> {
+        let owned = if context.paging_enabled {
+            self.paging.is_some_and(|state| state.holds(ir))
+        } else if context.segment_class != crate::SegmentClass::Direct {
+            self.flat32.holds(ir)
+                || self
+                    .links
+                    .flat_proves(ir, self.flat32.version(), generation)
+        } else {
+            let physical = crate::legacy::physical_span(
+                cpu,
+                crate::legacy::physical_mask(context.generation),
+                u64::from(cpu.legacy.segments[SegmentId::Cs as usize].base) + ir.guest_start,
+                1,
+            )
+            .0;
+            vm.cache.shared_machine_proof(
+                BlockKey::machine_direct(physical, cpu.mxcsr, cpu.legacy.a20_enabled != 0),
+                ir,
+                generation,
+            )
+        };
+        owned.then(|| MachineSource {
+            image: self.image(vm, cpu, context, ir),
+        })
+    }
+
+    #[cold]
+    fn image(
+        &self,
+        vm: &Vm,
+        cpu: &CpuState,
+        context: MachineContext,
+        ir: &Arc<IrBlock>,
+    ) -> Option<Arc<crate::cache::MachineLiftImage>> {
+        if context.paging_enabled {
+            return self.paging?.image(ir);
+        }
+        if context.segment_class != crate::SegmentClass::Direct {
+            return self.flat32.image(ir);
+        }
+        let physical = crate::legacy::physical_span(
+            cpu,
+            crate::legacy::physical_mask(context.generation),
+            u64::from(cpu.legacy.segments[SegmentId::Cs as usize].base) + ir.guest_start,
+            1,
+        )
+        .0;
+        let key = BlockKey::machine_direct(physical, cpu.mxcsr, cpu.legacy.a20_enabled != 0);
+        // A Direct claim requires the registered shared proof. Private links
+        // name a proof-map version, so a valid link's map still owns its image.
+        // An invalidated or evicted source must relift before it can request.
+        vm.cache.shared_machine_image(key, ir)
+    }
+}
+impl Vcpu {
+    #[cold]
+    #[inline(never)]
+    fn enable_machine_images(&mut self, vm: &Vm) {
+        let execution = self.legacy_execution.as_mut().unwrap();
+        let state = execution.machine_jit.compiling.as_deref_mut().unwrap();
+        if state.images_enabled {
+            return;
+        }
+        state.images_enabled = true;
+        execution.direct_proofs.clear();
+        execution.flat32.prepare_images(vm);
+        if let Some(paging) = &mut execution.paging {
+            paging.prepare_images(vm);
+        }
+    }
+}
 // SDM Vol 2B §4.3 REPE/REPZ p. 4-565 and REPNE/REPNZ p. 4-567:
 // comparison faults restore the flags from before the repeated instruction,
 // while the completed count/indices remain committed across host step slices.
@@ -1301,6 +1392,9 @@ impl Execution {
         self.instruction_retry = None;
         self.retry_slices.clear();
         self.direct_proofs.clear();
+        if let Some(state) = self.machine_jit.compiling.as_deref_mut() {
+            state.clear_direct_images();
+        }
         self.links.clear();
         self.smc_pages.clear();
         self.smc_dropped.clear();
@@ -2101,6 +2195,10 @@ impl Vcpu {
                 census.drops_dispatched += 1;
             }
         }
+        #[cfg(feature = "test-hooks")]
+        if execution.drain_dropped {
+            crate::churn::diagnostic("demotion", "drain-another-path");
+        }
         std::mem::take(&mut execution.drain_dropped) || dispatched
     }
     /// An interpreted application block ended with the containment miss `exit`. If
@@ -2365,15 +2463,24 @@ fn shared_instruction(insn: &iced_x86::Instruction) -> bool {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+#[cold]
+#[inline(never)]
+fn drain_dispatcher(vm: &Vm, exit_word: &AtomicU64) {
+    let _scope = crate::churn::Scope::enter("dispatcher-drain");
+    vm.handle_smc(exit_word);
+}
+
 #[inline(always)]
 fn resolve_direct(
     vm: &Vm,
-    cpu: &CpuState,
+    vcpu: &mut Vcpu,
     context: MachineContext,
     exit_word: &AtomicU64,
     physical: u64,
-    proofs: &mut DirectProofs,
 ) -> Result<(Arc<IrBlock>, BlockWalk), Exit> {
+    let cpu = &vcpu.cpu;
+    let proofs = &mut vcpu.legacy_execution.as_mut().unwrap().direct_proofs;
     let key = BlockKey::machine_direct(physical, cpu.mxcsr, cpu.legacy.a20_enabled != 0);
     if let Some(CachedBlock::Interpreted(ir)) = vm.cache.get_for_dispatch(key, vm.time_enabled) {
         if ir.guest_start == cpu.rip {
@@ -2381,26 +2488,92 @@ fn resolve_direct(
                 return Ok((ir, walk));
             }
             if ir.legacy_context == Some(context) {
-                let walk = proofs.insert(&ir, cpu.rip);
-                return Ok((ir, walk));
+                if !vm.machine_compile_requested
+                    || !compiled::captures(vm)
+                    || !vm.cache.machine_capture_wanted(physical)
+                {
+                    let walk = proofs.insert(&ir, cpu.rip);
+                    return Ok((ir, walk));
+                }
+                return resolve_direct_image(vm, vcpu, context, exit_word, physical, key, ir);
             }
         }
     }
-    let ir = resolve_direct_uncached(vm, cpu, context, exit_word, physical, key)?;
-    let walk = proofs.insert(&ir, cpu.rip);
+    resolve_direct_miss(vm, vcpu, context, exit_word, physical, key)
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_direct_image(
+    vm: &Vm,
+    vcpu: &mut Vcpu,
+    context: MachineContext,
+    exit_word: &AtomicU64,
+    physical: u64,
+    key: BlockKey,
+    ir: Arc<IrBlock>,
+) -> Result<(Arc<IrBlock>, BlockWalk), Exit> {
+    let cpu = &vcpu.cpu;
+    let model = compiled::machine_model_id(vcpu.legacy_model, context.generation);
+    let image = vm.cache.shared_machine_image(key, &ir);
+    if !compiled::capture_admitted(cpu, context, &ir)
+        || image.as_ref().is_some_and(|image| {
+            image.key == compiled::machine_key(&ir, physical, context, cpu, model)
+        })
+    {
+        let walk = vcpu
+            .legacy_execution
+            .as_mut()
+            .unwrap()
+            .direct_proofs
+            .insert(&ir, cpu.rip);
+        return Ok((ir, walk));
+    }
+    resolve_direct_miss(vm, vcpu, context, exit_word, physical, key)
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_direct_miss(
+    vm: &Vm,
+    vcpu: &mut Vcpu,
+    context: MachineContext,
+    exit_word: &AtomicU64,
+    physical: u64,
+    key: BlockKey,
+) -> Result<(Arc<IrBlock>, BlockWalk), Exit> {
+    let capturing = compiled::capture_context(
+        vm.machine_compile_requested && compiled::captures(vm),
+        context,
+    ) && vm.cache.machine_capture_wanted(physical);
+    // The executing vCPU's selected identity is read only on this cold path.
+    let model = compiled::machine_model_id(vcpu.legacy_model, context.generation);
+    let (ir, _image) = if capturing {
+        resolve_direct_uncached::<true>(vm, &vcpu.cpu, context, model, exit_word, physical, key)?
+    } else {
+        resolve_direct_uncached::<false>(vm, &vcpu.cpu, context, model, exit_word, physical, key)?
+    };
+    let walk = vcpu
+        .legacy_execution
+        .as_mut()
+        .unwrap()
+        .direct_proofs
+        .insert(&ir, vcpu.cpu.rip);
     Ok((ir, walk))
 }
 
 #[cold]
 #[inline(never)]
-fn resolve_direct_uncached(
+#[allow(clippy::too_many_arguments)]
+fn resolve_direct_uncached<const CAPTURE: bool>(
     vm: &Vm,
     cpu: &CpuState,
     context: MachineContext,
+    model: compiled::MachineModelId,
     exit_word: &AtomicU64,
     physical: u64,
     key: BlockKey,
-) -> Result<Arc<IrBlock>, Exit> {
+) -> Result<LiftedDirect, Exit> {
     if cpu.rip > 0xffff {
         // 80386 PRM §14.7 item 8: EIP outside CS faults before fetching.
         crate::legacy::access(
@@ -2415,6 +2588,12 @@ fn resolve_direct_uncached(
     loop {
         let source = crate::memory::LiftSource::new(&vm.mem);
         let generation = vm.cache.publication_generation();
+        let proof_generation = if CAPTURE {
+            vm.cache.proof_generation()
+        } else {
+            0
+        };
+        let mut snapshot = Vec::new();
         let permit = vm.mem.fetch_permit();
         let mut failure = None;
         let lifted = crate::lift::lift_block_context(
@@ -2512,19 +2691,26 @@ fn resolve_direct_uncached(
                 count += 1;
                 end = insn.ip() + insn.len() as u64;
             }
+            if CAPTURE {
+                snapshot = code;
+            }
             if count == 0 {
                 if let Some(ir) = special {
                     ir
                 } else {
                     let bytes = fetch(vm, cpu, context)?;
-                    crate::lift::legacy::instruction_for_profile(
+                    let instruction = crate::lift::legacy::instruction_for_profile(
                         &bytes,
                         cpu.rip as u32,
                         context,
                         vm.machine_model_profile(context.generation),
                         crate::lift::legacy::alignment_mask(cpu),
                     )
-                    .map_err(|error| direct_refusal(cpu, error))?
+                    .map_err(|error| direct_refusal(cpu, error))?;
+                    if CAPTURE {
+                        snapshot = bytes;
+                    }
+                    instruction
                 }
             } else {
                 if end < ir.guest_start + u64::from(ir.guest_len) {
@@ -2574,14 +2760,18 @@ fn resolve_direct_uncached(
             }
         } else {
             let bytes = fetch(vm, cpu, context)?;
-            crate::lift::legacy::instruction_for_profile(
+            let instruction = crate::lift::legacy::instruction_for_profile(
                 &bytes,
                 cpu.rip as u32,
                 context,
                 vm.machine_model_profile(context.generation),
                 crate::lift::legacy::alignment_mask(cpu),
             )
-            .map_err(|error| direct_refusal(cpu, error))?
+            .map_err(|error| direct_refusal(cpu, error))?;
+            if CAPTURE {
+                snapshot = bytes;
+            }
+            instruction
         };
         ir.legacy_context = Some(context);
         if !source.validate() || permit.as_ref().is_some_and(|p| !p.is_current()) {
@@ -2591,30 +2781,57 @@ fn resolve_direct_uncached(
             let CachedBlock::Interpreted(ir) = source.uncached(ir) else {
                 unreachable!()
             };
-            return Ok(ir);
+            return Ok((ir, None));
         }
         let link_exit = links::link_exit(&ir);
         let ir = Arc::new(IrBlock { link_exit, ..ir });
         #[cfg(test)]
         vm.after_source_read();
         vm.handle_smc(exit_word);
-        if vm.cache.insert_checked(
-            key,
-            CachedBlock::Interpreted(ir.clone()),
-            vec![(physical, ir.guest_len)],
-            |spans| {
-                if vm.cache.publication_generation() != generation
-                    || permit.as_ref().is_some_and(|p| !p.is_current())
-                {
-                    return false;
-                }
-                for (start, len) in spans {
-                    vm.mem.mark_code(*start, *len);
-                }
-                true
-            },
-        ) {
-            return Ok(ir);
+        snapshot.truncate(ir.guest_len as usize);
+        let image = if CAPTURE {
+            compiled::capture_lift(
+                vm,
+                cpu,
+                context,
+                model,
+                &ir,
+                physical,
+                proof_generation,
+                snapshot,
+            )
+        } else {
+            None
+        };
+        let on_mark = |spans: &[(u64, u32)]| {
+            if vm.cache.publication_generation() != generation
+                || permit.as_ref().is_some_and(|p| !p.is_current())
+            {
+                return false;
+            }
+            for (start, len) in spans {
+                vm.mem.mark_code(*start, *len);
+            }
+            true
+        };
+        let published = if let Some(image) = &image {
+            vm.cache.insert_checked_image(
+                key,
+                &ir,
+                vec![(physical, ir.guest_len)],
+                image.clone(),
+                on_mark,
+            )
+        } else {
+            vm.cache.insert_checked(
+                key,
+                CachedBlock::Interpreted(ir.clone()),
+                vec![(physical, ir.guest_len)],
+                on_mark,
+            )
+        };
+        if published {
+            return Ok((ir, image));
         }
     }
 }
@@ -4664,6 +4881,13 @@ impl Vcpu {
                 let page = physical >> crate::memory::CODE_PAGE_BITS;
                 let dirty = exit_word.load(Ordering::Relaxed) & crate::memory::DISPATCH_DIRTY != 0;
                 let dropped = dirty.then(|| vm.cache.invalidated_blocks());
+                #[cfg(feature = "test-hooks")]
+                if dirty {
+                    drain_dispatcher(vm, exit_word);
+                } else {
+                    vm.handle_smc(exit_word);
+                }
+                #[cfg(not(feature = "test-hooks"))]
                 vm.handle_smc(exit_word);
                 // xj-to9.106: a run that compiles keeps the window of each
                 // retained Direct page; every other run keeps the hint as it
@@ -4678,6 +4902,19 @@ impl Vcpu {
                         dispatched
                     }
                 });
+                #[cfg(feature = "test-hooks")]
+                if dirty {
+                    if dropped {
+                        crate::churn::diagnostic("demotion", "dispatcher-drop");
+                        if KIND != MACHINE_DISPATCH || direct {
+                            crate::churn::diagnostic("demotion", "class-or-walk-filtered");
+                        } else if ctx.ret_stack == 0 {
+                            crate::churn::diagnostic("demotion", "not-a-compiling-turn");
+                        }
+                    } else {
+                        crate::churn::diagnostic("demotion", "noticing-no-drop");
+                    }
+                }
                 if KIND == MACHINE_DISPATCH && dropped && ctx.ret_stack != 0 && !direct {
                     self.note_machine_code_drop(context.paging_enabled, physical_mask);
                 }
@@ -4765,14 +5002,7 @@ impl Vcpu {
                         super::i8086::resolve(vm, &self.cpu, exit_word, physical)
                     }
                 } else if direct && !retained && !boundary.instruction_retry {
-                    resolve_direct(
-                        vm,
-                        &self.cpu,
-                        context,
-                        exit_word,
-                        physical,
-                        &mut self.legacy_execution.as_mut().unwrap().direct_proofs,
-                    )
+                    resolve_direct(vm, self, context, exit_word, physical)
                 } else if KIND == MACHINE_DISPATCH && context.paging_enabled {
                     // Keep paged selection behind
                     // the existing Direct source-proof fast path.
@@ -6897,13 +7127,13 @@ mod tests {
             |_| vm.mem.mark_code(0x1000, len),
         );
         cpu.cpu.rip = 0x1000;
+        let exit_word = cpu.exit_request.word.clone();
         let (resolved, _) = resolve_direct(
             &vm,
-            &cpu.cpu,
+            &mut cpu,
             valid.legacy_context.unwrap(),
-            &cpu.exit_request.word,
+            &exit_word,
             0x1000,
-            &mut cpu.legacy_execution.as_mut().unwrap().direct_proofs,
         )
         .unwrap();
         assert_eq!(

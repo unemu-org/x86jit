@@ -449,3 +449,8 @@ log): with the log, `machine-paged32-bg` 204.4 / 220.1 / 619.4 → 19.8 / 35.4 /
 183.4 / 199.4 / 556.5 → 19.8 / 35.5 / 65.7, equal to the runs without the log, which move by
 at most 0.15 %. The determinism guest with the log goes from 0 chained of 78,169 entries to
 26,044 chained, the counters of the run without it.
+
+## Note (2026-11-30)
+
+What a store into a compiled unit's source bytes does, and what demotion gates, follow the
+decision-27 amendment of 2026-11-30 (suspect units).

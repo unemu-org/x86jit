@@ -483,19 +483,113 @@ impl<K> Default for SourceIndex<K> {
     }
 }
 
+/// Exact bytes owned by a lifted source proof, then shared with its request
+/// and publication. Reconciliation may advance the owning proof's generation;
+/// it never changes this validated lift generation or this byte image.
+pub(crate) struct MachineLiftImage {
+    pub(crate) key: MachineBlockKey,
+    pub(crate) generation: u64,
+    // Only the owning proof may advance this, after its normal source
+    // reconciliation. Reading the cache's generation alone grants no validity.
+    validated: AtomicU64,
+    bytes: Vec<u8>,
+    #[cfg(feature = "test-hooks")]
+    live: Option<Arc<AtomicU64>>,
+}
+impl MachineLiftImage {
+    fn valid_for(&self, key: &MachineBlockKey, generation: u64) -> bool {
+        self.key == *key
+            && self.generation <= generation
+            && self.validated.load(Ordering::Relaxed) == generation
+    }
+
+    pub(crate) fn reconcile(&self, generation: u64) {
+        self.validated.fetch_max(generation, Ordering::Relaxed);
+    }
+    pub(crate) fn weight(&self) -> usize {
+        std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>() + self.bytes.capacity()
+    }
+}
+impl std::ops::Deref for MachineLiftImage {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+#[cfg(feature = "test-hooks")]
+impl Drop for MachineLiftImage {
+    fn drop(&mut self) {
+        if let Some(live) = &self.live {
+            live.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+// Cold part of a shared Direct proof: it owns the very IR registered in the
+// shared map. There is no separate capacity or eviction policy; removing or
+// replacing that proof removes this owner under the same spans lock.
+struct SharedMachineProof {
+    ir: Arc<IrBlock>,
+    image: Arc<MachineLiftImage>,
+}
+
 /// The compiled Machine units' share of the span index (decision-30 §2):
 /// coverage, in-flight requests and suppressed keys, as Application's.
 #[derive(Default)]
 struct MachineSpans {
+    shared_images: HashMap<BlockKey, SharedMachineProof>,
+    shared_image_bytes: u64,
     cached: SourceIndex<MachineBlockKey>,
     pending_sources: SourceIndex<MachineBlockKey>,
     pending: HashMap<MachineBlockKey, PendingTierUp>,
     interpreter_only: HashSet<MachineBlockKey>,
+    pending_bytes: HashMap<MachineBlockKey, Arc<MachineLiftImage>>,
+    unit_bytes: HashMap<MachineBlockKey, Arc<MachineLiftImage>>,
+    suspect: SourceIndex<MachineBlockKey>,
+    suspect_order: std::collections::BTreeMap<u64, MachineBlockKey>,
+    suspect_age: HashMap<MachineBlockKey, u64>,
+    next_suspect: u64,
+    // Each cache owner charges the full allocation; sharing can only lower
+    // retained memory relative to this conservative weight.
+    snapshot_bytes: u64,
+    #[cfg(feature = "test-hooks")]
+    missing_images: HashMap<MachineBlockKey, &'static str>,
 }
 
 impl MachineSpans {
     fn bytes(&self) -> u64 {
-        self.cached.bytes() + self.pending_sources.bytes()
+        self.shared_image_bytes
+            + table_bytes::<(BlockKey, SharedMachineProof)>(self.shared_images.capacity())
+            + self.cached.bytes()
+            + self.pending_sources.bytes()
+            + table_bytes::<(MachineBlockKey, Arc<MachineLiftImage>)>(self.pending_bytes.capacity())
+            + table_bytes::<(MachineBlockKey, Arc<MachineLiftImage>)>(self.unit_bytes.capacity())
+            + self.suspect.bytes()
+            + (self.suspect_order.len()
+                * (std::mem::size_of::<(u64, MachineBlockKey)>()
+                    + 3 * std::mem::size_of::<usize>())
+                * 2) as u64
+            + table_bytes::<(MachineBlockKey, u64)>(self.suspect_age.capacity())
+            + self.snapshot_bytes
+    }
+
+    fn remove_suspect(&mut self, key: &MachineBlockKey) -> Option<Vec<(u64, u32)>> {
+        let sources = self.suspect.remove(key)?;
+        let age = self.suspect_age.remove(key).unwrap();
+        self.suspect_order.remove(&age);
+        Some(sources)
+    }
+
+    fn insert_suspect(&mut self, key: MachineBlockKey, sources: Vec<(u64, u32)>) {
+        self.suspect.insert(key, sources);
+        self.order_suspect(key);
+    }
+
+    fn order_suspect(&mut self, key: MachineBlockKey) {
+        let age = self.next_suspect;
+        self.next_suspect = age.checked_add(1).expect("suspect sequence exhausted");
+        self.suspect_order.insert(age, key);
+        self.suspect_age.insert(key, age);
     }
 
     #[cold]
@@ -529,8 +623,8 @@ struct SpanIndex {
     suppression_bytes: u64,
     next_request: u64,
     interpreter_only: HashSet<BlockKey>,
-    // Allocated by the first Machine request: until then every Machine
-    // check on the interpreter's code-write paths is one test of this, and
+    // Allocated by the first Machine request or shared compiling proof:
+    // until then every Machine check on the interpreter's code-write paths is one test of this, and
     // a VM that compiles no Machine code allocates nothing for it.
     machine: Option<Box<MachineSpans>>,
     // Kept between invalidations, so a steady self-modifying loop allocates
@@ -563,8 +657,20 @@ impl SpanIndex {
     }
 
     fn insert(&mut self, key: BlockKey, spans: Vec<(u64, u32)>) {
+        if self.machine.is_some() {
+            self.remove_image(&key);
+        }
         self.interpreter_only.remove(&key);
         self.cached.insert(key, spans);
+    }
+
+    #[cold]
+    fn remove_image(&mut self, key: &BlockKey) {
+        if let Some(machine) = &mut self.machine {
+            if let Some(proof) = machine.shared_images.remove(key) {
+                machine.shared_image_bytes -= proof.image.weight() as u64;
+            }
+        }
     }
 
     fn coverage_bytes(&self) -> u64 {
@@ -833,6 +939,8 @@ pub struct TranslationCache {
     // (§10) — SMC is address-scoped, so `invalidate_overlapping` matches spans by
     // address across every mode. Kept in lockstep with `map`.
     spans: RwLock<SpanIndex>,
+    #[cfg(feature = "test-hooks")]
+    live_images: std::sync::OnceLock<Arc<AtomicU64>>,
     // Dispatcher stats (§12 M3): a miss means the block had to be lifted. `Relaxed`
     // — these are counters, not synchronization.
     hits: AtomicU64,
@@ -901,14 +1009,66 @@ const RECYCLED_OPS: usize = 64;
 const SPARE_SPANS: usize = 8;
 const VICTIMS_RETAINED: usize = 64;
 
+// A page tag takes one relaxed load on an eligible compiling lift. Collisions
+// forget history rather than accepting a different page. Losing history costs
+// an ordinary compilation; byte comparison and source generations grant entry.
+const REWRITE_HISTORY: usize = 1 << 14;
+pub(crate) const MACHINE_SUSPECT_CAP: usize = 4096;
+struct RewriteHistory([AtomicU64; REWRITE_HISTORY]);
+impl Default for RewriteHistory {
+    fn default() -> Self {
+        Self([const { AtomicU64::new(0) }; REWRITE_HISTORY])
+    }
+}
+impl RewriteHistory {
+    fn slot(page: u64) -> usize {
+        ((page ^ (page >> 14)) as usize) & (REWRITE_HISTORY - 1)
+    }
+    fn contains(&self, physical: u64) -> bool {
+        let page = physical >> 12;
+        self.0[Self::slot(page)].load(Ordering::Relaxed) == page + 1
+    }
+    #[cold]
+    fn record(&self, physical: u64) {
+        let page = physical >> 12;
+        self.0[Self::slot(page)].store(page + 1, Ordering::Relaxed);
+    }
+    #[cold]
+    fn forget(&self, lo: u64, hi: u64) {
+        if lo >= hi {
+            return;
+        }
+        let first = lo >> 12;
+        let last = (hi - 1) >> 12;
+        if last - first < REWRITE_HISTORY as u64 {
+            for page in first..=last {
+                let slot = &self.0[Self::slot(page)];
+                let _ = slot.compare_exchange(page + 1, 0, Ordering::Relaxed, Ordering::Relaxed);
+            }
+            return;
+        }
+        for slot in &self.0 {
+            let tag = slot.load(Ordering::Relaxed);
+            if tag != 0 && ((tag - 1) << 12) < hi && lo < ((tag - 1) << 12).saturating_add(4096) {
+                slot.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// The compiled Machine units' share of the cache, out of line so that the
 /// Application fields keep their layout.
 #[derive(Default)]
 struct MachineCache {
+    rewrites: std::sync::OnceLock<Box<RewriteHistory>>,
     map: RwLock<HashMap<MachineBlockKey, CachedBlock>>,
     requests: Mutex<HashMap<u64, MachineBlockKey>>,
     published: AtomicU64,
     inflight: AtomicU64,
+    #[cfg(feature = "test-hooks")]
+    revalidation_lookups: AtomicU64,
+    #[cfg(feature = "test-hooks")]
+    retired_diagnostics: Mutex<HashMap<MachineBlockKey, &'static str>>,
 }
 
 // Generation advances a `WrittenLog` retains: far more than one vCPU's
@@ -1076,6 +1236,8 @@ impl TranslationCache {
 
             map: DispatchMap::new(),
             spans: RwLock::new(SpanIndex::default()),
+            #[cfg(feature = "test-hooks")]
+            live_images: std::sync::OnceLock::new(),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             chained: AtomicU64::new(0),
@@ -1184,7 +1346,11 @@ impl TranslationCache {
         }
         if !self.account_replace(
             map.get(&key),
-            spans.cached.units.get(&key).map_or(0, Vec::len),
+            spans
+                .cached
+                .units
+                .get(&key)
+                .map_or(0, |sources| sources.len()),
             Some(&block),
             1,
         ) {
@@ -1220,7 +1386,7 @@ impl TranslationCache {
         on_mark(&spans);
         if !self.account_replace(
             mp.get(&key),
-            sp.cached.units.get(&key).map_or(0, Vec::len),
+            sp.cached.units.get(&key).map_or(0, |sources| sources.len()),
             Some(&block),
             spans.len(),
         ) {
@@ -1341,13 +1507,21 @@ impl TranslationCache {
             let mut machine = cache.map.write().unwrap();
             lifetime.remove_publications(machine.values());
             for (key, block) in machine.iter() {
+                #[cfg(feature = "test-hooks")]
+                self.diagnose_retirement(*key, "lifetime");
                 self.account_memory_replace(
                     Some(block),
                     spans
                         .machine
                         .as_ref()
-                        .and_then(|machine| machine.cached.units.get(key))
-                        .map_or(0, Vec::len),
+                        .and_then(|machine| {
+                            machine
+                                .cached
+                                .units
+                                .get(key)
+                                .or_else(|| machine.suspect.units.get(key))
+                        })
+                        .map_or(0, |sources| sources.len()),
                     None,
                     0,
                 );
@@ -1357,6 +1531,9 @@ impl TranslationCache {
                 crate::churn::note(crate::churn::Event::UnitsCleared(machine.len() as u64));
             }
             machine.clear();
+            if let Some(history) = cache.rewrites.get() {
+                history.forget(0, u64::MAX);
+            }
             cache.requests.lock().unwrap().clear();
             cache.inflight.store(0, Ordering::Release);
         }
@@ -1366,6 +1543,7 @@ impl TranslationCache {
                 .pages
                 .keys()
                 .chain(machine_spans.pending_sources.pages.keys())
+                .chain(machine_spans.suspect.pages.keys())
             {
                 clear_page(*page);
             }
@@ -1373,7 +1551,11 @@ impl TranslationCache {
         for (key, block) in map.iter() {
             self.account_memory_replace(
                 Some(block),
-                spans.cached.units.get(key).map_or(0, Vec::len),
+                spans
+                    .cached
+                    .units
+                    .get(key)
+                    .map_or(0, |sources| sources.len()),
                 None,
                 0,
             );
@@ -1600,12 +1782,25 @@ impl TranslationCache {
         // Snapshot before cloning: reconciliation must not validate an old
         // shard entry against a newly opened lifetime domain.
         let lifetime = self.code_lifetime();
-        let block = if accounted {
-            self.map.get_accounted(&key)
-        } else {
-            self.map.get(&key)
-        };
-        block.filter(|block| !matches!(block, CachedBlock::Compiled { .. }) || lifetime.is_open())
+        if accounted {
+            return self.get_accounted_for_dispatch(key, lifetime);
+        }
+        self.map
+            .get(&key)
+            .filter(|block| !matches!(block, CachedBlock::Compiled { .. }) || lifetime.is_open())
+    }
+
+    // Keep the optional timing path outside the ordinary lookup's inline budget.
+    #[cold]
+    #[inline(never)]
+    fn get_accounted_for_dispatch(
+        &self,
+        key: BlockKey,
+        lifetime: Arc<crate::code_lifetime::CodeLifetime>,
+    ) -> Option<CachedBlock> {
+        self.map
+            .get_accounted(&key)
+            .filter(|block| !matches!(block, CachedBlock::Compiled { .. }) || lifetime.is_open())
     }
 
     pub(crate) fn add_dispatch_counts(&self, hits: u64, misses: u64) {
@@ -1670,11 +1865,443 @@ impl TranslationCache {
 
     /// The published compiled Machine unit of `key` (decision-30 §2), if any.
     /// A cold lookup: a vCPU caches the entry it finds.
-    pub(crate) fn machine_unit(&self, key: &MachineBlockKey) -> Option<CompiledPtr> {
+    #[cfg(test)]
+    pub(crate) fn machine_unit(
+        &self,
+        key: &MachineBlockKey,
+        generation: u64,
+        image: &MachineLiftImage,
+    ) -> Option<CompiledPtr> {
+        let spans = self.spans.read().unwrap();
+        if self.proof_generation() != generation || !image.valid_for(key, generation) {
+            return None;
+        }
+        self.machine_unit_locked(&spans, key)
+    }
+
+    pub(crate) fn machine_key_present(&self, key: &MachineBlockKey) -> bool {
+        self.machine
+            .get()
+            .is_some_and(|machine| machine.map.read().unwrap().contains_key(key))
+    }
+
+    pub(crate) fn machine_unit_from_proof(
+        &self,
+        key: &MachineBlockKey,
+        generation: u64,
+        image: Option<&MachineLiftImage>,
+    ) -> Option<CompiledPtr> {
+        let spans = self.spans.read().unwrap();
+        if self.proof_generation() != generation
+            || image.is_some_and(|image| !image.valid_for(key, generation))
+        {
+            return None;
+        }
+        self.machine_unit_locked(&spans, key)
+    }
+
+    #[cfg(test)]
+    fn registered_machine_unit(&self, key: &MachineBlockKey) -> Option<CompiledPtr> {
+        self.machine_unit_locked(&self.spans.read().unwrap(), key)
+    }
+
+    fn machine_unit_locked(&self, spans: &SpanIndex, key: &MachineBlockKey) -> Option<CompiledPtr> {
+        if spans.machine.as_ref()?.suspect.units.contains_key(key) {
+            return None;
+        }
         let lifetime = self.code_lifetime();
         match self.machine.get()?.map.read().unwrap().get(key) {
             Some(CachedBlock::Compiled { entry }) if lifetime.is_open() => Some(*entry),
             _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn machine_capture_wanted(&self, physical: u64) -> bool {
+        self.machine.get().is_some_and(|machine| {
+            machine
+                .rewrites
+                .get()
+                .is_some_and(|history| history.contains(physical))
+        })
+    }
+
+    /// Isolated witnesses start after the first ordinary rewritten generation.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn remember_machine_rewrite_for_test(&self, physical: u64) {
+        self.machine_cache()
+            .rewrites
+            .get_or_init(Box::default)
+            .record(physical);
+    }
+
+    /// Takes the validated fetch buffer without a spans lock or byte copy.
+    pub(crate) fn machine_lift_image(
+        &self,
+        key: MachineBlockKey,
+        generation: u64,
+        bytes: Vec<u8>,
+    ) -> Option<Arc<MachineLiftImage>> {
+        if bytes.len() != key.guest_len as usize || bytes.len() > 4096 {
+            #[cfg(feature = "test-hooks")]
+            crate::churn::diagnostic("capture", "size-rejected");
+            return None;
+        }
+        #[cfg(feature = "test-hooks")]
+        let live = crate::churn::on().then(|| {
+            let live = self.live_images.get_or_init(Arc::default);
+            live.fetch_add(1, Ordering::Relaxed);
+            crate::churn::diagnostic("capture", "recorded");
+            live.clone()
+        });
+        Some(Arc::new(MachineLiftImage {
+            key,
+            generation,
+            bytes,
+            validated: AtomicU64::new(generation),
+            #[cfg(feature = "test-hooks")]
+            live,
+        }))
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn live_machine_images_for_test(&self) -> u64 {
+        self.live_images
+            .get()
+            .map_or(0, |live| live.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn shared_machine_proof(
+        &self,
+        key: BlockKey,
+        ir: &Arc<IrBlock>,
+        generation: u64,
+    ) -> bool {
+        let _spans = self.spans.read().unwrap();
+        generation == self.proof_generation()
+            && matches!(self.map.get(&key), Some(CachedBlock::Interpreted(known)) if Arc::ptr_eq(&known, ir))
+    }
+
+    pub(crate) fn shared_machine_image(
+        &self,
+        key: BlockKey,
+        ir: &Arc<IrBlock>,
+    ) -> Option<Arc<MachineLiftImage>> {
+        let spans = self.spans.read().unwrap();
+        let proof = spans.machine.as_ref()?.shared_images.get(&key)?;
+        Arc::ptr_eq(&proof.ir, ir).then(|| {
+            proof.image.reconcile(self.proof_generation());
+            proof.image.clone()
+        })
+    }
+
+    pub(crate) fn revalidate_machine_unit(
+        &self,
+        key: &MachineBlockKey,
+        generation: u64,
+        ir: &IrBlock,
+        image: Option<&Arc<MachineLiftImage>>,
+        on_mark: impl FnOnce(&[(u64, u32)]),
+    ) -> Option<CompiledPtr> {
+        debug_assert_eq!(ir.guest_len, key.guest_len);
+        #[cfg(feature = "test-hooks")]
+        if crate::churn::on() {
+            self.machine_cache()
+                .revalidation_lookups
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        #[cfg(feature = "test-hooks")]
+        let _scope = crate::churn::Scope::enter("revalidation");
+        let mut spans = self.spans.write().unwrap();
+        #[cfg(feature = "test-hooks")]
+        if crate::churn::on()
+            && !spans
+                .machine
+                .as_ref()
+                .is_some_and(|m| m.suspect.units.contains_key(key))
+        {
+            self.diagnose_no_suspect(key);
+        }
+        let machine = spans.machine.as_deref_mut()?;
+        let mut map = self.machine.get()?.map.write().unwrap();
+        if generation != self.proof_generation()
+            || image.is_some_and(|image| image.validated.load(Ordering::Relaxed) != generation)
+        {
+            #[cfg(feature = "test-hooks")]
+            crate::churn::diagnostic("reactivate", "lookup-generation");
+            return None;
+        }
+        let block = map.get(key)?;
+        let CachedBlock::Compiled { entry } = block else {
+            return None;
+        };
+        let entry = *entry;
+        if machine.suspect.units.contains_key(key) {
+            #[cfg(feature = "test-hooks")]
+            Self::diagnose_comparison(machine, key, generation, ir, image);
+            let equal = image.is_some_and(|fresh| {
+                fresh.valid_for(key, generation)
+                    && machine.unit_bytes.get(key).is_some_and(|old| {
+                        machine.suspect.units.get(key).is_some_and(|sources| {
+                            sources.iter().all(|&(start, len)| {
+                                let offset = (start - key.physical_pc) as usize;
+                                let end = offset + len as usize;
+                                old.get(offset..end)
+                                    .zip(fresh.bytes.get(offset..end))
+                                    .is_some_and(|(a, b)| a == b)
+                            })
+                        })
+                    })
+            });
+            if equal {
+                // Lift-window tags bridge capture to source-proof publication;
+                // that proof still owns its tags (counted for private proofs).
+                // Restore sticky ownership under the spans lock before entry,
+                // as publish_machine does. No drain can interleave with the
+                // comparison and tagging: a prior drain fails generation;
+                // a later or queued store retains each dispatcher's entry-stop
+                // notice under the existing source-publication protocol.
+                on_mark(machine.suspect.units.get(key).unwrap());
+            }
+            if !equal || !self.code_lifetime().reactivate(entry) {
+                #[cfg(feature = "test-hooks")]
+                if equal {
+                    crate::churn::diagnostic("reactivate", "lost-race");
+                }
+                self.retire_machine_unit(machine, &mut map, key);
+                self.coverage_bytes
+                    .store(spans.coverage_bytes(), Ordering::Relaxed);
+                return None;
+            }
+            #[cfg(feature = "test-hooks")]
+            crate::churn::diagnostic("reactivate", "success");
+            let sources = machine.remove_suspect(key).unwrap();
+            machine.cached.insert(*key, sources);
+            #[cfg(feature = "test-hooks")]
+            if crate::churn::on() {
+                crate::churn::note(crate::churn::Event::SuspectPressure(
+                    machine.suspect.units.len() as u32,
+                    MACHINE_SUSPECT_CAP as u32,
+                ));
+            }
+            self.coverage_bytes
+                .store(spans.coverage_bytes(), Ordering::Relaxed);
+            #[cfg(feature = "test-hooks")]
+            if crate::churn::on() {
+                crate::churn::note(crate::churn::Event::UnitRevalidated(*key));
+            }
+            self.machine_cache()
+                .published
+                .fetch_add(1, Ordering::Release);
+        }
+        self.code_lifetime().is_open().then_some(entry)
+    }
+
+    fn retire_machine_unit(
+        &self,
+        machine: &mut MachineSpans,
+        map: &mut HashMap<MachineBlockKey, CachedBlock>,
+        key: &MachineBlockKey,
+    ) {
+        let lifetime = self.code_lifetime();
+        let mut batch = lifetime.machine_drop_batch();
+        self.retire_machine_unit_in_batch(machine, map, key, &mut batch, false);
+    }
+
+    fn retire_machine_unit_in_batch(
+        &self,
+        machine: &mut MachineSpans,
+        map: &mut HashMap<MachineBlockKey, CachedBlock>,
+        key: &MachineBlockKey,
+        batch: &mut crate::code_lifetime::MachineDropBatch<'_>,
+        defer_sources: bool,
+    ) {
+        #[cfg(feature = "test-hooks")]
+        if crate::churn::on() {
+            self.diagnose_retirement(*key, crate::churn::scope());
+        }
+        #[cfg(feature = "test-hooks")]
+        if crate::churn::on() && machine.suspect.units.contains_key(key) {
+            crate::churn::note(crate::churn::Event::UnitRetired(*key));
+        }
+        let block = map.remove(key);
+        batch.remove_publications(block.as_ref().into_iter());
+        let source_count = if defer_sources {
+            machine
+                .cached
+                .units
+                .get(key)
+                .or_else(|| machine.suspect.units.get(key))
+                .map_or(0, Vec::len)
+        } else {
+            machine
+                .cached
+                .remove(key)
+                .or_else(|| machine.remove_suspect(key))
+                .map_or(0, |sources| sources.len())
+        };
+        self.account_memory_replace(block.as_ref(), source_count, None, 0);
+        machine.snapshot_bytes -= machine
+            .unit_bytes
+            .remove(key)
+            .map_or(0, |b| b.weight() as u64);
+        machine.interpreter_only.remove(key);
+        #[cfg(feature = "test-hooks")]
+        if crate::churn::on() && !defer_sources {
+            crate::churn::note(crate::churn::Event::SuspectPressure(
+                machine.suspect.units.len() as u32,
+                MACHINE_SUSPECT_CAP as u32,
+            ));
+        }
+    }
+
+    /// Inspect publication invariants atomically, rather than a count across
+    /// keys: an interrupted turn may lift another entry or extent on the page.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn assert_machine_publications_for_test(&self) -> (usize, usize) {
+        let spans = self.spans.read().unwrap();
+        let Some(machine) = spans.machine.as_ref() else {
+            return (0, 0);
+        };
+        let map = self.machine_cache().map.read().unwrap();
+        let mut live = 0;
+        for (key, block) in map.iter() {
+            assert!(matches!(block, CachedBlock::Compiled { .. }));
+            // There is one map value per complete key. It is indexed in exactly
+            // one state; replacement and reactivation use this same spans lock.
+            let cached = machine.cached.units.contains_key(key);
+            let suspect = machine.suspect.units.contains_key(key);
+            assert_ne!(cached, suspect);
+            live += usize::from(cached);
+        }
+        assert!(machine.suspect.units.len() <= MACHINE_SUSPECT_CAP);
+        assert_eq!(machine.suspect_order.len(), machine.suspect.units.len());
+        (live, machine.suspect.units.len())
+    }
+
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn machine_revalidation_lookups_for_test(&self) -> u64 {
+        self.machine
+            .get()
+            .map_or(0, |m| m.revalidation_lookups.load(Ordering::Relaxed))
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn diagnose_image_key(a: &MachineBlockKey, b: &MachineBlockKey) {
+        for (different, field) in [
+            (a.physical_pc != b.physical_pc, "physical"),
+            (a.decode_ip != b.decode_ip, "decode-ip"),
+            (a.guest_len != b.guest_len || a.icount != b.icount, "extent"),
+            (a.model_semantics_id != b.model_semantics_id, "model"),
+            (a.flags != b.flags, "flags"),
+            (a.mxcsr_mode != b.mxcsr_mode, "fp-mode"),
+            (a.code_segment != b.code_segment, "segment"),
+        ] {
+            if different {
+                crate::churn::diagnostic("image/key", field);
+            }
+        }
+    }
+    #[cfg(feature = "test-hooks")]
+    fn diagnose_retirement(&self, key: MachineBlockKey, reason: &'static str) {
+        if !crate::churn::on() {
+            return;
+        }
+        crate::churn::diagnostic("retired", reason);
+        let mut retired = self.machine_cache().retired_diagnostics.lock().unwrap();
+        if retired.len() >= 4096 {
+            retired.clear();
+        }
+        retired.insert(key, reason);
+    }
+    #[cfg(feature = "test-hooks")]
+    fn diagnose_no_suspect(&self, key: &MachineBlockKey) {
+        if !crate::churn::on() {
+            return;
+        }
+        crate::churn::diagnostic("reactivate", "no-suspect");
+        if let Some(why) = self
+            .machine_cache()
+            .retired_diagnostics
+            .lock()
+            .unwrap()
+            .get(key)
+        {
+            crate::churn::diagnostic("reactivate/already-retired", why);
+        }
+    }
+    #[cfg(feature = "test-hooks")]
+    fn diagnose_comparison(
+        machine: &MachineSpans,
+        key: &MachineBlockKey,
+        generation: u64,
+        ir: &IrBlock,
+        image: Option<&Arc<MachineLiftImage>>,
+    ) {
+        use crate::churn::diagnostic;
+        if !crate::churn::on() {
+            return;
+        }
+        let Some(fresh) = image else {
+            diagnostic("reactivate", "capture-missing");
+            return;
+        };
+        if fresh.validated.load(Ordering::Relaxed) != generation {
+            diagnostic("reactivate", "capture-generation");
+        }
+        if fresh.key != *key {
+            diagnostic("reactivate", "capture-key");
+            Self::diagnose_image_key(&fresh.key, key);
+        }
+        let Some(old) = machine.unit_bytes.get(key) else {
+            diagnostic("reactivate", "unit-image-missing");
+            return;
+        };
+        let sources = &machine.suspect.units[key];
+        let mut fresh_sources = vec![(key.physical_pc, key.guest_len)];
+        for op in &ir.ops {
+            if let crate::IrOp::Legacy(crate::legacy::LegacyOp::LiveField { bus, bytes, .. }) = op {
+                let (lo, hi) = (*bus, *bus + u64::from(*bytes));
+                fresh_sources = fresh_sources
+                    .into_iter()
+                    .flat_map(|(start, len)| {
+                        let end = start + u64::from(len);
+                        let mut parts = Vec::new();
+                        if hi <= start || end <= lo {
+                            parts.push((start, len));
+                        } else {
+                            if start < lo {
+                                parts.push((start, (lo - start) as u32));
+                            }
+                            if hi < end {
+                                parts.push((hi, (end - hi) as u32));
+                            }
+                        }
+                        parts
+                    })
+                    .collect();
+            }
+        }
+        if *sources != fresh_sources {
+            diagnostic("reactivate/observed", "live-field-set-differs");
+        }
+        for &(start, len) in sources {
+            let offset = (start - key.physical_pc) as usize;
+            let end = offset + len as usize;
+            if let Some((a, b)) = old.get(offset..end).zip(fresh.bytes.get(offset..end)) {
+                if let Some(at) = a.iter().zip(b).position(|(a, b)| a != b) {
+                    diagnostic("reactivate", "bytes-differ");
+                    crate::churn::note(crate::churn::Event::FirstDifference((offset + at) as u32));
+                    return;
+                }
+            } else {
+                diagnostic("reactivate", "bytes-differ");
+                return;
+            }
         }
     }
 
@@ -1712,6 +2339,7 @@ impl TranslationCache {
         key: MachineBlockKey,
         generation: u64,
         source_spans: Vec<(u64, u32)>,
+        image: Option<&Arc<MachineLiftImage>>,
         on_mark: impl FnOnce(&[(u64, u32)]),
     ) -> Result<u64, Unclaimed> {
         let mut spans = self.spans.write().unwrap();
@@ -1725,7 +2353,9 @@ impl TranslationCache {
                 .fetch_add(1, Ordering::Relaxed);
             return Err(Unclaimed::InFlight);
         }
-        if self.proof_generation() != generation {
+        if self.proof_generation() != generation
+            || image.is_some_and(|image| image.validated.load(Ordering::Relaxed) != generation)
+        {
             return Err(Unclaimed::Generation);
         }
         spans.next_request = spans
@@ -1747,6 +2377,30 @@ impl TranslationCache {
             .machine_spans()
             .pending_sources
             .insert(key, source_spans);
+        let machine = spans.machine_spans();
+        let exact = image.filter(|image| image.generation <= generation && image.key == key);
+        #[cfg(feature = "test-hooks")]
+        if crate::churn::on() {
+            let reason = match image {
+                Some(image) if image.generation > generation => "generation-newer",
+                Some(image) if image.key != key => {
+                    Self::diagnose_image_key(&image.key, &key);
+                    "extent-key-mismatch"
+                }
+                Some(_) => "attached",
+                None => "history-skipped",
+            };
+            crate::churn::diagnostic("image/request", reason);
+            if exact.is_some() {
+                machine.missing_images.remove(&key);
+            } else {
+                machine.missing_images.insert(key, reason);
+            }
+        }
+        if let Some(image) = exact {
+            machine.snapshot_bytes += image.weight() as u64;
+            machine.pending_bytes.insert(key, image.clone());
+        }
         self.coverage_bytes
             .store(spans.coverage_bytes(), Ordering::Relaxed);
         drop(spans);
@@ -1775,7 +2429,12 @@ impl TranslationCache {
     pub(crate) fn abandon_machine_tier_up(&self, key: MachineBlockKey, mem: &crate::Memory) {
         let source = {
             let mut spans = self.spans.write().unwrap();
-            spans.machine_spans().pending.remove(&key);
+            let machine = spans.machine_spans();
+            machine.pending.remove(&key);
+            machine.snapshot_bytes -= machine
+                .pending_bytes
+                .remove(&key)
+                .map_or(0, |b| b.weight() as u64);
             let source = spans.machine_spans().pending_sources.remove(&key);
             self.coverage_bytes
                 .store(spans.coverage_bytes(), Ordering::Relaxed);
@@ -1812,6 +2471,8 @@ impl TranslationCache {
             return false;
         }
         let pending = spans.machine_spans().pending.remove(&key).unwrap();
+        let bytes = spans.machine_spans().pending_bytes.remove(&key);
+        spans.machine_spans().snapshot_bytes -= bytes.as_ref().map_or(0, |b| b.weight() as u64);
         let source_spans = spans.machine_spans().pending_sources.remove(&key);
         self.coverage_bytes
             .store(spans.coverage_bytes(), Ordering::Relaxed);
@@ -1824,6 +2485,11 @@ impl TranslationCache {
         }
         let source_spans = source_spans.expect("a Machine request registers its sources");
         let mut map = self.machine_cache().map.write().unwrap();
+        if spans.machine_spans().suspect.units.contains_key(&key) {
+            #[cfg(feature = "test-hooks")]
+            let _scope = crate::churn::Scope::enter("replacement");
+            self.retire_machine_unit(spans.machine_spans(), &mut map, &key);
+        }
         if map.contains_key(&key) {
             #[cfg(feature = "test-hooks")]
             churn_rejected("already published");
@@ -1860,7 +2526,27 @@ impl TranslationCache {
         if crate::churn::on() {
             crate::churn::note(crate::churn::Event::Published(key));
         }
+        #[cfg(feature = "test-hooks")]
+        if crate::churn::on() {
+            crate::churn::diagnostic(
+                if bytes.is_some() {
+                    "publication/with-image"
+                } else {
+                    "publication/no-image"
+                },
+                crate::churn::scope(),
+            );
+            self.machine_cache()
+                .retired_diagnostics
+                .lock()
+                .unwrap()
+                .remove(&key);
+        }
         map.insert(key, block);
+        if let Some(bytes) = bytes {
+            spans.machine_spans().snapshot_bytes += bytes.weight() as u64;
+            spans.machine_spans().unit_bytes.insert(key, bytes);
+        }
         spans.machine_spans().interpreter_only.remove(&key);
         spans.machine_spans().cached.insert(key, source_spans);
         self.coverage_bytes
@@ -1876,29 +2562,138 @@ impl TranslationCache {
     /// cancels, under the spans lock; whether a unit was dropped.
     #[cold]
     #[inline(never)]
-    fn drop_machine_victims(&self, spans: &mut SpanIndex, lo: u64, hi: u64) -> bool {
+    fn drop_machine_victims(
+        &self,
+        spans: &mut SpanIndex,
+        lo: u64,
+        hi: u64,
+        store: bool,
+        batch: &mut crate::code_lifetime::MachineDropBatch<'_>,
+    ) -> bool {
         let machine = spans.machine_spans();
-        let victims = machine.cached.victims(lo, hi);
+        let mut victims = machine.cached.victims(lo, hi);
+        if !store {
+            victims.extend(machine.suspect.victims(lo, hi));
+        }
         if !victims.is_empty() {
             let mut map = self.machine_cache().map.write().unwrap();
             self.invalidation_blocks_dropped
                 .fetch_add(victims.len() as u64, Ordering::Relaxed);
-            self.code_lifetime()
-                .remove_publications(victims.iter().filter_map(|key| map.get(key)));
-            for key in &victims {
+            let suspended: Vec<_> = if store {
+                victims.iter().map(|key| {
+                    machine.unit_bytes.contains_key(key)
+                        && matches!(map.get(key), Some(CachedBlock::Compiled { entry }) if batch.suspend(*entry))
+                }).collect()
+            } else {
+                Vec::new()
+            };
+            let suspended_count = suspended.iter().filter(|s| **s).count();
+            let mut skip = suspended_count.saturating_sub(MACHINE_SUSPECT_CAP);
+            let all_cached = victims.len() == machine.cached.units.len();
+            let move_sources = store
+                && all_cached
+                && machine.suspect.units.is_empty()
+                && suspended_count == victims.len();
+            let clear_sources = (!store
+                && victims.len() == machine.cached.units.len() + machine.suspect.units.len())
+                || (store
+                    && all_cached
+                    && machine.suspect.units.is_empty()
+                    && suspended_count == 0);
+            for (index, key) in victims.iter().enumerate() {
                 #[cfg(feature = "test-hooks")]
-                if crate::churn::on() && map.contains_key(key) {
+                if crate::churn::on() {
+                    if !store {
+                        crate::churn::diagnostic("suspect-rejected", "store-flag-unset");
+                        crate::churn::diagnostic("suspect/store-flag", crate::churn::scope());
+                    } else if !machine.unit_bytes.contains_key(key) {
+                        crate::churn::diagnostic("suspect-rejected", "no-image");
+                        crate::churn::diagnostic(
+                            "suspect/no-image",
+                            machine
+                                .missing_images
+                                .get(key)
+                                .copied()
+                                .unwrap_or("publication-unclassified"),
+                        );
+                    } else if !matches!(map.get(key), Some(CachedBlock::Compiled { .. })) {
+                        crate::churn::diagnostic("suspect-rejected", "not-compiled");
+                    }
+                }
+                if store && matches!(map.get(key), Some(CachedBlock::Compiled { .. })) {
+                    self.machine_cache()
+                        .rewrites
+                        .get_or_init(Box::default)
+                        .record(key.physical_pc);
+                    #[cfg(feature = "test-hooks")]
+                    crate::churn::diagnostic("history", "recorded");
+                }
+                if store && machine.unit_bytes.contains_key(key) {
+                    if let Some(CachedBlock::Compiled { .. }) = map.get(key) {
+                        if suspended[index] {
+                            if skip != 0 {
+                                skip -= 1;
+                                #[cfg(feature = "test-hooks")]
+                                let _scope = crate::churn::Scope::enter("capacity");
+                                self.retire_machine_unit_in_batch(
+                                    machine, &mut map, key, batch, false,
+                                );
+                                #[cfg(feature = "test-hooks")]
+                                crate::churn::diagnostic("suspect-pressure", "cap-evicted");
+                                continue;
+                            }
+                            if machine.suspect.units.len() == MACHINE_SUSPECT_CAP {
+                                let oldest = *machine.suspect_order.first_key_value().unwrap().1;
+                                #[cfg(feature = "test-hooks")]
+                                let _scope = crate::churn::Scope::enter("capacity");
+                                self.retire_machine_unit_in_batch(
+                                    machine, &mut map, &oldest, batch, false,
+                                );
+                                #[cfg(feature = "test-hooks")]
+                                crate::churn::diagnostic("suspect-pressure", "cap-evicted");
+                            }
+                            if move_sources {
+                                machine.order_suspect(*key);
+                            } else {
+                                let sources = machine.cached.remove(key).unwrap();
+                                machine.insert_suspect(*key, sources);
+                            }
+                            #[cfg(feature = "test-hooks")]
+                            if crate::churn::on() {
+                                crate::churn::note(crate::churn::Event::UnitSuspected(*key));
+                                crate::churn::note(crate::churn::Event::SuspectPressure(
+                                    machine.suspect_order.len() as u32,
+                                    MACHINE_SUSPECT_CAP as u32,
+                                ));
+                            }
+                            continue;
+                        }
+                        #[cfg(feature = "test-hooks")]
+                        crate::churn::diagnostic("suspect-rejected", "suspend-refused");
+                    }
+                }
+                #[cfg(feature = "test-hooks")]
+                if crate::churn::on()
+                    && map.contains_key(key)
+                    && !machine.suspect.units.contains_key(key)
+                {
                     crate::churn::note(crate::churn::Event::UnitDropped(*key));
                 }
-                self.account_memory_replace(
-                    map.get(key),
-                    machine.cached.units.get(key).map_or(0, Vec::len),
-                    None,
+                self.retire_machine_unit_in_batch(machine, &mut map, key, batch, clear_sources);
+            }
+            // Whole-index transfer avoids rebuilding identical physical coverage.
+            if move_sources {
+                std::mem::swap(&mut machine.cached, &mut machine.suspect);
+            } else if clear_sources {
+                machine.cached = SourceIndex::default();
+                machine.suspect = SourceIndex::default();
+                machine.suspect_order.clear();
+                machine.suspect_age.clear();
+                #[cfg(feature = "test-hooks")]
+                crate::churn::note(crate::churn::Event::SuspectPressure(
                     0,
-                );
-                machine.interpreter_only.remove(key);
-                machine.cached.remove(key);
-                map.remove(key);
+                    MACHINE_SUSPECT_CAP as u32,
+                ));
             }
         }
         if lo < hi {
@@ -1908,6 +2703,10 @@ impl TranslationCache {
                     crate::churn::note(crate::churn::Event::RequestCancelled);
                 }
                 machine.pending.get_mut(&key).unwrap().cancelled = true;
+                machine.snapshot_bytes -= machine
+                    .pending_bytes
+                    .remove(&key)
+                    .map_or(0, |b| b.weight() as u64);
                 machine.pending_sources.remove(&key);
             }
         }
@@ -2117,7 +2916,11 @@ impl TranslationCache {
         on_mark(&source_spans);
         if !self.account_replace(
             map.get(&key),
-            spans.cached.units.get(&key).map_or(0, Vec::len),
+            spans
+                .cached
+                .units
+                .get(&key)
+                .map_or(0, |sources| sources.len()),
             Some(&block),
             source_spans.len(),
         ) {
@@ -2231,17 +3034,62 @@ impl TranslationCache {
     /// otherwise the caller invalidates as for any code write.
     pub(crate) fn absorb_written(&self, lo: u64, hi: u64) -> bool {
         let spans = self.spans.read().unwrap();
-        // Conservative: a wide or uncertain overlap takes the ordinary path.
-        if spans.cached.coverage_overlap(lo, hi).0
+        if Self::absorption_blocked(&spans, lo, hi) {
+            return false;
+        }
+        if spans
+            .machine
+            .as_ref()
+            .is_some_and(|m| m.suspect.coverage_overlap(lo, hi).0)
+        {
+            drop(spans);
+            return self.absorb_suspect_written(lo, hi);
+        }
+        self.finish_absorption()
+    }
+
+    fn absorption_blocked(spans: &SpanIndex, lo: u64, hi: u64) -> bool {
+        spans.cached.coverage_overlap(lo, hi).0
             || (spans.pending_sources.coverage.root.is_some()
                 && spans.pending_sources.coverage_overlap(lo, hi).0)
             || spans
                 .machine
                 .as_ref()
-                .is_some_and(|machine| machine.coverage_overlap(lo, hi).0)
-        {
+                .is_some_and(|m| m.coverage_overlap(lo, hi).0)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn absorb_suspect_written(&self, lo: u64, hi: u64) -> bool {
+        let mut spans = self.spans.write().unwrap();
+        // A live publication or request may have appeared while upgrading.
+        if Self::absorption_blocked(&spans, lo, hi) {
             return false;
         }
+        let lifetime = self.code_lifetime();
+        let mut batch = lifetime.machine_drop_batch();
+        if let Some(machine) = spans.machine.as_deref_mut() {
+            let victims = machine.suspect.victims(lo, hi);
+            if !victims.is_empty() {
+                let mut map = self.machine_cache().map.write().unwrap();
+                #[cfg(feature = "test-hooks")]
+                let _scope = crate::churn::Scope::enter("absorption");
+                for key in victims {
+                    self.retire_machine_unit_in_batch(machine, &mut map, &key, &mut batch, false);
+                }
+            }
+        }
+        self.coverage_bytes
+            .store(spans.coverage_bytes(), Ordering::Relaxed);
+        if self.invalidate_pending_fetches {
+            batch.revoke();
+        }
+        drop(batch);
+        self.absorbed.fetch_add(1, Ordering::Release);
+        true
+    }
+
+    fn finish_absorption(&self) -> bool {
         self.absorbed.fetch_add(1, Ordering::Release);
         if self.invalidate_pending_fetches {
             self.code_lifetime().flush_predictions();
@@ -2271,6 +3119,48 @@ impl TranslationCache {
     ) -> bool {
         let sp = self.spans.write().unwrap();
         self.insert_locked(sp, key, block, spans, on_mark)
+    }
+
+    /// Attach the cold image owner in the existing source publication window.
+    /// Capture itself takes no global lock. Common insertions keep their narrow
+    /// source records and the ordinary insertion's calling convention.
+    #[cold]
+    pub(crate) fn insert_checked_image(
+        &self,
+        key: BlockKey,
+        ir: &Arc<IrBlock>,
+        sources: Vec<(u64, u32)>,
+        image: Arc<MachineLiftImage>,
+        on_mark: impl FnOnce(&[(u64, u32)]) -> bool,
+    ) -> bool {
+        let mut sp = self.spans.write().unwrap();
+        let mut mp = self.map.write();
+        let block = CachedBlock::Interpreted(ir.clone());
+        if !on_mark(&sources) {
+            return false;
+        }
+        if !self.account_replace(
+            mp.get(&key),
+            sp.cached.units.get(&key).map_or(0, Vec::len),
+            Some(&block),
+            sources.len(),
+        ) {
+            return false;
+        }
+        mp.insert(key, block);
+        sp.insert(key, sources);
+        let machine = sp.machine_spans();
+        machine.shared_image_bytes += image.weight() as u64;
+        machine.shared_images.insert(
+            key,
+            SharedMachineProof {
+                ir: ir.clone(),
+                image,
+            },
+        );
+        self.coverage_bytes
+            .store(sp.coverage_bytes(), Ordering::Relaxed);
+        true
     }
 
     /// [`Self::insert_checked`] of a unit with the one span `span`, whose
@@ -2307,7 +3197,7 @@ impl TranslationCache {
         }
         if !self.account_replace(
             mp.get(&key),
-            sp.cached.units.get(&key).map_or(0, Vec::len),
+            sp.cached.units.get(&key).map_or(0, |sources| sources.len()),
             Some(&block),
             spans.len(),
         ) {
@@ -2334,7 +3224,7 @@ impl TranslationCache {
         on_clear_page: impl FnOnce(),
     ) -> Vec<BlockKey> {
         let mut victims = Vec::new();
-        self.invalidate_range::<false, false>(
+        self.invalidate_range::<false, false, false>(
             lo,
             hi,
             |empty| {
@@ -2356,7 +3246,7 @@ impl TranslationCache {
         #[cfg(feature = "test-hooks")]
         let _tag = advance_kind::Tag::new(advance_kind::CHILD);
         let mut victims = Vec::new();
-        self.invalidate_range::<true, false>(
+        self.invalidate_range::<true, false, false>(
             lo,
             hi,
             |empty| {
@@ -2374,7 +3264,7 @@ impl TranslationCache {
     pub(crate) fn invalidate_written(&self, lo: u64, hi: u64, on_write: impl FnOnce(bool)) -> bool {
         #[cfg(feature = "test-hooks")]
         let _tag = advance_kind::Tag::new(advance_kind::UNRECORDED_DRAIN);
-        self.invalidate_range::<false, false>(lo, hi, on_write, None)
+        self.invalidate_range::<false, false, true>(lo, hi, on_write, None)
     }
 
     /// [`Self::invalidate_written`], recording the written bytes for private
@@ -2387,17 +3277,38 @@ impl TranslationCache {
         hi: u64,
         on_write: impl FnOnce(bool),
     ) -> bool {
-        self.invalidate_range::<false, true>(lo, hi, on_write, None)
+        self.invalidate_range::<false, true, true>(lo, hi, on_write, None)
     }
 
     // Returns whether a cached unit dropped; `keep` receives the dropped keys.
-    fn invalidate_range<const CHILD: bool, const RECORD: bool>(
+    fn invalidate_range<const CHILD: bool, const RECORD: bool, const STORE: bool>(
         &self,
         lo: u64,
         hi: u64,
         on_write: impl FnOnce(bool),
         keep: Option<&mut Vec<BlockKey>>,
     ) -> bool {
+        #[cfg(feature = "test-hooks")]
+        let _scope = crate::churn::Scope::enter(if STORE {
+            "coverage"
+        } else if CHILD {
+            "child"
+        } else if crate::churn::on() && crate::churn::scope() == "map" {
+            "map"
+        } else if lo == 0 && hi == u64::MAX {
+            "clear"
+        } else {
+            "coverage"
+        });
+        if !STORE {
+            if let Some(history) = self
+                .machine
+                .get()
+                .and_then(|machine| machine.rewrites.get())
+            {
+                history.forget(lo, hi);
+            }
+        }
         self.invalidation_calls.fetch_add(1, Ordering::Relaxed);
         {
             let spans = self.spans.read().unwrap();
@@ -2407,13 +3318,18 @@ impl TranslationCache {
             // Compiled Machine units and their requests (decision-30 §2)
             // answer with the pending sources, out of line: until a Machine
             // request is made, this costs one more test.
+            let suspect_overlap = !STORE
+                && spans
+                    .machine
+                    .as_ref()
+                    .is_some_and(|m| m.suspect.coverage_overlap(lo, hi).0);
             let (pending_overlap, pending_on_page) =
                 if spans.pending_sources.coverage.root.is_none() && spans.machine.is_none() {
                     (false, false)
                 } else {
                     spans.secondary_overlap(lo, hi)
                 };
-            if !overlap && !pending_overlap {
+            if !overlap && !pending_overlap && !suspect_overlap {
                 // §10: publication requires the exclusive spans lock. If it won
                 // first, this reader sees its coverage bits. Otherwise this write
                 // advances the generation before releasing the read lock, so the
@@ -2439,19 +3355,24 @@ impl TranslationCache {
         let mut spans = self.spans.write().unwrap();
         let mut victims = std::mem::take(&mut spans.victims);
         spans.cached.victims_into(lo, hi, &mut victims);
-        let machine_victims =
-            spans.machine.is_some() && self.drop_machine_victims(&mut spans, lo, hi);
         let mut map = (!victims.is_empty()).then(|| self.map.write());
+        let lifetime = self.code_lifetime();
+        let mut batch = lifetime.machine_drop_batch();
+        let machine_victims = spans.machine.is_some()
+            && self.drop_machine_victims(&mut spans, lo, hi, STORE, &mut batch);
         if let Some(map) = map.as_mut() {
             self.invalidation_blocks_dropped
                 .fetch_add(victims.len() as u64, Ordering::Relaxed);
             let mut hotness = self.hotness.write().unwrap();
-            self.code_lifetime()
-                .remove_publications(victims.iter().filter_map(|key| map.get(key)));
+            batch.remove_publications(victims.iter().filter_map(|key| map.get(key)));
             for entry in &victims {
                 self.account_memory_replace(
                     map.get(entry),
-                    spans.cached.units.get(entry).map_or(0, Vec::len),
+                    spans
+                        .cached
+                        .units
+                        .get(entry)
+                        .map_or(0, |sources| sources.len()),
                     None,
                     0,
                 );
@@ -2463,6 +3384,9 @@ impl TranslationCache {
                         spans.interpreter_only = HashSet::new();
                     }
                     spans.suppression_bytes = 0;
+                }
+                if spans.machine.is_some() {
+                    spans.remove_image(entry);
                 }
                 if let Some(mut list) = spans.cached.remove(entry) {
                     if list.capacity() == 1 && spans.spare_spans.len() < SPARE_SPANS {
@@ -2486,6 +3410,10 @@ impl TranslationCache {
         }
         self.coverage_bytes
             .store(spans.coverage_bytes(), Ordering::Relaxed);
+        if CHILD || !victims.is_empty() || machine_victims || self.invalidate_pending_fetches {
+            batch.revoke();
+        }
+        drop(batch);
         on_write(
             !spans.pending_sources.has_units(lo, hi)
                 && !spans.cached.has_units(lo, hi)
@@ -2497,9 +3425,6 @@ impl TranslationCache {
         // A source span may have been read but not cached yet. Reject its
         // publication even when all currently cached spans survive this write.
         self.advance_publication::<RECORD>(lo, hi);
-        if CHILD || !victims.is_empty() || machine_victims || self.invalidate_pending_fetches {
-            self.code_lifetime().flush_predictions();
-        }
         let dropped = !victims.is_empty();
         if let Some(keep) = keep {
             keep.extend_from_slice(&victims);
@@ -3452,5 +4377,1080 @@ mod tests {
             .is_none());
         c.end_tier_up(k(0x1000));
         assert_eq!(c.tier_pending_len(), 0);
+    }
+    fn machine_key_for_test(pc: u64) -> MachineBlockKey {
+        MachineBlockKey {
+            physical_pc: pc,
+            decode_ip: pc as u32,
+            model_semantics_id: 1,
+            flags: 0,
+            mxcsr_mode: 0,
+            guest_len: 3,
+            icount: 2,
+            code_segment: (0, 0, 0),
+        }
+    }
+
+    fn machine_ir(key: MachineBlockKey) -> Arc<IrBlock> {
+        Arc::new(IrBlock {
+            ops: Vec::new(),
+            guest_start: u64::from(key.decode_ip),
+            guest_len: key.guest_len,
+            icount: key.icount,
+            temp_count: 0,
+            mode: CpuMode::Compat32,
+            legacy_context: None,
+            link_exit: false,
+        })
+    }
+
+    fn machine_publication(
+        cache: &TranslationCache,
+        key: MachineBlockKey,
+        bytes: &[u8],
+    ) -> CompiledPtr {
+        let ir = machine_ir(key);
+        let _owner = &ir;
+        let _image_ir = cache.machine_lift_image(key, cache.proof_generation(), bytes.to_vec());
+        let id = cache
+            .begin_machine_tier_up(
+                key,
+                cache.proof_generation(),
+                vec![(key.physical_pc, key.guest_len)],
+                _image_ir.as_ref(),
+                |_| {},
+            )
+            .unwrap();
+        let entry = cache
+            .code_lifetime()
+            .register(
+                CompiledPtr::new((key.physical_pc + 0x100000) as *const u8),
+                64,
+            )
+            .entry();
+        assert!(cache.publish_machine(key, CachedBlock::Compiled { entry }, None, id, |_| {}));
+        cache.machine_request(id);
+        entry
+    }
+
+    fn suspended_request(
+        cache: &TranslationCache,
+        key: MachineBlockKey,
+    ) -> (CompiledPtr, Arc<MachineLiftImage>, u64) {
+        let entry = machine_publication(cache, key, &[0x40, 0xeb, 0xfd]);
+        cache.invalidate_written_recorded(key.physical_pc, key.physical_pc + 1, |_| {});
+        let image = cache
+            .machine_lift_image(key, cache.proof_generation(), vec![0x40, 0xeb, 0xfd])
+            .unwrap();
+        let id = cache
+            .begin_machine_tier_up(
+                key,
+                cache.proof_generation(),
+                vec![(key.physical_pc, key.guest_len)],
+                Some(&image),
+                |_| {},
+            )
+            .unwrap();
+        (entry, image, id)
+    }
+
+    #[test]
+    fn differing_live_field_sets_keep_the_units_original_baked_coverage() {
+        // Revalidation may retain either lowering. Only the old lowering's
+        // baked bytes authorize it: promoted fields still covered by old code
+        // cannot be absorbed; old live reads remain live after field demotion.
+        for old_live in [false, true] {
+            for fresh_live in [false, true] {
+                for changed in [false, true] {
+                    let lifetime = Arc::new(crate::code_lifetime::CodeLifetime::managed());
+                    let cache = TranslationCache::with_code_lifetime(Some(lifetime));
+                    let key = machine_key_for_test(0x1000);
+                    let original = cache
+                        .machine_lift_image(key, cache.proof_generation(), vec![0x40, 1, 0xfd])
+                        .unwrap();
+                    let coverage = if old_live {
+                        vec![(0x1000, 1), (0x1002, 1)]
+                    } else {
+                        vec![(0x1000, 3)]
+                    };
+                    let id = cache
+                        .begin_machine_tier_up(
+                            key,
+                            cache.proof_generation(),
+                            coverage.clone(),
+                            Some(&original),
+                            |_| {},
+                        )
+                        .unwrap();
+                    let entry = cache
+                        .code_lifetime()
+                        .register(CompiledPtr::new(0x200000 as *const u8), 64)
+                        .entry();
+                    assert!(cache.publish_machine(
+                        key,
+                        CachedBlock::Compiled { entry },
+                        None,
+                        id,
+                        |_| {}
+                    ));
+                    assert_eq!(cache.absorb_written(0x1001, 0x1002), old_live);
+                    cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+                    let mut ir = (*machine_ir(key)).clone();
+                    if fresh_live {
+                        ir.ops
+                            .push(crate::IrOp::Legacy(crate::legacy::LegacyOp::LiveField {
+                                dst: 0,
+                                bus: 0x1001,
+                                bytes: 1,
+                                extend: 0,
+                            }));
+                    }
+                    let fresh = cache
+                        .machine_lift_image(
+                            key,
+                            cache.proof_generation(),
+                            vec![0x40, if changed { 2 } else { 1 }, 0xfd],
+                        )
+                        .unwrap();
+                    let found = cache.revalidate_machine_unit(
+                        &key,
+                        cache.proof_generation(),
+                        &ir,
+                        Some(&fresh),
+                        |_| {},
+                    );
+                    assert_eq!(
+                        found.is_some(),
+                        old_live || !changed,
+                        "old_live={old_live} fresh_live={fresh_live} changed={changed}"
+                    );
+                    if found.is_some() {
+                        assert_eq!(
+                            cache
+                                .spans
+                                .read()
+                                .unwrap()
+                                .machine
+                                .as_ref()
+                                .unwrap()
+                                .cached
+                                .units[&key],
+                            coverage
+                        );
+                        assert_eq!(cache.absorb_written(0x1001, 0x1002), old_live);
+                    }
+                    cache.invalidate_overlapping(0, u64::MAX, || {});
+                    assert_eq!(cache.memory_stats().compiled_entries, 0);
+                    assert_eq!(cache.memory_stats().region_entries, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn absorbed_writes_retire_only_the_suspects_that_bake_them() {
+        let lifetime = Arc::new(crate::code_lifetime::CodeLifetime::managed());
+        let cache = TranslationCache::with_code_lifetime(Some(lifetime.clone()));
+        let a = machine_key_for_test(0x1000);
+        let b = machine_key_for_test(0x1020);
+        let old = machine_publication(&cache, a, &[0x40, 1, 0xfd]);
+        let other = machine_publication(&cache, b, &[0x40, 1, 0xfd]);
+        cache.invalidate_written_recorded(0x1000, 0x1021, |_| {});
+        let before = cache.proof_generation();
+        assert!(cache.absorb_written(0x1001, 0x1002));
+        assert_eq!(cache.proof_generation(), before);
+        assert!(cache.registered_machine_unit(&a).is_none());
+        assert!(cache
+            .spans
+            .read()
+            .unwrap()
+            .machine
+            .as_ref()
+            .unwrap()
+            .suspect
+            .units
+            .contains_key(&b));
+        let image = cache.machine_lift_image(b, before, vec![0x40, 1, 0xfd]);
+        assert_eq!(
+            cache
+                .revalidate_machine_unit(&b, before, &machine_ir(b), image.as_ref(), |_| {})
+                .map(|e| e.generation()),
+            Some(other.generation())
+        );
+        let mut participant = lifetime.participant();
+        assert!(!participant.enter().admits(old));
+        cache.invalidate_overlapping(0, u64::MAX, || {});
+        assert_eq!(cache.memory_stats().compiled_entries, 0);
+    }
+
+    #[test]
+    fn bulk_machine_drops_clear_slots_once() {
+        for count in [32, MACHINE_SUSPECT_CAP + 8] {
+            for store in [false, true] {
+                let lifetime = Arc::new(crate::code_lifetime::CodeLifetime::managed());
+                let cache = TranslationCache::with_code_lifetime(Some(lifetime.clone()));
+                let mut slots = Vec::new();
+                for index in 0..count {
+                    let key = machine_key_for_test(0x10000 + index as u64 * 16);
+                    machine_publication(&cache, key, &[0x40, 0xeb, 0xfd]);
+                    let slot = Arc::new(AtomicU64::new(1));
+                    lifetime.register_slot(&slot);
+                    slots.push(slot);
+                }
+                let passes = lifetime.slot_clear_passes_for_test();
+                let epoch = lifetime.epoch();
+                if store {
+                    cache.invalidate_written_recorded(0x10000, 0x10000 + count as u64 * 16, |_| {});
+                } else {
+                    cache.invalidate_overlapping(0x10000, 0x10000 + count as u64 * 16, || {});
+                }
+                assert_eq!(lifetime.slot_clear_passes_for_test() - passes, 1);
+                assert_eq!(lifetime.epoch() - epoch, 1);
+                assert!(slots.iter().all(|slot| slot.load(Ordering::Relaxed) == 0));
+                if store {
+                    let passes = lifetime.slot_clear_passes_for_test();
+                    cache.invalidate_overlapping(0x10000, 0x10000 + count as u64 * 16, || {});
+                    assert_eq!(lifetime.slot_clear_passes_for_test() - passes, 1);
+                }
+                assert_eq!(cache.memory_stats().compiled_entries, 0);
+                assert!(lifetime.live_units().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn absorbed_fields_retire_many_model_variants_with_one_slot_clear() {
+        let lifetime = Arc::new(crate::code_lifetime::CodeLifetime::managed());
+        let cache = TranslationCache::with_code_lifetime(Some(lifetime.clone()));
+        let mut slots = Vec::new();
+        for variant in 0..32 {
+            let mut key = machine_key_for_test(0x10000);
+            key.model_semantics_id = variant + 1;
+            key.guest_len = 5;
+            key.icount = 1;
+            let generation = cache.proof_generation();
+            let image = cache.machine_lift_image(key, generation, vec![0xb8, 1, 0, 0, 0]);
+            let id = cache
+                .begin_machine_tier_up(key, generation, vec![(0x10000, 5)], image.as_ref(), |_| {})
+                .unwrap();
+            let entry = lifetime
+                .register(CompiledPtr::new((0x100000 + variant * 64) as *const u8), 64)
+                .entry();
+            assert!(cache.publish_machine(key, CachedBlock::Compiled { entry }, None, id, |_| {}));
+            cache.machine_request(id);
+            let slot = Arc::new(AtomicU64::new(1));
+            lifetime.register_slot(&slot);
+            slots.push(slot);
+        }
+        cache.invalidate_written_recorded(0x10001, 0x10002, |_| {});
+        for slot in &slots {
+            slot.store(1, Ordering::Relaxed);
+        }
+        let before = lifetime.slot_clear_passes_for_test();
+        assert!(cache.absorb_written(0x10001, 0x10002));
+        assert_eq!(lifetime.slot_clear_passes_for_test() - before, 1);
+        assert!(slots.iter().all(|slot| slot.load(Ordering::Relaxed) == 0));
+        assert_eq!(cache.memory_stats().compiled_entries, 0);
+        assert!(lifetime.live_units().is_empty());
+    }
+
+    #[test]
+    fn an_old_lift_leaves_a_suspect_for_the_next_fresh_lift() {
+        let cache = TranslationCache::new();
+        let key = machine_key_for_test(0x1000);
+        let entry = machine_publication(&cache, key, &[0x40, 0xeb, 0xfd]);
+        let old = cache.proof_generation();
+        let old_image = cache.machine_lift_image(key, old, vec![0x40, 0xeb, 0xfd]);
+        cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+        assert!(cache
+            .revalidate_machine_unit(&key, old, &machine_ir(key), old_image.as_ref(), |_| {})
+            .is_none());
+        assert_eq!(cache.memory_stats().compiled_entries, 1);
+        let generation = cache.proof_generation();
+        let fresh = cache.machine_lift_image(key, generation, vec![0x40, 0xeb, 0xfd]);
+        assert_eq!(
+            cache
+                .revalidate_machine_unit(&key, generation, &machine_ir(key), fresh.as_ref(), |_| {})
+                .unwrap()
+                .generation(),
+            entry.generation()
+        );
+    }
+
+    #[test]
+    fn rewrite_history_is_bounded_and_only_follows_compiled_store_drops() {
+        let cache = TranslationCache::new();
+        let key = machine_key_for_test(0x1000);
+        assert!(!cache.machine_capture_wanted(key.physical_pc));
+        machine_publication(&cache, key, &[0x40, 0xeb, 0xfd]);
+        cache.invalidate_written_recorded(0x3000, 0x3001, |_| {});
+        assert!(!cache.machine_capture_wanted(key.physical_pc));
+        cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+        assert!(cache.machine_capture_wanted(key.physical_pc));
+        cache.invalidate_overlapping(0x3000, 0x4000, || {});
+        assert!(cache.machine_capture_wanted(key.physical_pc));
+        cache.invalidate_overlapping(0x1000, 0x2000, || {});
+        assert!(!cache.machine_capture_wanted(key.physical_pc));
+        let history = RewriteHistory::default();
+        history.record(0x1000);
+        // A direct-map collision forgets an old page; it grants no proof.
+        let collision = (1u64 << 14) << 12;
+        assert_eq!(
+            RewriteHistory::slot(1),
+            RewriteHistory::slot(collision >> 12)
+        );
+        history.record(collision);
+        assert!(!history.contains(0x1000));
+        assert!(history.contains(collision));
+        history.forget(0x1000, 0x2000);
+        assert!(history.contains(collision));
+        history.record(0x3000);
+        history.record(0x4000);
+        history.record(0x5000);
+        history.forget(0x3001, 0x5000);
+        assert!(!history.contains(0x3000));
+        assert!(!history.contains(0x4000));
+        assert!(history.contains(0x5000));
+        history.forget(0, u64::MAX);
+        assert!(!history.contains(collision));
+    }
+
+    #[test]
+    fn publication_replaces_a_suspect_atomically() {
+        let lifetime = Arc::new(crate::code_lifetime::CodeLifetime::managed());
+        let cache = TranslationCache::with_code_lifetime(Some(lifetime.clone()));
+        let key = machine_key_for_test(0x1000);
+        let (old, _, id) = suspended_request(&cache, key);
+        let next = lifetime
+            .register(CompiledPtr::new(0x200000 as *const u8), 64)
+            .entry();
+        assert!(cache.publish_machine(
+            key,
+            CachedBlock::Compiled { entry: next },
+            None,
+            id,
+            |_| {}
+        ));
+        let mut participant = lifetime.participant();
+        let guard = participant.enter();
+        assert!(!guard.admits(old));
+        assert!(guard.admits(next));
+        assert_eq!(cache.memory_stats().compiled_entries, 1);
+        assert!(cache
+            .spans
+            .read()
+            .unwrap()
+            .machine
+            .as_ref()
+            .unwrap()
+            .suspect
+            .units
+            .is_empty());
+        drop(guard);
+        cache.invalidate_overlapping(0, u64::MAX, || {});
+        assert_eq!(cache.memory_stats().compiled_entries, 0);
+        assert_eq!(lifetime.live_units().len(), 0);
+    }
+
+    #[test]
+    fn reactivation_wins_over_an_inflight_replacement() {
+        let lifetime = Arc::new(crate::code_lifetime::CodeLifetime::managed());
+        let cache = TranslationCache::with_code_lifetime(Some(lifetime.clone()));
+        let key = machine_key_for_test(0x1000);
+        let (old, image, id) = suspended_request(&cache, key);
+        let next = lifetime
+            .register(CompiledPtr::new(0x200000 as *const u8), 64)
+            .entry();
+        assert_eq!(
+            cache
+                .revalidate_machine_unit(
+                    &key,
+                    cache.proof_generation(),
+                    &machine_ir(key),
+                    Some(&image),
+                    |_| {}
+                )
+                .map(|entry| entry.generation()),
+            Some(old.generation())
+        );
+        assert!(!cache.publish_machine(
+            key,
+            CachedBlock::Compiled { entry: next },
+            None,
+            id,
+            |_| {}
+        ));
+        let mut participant = lifetime.participant();
+        let guard = participant.enter();
+        assert!(guard.admits(old));
+        assert!(!guard.admits(next));
+        assert_eq!(cache.memory_stats().compiled_entries, 1);
+        drop(guard);
+        cache.invalidate_overlapping(0, u64::MAX, || {});
+        assert_eq!(cache.memory_stats().compiled_entries, 0);
+        assert_eq!(lifetime.live_units().len(), 0);
+    }
+
+    #[test]
+    fn two_reactivations_share_one_publication() {
+        let lifetime = Arc::new(crate::code_lifetime::CodeLifetime::managed());
+        let cache = Arc::new(TranslationCache::with_code_lifetime(Some(lifetime.clone())));
+        let key = machine_key_for_test(0x1000);
+        let old = machine_publication(&cache, key, &[0x40, 0xeb, 0xfd]);
+        cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+        let image = cache
+            .machine_lift_image(key, cache.proof_generation(), vec![0x40, 0xeb, 0xfd])
+            .unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let old_generation = old.generation();
+        std::thread::scope(|scope| {
+            let joins: Vec<_> = (0..2)
+                .map(|_| {
+                    let barrier = barrier.clone();
+                    let cache = &cache;
+                    let image = &image;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        assert_eq!(
+                            cache
+                                .revalidate_machine_unit(
+                                    &key,
+                                    cache.proof_generation(),
+                                    &machine_ir(key),
+                                    Some(image),
+                                    |_| {}
+                                )
+                                .map(|entry| entry.generation()),
+                            Some(old_generation)
+                        );
+                    })
+                })
+                .collect();
+            for join in joins {
+                join.join().unwrap();
+            }
+        });
+        assert_eq!(cache.memory_stats().compiled_entries, 1);
+        cache.invalidate_overlapping(0, u64::MAX, || {});
+        assert_eq!(cache.memory_stats().compiled_entries, 0);
+        assert_eq!(lifetime.live_units().len(), 0);
+    }
+
+    #[test]
+    fn suspect_machine_unit_requires_a_fresh_exact_lift() {
+        let lifetime = Arc::new(crate::code_lifetime::CodeLifetime::managed());
+        let cache = TranslationCache::with_code_lifetime(Some(lifetime.clone()));
+        let key = machine_key_for_test(0x1000);
+        let ir = machine_ir(key);
+        let _owner = &ir;
+        let bytes = [0x40, 0xeb, 0xfd];
+        let entry = machine_publication(&cache, key, &bytes);
+        let slot = Arc::new(AtomicU64::new(entry.0 as u64));
+        lifetime.register_slot(&slot);
+        let mut participant = lifetime.participant();
+        let guard = participant.enter();
+        let before = cache.proof_generation();
+        cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+        assert_eq!(slot.load(Ordering::SeqCst), 0);
+        assert!(!guard.admits(entry));
+        assert!(cache.registered_machine_unit(&key).is_none());
+        assert!(
+            lifetime.retired_units().is_empty(),
+            "suspect allocation is retained"
+        );
+        drop(guard);
+        // Old lift bytes are not registered after a store, even if equal.
+        let _image_ir = cache.machine_lift_image(key, before, bytes.to_vec());
+        let _image_ir = cache.machine_lift_image(key, cache.proof_generation(), bytes.to_vec());
+        assert_eq!(
+            cache
+                .revalidate_machine_unit(
+                    &key,
+                    cache.proof_generation(),
+                    &ir,
+                    _image_ir.as_ref(),
+                    |_| {}
+                )
+                .unwrap()
+                .generation(),
+            entry.generation()
+        );
+        assert!(participant.enter().admits(entry));
+        assert_eq!(
+            slot.load(Ordering::SeqCst),
+            0,
+            "reactivation never restores old edges"
+        );
+        // A different opcode with identical extent/key must retire the old unit.
+        cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+        let _image_ir =
+            cache.machine_lift_image(key, cache.proof_generation(), vec![0x48, 0xeb, 0xfd]);
+        assert!(cache
+            .revalidate_machine_unit(
+                &key,
+                cache.proof_generation(),
+                &ir,
+                _image_ir.as_ref(),
+                |_| {}
+            )
+            .is_none());
+        assert_eq!(lifetime.retired_units().len(), 1);
+        assert!(cache
+            .spans
+            .read()
+            .unwrap()
+            .machine
+            .as_ref()
+            .unwrap()
+            .unit_bytes
+            .is_empty());
+    }
+
+    #[test]
+    fn suspect_machine_units_are_bounded_and_flushed_with_ownership() {
+        let lifetime = Arc::new(crate::code_lifetime::CodeLifetime::managed());
+        let cache = TranslationCache::with_code_lifetime(Some(lifetime.clone()));
+        #[cfg(feature = "test-hooks")]
+        crate::churn::set_on(true);
+        #[cfg(feature = "test-hooks")]
+        let mut pressure = (0u64, 0u32);
+        for index in 0..MACHINE_SUSPECT_CAP as u64 + 44 {
+            let key = machine_key_for_test(0x1000 + index * 16);
+            machine_publication(&cache, key, &[0x40, 0xeb, 0xfd]);
+            cache.invalidate_written_recorded(key.physical_pc, key.physical_pc + 1, |_| {});
+            #[cfg(feature = "test-hooks")]
+            {
+                let mut events = Vec::new();
+                crate::churn::take(&mut events);
+                for event in events {
+                    match event {
+                        crate::churn::Event::Diagnostic("suspect-pressure", "cap-evicted") => {
+                            pressure.0 += 1
+                        }
+                        crate::churn::Event::SuspectPressure(count, cap) => {
+                            pressure.1 = pressure.1.max(count);
+                            assert_eq!(cap as usize, MACHINE_SUSPECT_CAP);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            cache
+                .spans
+                .read()
+                .unwrap()
+                .machine
+                .as_ref()
+                .unwrap()
+                .suspect
+                .units
+                .len(),
+            MACHINE_SUSPECT_CAP
+        );
+        assert_eq!(lifetime.retired_units().len(), 44);
+        #[cfg(feature = "test-hooks")]
+        {
+            assert_eq!(pressure, (44, MACHINE_SUSPECT_CAP as u32));
+            crate::churn::set_on(false);
+        }
+        let oldest = machine_key_for_test(0x1000);
+        let newest = machine_key_for_test(0x1000 + (MACHINE_SUSPECT_CAP as u64 + 43) * 16);
+        let ir = machine_ir(newest);
+        let _owner = &ir;
+        let _image_ir =
+            cache.machine_lift_image(newest, cache.proof_generation(), vec![0x40, 0xeb, 0xfd]);
+        assert!(cache
+            .revalidate_machine_unit(
+                &newest,
+                cache.proof_generation(),
+                &ir,
+                _image_ir.as_ref(),
+                |_| {}
+            )
+            .is_some());
+        assert!(!cache
+            .machine
+            .get()
+            .unwrap()
+            .map
+            .read()
+            .unwrap()
+            .contains_key(&oldest));
+        cache.invalidate_overlapping(0, u64::MAX, || {});
+        assert_eq!(lifetime.retired_units().len(), MACHINE_SUSPECT_CAP + 44);
+        assert!(cache.machine.get().unwrap().map.read().unwrap().is_empty());
+        let spans = cache.spans.read().unwrap();
+        let machine = spans.machine.as_ref().unwrap();
+        assert!(machine.suspect.units.is_empty() && machine.unit_bytes.is_empty());
+        assert!(cache
+            .memory_counts
+            .iter()
+            .take(3)
+            .all(|n| n.load(Ordering::Relaxed) == 0));
+    }
+
+    #[test]
+    fn a_machine_request_stored_to_is_still_cancelled() {
+        let cache = TranslationCache::new();
+        let key = machine_key_for_test(0x1000);
+        let ir = machine_ir(key);
+        let _owner = &ir;
+        let _image_ir =
+            cache.machine_lift_image(key, cache.proof_generation(), vec![0x40, 0xeb, 0xfd]);
+        let id = cache
+            .begin_machine_tier_up(
+                key,
+                cache.proof_generation(),
+                vec![(0x1000, 3)],
+                _image_ir.as_ref(),
+                |_| {},
+            )
+            .unwrap();
+        cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+        assert!(!cache.publish_machine(key, compiled(), None, id, |_| {}));
+        let spans = cache.spans.read().unwrap();
+        let machine = spans.machine.as_ref().unwrap();
+        assert!(machine.pending_bytes.is_empty() && machine.unit_bytes.is_empty());
+    }
+    #[test]
+    fn a_suspect_is_released_on_unmap_and_code_lifetime_reset() {
+        for reset in [false, true] {
+            let lifetime = Arc::new(crate::code_lifetime::CodeLifetime::managed());
+            let cache = TranslationCache::with_code_lifetime(Some(lifetime.clone()));
+            let key = machine_key_for_test(0x1000);
+            machine_publication(&cache, key, &[0x40, 0xeb, 0xfd]);
+            cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+            assert!(lifetime.retired_units().is_empty());
+            if reset {
+                // SAFETY: no participant executes this synthetic allocation.
+                unsafe { lifetime.retire_all() };
+                assert!(cache.reconcile_code_lifetime(
+                    Arc::new(crate::code_lifetime::CodeLifetime::managed()),
+                    |_| {}
+                ));
+            } else {
+                cache.invalidate_overlapping(0x1000, 0x2000, || {});
+            }
+            assert_eq!(lifetime.retired_units().len(), 1);
+            assert!(cache.machine.get().unwrap().map.read().unwrap().is_empty());
+            assert!(cache
+                .memory_counts
+                .iter()
+                .take(3)
+                .all(|n| n.load(Ordering::Relaxed) == 0));
+        }
+    }
+
+    #[test]
+    fn repeated_stores_to_a_suspect_need_no_further_unit_invalidation() {
+        let lifetime = Arc::new(crate::code_lifetime::CodeLifetime::managed());
+        let cache = TranslationCache::with_code_lifetime(Some(lifetime.clone()));
+        let key = machine_key_for_test(0x1000);
+        let ir = machine_ir(key);
+        let _owner = &ir;
+        let entry = machine_publication(&cache, key, &[0x40, 0xeb, 0xfd]);
+        cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+        let epoch = cache.epoch();
+        let invalidated = cache.invalidated_blocks();
+        for _ in 0..200 {
+            cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+        }
+        assert_eq!(cache.epoch(), epoch);
+        assert_eq!(cache.invalidated_blocks(), invalidated);
+        let _image_ir =
+            cache.machine_lift_image(key, cache.proof_generation(), vec![0x40, 0xeb, 0xfd]);
+        assert_eq!(
+            cache
+                .revalidate_machine_unit(
+                    &key,
+                    cache.proof_generation(),
+                    &ir,
+                    _image_ir.as_ref(),
+                    |_| {}
+                )
+                .unwrap()
+                .generation(),
+            entry.generation()
+        );
+        let spans = cache.spans.read().unwrap();
+        let machine = spans.machine.as_ref().unwrap();
+        let bytes: usize = machine
+            .pending_bytes
+            .values()
+            .chain(machine.unit_bytes.values())
+            .map(|b| b.weight())
+            .sum();
+        assert_eq!(machine.snapshot_bytes, bytes as u64);
+    }
+    #[test]
+    fn simultaneous_lifts_keep_their_own_source_snapshots() {
+        let lifetime = Arc::new(crate::code_lifetime::CodeLifetime::managed());
+        let cache = TranslationCache::with_code_lifetime(Some(lifetime.clone()));
+        let key = machine_key_for_test(0x1000);
+        let a = machine_ir(key);
+        let _owner = &a;
+        let b = machine_ir(key);
+        let _owner = &b;
+        let generation = cache.proof_generation();
+        let _image_a = cache.machine_lift_image(key, generation, vec![0x40, 0xeb, 0xfd]);
+        let _image_b = cache.machine_lift_image(key, generation, vec![0x48, 0xeb, 0xfd]);
+        let request = cache
+            .begin_machine_tier_up(
+                key,
+                generation,
+                vec![(0x1000, 3)],
+                _image_a.as_ref(),
+                |_| {},
+            )
+            .unwrap();
+        let entry = lifetime
+            .register(CompiledPtr::new(0x100000 as *const u8), 64)
+            .entry();
+        assert!(cache.publish_machine(key, CachedBlock::Compiled { entry }, None, request, |_| {}));
+        cache.machine_request(request);
+        cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+        let c = machine_ir(key);
+        let _image_c =
+            cache.machine_lift_image(key, cache.proof_generation(), vec![0x48, 0xeb, 0xfd]);
+        assert!(
+            cache
+                .revalidate_machine_unit(
+                    &key,
+                    cache.proof_generation(),
+                    &c,
+                    _image_c.as_ref(),
+                    |_| {}
+                )
+                .is_none(),
+            "unit A must not have acquired lift B's bytes"
+        );
+        assert_eq!(lifetime.retired_units().len(), 1);
+    }
+
+    #[test]
+    fn a_reconciled_lift_keeps_its_bytes_across_disjoint_stores() {
+        let lifetime = Arc::new(crate::code_lifetime::CodeLifetime::managed());
+        let cache = TranslationCache::with_code_lifetime(Some(lifetime.clone()));
+        let key = machine_key_for_test(0x1000);
+        let a = machine_ir(key);
+        let _owner = &a;
+        let bytes = vec![0x40, 0xeb, 0xfd];
+        let _image_a = cache.machine_lift_image(key, cache.proof_generation(), bytes.clone());
+        for _ in 0..50 {
+            cache.invalidate_written_recorded(0x1800, 0x1801, |_| {});
+        }
+        // The owning proof retained this IR across the disjoint writes.
+        _image_a
+            .as_ref()
+            .unwrap()
+            .reconcile(cache.proof_generation());
+        let request = cache
+            .begin_machine_tier_up(
+                key,
+                cache.proof_generation(),
+                vec![(0x1000, 3)],
+                _image_a.as_ref(),
+                |_| {},
+            )
+            .unwrap();
+        let entry = lifetime
+            .register(CompiledPtr::new(0x100000 as *const u8), 64)
+            .entry();
+        assert!(cache.publish_machine(key, CachedBlock::Compiled { entry }, None, request, |_| {}));
+        cache.machine_request(request);
+        cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+        let b = machine_ir(key);
+        let _owner = &b;
+        let _image_b = cache.machine_lift_image(key, cache.proof_generation(), bytes);
+        assert_eq!(
+            cache
+                .revalidate_machine_unit(
+                    &key,
+                    cache.proof_generation(),
+                    &b,
+                    _image_b.as_ref(),
+                    |_| {}
+                )
+                .unwrap()
+                .generation(),
+            entry.generation()
+        );
+        assert!(lifetime.retired_units().is_empty());
+    }
+    #[test]
+    fn a_live_machine_lookup_requires_the_reconciled_image() {
+        let cache = TranslationCache::new();
+        let key = machine_key_for_test(0x1000);
+        let entry = machine_publication(&cache, key, &[0x40, 0xeb, 0xfd]);
+        let original = cache.proof_generation();
+        let image = cache
+            .machine_lift_image(key, original, vec![0x40, 0xeb, 0xfd])
+            .unwrap();
+        cache.invalidate_written_recorded(0x1800, 0x1801, |_| {});
+        let generation = cache.proof_generation();
+        assert!(cache.machine_unit(&key, generation, &image).is_none());
+        image.reconcile(generation);
+        assert_eq!(image.generation, original);
+        assert_eq!(
+            cache
+                .machine_unit(&key, generation, &image)
+                .unwrap()
+                .generation(),
+            entry.generation()
+        );
+        let mut other = key;
+        other.model_semantics_id += 1;
+        let other = cache
+            .machine_lift_image(other, generation, vec![0x40, 0xeb, 0xfd])
+            .unwrap();
+        assert!(cache.machine_unit(&key, generation, &other).is_none());
+    }
+
+    #[test]
+    fn a_request_cannot_claim_an_image_from_before_an_unseen_store() {
+        let cache = TranslationCache::new();
+        let key = machine_key_for_test(0x1000);
+        let image = cache.machine_lift_image(key, cache.proof_generation(), vec![0x40, 0xeb, 0xfd]);
+        cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+        assert!(matches!(
+            cache.begin_machine_tier_up(
+                key,
+                cache.proof_generation(),
+                vec![(0x1000, 3)],
+                image.as_ref(),
+                |_| {}
+            ),
+            Err(Unclaimed::Generation)
+        ));
+        assert!(cache
+            .spans
+            .read()
+            .unwrap()
+            .machine
+            .as_ref()
+            .unwrap()
+            .pending
+            .is_empty());
+    }
+
+    #[test]
+    fn a_raced_revalidation_keeps_the_suspect_until_a_fresh_retry() {
+        let lifetime = Arc::new(crate::code_lifetime::CodeLifetime::managed());
+        let cache = TranslationCache::with_code_lifetime(Some(lifetime.clone()));
+        let key = machine_key_for_test(0x1000);
+        machine_publication(&cache, key, &[0x40, 0xeb, 0xfd]);
+        cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+        let ir = machine_ir(key);
+        let _owner = &ir;
+        let generation = cache.proof_generation();
+        let _image_ir = cache.machine_lift_image(key, generation, vec![0x40, 0xeb, 0xfd]);
+        cache.invalidate_written_recorded(0x1800, 0x1801, |_| {});
+        assert!(cache
+            .revalidate_machine_unit(&key, generation, &ir, _image_ir.as_ref(), |_| {})
+            .is_none());
+        assert!(lifetime.retired_units().is_empty());
+        assert!(cache
+            .machine
+            .get()
+            .unwrap()
+            .map
+            .read()
+            .unwrap()
+            .contains_key(&key));
+        let fresh = cache.machine_lift_image(key, cache.proof_generation(), vec![0x48, 0xeb, 0xfd]);
+        assert!(cache
+            .revalidate_machine_unit(&key, cache.proof_generation(), &ir, fresh.as_ref(), |_| {})
+            .is_none());
+        assert_eq!(lifetime.retired_units().len(), 1);
+        machine_publication(&cache, key, &[0x48, 0xeb, 0xfd]);
+        assert!(cache.registered_machine_unit(&key).is_some());
+    }
+
+    #[test]
+    fn a_current_lookup_cannot_reuse_a_pre_store_lift_image() {
+        let lifetime = Arc::new(crate::code_lifetime::CodeLifetime::managed());
+        let cache = TranslationCache::with_code_lifetime(Some(lifetime.clone()));
+        let key = machine_key_for_test(0x1000);
+        machine_publication(&cache, key, &[0x40, 0xeb, 0xfd]);
+        let ir = machine_ir(key);
+        let _owner = &ir;
+        let _image_ir =
+            cache.machine_lift_image(key, cache.proof_generation(), vec![0x40, 0xeb, 0xfd]);
+        cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+        // The lookup samples the new generation, but this exact IR read before
+        // the store. Equality of its stale snapshot cannot license entry.
+        assert!(cache
+            .revalidate_machine_unit(
+                &key,
+                cache.proof_generation(),
+                &ir,
+                _image_ir.as_ref(),
+                |_| {}
+            )
+            .is_none());
+        assert!(lifetime.retired_units().is_empty());
+        assert_eq!(cache.memory_stats().compiled_entries, 1);
+    }
+
+    #[test]
+    fn a_busy_retry_keeps_the_original_lift_image() {
+        let cache = TranslationCache::new();
+        let mem = crate::Memory::new(crate::MemoryModel::Flat { size: 0x4000 });
+        let key = machine_key_for_test(0x1000);
+        let ir = machine_ir(key);
+        let _owner = &ir;
+        let bytes = vec![0x40, 0xeb, 0xfd];
+        let _image_ir = cache.machine_lift_image(key, cache.proof_generation(), bytes.clone());
+        for _ in 0..3 {
+            let id = cache
+                .begin_machine_tier_up(
+                    key,
+                    cache.proof_generation(),
+                    vec![(0x1000, 3)],
+                    _image_ir.as_ref(),
+                    |_| {},
+                )
+                .unwrap();
+            cache.machine_request(id);
+            cache.abandon_machine_tier_up(key, &mem);
+        }
+        let id = cache
+            .begin_machine_tier_up(
+                key,
+                cache.proof_generation(),
+                vec![(0x1000, 3)],
+                _image_ir.as_ref(),
+                |_| {},
+            )
+            .unwrap();
+        let entry = cache
+            .code_lifetime()
+            .register(CompiledPtr::new(0x100000 as *const u8), 64)
+            .entry();
+        assert!(cache.publish_machine(key, CachedBlock::Compiled { entry }, None, id, |_| {}));
+        assert_eq!(
+            &**cache
+                .spans
+                .read()
+                .unwrap()
+                .machine
+                .as_ref()
+                .unwrap()
+                .unit_bytes[&key],
+            bytes
+        );
+        cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+        assert!(cache
+            .spans
+            .read()
+            .unwrap()
+            .machine
+            .as_ref()
+            .unwrap()
+            .suspect
+            .units
+            .contains_key(&key));
+    }
+
+    #[test]
+    fn publication_can_replace_a_suspect_missed_by_lookup() {
+        let lifetime = Arc::new(crate::code_lifetime::CodeLifetime::managed());
+        let cache = TranslationCache::with_code_lifetime(Some(lifetime.clone()));
+        let key = machine_key_for_test(0x1000);
+        machine_publication(&cache, key, &[0x40, 0xeb, 0xfd]);
+        cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+        let ir = machine_ir(key);
+        let _owner = &ir;
+        let _image_ir =
+            cache.machine_lift_image(key, cache.proof_generation(), vec![0x48, 0xeb, 0xfd]);
+        let id = cache
+            .begin_machine_tier_up(
+                key,
+                cache.proof_generation(),
+                vec![(0x1000, 3)],
+                _image_ir.as_ref(),
+                |_| {},
+            )
+            .unwrap();
+        let entry = lifetime
+            .register(CompiledPtr::new(0x200000 as *const u8), 64)
+            .entry();
+        assert!(cache.publish_machine(key, CachedBlock::Compiled { entry }, None, id, |_| {}));
+        assert_eq!(
+            cache.registered_machine_unit(&key).unwrap().generation(),
+            entry.generation()
+        );
+        assert_eq!(lifetime.retired_units().len(), 1);
+    }
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn churn_diagnostics_distinguish_missing_images_and_comparisons() {
+        crate::churn::set_on(true);
+        let mut events = Vec::new();
+        crate::churn::take(&mut events);
+        events.clear();
+        let cache = TranslationCache::with_code_lifetime(Some(Arc::new(
+            crate::code_lifetime::CodeLifetime::managed(),
+        )));
+        let key = machine_key_for_test(0x1000);
+        let ir = machine_ir(key);
+        let _owner = &ir;
+        let mut captured_key = key;
+        captured_key.model_semantics_id ^= 1;
+        let _image_ir = cache.machine_lift_image(
+            captured_key,
+            cache.proof_generation(),
+            vec![0x40, 0xeb, 0xfd],
+        );
+        let id = cache
+            .begin_machine_tier_up(
+                key,
+                cache.proof_generation(),
+                vec![(0x1000, 3)],
+                _image_ir.as_ref(),
+                |_| {},
+            )
+            .unwrap();
+        let entry = cache
+            .code_lifetime()
+            .register(CompiledPtr::new(0x100000 as *const u8), 64)
+            .entry();
+        assert!(cache.publish_machine(key, CachedBlock::Compiled { entry }, None, id, |_| {}));
+        cache.machine_request(id);
+        cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+        assert!(cache.registered_machine_unit(&key).is_none());
+        machine_publication(&cache, key, &[0x40, 0xeb, 0xfd]);
+        cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+        let _image_ir =
+            cache.machine_lift_image(key, cache.proof_generation(), vec![0x48, 0xeb, 0xfd]);
+        assert!(cache
+            .revalidate_machine_unit(
+                &key,
+                cache.proof_generation(),
+                &ir,
+                _image_ir.as_ref(),
+                |_| {}
+            )
+            .is_none());
+        crate::churn::take(&mut events);
+        crate::churn::set_on(false);
+        let mut census = crate::churn::ChurnCensus::default();
+        census.ingest(&mut events, 0, |_, _| false);
+        for (name, count) in [
+            ("image/request/extent-key-mismatch", 1),
+            ("image/key/model", 1),
+            ("suspect-rejected/no-image", 1),
+            ("suspect/no-image/extent-key-mismatch", 1),
+            ("image/request/attached", 1),
+            ("reactivate/bytes-differ", 1),
+        ] {
+            assert_eq!(census.diagnostics.get(name), Some(&count), "{name}");
+        }
+        assert_eq!(census.first_differing_offsets.get(&0), Some(&1));
+        assert!(census
+            .report(0, 0)
+            .contains("diagnostic suspect-rejected/suspend-refused: 0"));
     }
 }

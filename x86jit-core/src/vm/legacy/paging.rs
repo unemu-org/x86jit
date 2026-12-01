@@ -225,6 +225,16 @@ struct Recent {
 }
 
 impl State {
+    #[cold]
+    pub(super) fn prepare_images(&mut self, vm: &Vm) {
+        // A compiling run cannot capture bytes for IR decoded before it.
+        self.blocks.reset(vm.cache.proof_generation(), why!(First));
+    }
+
+    pub(super) fn image(&self, ir: &Arc<IrBlock>) -> Option<Arc<crate::cache::MachineLiftImage>> {
+        self.blocks.image(ir)
+    }
+
     /// Test-only (the churn census): whether a proof's registered bytes
     /// overlap `[lo, hi)`.
     #[cfg(feature = "test-hooks")]
@@ -886,7 +896,10 @@ impl State {
             // walks replace a fetched entry revalidates on its first hit.
             let validated = self.tlb.get_mut().generation;
             let baked = self.baked(cpu, context.segment_class);
-            let (ir, sources, pages) = with_lift_scratch(|scratch| {
+            let capturing = super::compiled::capture_context(vm.machine_compile_requested, context)
+                && vm.cache.machine_capture_wanted(bus.unwrap_or(u64::MAX))
+                && super::compiled::captures(vm);
+            let (ir, sources, pages, bytes) = with_lift_scratch(|scratch| {
                 lift(
                     vm,
                     cpu,
@@ -897,6 +910,7 @@ impl State {
                     ordinary,
                     baked,
                     &mut live,
+                    capturing,
                     scratch,
                 )
             })
@@ -984,8 +998,23 @@ impl State {
                 }
                 continue;
             }
+            let image = if capturing {
+                super::compiled::capture_lift(
+                    vm,
+                    cpu,
+                    context,
+                    super::compiled::machine_model_id(Some(model), context.generation),
+                    &ir,
+                    bus,
+                    generation,
+                    bytes,
+                )
+            } else {
+                None
+            };
             let lanes = ordinary.then(|| crate::interp::legacy::paging::lanes(&ir));
-            let weight = super::flat32::weight(&ir, &key, &sources)
+            let weight = image.as_ref().map_or(0, |i| i.weight())
+                + super::flat32::weight(&ir, &key, &sources)
                 + lanes
                     .as_ref()
                     .map_or(0, |l| l.len() * std::mem::size_of::<Insn>());
@@ -999,7 +1028,7 @@ impl State {
                         Arc::strong_count(&proof.ir) > 1
                     });
             }
-            self.blocks.insert(
+            self.blocks.insert_image(
                 key,
                 Proof {
                     ir: ir.clone(),
@@ -1012,6 +1041,7 @@ impl State {
                 },
                 &sources,
                 weight,
+                image.map(|image| (Arc::as_ptr(&ir) as usize, image)),
             );
             self.last = Some((Arc::as_ptr(&ir) as usize, self.blocks.version()));
             let version = self.blocks.version();
@@ -1053,8 +1083,34 @@ fn ordinary_context(context: MachineContext) -> bool {
 
 // Decision-27 order 2: use the singleton fetch boundary for every required
 // instruction, retaining one TLB token and physical publication for the block.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn lift(
+    vm: &Vm,
+    cpu: &CpuState,
+    context: MachineContext,
+    source: &crate::memory::LiftSource<'_>,
+    walk_wrote: &Cell<bool>,
+    tlb: &std::cell::RefCell<crate::interp::legacy::paging::Tlb>,
+    blocks: bool,
+    baked: u8,
+    live: &mut super::live::Plan,
+    enabled: bool,
+    scratch: &mut Vec<IrOp>,
+) -> Result<Lifted, Exit> {
+    if enabled {
+        lift_body::<true>(
+            vm, cpu, context, source, walk_wrote, tlb, blocks, baked, live, scratch,
+        )
+    } else {
+        lift_body::<false>(
+            vm, cpu, context, source, walk_wrote, tlb, blocks, baked, live, scratch,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lift_body<const CAPTURE: bool>(
     vm: &Vm,
     cpu: &CpuState,
     context: MachineContext,
@@ -1074,16 +1130,17 @@ fn lift(
     let mut sources = Vec::new();
     let mut pages = Vec::new();
     let mut reloaded = 0;
+    let mut snapshot = Vec::new();
     loop {
         if cursor.rip + 15 > page_end {
             if let Some(block) = block.take() {
-                return Ok((block, sources, pages));
+                return Ok((block, sources, pages, snapshot));
             }
         }
         let fetched = fetch(vm, &mut cursor, context, source, walk_wrote, tlb);
         let (bytes, spans, fetched_pages, decoded) = match fetched {
             Ok(fetched) => fetched,
-            Err(exit) => return block.map(|b| (b, sources, pages)).ok_or(exit),
+            Err(exit) => return block.map(|b| (b, sources, pages, snapshot)).ok_or(exit),
         };
         // Each byte's bus address, as this fetch translated it.
         let bus = |offset: u32| {
@@ -1114,7 +1171,7 @@ fn lift(
             Ok(ir) => ir,
             Err(error) => {
                 return block
-                    .map(|b| (b, sources, pages))
+                    .map(|b| (b, sources, pages, snapshot))
                     .ok_or_else(|| direct_refusal(&cursor, error))
             }
         };
@@ -1124,7 +1181,7 @@ fn lift(
             && crate::interp::legacy::flat32_ordinary(&instruction);
         if !ordinary {
             if let Some(block) = block.take() {
-                return Ok((block, sources, pages));
+                return Ok((block, sources, pages, snapshot));
             }
         }
         sources.extend(spans);
@@ -1145,6 +1202,9 @@ fn lift(
             )
             .decode()
         });
+        if CAPTURE {
+            snapshot.extend_from_slice(&bytes[..instruction.guest_len as usize]);
+        }
         cursor.rip += u64::from(instruction.guest_len);
         reloaded = loads;
         if let Some(block) = &mut block {
@@ -1161,14 +1221,14 @@ fn lift(
             || cursor.rip >= page_end
             || block.as_ref().unwrap().icount == 32
         {
-            return Ok((block.unwrap(), sources, pages));
+            return Ok((block.unwrap(), sources, pages, snapshot));
         }
     }
 }
 
 /// A lifted block, its ordered bus spans and its code pages: each page's
 /// first fetched byte, linear and as translated (`Proof::pages`).
-type Lifted = (IrBlock, Vec<(u64, u32)>, Vec<(u32, u64)>);
+type Lifted = (IrBlock, Vec<(u64, u32)>, Vec<(u32, u64)>, Vec<u8>);
 type Fetched = (
     InstructionBytes,
     Vec<(u64, u32)>,

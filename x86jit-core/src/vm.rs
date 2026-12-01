@@ -1704,6 +1704,8 @@ impl Vm {
         // cache; MMIO regions are set up rarely (usually before execution), making
         // this near-free. `unmap` handles the shrinking case.
         if kind == RegionKind::Trap {
+            #[cfg(feature = "test-hooks")]
+            let _scope = crate::churn::Scope::enter("map");
             self.cache.invalidate_overlapping(0, u64::MAX, || {
                 self.mem.clear_all_code_pages();
             });
@@ -1741,6 +1743,8 @@ impl Vm {
     }
 
     pub fn unmap(&mut self, guest_addr: u64, size: usize) -> Result<(), MapError> {
+        #[cfg(feature = "test-hooks")]
+        let _scope = crate::churn::Scope::enter("map");
         if self.device_mapping_busy(guest_addr, size) {
             return Err(MapError::DeviceBusy);
         }
@@ -1843,7 +1847,13 @@ impl Vm {
     #[cold]
     #[inline(never)]
     fn invalidate_noted<const RECORD: bool>(&self, dirty: &[(u64, u64)]) -> bool {
-        self.invalidate_ranges::<RECORD, true>(dirty)
+        let before = self.cache.invalidated_blocks();
+        let invalidated = self.invalidate_ranges::<RECORD, true>(dirty);
+        if self.cache.invalidated_blocks() != before && crate::churn::scope() != "dispatcher-drain"
+        {
+            crate::churn::diagnostic("demotion", "drop-drained-outside-dispatcher");
+        }
+        invalidated
     }
 
     /// Drop what the written ranges `dirty` overlap; with `NOTE`, note each
@@ -3808,6 +3818,11 @@ impl Vcpu {
         options: StepOptions,
         devices: &mut device::Run<'_>,
     ) -> Result<StepRun, StepRunError> {
+        #[cfg(feature = "test-hooks")]
+        if KIND != MACHINE_DISPATCH || !vm.machine_compile_requested {
+            // A reference run on this thread must not feed another vCPU's census.
+            crate::churn::set_on(false);
+        }
         if KIND == ALIAS_DISPATCH && STEPPED && budget == Some(0) {
             self.time_run
                 .enter(&self.time_record, vm.time_enabled, &mut self.time_outside);

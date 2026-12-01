@@ -88,3 +88,5 @@ mod machine_sparse;
 mod machine_system_ops;
 mod machine_tier_stream;
 mod machine_unit_metadata;
+
+mod machine_rewrite_churn;

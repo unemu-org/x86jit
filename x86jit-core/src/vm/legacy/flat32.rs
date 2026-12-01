@@ -63,8 +63,15 @@ impl Execution {
                 return Ok((retry.ir.clone(), retry.walk));
             }
         }
-        self.flat32
-            .resolve(vm, cpu, context, key, exit_word, &mut self.links)
+        self.flat32.resolve(
+            vm,
+            cpu,
+            context,
+            super::compiled::machine_model_id(Some(model), context.generation),
+            key,
+            exit_word,
+            &mut self.links,
+        )
     }
 }
 
@@ -114,6 +121,16 @@ pub(super) struct State {
 }
 
 impl State {
+    #[cold]
+    pub(super) fn prepare_images(&mut self, vm: &Vm) {
+        // A compiling run cannot capture bytes for IR decoded before it.
+        self.blocks.reset(vm.cache.proof_generation(), why!(First));
+    }
+
+    pub(super) fn image(&self, ir: &Arc<IrBlock>) -> Option<Arc<crate::cache::MachineLiftImage>> {
+        self.blocks.image(ir)
+    }
+
     /// Test-only (the churn census): whether a proof's registered bytes
     /// overlap `[lo, hi)`.
     #[cfg(feature = "test-hooks")]
@@ -151,11 +168,13 @@ impl State {
 
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve(
         &mut self,
         vm: &Vm,
         cpu: &CpuState,
         context: MachineContext,
+        model: super::compiled::MachineModelId,
         key: LegacyBlockKey,
         exit_word: &AtomicU64,
         links: &mut super::links::Links,
@@ -200,8 +219,26 @@ impl State {
             let source = crate::memory::LiftSource::new(&vm.mem);
             let permit = vm.mem.fetch_permit();
             let mut live = super::live::Plan::default();
-            let (ir, proved_ordinary) =
-                with_lift_scratch(|scratch| lift(vm, cpu, context, &source, &mut live, scratch))?;
+            let capturing = super::compiled::capture_context(vm.machine_compile_requested, context)
+                && vm.cache.machine_capture_wanted(
+                    crate::legacy::physical_span(
+                        cpu,
+                        crate::legacy::physical_mask(context.generation),
+                        u64::from(key.linear_fetch),
+                        1,
+                    )
+                    .0,
+                )
+                && super::compiled::captures(vm);
+            let (ir, proved_ordinary, bytes) = if capturing {
+                with_lift_scratch(|scratch| {
+                    lift::<true>(vm, cpu, context, &source, &mut live, scratch)
+                })?
+            } else {
+                with_lift_scratch(|scratch| {
+                    lift::<false>(vm, cpu, context, &source, &mut live, scratch)
+                })?
+            };
             debug_assert_eq!(proved_ordinary, ordinary(&ir, context));
             if !source.validate() || permit.as_ref().is_some_and(|p| !p.is_current()) {
                 #[cfg(feature = "test-hooks")]
@@ -288,7 +325,23 @@ impl State {
             let mut ir = ir;
             // The lift's spare capacity would count against the budget.
             ir.ops.shrink_to_fit();
-            let weight = weight(&ir, &key, sources);
+            let link_exit = super::links::link_exit(&ir);
+            let ir = Arc::new(IrBlock { link_exit, ..ir });
+            let image = if capturing {
+                super::compiled::capture_lift(
+                    vm,
+                    cpu,
+                    context,
+                    model,
+                    &ir,
+                    sources.first().unwrap().0,
+                    generation,
+                    bytes,
+                )
+            } else {
+                None
+            };
+            let weight = weight(&ir, &key, sources) + image.as_ref().map_or(0, |i| i.weight());
             if self
                 .blocks
                 .make_room(MAX_PROOFS, MAX_PROOF_BYTES, weight, why!(Bound), |proof| {
@@ -300,9 +353,7 @@ impl State {
                 // and count them as hot at the next sweep.
                 links.drop_path(super::links::LinkPath::Flat);
             }
-            let link_exit = super::links::link_exit(&ir);
-            let ir = Arc::new(IrBlock { link_exit, ..ir });
-            self.blocks.insert(
+            self.blocks.insert_image(
                 key,
                 Proof {
                     ir: ir.clone(),
@@ -312,6 +363,7 @@ impl State {
                 },
                 sources,
                 weight,
+                image.map(|image| (Arc::as_ptr(&ir) as usize, image)),
             );
             self.last = Some((Arc::as_ptr(&ir) as usize, self.blocks.version()));
             return Ok((ir, walk));
@@ -319,14 +371,14 @@ impl State {
     }
 }
 
-fn lift(
+fn lift<const CAPTURE: bool>(
     vm: &Vm,
     cpu: &CpuState,
     context: MachineContext,
     source: &crate::memory::LiftSource<'_>,
     live: &mut super::live::Plan,
     scratch: &mut Vec<IrOp>,
-) -> Result<(IrBlock, bool), Exit> {
+) -> Result<(IrBlock, bool, Vec<u8>), Exit> {
     let mut ip = cpu.rip;
     let mut block: Option<IrBlock> = None;
     // A block never crosses a linear page; a straddling first instruction
@@ -334,13 +386,15 @@ fn lift(
     let linear = cpu.legacy.segments[0].base.wrapping_add(ip as u32);
     let page_end = ip + (4096 - u64::from(linear & 4095));
     let mut reloaded = 0;
+    let mut snapshot = Vec::new();
+
     loop {
         // Do not speculatively fetch a successor across this page. A first
         // instruction may straddle and is fetched incrementally as Checked.
         if ip != cpu.rip && ip + 15 > page_end {
-            return Ok((block.unwrap(), true));
+            return Ok((block.unwrap(), true, snapshot));
         }
-        let snapshot = crate::legacy::access(
+        let fetched = crate::legacy::access(
             cpu,
             context.generation,
             SegmentId::Cs,
@@ -359,12 +413,12 @@ fn lift(
             .0;
             fetch_snapshot(vm, cpu, context, ip, bus, source)
         });
-        let (bytes, decoded) = if let Some((bytes, insn)) = snapshot {
+        let (bytes, decoded) = if let Some((bytes, insn)) = fetched {
             (bytes, Some(insn))
         } else {
             match fetch_watched(vm, cpu, context, ip, Some(source), &[]) {
                 Ok(bytes) => (InstructionBytes::new(&bytes), None),
-                Err(exit) => return block.map(|ir| (ir, true)).ok_or(exit),
+                Err(exit) => return block.map(|ir| (ir, true, snapshot)).ok_or(exit),
             }
         };
         // Each byte's bus address, as fetch and the registered sources use it.
@@ -399,7 +453,7 @@ fn lift(
             Ok(ir) => ir,
             Err(error) => {
                 return block
-                    .map(|ir| (ir, true))
+                    .map(|ir| (ir, true, snapshot))
                     .ok_or_else(|| direct_refusal(cpu, error))
             }
         };
@@ -407,7 +461,7 @@ fn lift(
         let ordinary = ordinary(&instruction, context);
         if !ordinary || ip + u64::from(instruction.guest_len) > page_end {
             if let Some(block) = block.take() {
-                return Ok((block, true));
+                return Ok((block, true, snapshot));
             }
         }
         let insn = decoded.unwrap_or_else(|| {
@@ -419,6 +473,9 @@ fn lift(
             )
             .decode()
         });
+        if CAPTURE {
+            snapshot.extend_from_slice(&bytes[..instruction.guest_len as usize]);
+        }
         ip += u64::from(instruction.guest_len);
         reloaded = loads;
         if let Some(block) = &mut block {
@@ -436,7 +493,7 @@ fn lift(
             || ip >= page_end
             || block.as_ref().unwrap().icount == 32
         {
-            return Ok((block.unwrap(), ordinary));
+            return Ok((block.unwrap(), ordinary, snapshot));
         }
     }
 }

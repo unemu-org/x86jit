@@ -135,6 +135,16 @@ pub(super) struct Links {
 }
 
 impl Links {
+    #[cold]
+    pub(super) fn flat_proves(&self, ir: &Arc<IrBlock>, version: u64, generation: u64) -> bool {
+        self.slots.iter().flatten().any(|link| {
+            link.path == LinkPath::Flat
+                && link.identity[1] == version
+                && link.generation == generation
+                && Arc::ptr_eq(&link.ir, ir)
+        })
+    }
+
     /// A new run: no earlier link matches its tag.
     pub(super) fn begin_run(&mut self, protected: bool) {
         self.run += 1;

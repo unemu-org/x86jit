@@ -910,6 +910,11 @@ pub(super) struct State {
 
 /// The state only a run that compiles uses.
 pub(super) struct Compiling {
+    pub(super) images_enabled: bool,
+    // A requested Direct memo can outlive its shared proof after a flush.
+    // These strong pairs retain that IR's image until the next run or reset;
+    // lookup still requires a current registered proof.
+    direct_images: Vec<(Arc<IrBlock>, Arc<crate::cache::MachineLiftImage>)>,
     pub(super) counters: MachineJitCounters,
     memo: Box<[Option<Slot>]>,
     /// Slots that memo conflicts evicted (`save_victim`), allocated at the
@@ -964,6 +969,8 @@ const DIRECT_SUFFIXES: usize = 16;
 impl Default for Compiling {
     fn default() -> Self {
         Self {
+            images_enabled: false,
+            direct_images: Vec::new(),
             counters: MachineJitCounters::default(),
             memo: (0..MEMO).map(|_| None).collect(),
             victims: None,
@@ -990,6 +997,10 @@ impl Default for Compiling {
 }
 
 impl Compiling {
+    #[cold]
+    pub(super) fn clear_direct_images(&mut self) {
+        self.direct_images.clear();
+    }
     /// The suffix of the real-mode Direct block `ir` from its instruction
     /// `c` (decision-34, J5d): its ops from that instruction's marker, the
     /// block's own temporaries (each instruction defines the temporaries it
@@ -1031,6 +1042,23 @@ impl Compiling {
     /// code page `page` (decision-27 §2.5).
     #[cold]
     pub(super) fn note_code_drop(&mut self, page: u64, retired: u64) {
+        #[cfg(feature = "test-hooks")]
+        if crate::churn::on() {
+            crate::churn::diagnostic("demotion", "noticing-called");
+            if crate::churn::on() {
+                crate::churn::note(crate::churn::Event::HintPage(page));
+            }
+            if !self
+                .hot_pages
+                .iter()
+                .any(|p| p.drops != 0 && p.page == page)
+            {
+                crate::churn::diagnostic("demotion", "list-new");
+                if self.hot_pages.iter().all(|p| p.drops != 0) {
+                    crate::churn::diagnostic("demotion", "list-full-evicted");
+                }
+            }
+        }
         let index = self
             .hot_pages
             .iter()
@@ -1041,6 +1069,12 @@ impl Compiling {
                     .unwrap()
             });
         let hot = &mut self.hot_pages[index];
+        #[cfg(feature = "test-hooks")]
+        let was_demoted = hot.demoted && hot.page == page;
+        #[cfg(feature = "test-hooks")]
+        if hot.drops != 0 && retired.saturating_sub(hot.first) >= DEMOTION_WINDOW {
+            crate::churn::diagnostic("demotion", "window-reset");
+        }
         if hot.drops == 0
             || hot.page != page
             || retired.saturating_sub(hot.first) >= DEMOTION_WINDOW
@@ -1056,6 +1090,10 @@ impl Compiling {
         hot.drops += 1;
         hot.last = retired;
         hot.demoted |= hot.drops >= 2;
+        #[cfg(feature = "test-hooks")]
+        if hot.demoted && !was_demoted {
+            crate::churn::diagnostic("demotion", "became-demoted");
+        }
     }
 
     /// Whether `page` is demoted: it stays interpreted.
@@ -1065,11 +1103,30 @@ impl Compiling {
             .iter_mut()
             .find(|p| p.demoted && p.page == page)
         else {
+            #[cfg(feature = "test-hooks")]
+            if crate::churn::on() {
+                crate::churn::diagnostic(
+                    "demotion",
+                    if self
+                        .hot_pages
+                        .iter()
+                        .any(|p| p.drops != 0 && p.page == page)
+                    {
+                        "query-not-demoted"
+                    } else {
+                        "query-page-not-listed"
+                    },
+                );
+            }
             return false;
         };
         if retired.saturating_sub(hot.last) < DEMOTION_WINDOW {
+            #[cfg(feature = "test-hooks")]
+            crate::churn::diagnostic("demotion", "query-demoted");
             return true;
         }
+        #[cfg(feature = "test-hooks")]
+        crate::churn::diagnostic("demotion", "expired");
         *hot = HotPage::default();
         false
     }
@@ -1112,6 +1169,9 @@ impl State {
     pub(super) fn note_code_drop(&mut self, page: u64, retired: u64) {
         if let Some(compiling) = &mut self.compiling {
             compiling.note_code_drop(page, retired);
+        } else {
+            #[cfg(feature = "test-hooks")]
+            crate::churn::diagnostic("demotion", "noticing-no-compiling-state");
         }
     }
 
@@ -1125,6 +1185,7 @@ impl State {
         let compiling = self.compiling.get_or_insert_with(Box::default);
         // A link is filled only in the run that left it (decision-31 §2.4).
         compiling.fill = None;
+        compiling.direct_images.clear();
         // Regions change only between runs (`Vm::map` takes `&mut Vm`).
         if compiling
             .mapping
@@ -1286,6 +1347,21 @@ fn paged_entry(cpu: &CpuState, paging: Option<&super::paging::State>, ir: &Arc<I
     checked_page(cpu, ir) && paging.is_some_and(|state| state.idle() && state.holds(ir))
 }
 
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub(super) struct MachineModelId(u64);
+
+#[inline(always)]
+pub(super) fn machine_model_id(
+    model: Option<LegacyCpuModel>,
+    generation: crate::CpuGeneration,
+) -> MachineModelId {
+    MachineModelId(model.map_or(0, |model| {
+        debug_assert_eq!(model.generation, generation);
+        model.model_semantics_id
+    }))
+}
+
 /// The compiled identity of a block (decision-27 §1, decision-30 §2,
 /// decision-34 §4): everything its lift and lowering read besides its
 /// bytes, and the extent of those bytes. The instruction that ended a block
@@ -1300,17 +1376,17 @@ fn paged_entry(cpu: &CpuState, paging: Option<&super::paging::State>, ir: &Arc<I
 /// (base, limit, attributes: the fetch checks and the target checks; CS.D)
 /// and SS.B; it bakes no data cache, so those are read live, and the CS
 /// cache is the key's whenever the unit runs.
-fn machine_key(
+pub(super) fn machine_key(
     ir: &IrBlock,
     physical: u64,
     context: MachineContext,
     cpu: &CpuState,
-    model_semantics_id: u64,
+    model: MachineModelId,
 ) -> crate::cache::MachineBlockKey {
     crate::cache::MachineBlockKey {
         physical_pc: physical,
         decode_ip: ir.guest_start as u32,
-        model_semantics_id,
+        model_semantics_id: model.0,
         flags: key_flags(context, cpu),
         mxcsr_mode: cpu.mxcsr & crate::jit_abi::fp::MODE_MASK,
         guest_len: ir.guest_len,
@@ -1459,7 +1535,14 @@ pub(super) fn drain(vm: &Vm, exit_word: &AtomicU64, sections: &AtomicU64) -> u64
     use crate::interruption::{CriticalSectionKind, EngineSection};
     let _section = EngineSection::enter(exit_word, sections, CriticalSectionKind::TierUpWait);
     let mut count = 0;
-    for fin in vm.backend.tier_up_finished() {
+    let finished = vm.backend.tier_up_finished();
+    #[cfg(feature = "test-hooks")]
+    let _scope = crate::churn::Scope::enter(if finished.len() > 1 {
+        "background/batch"
+    } else {
+        "background/per-unit"
+    });
+    for fin in finished {
         vm.handle_smc(exit_word);
         vm.cache.record_tier_bg_completed();
         let Some(key) = vm.cache.machine_request(fin.epoch) else {
@@ -1502,8 +1585,25 @@ impl Vcpu {
         if !compiles(vm) {
             return 0;
         }
+        let mut lifetime = vm.cache.code_lifetime();
+        if !lifetime.is_open() {
+            if let Some(next) = vm.backend.code_lifetime() {
+                if vm
+                    .cache
+                    .reconcile_code_lifetime(next.clone(), |page| vm.mem.clear_code_page(page))
+                {
+                    vm.backend.invalidate_links();
+                    lifetime = next;
+                }
+            }
+        }
+
         let state = &mut self.legacy_execution.as_mut().unwrap().machine_jit;
-        state.begin_run(vm.cache.code_lifetime(), vm.mem.mapping_identity());
+        state.begin_run(lifetime, vm.mem.mapping_identity());
+        if !matches!(vm.machine_jit, MachineJitMode::Scripted(_)) {
+            self.enable_machine_images(vm);
+        }
+        let state = &mut self.legacy_execution.as_mut().unwrap().machine_jit;
         #[cfg(feature = "test-hooks")]
         crate::churn::set_on(
             state
@@ -1536,6 +1636,10 @@ impl Vcpu {
         } else {
             Some(crate::legacy::physical_span(&self.cpu, physical_mask, eip, 1).0)
         };
+        #[cfg(feature = "test-hooks")]
+        if fetched.is_none() {
+            crate::churn::diagnostic("demotion", "noticing-no-fetch");
+        }
         if let Some(fetched) = fetched {
             execution
                 .machine_jit
@@ -1677,10 +1781,21 @@ impl Vcpu {
     #[doc(hidden)]
     pub fn churn_census_for_test(&mut self) -> Option<crate::churn::ChurnCensus> {
         self.churn_ingest();
-        self.legacy_execution
-            .as_ref()
-            .and_then(|e| e.machine_jit.compiling.as_deref())
-            .and_then(|c| c.churn.as_deref().cloned())
+        let state = self
+            .legacy_execution
+            .as_ref()?
+            .machine_jit
+            .compiling
+            .as_deref()?;
+        let mut census = state.churn.as_deref()?.clone();
+        census.demoted_pages = state
+            .hot_pages
+            .iter()
+            .filter(|p| p.demoted && self.retired.saturating_sub(p.last) < DEMOTION_WINDOW)
+            .map(|p| p.page)
+            .collect();
+        census.demoted_pages.sort_unstable();
+        Some(census)
     }
 
     /// Test-only: move this thread's churn events into the census, if on.
@@ -2057,7 +2172,7 @@ impl Vcpu {
         // The block's bus address (`block_bus`).
         let paging = execution.paging.as_deref();
         let physical = || block_bus(&self.cpu, paging, context, ir);
-        let model = self.legacy_model.map_or(0, |m| m.model_semantics_id);
+        let model = machine_model_id(self.legacy_model, context.generation);
         let retired = self.retired;
         let State {
             compiling,
@@ -2071,13 +2186,34 @@ impl Vcpu {
             .is_some_and(|slot| slot.entry.is_none() && slot.request == Request::None)
             && physical()
                 .is_none_or(|bus| state.demoted(bus >> crate::memory::CODE_PAGE_BITS, retired));
-        if cold {
+        if cold
+            && (state.memo[index].as_ref().unwrap().looked
+                || !demoted_unit_available(
+                    vm,
+                    ir,
+                    physical(),
+                    context,
+                    &self.cpu,
+                    model,
+                    generation,
+                    super::ProofImages {
+                        flat32: &execution.flat32,
+                        paging: execution.paging.as_deref(),
+                        links: &execution.links,
+                    },
+                    participant.as_mut().expect("a Machine run participant"),
+                ))
+        {
+            #[cfg(feature = "test-hooks")]
+            crate::churn::diagnostic("demotion", "request-refused");
+            state.memo[index].as_mut().unwrap().looked = true;
             tally_no_unit!(state.counters, &mut state.row, NO_UNIT_DEMOTED);
             return None;
         }
         let Compiling {
             counters,
             memo,
+            direct_images,
             tlb,
             ring_epoch,
             ring_base,
@@ -2090,7 +2226,6 @@ impl Vcpu {
                 churn: churn_census,
             ..
         } = state;
-        let slot = memo[index].as_mut().unwrap();
         // Participation precedes probing or calling any executable pointer
         // (`code_lifetime::ExecutionParticipant`); it lasts through the call.
         let guard = participant
@@ -2098,6 +2233,7 @@ impl Vcpu {
             .expect("a Machine run participant")
             .enter();
         let epoch = guard.epoch();
+        let slot = memo[index].as_mut().unwrap();
         let entry = match slot.entry {
             Some((entry, at)) if at == epoch => Some(entry),
             Some((entry, _)) => {
@@ -2123,102 +2259,33 @@ impl Vcpu {
                 tally_no_unit!(counters, census_row, NO_UNIT_DELAYED);
                 return None;
             }
-            None => {
-                // Decision-32 Q7: a fresh slot (a new lift of a block, after a
-                // relift that a CR3 load forced, or a memo conflict) looks the
-                // shared map up once, so a unit another lift, address space
-                // or vCPU published is entered at once.
-                let found = if slot.looked {
-                    None
-                } else {
-                    slot.looked = true;
-                    fresh_lookup(vm, ir, physical(), context, &self.cpu, model)
-                };
-                let ready = match slot.request {
-                    _ if found.is_some() => true,
-                    Request::None => {
-                        slot.hot += 1;
-                        vm.machine_jit != MachineJitMode::Off
-                            || slot.hot >= vm.tier_up_after.unwrap_or(1)
-                    }
-                    // Look again after a publication, and retry a request
-                    // that was refused or rejected every threshold's turns.
-                    Request::Waiting(seen) => {
-                        slot.hot += 1;
-                        vm.cache.machine_published() != seen
-                            || slot.hot >= vm.tier_up_after.unwrap_or(1)
-                    }
-                    Request::Failed => false,
-                };
-                if !ready {
-                    let reason = match slot.request {
-                        Request::None if slot.busy => NO_UNIT_BUSY,
-                        Request::None => NO_UNIT_COLD,
-                        // A retry the backend refused: nothing is in flight.
-                        Request::Waiting(_) if slot.busy => NO_UNIT_BUSY,
-                        Request::Waiting(_) => usize::from(slot.held),
-                        Request::Failed => NO_UNIT_FAILED,
-                    };
-                    tally_no_unit!(counters, census_row, reason);
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    if let (Some(key), Some(cold)) = (census_key, cold_census.as_deref_mut()) {
-                        let stats = cold.keys.entry(key).or_default();
-                        stats.max_hot = stats.max_hot.max(slot.hot);
-                        if reason == NO_UNIT_COLD {
-                            stats.cold_turns += 1;
-                            cold.pending = Some(key);
-                        }
-                    }
-                    return None;
-                }
+            None => acquire_machine_entry::<ROUTED, ORDER>(
+                vm,
+                ir,
+                &self.cpu,
+                context,
+                model,
+                generation,
+                physical(),
+                super::ProofImages {
+                    flat32: &execution.flat32,
+                    paging: execution.paging.as_deref(),
+                    links: &execution.links,
+                },
+                slot,
+                counters,
+                direct_images,
                 #[cfg(any(test, feature = "test-hooks"))]
-                if let (Some(key), Some(cold)) = (census_key, cold_census.as_deref_mut()) {
-                    let stats = cold.keys.entry(key).or_default();
-                    stats.max_hot = stats.max_hot.max(slot.hot);
-                    stats.reached = true;
-                }
-                let physical = physical()?;
-                let (found, compiled) = if let Some(found) = found {
-                    (found, false)
-                } else {
-                    let key = machine_key(ir, physical, context, &self.cpu, model);
-                    // `tier_up` names the unit by it (decision-35 §5); Flat32's
-                    // key leaves it out, as its class implies a zero base.
-                    debug_assert_eq!(
-                        key.code_segment.0,
-                        self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize].base
-                    );
-                    let config = crate::jit_abi::machine::access_config(
-                        crate::legacy::physical_mask(context.generation),
-                        ROUTED,
-                        ORDER,
-                    );
-                    let Some(unit) =
-                        tier_up(vm, ir, key, physical, generation, config, slot, exit_word)
-                    else {
-                        let reason = match slot.request {
-                            Request::Failed => NO_UNIT_FAILED,
-                            Request::Waiting(_) if !slot.busy => usize::from(slot.held),
-                            Request::Waiting(_) | Request::None => NO_UNIT_BUSY,
-                        };
-                        tally_no_unit!(counters, census_row, reason);
-                        return None;
-                    };
-                    unit
-                };
-                counters.compiled += u64::from(compiled);
-                slot.entry = Some((found, epoch));
-                slot.bus = physical;
+                census_row,
+                #[cfg(any(test, feature = "test-hooks"))]
+                cold_census,
                 #[cfg(feature = "test-hooks")]
-                if let Some(churn) = churn_census.as_deref_mut() {
-                    churn.adopted(machine_key(ir, physical, context, &self.cpu, model));
-                }
-                if slot.delay != 0 {
-                    tally_no_unit!(counters, census_row, NO_UNIT_DELAYED);
-                    return None;
-                }
-                found
-            }
+                churn_census,
+                epoch,
+                exit_word,
+                #[cfg(any(test, feature = "test-hooks"))]
+                census_key,
+            )?,
         };
         if let Some(fill) = fill {
             if fill.admits(
@@ -2267,99 +2334,41 @@ impl Vcpu {
         // nothing to record for a completed compiled block). `cur` is the
         // running block's target; `None` for the first block, which `ir`
         // names.
-        let mut cur: Option<&MachineTarget> = None;
-        let mut prefix = 0u64;
-        let mut flags = None;
         let chain = code == RET_CHAIN && !boundary.compiled_epilogue && chains(vm);
         if code == RET_CHAIN && !chain {
-            // No chain starts: the block's end is an unchained exit, which
-            // `machine_result` does not count for a `RET_CHAIN`.
             census(counters, CHAIN_END_UNCHAINED);
         }
-        if chain {
+        let (cur, prefix, flags) = if chain {
             let chain_flags = key_flags(context, &self.cpu);
-            flags = Some(chain_flags);
-            // Decision-32 §4: a paged chain stays in this block's linear page
-            // and bus frame. Compiled code changes no TLB entry, so the fetch
-            // translation the first entry validated (E10) holds for the whole
-            // chain, and a target in the same page and frame is a unit of
-            // the bytes a fetch would now read. Other pages return to the
-            // dispatcher, whose link or resolve carries their own token.
-            // Decision-34 §7 (J5a): the page is the linear one, the CS base
-            // plus EIP; CS cannot change inside a chain.
             let chain_edge = edge_key(
                 chain_flags,
                 code_linear(&self.cpu, ir.guest_start & 0xffff_ffff),
                 slot.bus,
             );
-            loop {
-                let completed = cur.map_or(n, |t| u64::from(t.icount));
-                debug_assert!(
-                    static_successor(cur.map_or(&**ir, |t| &*t.ir), self.cpu.rip),
-                    "a chained block completed at {:#x}, no successor of its block",
-                    self.cpu.rip
-                );
-                // SAFETY: a filled Machine slot holds a `MachineTarget`,
-                // published with Release and loaded with acquire; this vCPU
-                // has participated in `epoch` since before that load, so the
-                // descriptor is not reclaimed until the guard drops.
-                let t = unsafe { &*(ctx.next_entry as *const MachineTarget) };
-                let done = prefix + completed;
+            let (next_code, cur, prefix) = run_machine_chain(
+                &mut self.cpu,
+                ctx,
+                ir,
+                &guard,
+                lifetime,
+                exit_word,
+                remaining,
+                chain_flags,
+                chain_edge,
+                &mut self.chained,
+                hook,
                 #[cfg(any(test, feature = "test-hooks"))]
-                edge_hook(vm, exit_word, retired + done);
-                // §4.3 the dispatch word, §5 the epoch, §2.5 the flags, §4.1
-                // the budget (E4 at every chained entry).
-                let end = if exit_word.load(Ordering::Relaxed) != 0 {
-                    Some(CHAIN_END_WORD)
-                } else if lifetime.epoch() != epoch {
-                    Some(CHAIN_END_EPOCH)
-                } else if t.edge != chain_edge {
-                    Some(if t.edge == STRING_EDGE {
-                        CHAIN_END_STRING
-                    } else if t.flags != chain_flags {
-                        CHAIN_END_FLAGS
-                    } else {
-                        CHAIN_END_PAGE
-                    })
-                } else if remaining - done < u64::from(t.icount) {
-                    Some(CHAIN_END_BUDGET)
-                } else {
-                    None
-                };
-                if let Some(reason) = end {
-                    // A completion of `cur`, at RIP = t's start.
-                    census(counters, reason);
-                    break;
-                }
-                debug_assert_eq!(self.cpu.rip, t.ir.guest_start, "a chained block's entry");
+                counters,
                 #[cfg(any(test, feature = "test-hooks"))]
-                {
-                    counters.continues += 1;
-                    counters.compiled_retired += completed;
-                    counters.entries += 1;
-                    counters.chained += 1;
-                }
-                // §4.4: the in-block device hook follows the running block.
-                if let Some(hook) = hook {
-                    hook.advance(&t.ir, completed);
-                }
-                self.chained += 1;
-                prefix = done;
-                cur = Some(t);
-                ctx.machine_ordinal = 0;
-                debug_assert!(
-                    !machine_jit::string_singleton(&t.ir),
-                    "a chain entered a string singleton"
-                );
-                // SAFETY: published only while live (`fill_slot`), and its
-                // retirement would have advanced the epoch the edge tested,
-                // which the guard pins against reclamation.
-                code = unsafe { crate::jit_abi::call_block_in_mode(t.entry, &mut self.cpu, ctx) };
-                if code != RET_CHAIN {
-                    break;
-                }
-            }
-        }
+                vm,
+                #[cfg(any(test, feature = "test-hooks"))]
+                retired,
+            );
+            code = next_code;
+            (cur, prefix, Some(chain_flags))
+        } else {
+            (None, 0, None)
+        };
         let last = cur.map(|t| t.ir.clone());
         let n_last = cur.map_or(n, |t| u64::from(t.icount));
         if code == RET_LINK {
@@ -3202,20 +3211,375 @@ impl Vcpu {
     }
 }
 
+// Image ownership and request arguments never enter this loop's register set.
+// The caller's guard pins every descriptor and unit until it clones the last IR.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_machine_chain<'g>(
+    cpu: &mut CpuState,
+    ctx: &mut MemCtx,
+    ir: &IrBlock,
+    guard: &'g crate::code_lifetime::ExecutionGuard<'_>,
+    lifetime: &crate::code_lifetime::CodeLifetime,
+    exit_word: &AtomicU64,
+    remaining: u64,
+    chain_flags: u32,
+    chain_edge: u64,
+    chained: &mut u64,
+    hook: Option<&crate::vm::device::InBlock>,
+    #[cfg(any(test, feature = "test-hooks"))] counters: &mut MachineJitCounters,
+    #[cfg(any(test, feature = "test-hooks"))] vm: &Vm,
+    #[cfg(any(test, feature = "test-hooks"))] retired: u64,
+) -> (u64, Option<&'g MachineTarget>, u64) {
+    let epoch = guard.epoch();
+    let n = u64::from(ir.icount);
+    let mut cur: Option<&MachineTarget> = None;
+    let mut prefix = 0;
+    let mut code = RET_CHAIN;
+    loop {
+        let completed = cur.map_or(n, |t| u64::from(t.icount));
+        debug_assert!(
+            static_successor(cur.map_or(ir, |t| &*t.ir), cpu.rip),
+            "a chained block completed at {:#x}, no successor of its block",
+            cpu.rip
+        );
+        // SAFETY: a filled Machine slot holds a `MachineTarget`,
+        // published with Release and loaded with acquire; this vCPU
+        // has participated in `epoch` since before that load, so the
+        // descriptor is not reclaimed until the guard drops.
+        let t = unsafe { &*(ctx.next_entry as *const MachineTarget) };
+        let done = prefix + completed;
+        #[cfg(any(test, feature = "test-hooks"))]
+        edge_hook(vm, exit_word, retired + done);
+        // §4.3 the dispatch word, §5 the epoch, §2.5 the flags, §4.1
+        // the budget (E4 at every chained entry).
+        let end = if exit_word.load(Ordering::Relaxed) != 0 {
+            Some(CHAIN_END_WORD)
+        } else if lifetime.epoch() != epoch {
+            Some(CHAIN_END_EPOCH)
+        } else if t.edge != chain_edge {
+            Some(if t.edge == STRING_EDGE {
+                CHAIN_END_STRING
+            } else if t.flags != chain_flags {
+                CHAIN_END_FLAGS
+            } else {
+                CHAIN_END_PAGE
+            })
+        } else if remaining - done < u64::from(t.icount) {
+            Some(CHAIN_END_BUDGET)
+        } else {
+            None
+        };
+        if let Some(reason) = end {
+            // A completion of `cur`, at RIP = t's start.
+            #[cfg(any(test, feature = "test-hooks"))]
+            census(counters, reason);
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let _ = reason;
+            break;
+        }
+        debug_assert_eq!(cpu.rip, t.ir.guest_start, "a chained block's entry");
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            counters.continues += 1;
+            counters.compiled_retired += completed;
+            counters.entries += 1;
+            counters.chained += 1;
+        }
+        // §4.4: the in-block device hook follows the running block.
+        if let Some(hook) = hook {
+            hook.advance(&t.ir, completed);
+        }
+        *chained += 1;
+        prefix = done;
+        cur = Some(t);
+        ctx.machine_ordinal = 0;
+        debug_assert!(
+            !machine_jit::string_singleton(&t.ir),
+            "a chain entered a string singleton"
+        );
+        // SAFETY: published only while live (`fill_slot`), and its
+        // retirement would have advanced the epoch the edge tested,
+        // which the guard pins against reclamation.
+        code = unsafe { crate::jit_abi::call_block_in_mode(t.entry, cpu, ctx) };
+        if code != RET_CHAIN {
+            break;
+        }
+    }
+    (code, cur, prefix)
+}
+
+/// Resolve an empty executable slot off the compiled turn's hot path.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn acquire_machine_entry<const ROUTED: bool, const ORDER: u8>(
+    vm: &Vm,
+    ir: &Arc<IrBlock>,
+    cpu: &CpuState,
+    context: MachineContext,
+    model: MachineModelId,
+    generation: u64,
+    physical: Option<u64>,
+    proofs: super::ProofImages<'_>,
+    slot: &mut Slot,
+    counters: &mut MachineJitCounters,
+    direct_images: &mut Vec<(Arc<IrBlock>, Arc<crate::cache::MachineLiftImage>)>,
+    #[cfg(any(test, feature = "test-hooks"))] census_row: &mut Option<u8>,
+    #[cfg(any(test, feature = "test-hooks"))] cold_census: &mut Option<Box<ColdCensus>>,
+    #[cfg(feature = "test-hooks")] churn_census: &mut Option<Box<crate::churn::ChurnCensus>>,
+    epoch: u64,
+    exit_word: &AtomicU64,
+    #[cfg(any(test, feature = "test-hooks"))] census_key: Option<ColdKey>,
+) -> Option<crate::CompiledPtr> {
+    let mut source = || {
+        let source = proofs.source(vm, cpu, context, ir, generation)?;
+        if context.segment_class == crate::SegmentClass::Direct {
+            if let Some(image) = &source.image {
+                if !direct_images
+                    .iter()
+                    .any(|(known, _)| Arc::ptr_eq(known, ir))
+                {
+                    if direct_images.len() == 8 {
+                        direct_images.remove(0);
+                    }
+                    direct_images.push((ir.clone(), image.clone()));
+                }
+            }
+        }
+        Some(source)
+    };
+    // Decision-32 Q7: a fresh slot (a new lift of a block, after a
+    // relift that a CR3 load forced, or a memo conflict) looks the
+    // shared map up once, so a unit another lift, address space
+    // or vCPU published is entered at once.
+    let found = if slot.looked {
+        None
+    } else {
+        slot.looked = true;
+        if physical.is_some_and(|physical| {
+            vm.cache
+                .machine_key_present(&machine_key(ir, physical, context, cpu, model))
+        }) {
+            fresh_lookup(
+                vm,
+                ir,
+                physical,
+                context,
+                cpu,
+                model,
+                generation,
+                source().as_ref(),
+            )
+        } else {
+            None
+        }
+    };
+    let ready = match slot.request {
+        _ if found.is_some() => true,
+        Request::None => {
+            slot.hot += 1;
+            vm.machine_jit != MachineJitMode::Off || slot.hot >= vm.tier_up_after.unwrap_or(1)
+        }
+        // Look again after a publication, and retry a request
+        // that was refused or rejected every threshold's turns.
+        Request::Waiting(seen) => {
+            slot.hot += 1;
+            vm.cache.machine_published() != seen || slot.hot >= vm.tier_up_after.unwrap_or(1)
+        }
+        Request::Failed => false,
+    };
+    if !ready {
+        let reason = match slot.request {
+            Request::None if slot.busy => NO_UNIT_BUSY,
+            Request::None => NO_UNIT_COLD,
+            // A retry the backend refused: nothing is in flight.
+            Request::Waiting(_) if slot.busy => NO_UNIT_BUSY,
+            Request::Waiting(_) => usize::from(slot.held),
+            Request::Failed => NO_UNIT_FAILED,
+        };
+        tally_no_unit!(counters, census_row, reason);
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let (Some(key), Some(cold)) = (census_key, cold_census.as_deref_mut()) {
+            let stats = cold.keys.entry(key).or_default();
+            stats.max_hot = stats.max_hot.max(slot.hot);
+            if reason == NO_UNIT_COLD {
+                stats.cold_turns += 1;
+                cold.pending = Some(key);
+            }
+        }
+        return None;
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let (Some(key), Some(cold)) = (census_key, cold_census.as_deref_mut()) {
+        let stats = cold.keys.entry(key).or_default();
+        stats.max_hot = stats.max_hot.max(slot.hot);
+        stats.reached = true;
+    }
+    let physical = physical?;
+    let (found, compiled) = if let Some(found) = found {
+        (found, false)
+    } else {
+        let key = machine_key(ir, physical, context, cpu, model);
+        // `tier_up` names the unit by it (decision-35 §5); Flat32's
+        // key leaves it out, as its class implies a zero base.
+        debug_assert_eq!(
+            key.code_segment.0,
+            cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize].base
+        );
+        let config = crate::jit_abi::machine::access_config(
+            crate::legacy::physical_mask(context.generation),
+            ROUTED,
+            ORDER,
+        );
+        let Some(unit) = tier_up(
+            vm,
+            ir,
+            key,
+            physical,
+            generation,
+            config,
+            source().as_ref(),
+            slot,
+            exit_word,
+        ) else {
+            let reason = match slot.request {
+                Request::Failed => NO_UNIT_FAILED,
+                Request::Waiting(_) if !slot.busy => usize::from(slot.held),
+                Request::Waiting(_) | Request::None => NO_UNIT_BUSY,
+            };
+            tally_no_unit!(counters, census_row, reason);
+            return None;
+        };
+        unit
+    };
+    counters.compiled += u64::from(compiled);
+    slot.entry = Some((found, epoch));
+    slot.bus = physical;
+    #[cfg(feature = "test-hooks")]
+    if let Some(churn) = churn_census.as_deref_mut() {
+        churn.adopted(machine_key(ir, physical, context, cpu, model));
+    }
+    if slot.delay != 0 {
+        tally_no_unit!(counters, census_row, NO_UNIT_DELAYED);
+        return None;
+    }
+    Some(found)
+}
+
+/// Keep only bytes read inside the validated lift window, under that proof's
+/// generation. A later request may consume them; a later lift may compare them.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn capture_lift(
+    vm: &Vm,
+    cpu: &CpuState,
+    context: MachineContext,
+    model: MachineModelId,
+    ir: &Arc<IrBlock>,
+    physical: u64,
+    generation: u64,
+    bytes: Vec<u8>,
+) -> Option<Arc<crate::cache::MachineLiftImage>> {
+    if !capture_admitted(cpu, context, ir) {
+        return None;
+    }
+    let key = machine_key(ir, physical, context, cpu, model);
+    vm.cache.machine_lift_image(key, generation, bytes)
+}
+
+#[cold]
+pub(super) fn captures(vm: &Vm) -> bool {
+    compiles(vm) && !matches!(vm.machine_jit, MachineJitMode::Scripted(_))
+}
+
+/// The lift's read buffer is retained only for runs and contexts that compile.
+pub(super) fn capture_context(enabled: bool, context: MachineContext) -> bool {
+    enabled
+        && context.generation == crate::CpuGeneration::I386
+        && matches!(context.cpl, 0 | 3)
+        && (context.segment_class != crate::SegmentClass::Checked || !context.paging_enabled)
+}
+
+#[cold]
+pub(super) fn capture_admitted(cpu: &CpuState, context: MachineContext, ir: &IrBlock) -> bool {
+    if context.paging_enabled && !checked_page(cpu, ir) {
+        return false;
+    }
+    match context.segment_class {
+        crate::SegmentClass::Direct => machine_jit::direct_block(ir),
+        crate::SegmentClass::Checked => checked_page(cpu, ir) && machine_jit::checked_block(ir),
+        crate::SegmentClass::Segmented => checked_page(cpu, ir) && machine_jit::segmented_block(ir),
+        crate::SegmentClass::Flat32 => {
+            matches!(BlockWalk::for_flat32(ir), BlockWalk::Direct)
+                || machine_jit::system_singleton(ir)
+                || machine_jit::string_singleton(ir)
+        }
+    }
+}
+
+// Demotion gates new compilation. A retained unit can be revalidated under
+// its fresh source proof, without extending any value's hot-path lifetime.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn demoted_unit_available(
+    vm: &Vm,
+    ir: &Arc<IrBlock>,
+    physical: Option<u64>,
+    context: MachineContext,
+    cpu: &CpuState,
+    model: MachineModelId,
+    generation: u64,
+    proofs: super::ProofImages<'_>,
+    participant: &mut crate::code_lifetime::ExecutionParticipant,
+) -> bool {
+    if !physical.is_some_and(|bus| {
+        vm.cache
+            .machine_key_present(&machine_key(ir, bus, context, cpu, model))
+    }) {
+        return false;
+    }
+    let _guard = participant.enter();
+    let source = proofs.source(vm, cpu, context, ir, generation);
+    fresh_lookup(
+        vm,
+        ir,
+        physical,
+        context,
+        cpu,
+        model,
+        generation,
+        source.as_ref(),
+    )
+    .is_some()
+}
+
 /// Decision-32 Q7: the shared unit of a block's key, looked up once when a
 /// vCPU first meets that lift.
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn fresh_lookup(
     vm: &Vm,
-    ir: &IrBlock,
+    ir: &Arc<IrBlock>,
     physical: Option<u64>,
     context: MachineContext,
     cpu: &CpuState,
-    model: u64,
+    model: MachineModelId,
+    generation: u64,
+    source: Option<&super::MachineSource>,
 ) -> Option<crate::CompiledPtr> {
+    let source = source?;
+    let key = machine_key(ir, physical?, context, cpu, model);
+    let image = source.image.as_ref();
     vm.cache
-        .machine_unit(&machine_key(ir, physical?, context, cpu, model))
+        .revalidate_machine_unit(&key, generation, ir, image, |sources| {
+            for &(start, len) in sources {
+                vm.mem.mark_code(start, len);
+            }
+        })
 }
 
 /// Find or start this block's shared unit (decision-30 §2). A published unit
@@ -3231,11 +3595,30 @@ fn tier_up(
     physical: u64,
     generation: u64,
     config: u64,
+    source: Option<&super::MachineSource>,
     slot: &mut Slot,
     exit_word: &AtomicU64,
 ) -> Option<(crate::CompiledPtr, bool)> {
     let seen = vm.cache.machine_published();
-    if let Some(entry) = vm.cache.machine_unit(&key) {
+    if let Some(image) = source.and_then(|source| source.image.as_ref()) {
+        debug_assert_eq!(image.key, key, "a lifted proof must retain its request key");
+    }
+    let Some(source) = source else {
+        // A failed source barrier permits this snapshot only in the interpreter.
+        // It owns no published proof and cannot request or take a shared unit.
+        #[cfg(feature = "test-hooks")]
+        crate::churn::diagnostic("image/request", "no-record");
+        slot.hot = 0;
+        slot.request = Request::Waiting(seen);
+        slot.busy = false;
+        slot.held = NO_UNIT_RACED as u8;
+        return None;
+    };
+    let image = source.image.as_ref();
+    if let Some(entry) = vm
+        .cache
+        .machine_unit_from_proof(&key, generation, image.map(Arc::as_ref))
+    {
         return Some((entry, false));
     }
     let mark = |sp: &[(u64, u32)]| {
@@ -3246,7 +3629,7 @@ fn tier_up(
     let sources = unit_sources(ir, physical);
     let id = match vm
         .cache
-        .begin_machine_tier_up(key, generation, sources.clone(), mark)
+        .begin_machine_tier_up(key, generation, sources.clone(), image, mark)
     {
         Ok(id) => id,
         Err(why) => {
@@ -3327,6 +3710,8 @@ fn tier_up(
         return None;
     };
     let block = crate::CachedBlock::Compiled { entry };
+    #[cfg(feature = "test-hooks")]
+    let _scope = crate::churn::Scope::enter("foreground/per-unit");
     if vm.cache.publish_machine(key, block.clone(), None, id, mark) {
         Some((entry, true))
     } else {
@@ -3411,5 +3796,187 @@ mod fill_tests {
         assert!(!fill.admits(8, 0x40, 0x123, &left));
         assert!(!fill.admits(7, 0x41, 0x123, &left));
         assert!(!fill.admits(7, 0x40, 0x124, &left));
+    }
+    #[test]
+    fn a_missing_source_defers_a_suspect_until_a_fresh_proof() {
+        use crate::{
+            CachedBlock, CompiledPtr, CpuGeneration, CpuMode, CpuState, IrBlock, LegacyCpuModel,
+            Vm, VmConfig,
+        };
+        use std::sync::Arc;
+        let vm = Vm::new(VmConfig::flat(0x4000));
+        let cpu = CpuState::legacy_real_entry([0; 6]);
+        let model = LegacyCpuModel {
+            generation: CpuGeneration::I386,
+            model_semantics_id: 0x113,
+        };
+        let context = crate::derive_legacy_context(model, &cpu).unwrap();
+        let ir = Arc::new(IrBlock {
+            ops: Vec::new(),
+            guest_start: 0x1000,
+            guest_len: 3,
+            icount: 2,
+            temp_count: 0,
+            mode: CpuMode::Real16,
+            legacy_context: Some(context),
+            link_exit: false,
+        });
+        let token = super::machine_model_id(Some(model), context.generation);
+        let key = super::machine_key(&ir, 0x1000, context, &cpu, token);
+        let generation = vm.cache.proof_generation();
+        let image = vm
+            .cache
+            .machine_lift_image(key, generation, vec![0x40, 0xeb, 0xfd]);
+        let id = vm
+            .cache
+            .begin_machine_tier_up(key, generation, vec![(0x1000, 3)], image.as_ref(), |_| {})
+            .unwrap();
+        let lifetime = vm.cache.code_lifetime();
+        let entry = lifetime
+            .register(CompiledPtr::new(0x100000 as *const u8), 64)
+            .entry();
+        assert!(vm
+            .cache
+            .publish_machine(key, CachedBlock::Compiled { entry }, None, id, |_| {}));
+        vm.cache.machine_request(id);
+        vm.cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+        let generation = vm.cache.proof_generation();
+        assert!(super::fresh_lookup(
+            &vm,
+            &ir,
+            Some(0x1000),
+            context,
+            &cpu,
+            token,
+            generation,
+            None
+        )
+        .is_none());
+        assert_eq!(vm.cache.memory_stats().compiled_entries, 1);
+        assert!(lifetime.retired_units().is_empty());
+        let image = vm
+            .cache
+            .machine_lift_image(key, generation, vec![0x40, 0xeb, 0xfd]);
+        let source = super::super::MachineSource { image };
+        assert_eq!(
+            super::fresh_lookup(
+                &vm,
+                &ir,
+                Some(0x1000),
+                context,
+                &cpu,
+                token,
+                generation,
+                Some(&source)
+            )
+            .unwrap()
+            .generation(),
+            entry.generation()
+        );
+        vm.cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+        assert!(vm
+            .cache
+            .revalidate_machine_unit(&key, vm.cache.proof_generation(), &ir, None, |_| {})
+            .is_none());
+        assert_eq!(vm.cache.memory_stats().compiled_entries, 0);
+    }
+
+    fn key_for_model(
+        ir: &crate::IrBlock,
+        physical: u64,
+        context: crate::MachineContext,
+        cpu: &crate::CpuState,
+        model: crate::LegacyCpuModel,
+    ) -> crate::cache::MachineBlockKey {
+        super::machine_key(
+            ir,
+            physical,
+            context,
+            cpu,
+            super::machine_model_id(Some(model), context.generation),
+        )
+    }
+
+    #[test]
+    fn machine_keys_preserve_selected_identity_and_all_lift_inputs() {
+        let model = crate::LegacyCpuModel {
+            generation: crate::CpuGeneration::I386,
+            model_semantics_id: 0x113,
+        };
+        let cpu = crate::CpuState::legacy_real_entry([0; 6]);
+        let context = crate::derive_legacy_context(model, &cpu).unwrap();
+        let ir = crate::IrBlock {
+            ops: Vec::new(),
+            guest_start: 0x1000,
+            guest_len: 3,
+            icount: 2,
+            temp_count: 0,
+            mode: crate::CpuMode::Real16,
+            legacy_context: Some(context),
+            link_exit: false,
+        };
+        let key = key_for_model(&ir, 0x1000, context, &cpu, model);
+        assert_eq!(key.model_semantics_id, model.model_semantics_id);
+        assert_ne!(
+            key,
+            key_for_model(
+                &ir,
+                0x1000,
+                context,
+                &cpu,
+                crate::LegacyCpuModel {
+                    model_semantics_id: 0x114,
+                    ..model
+                }
+            )
+        );
+        for change in 0..5 {
+            let mut changed = cpu.clone();
+            match change {
+                0 => changed.legacy.a20_enabled ^= 1,
+                1 => changed.legacy.cr0 ^= 1 << 18,
+                2 => changed.legacy.segments[0].base ^= 0x1000,
+                3 => changed.legacy.segments[0].limit ^= 1,
+                _ => changed.legacy.segments[0].attributes ^= 1,
+            }
+            assert_ne!(key, key_for_model(&ir, 0x1000, context, &changed, model));
+        }
+        for change in 0..3 {
+            let mut changed = ir.clone();
+            match change {
+                0 => changed.guest_start += 1,
+                1 => changed.guest_len += 1,
+                _ => changed.icount += 1,
+            }
+            assert_ne!(key, key_for_model(&changed, 0x1000, context, &cpu, model));
+        }
+        assert_ne!(key, key_for_model(&ir, 0x2000, context, &cpu, model));
+        for change in 0..7 {
+            let mut changed = context;
+            match change {
+                0 => changed.default_operand_bits = 32,
+                1 => changed.default_address_bits = 32,
+                2 => changed.stack_address_bits = 32,
+                3 => changed.cpl = 3,
+                4 => changed.paging_enabled = true,
+                5 => changed.regime = crate::MachineRegime::Protected,
+                _ => changed.segment_class = crate::SegmentClass::Segmented,
+            }
+            assert_ne!(key, key_for_model(&ir, 0x1000, changed, &cpu, model));
+        }
+        #[cfg(debug_assertions)]
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            key_for_model(
+                &ir,
+                0x1000,
+                crate::MachineContext {
+                    generation: crate::CpuGeneration::I286,
+                    ..context
+                },
+                &cpu,
+                model,
+            )
+        }))
+        .is_err());
     }
 }

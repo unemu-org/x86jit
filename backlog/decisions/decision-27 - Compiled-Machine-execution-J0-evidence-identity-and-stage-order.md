@@ -730,3 +730,34 @@ So J5 moves to last, and J3 and J4 are best built together (Q2).
 - Revisit this amendment if J2 misses its range by more than 2×, if the per-turn cost
   dominates callret after J2 (then J2b moves up), or if the embedder's paged ROM misses
   35 M retired/s after J3+J4.
+
+## Amendment (2026-11-30, accepted by the maintainer): a rewritten unit is kept as suspect
+
+Amends §3.1 (a store that overlaps a compiled unit invalidates it) and §2.5 (demotion)
+for compiled Machine units only (xj-to9.113). Decisions 30, 31 and 32 apply these rules to
+their stages and follow this text. Interpreter proofs, shared blocks, links, chains and
+return-ring predictions keep the accepted rules: a drained store drops or breaks them.
+
+- **Suspect.** A drained store that overlaps a unit's source revokes entry to the unit and
+  removes it from every slot, link, chain edge and ring entry as a drop does. The
+  registered allocation and key stay, as suspect.
+- **Comparison.** A fresh, validated lift under the same key and the current proof
+  generation compares its captured source bytes with the unit's, live fields excluded.
+  Equal bytes make the unit live again with no request. Different bytes retire it, and the
+  block uses ordinary tier-up.
+- **Byte image.** It belongs to the lifted block and lives with its proof through a
+  strong owner, is dropped with that proof, and a missing image means retirement.
+  Revalidation needs that image's current proof generation. An evicted image means
+  retirement, never a reread of memory. Images are captured only for code on a physical
+  page that already lost a unit to a rewrite. The page history is a bounded, lossy filter:
+  a forgotten page costs an ordinary compilation.
+- **Bounds.** At most 4,096 suspects per cache; a missing image or a full cap means ordinary
+  retirement. Mapping changes, explicit flushes and code-lifetime teardown retire suspects.
+- **Requests in flight** keep their cancellation: restored bytes alone do not satisfy the
+  request and publication generation checks.
+- **Demotion (§2.5)** gates new compilations. It is tested after the lookup of a fresh unit,
+  so a demoted page's existing unit with matching bytes is live again; "stays interpreted"
+  covers blocks that need a new compilation.
+
+Measurements: the commit that lands xj-to9.113 and its bead. Stores next to code are not
+part of this amendment (xj-to9.116).

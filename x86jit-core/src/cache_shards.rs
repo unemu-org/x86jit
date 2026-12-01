@@ -31,7 +31,7 @@ impl DispatchMap {
         dispatch_hash(key.guest_addr) as usize & (SHARDS - 1)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn get(&self, key: &BlockKey) -> Option<CachedBlock> {
         self.shards[Self::index(key)]
             .0

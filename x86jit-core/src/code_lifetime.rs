@@ -56,12 +56,15 @@ impl RetiredCodeUnit {
 struct PublishedUnit {
     unit: CodeUnit,
     publications: usize,
+    suspended: bool,
 }
 
 #[derive(Default)]
 #[allow(clippy::vec_box)] // Descriptor addresses are loaded by generated code.
 struct State {
     live: HashMap<usize, PublishedUnit>,
+    #[cfg(test)]
+    slot_clear_passes: u64,
     retired: Vec<RetiredCodeUnit>,
     retired_by_generation: HashMap<u64, usize>,
     retirement_cursor: usize,
@@ -118,6 +121,110 @@ pub struct CodeLifetime {
     maintenance: Condvar,
     reclamation_workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
     state: Mutex<State>,
+}
+
+/// A cache mutation holds its publication locks until this batch is dropped.
+/// Revoke predictions before the first change, and stamp all retirements with
+/// that same epoch; new registry admissions wait for the complete mutation.
+pub(crate) struct MachineDropBatch<'a> {
+    domain: &'a CodeLifetime,
+    state: Option<std::sync::MutexGuard<'a, State>>,
+    epoch: Option<u64>,
+    retired: bool,
+}
+
+impl<'a> MachineDropBatch<'a> {
+    fn state(&mut self) -> &mut State {
+        let domain = self.domain;
+        self.state
+            .get_or_insert_with(|| domain.state.lock().unwrap())
+    }
+
+    pub(crate) fn revoke(&mut self) -> u64 {
+        if let Some(epoch) = self.epoch {
+            return epoch;
+        }
+        let domain = self.domain;
+        domain.clear_slots(self.state());
+        let epoch = domain.advance();
+        self.epoch = Some(epoch);
+        epoch
+    }
+
+    pub(crate) fn suspend(&mut self, entry: CompiledPtr) -> bool {
+        #[cfg(feature = "test-hooks")]
+        if crate::churn::on() {
+            use crate::churn::diagnostic;
+            if !self.domain.is_open() {
+                diagnostic("suspend/observed", "domain-closed");
+            }
+            match self.state().live.get(&(entry.0 as usize)) {
+                None => diagnostic("suspend/refused", "unregistered"),
+                Some(unit) if unit.unit.generation != entry.generation() => {
+                    diagnostic("suspend/refused", "allocation-generation")
+                }
+                _ => {}
+            }
+        }
+
+        let start = entry.0 as usize;
+        let Some(unit) = self
+            .state()
+            .live
+            .get(&start)
+            .filter(|u| u.unit.generation == entry.generation())
+        else {
+            return false;
+        };
+        if !unit.suspended {
+            self.revoke();
+            self.state().live.get_mut(&start).unwrap().suspended = true;
+        }
+        true
+    }
+
+    pub(crate) fn remove_publications<'b>(
+        &mut self,
+        blocks: impl Iterator<Item = &'b CachedBlock>,
+    ) {
+        for block in blocks {
+            let CachedBlock::Compiled { entry } = block else {
+                continue;
+            };
+            let start = entry.0 as usize;
+            let Some(unit) = self
+                .state()
+                .live
+                .get_mut(&start)
+                .filter(|u| u.unit.generation == entry.generation())
+            else {
+                continue;
+            };
+            assert_ne!(unit.publications, 0);
+            unit.publications -= 1;
+            if unit.publications == 0 {
+                let epoch = self.revoke();
+                let unit = self.state().live.remove(&start).unwrap();
+                let index = self.state().retired.len();
+                self.state()
+                    .retired_by_generation
+                    .insert(unit.unit.generation, index);
+                self.state().retired.push(RetiredCodeUnit {
+                    unit: unit.unit,
+                    epoch,
+                });
+                self.retired = true;
+            }
+        }
+    }
+}
+
+impl Drop for MachineDropBatch<'_> {
+    fn drop(&mut self) {
+        if self.retired {
+            self.domain.maintenance.notify_all();
+        }
+    }
 }
 
 /// Keeps one unit's retirement pending until dropped ([`CodeLifetime::hold`]).
@@ -208,6 +315,7 @@ impl CodeLifetime {
             PublishedUnit {
                 unit,
                 publications: 0,
+                suspended: false,
             },
         );
         assert!(
@@ -236,9 +344,54 @@ impl CodeLifetime {
             return false;
         }
         match state.live.get(&(entry.0 as usize)) {
-            Some(live) => entry.generation() == live.unit.generation,
+            Some(live) => entry.generation() == live.unit.generation && !live.suspended,
             None => !self.require_generation && entry.generation() == 0,
         }
+    }
+
+    pub(crate) fn machine_drop_batch(&self) -> MachineDropBatch<'_> {
+        MachineDropBatch {
+            domain: self,
+            state: None,
+            epoch: None,
+            retired: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_clear_passes_for_test(&self) -> u64 {
+        self.state.lock().unwrap().slot_clear_passes
+    }
+
+    pub(crate) fn reactivate(&self, entry: CompiledPtr) -> bool {
+        let mut state = self.state.lock().unwrap();
+        #[cfg(feature = "test-hooks")]
+        if crate::churn::on() {
+            use crate::churn::diagnostic;
+            if !self.is_open() {
+                diagnostic("reactivate/refused", "domain-closed");
+            }
+            match state.live.get(&(entry.0 as usize)) {
+                None => diagnostic("reactivate/refused", "unregistered"),
+                Some(unit) if unit.unit.generation != entry.generation() => {
+                    diagnostic("reactivate/refused", "allocation-generation")
+                }
+                _ => {}
+            }
+        }
+
+        if !self.is_open() {
+            return false;
+        }
+        let Some(unit) = state
+            .live
+            .get_mut(&(entry.0 as usize))
+            .filter(|u| u.unit.generation == entry.generation())
+        else {
+            return false;
+        };
+        unit.suspended = false;
+        true
     }
 
     /// Register the stable slot before generated code can load its address.
@@ -247,6 +400,11 @@ impl CodeLifetime {
     }
 
     fn clear_slots(&self, state: &mut State) {
+        #[cfg(test)]
+        {
+            state.slot_clear_passes += 1;
+        }
+
         let epoch = self.epoch();
         state
             .retired_descriptors

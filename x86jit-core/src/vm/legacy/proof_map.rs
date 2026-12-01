@@ -117,7 +117,23 @@ fn merged(ranges: impl Iterator<Item = (u64, u64)>) -> impl Iterator<Item = (u64
     })
 }
 
+// Cold ownership paired with the proof entries, without widening each entry
+// or the map that the interpreter probes. Both indices leave with the proof.
+struct Images<K> {
+    by_ir: EngineMap<usize, K>,
+    by_key: EngineMap<K, (usize, Arc<crate::cache::MachineLiftImage>)>,
+}
+impl<K> Default for Images<K> {
+    fn default() -> Self {
+        Self {
+            by_ir: EngineMap::default(),
+            by_key: EngineMap::default(),
+        }
+    }
+}
+
 struct SourceIndex<K> {
+    images: Option<Box<Images<K>>>,
     // Each granule's chain of the nodes that register its bytes.
     granules: EngineMap<u64, u32>,
     // Each group's chain (`ProofKey::group`).
@@ -167,6 +183,7 @@ impl<K, V> Default for ProofMap<K, V> {
             version: 0,
             weight: 0,
             index: Box::new(SourceIndex {
+                images: None,
                 granules: EngineMap::default(),
                 groups: EngineMap::default(),
                 nodes: Vec::new(),
@@ -386,6 +403,7 @@ impl<K: ProofKey, V> ProofMap<K, V> {
             self.index.remember(key, _why, None, entry.sources);
         }
         self.proofs.clear();
+        self.index.images = None;
         self.index.clear();
         self.weight = 0;
     }
@@ -449,6 +467,11 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         let Some(entry) = self.proofs.remove(key) else {
             return;
         };
+        if let Some(images) = &mut self.index.images {
+            if let Some((id, _)) = images.by_key.remove(key) {
+                images.by_ir.remove(&id);
+            }
+        }
         self.weight -= entry.weight;
         self.index.release(entry.slot, entry.group, entry.spans);
         #[cfg(feature = "test-hooks")]
@@ -465,9 +488,34 @@ impl<K: ProofKey, V> ProofMap<K, V> {
     /// Insert a proof registered over `sources` (address, length) that
     /// weighs `weight` (its IR bytes and `index_weight`, `make_room`'s
     /// budget).
+    #[cfg(test)]
     pub(super) fn insert(&mut self, key: K, proof: V, sources: &[(u64, u32)], weight: usize) {
+        self.insert_image(key, proof, sources, weight, None);
+    }
+
+    pub(super) fn image(&self, ir: &Arc<IrBlock>) -> Option<Arc<crate::cache::MachineLiftImage>> {
+        let images = self.index.images.as_ref()?;
+        let key = images.by_ir.get(&(Arc::as_ptr(ir) as usize))?;
+        let (_, image) = images.by_key.get(key)?;
+        image.reconcile(self.generation);
+        Some(image.clone())
+    }
+
+    pub(super) fn insert_image(
+        &mut self,
+        key: K,
+        proof: V,
+        sources: &[(u64, u32)],
+        weight: usize,
+        image: Option<(usize, Arc<crate::cache::MachineLiftImage>)>,
+    ) {
         if self.proofs.contains_key(&key) {
             self.remove_because(&key, why!(First), None);
+        }
+        if let Some((id, image)) = image {
+            let images = self.index.images.get_or_insert_with(Box::default);
+            images.by_ir.insert(id, key);
+            images.by_key.insert(key, (id, image));
         }
         let ranges = ranges(sources);
         #[cfg(feature = "test-hooks")]

@@ -539,3 +539,8 @@ amendment above. None changes an answered question.
 instructions per step in both profiles, against 182 / 213 / 566; the unpaged
 `machine-protected32-bg` moved from 20.0 / 35.6 / 66.2 (base) to 19.8 / 35.4 / 65.6. §8's model assumed no
 chaining; J2b's chains carry over to paged code inside a page.
+
+## Note (2026-11-30)
+
+What a store into a compiled unit's source bytes does, and what demotion gates, follow the
+decision-27 amendment of 2026-11-30 (suspect units).

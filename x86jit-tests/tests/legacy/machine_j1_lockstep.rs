@@ -110,6 +110,21 @@ pub(crate) fn paging_fixture(vm: &Vm) {
     }
 }
 
+thread_local! {
+    static MODEL_IDENTITY: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn with_model_identity<R>(identity: u64, run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MODEL_IDENTITY.with(|slot| slot.set(self.0));
+        }
+    }
+    let _restore = Restore(MODEL_IDENTITY.with(|slot| slot.replace(Some(identity))));
+    run()
+}
+
 pub(crate) fn machine(
     backend: JitBackend,
     model: CpuModel,
@@ -141,7 +156,15 @@ pub(crate) fn machine(
         RegionKind::Ram,
     )
     .unwrap();
-    vm.set_cpu_model(model);
+    if let Some(identity) = MODEL_IDENTITY.with(std::cell::Cell::get) {
+        #[allow(deprecated)]
+        vm.set_legacy_cpu_model(x86jit_core::LegacyCpuModel {
+            generation: model.profile().isa.generation(),
+            model_semantics_id: identity,
+        });
+    } else {
+        vm.set_cpu_model(model);
+    }
     vm.set_exception_delivery(ExceptionDelivery::Outward);
     match subject {
         Subject::Mode(mode) => vm.set_machine_jit_for_test(mode),

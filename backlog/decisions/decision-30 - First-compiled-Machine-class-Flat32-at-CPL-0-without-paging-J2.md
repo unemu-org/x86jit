@@ -702,3 +702,8 @@ interpreter. `machine_determinism` (the
 long background runs, and unit retirement and code writes at chain edges) and
 `machine_j1_lockstep` (every program at T1 = 1 and 3, and the stores-into-code program) with
 four workers.
+
+## Note (2026-11-30)
+
+What a store into a compiled unit's source bytes does, and what demotion gates, follow the
+decision-27 amendment of 2026-11-30 (suspect units).
