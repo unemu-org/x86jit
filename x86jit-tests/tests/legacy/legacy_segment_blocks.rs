@@ -600,12 +600,13 @@ fn in_block_reloads_keep_retained_proofs_warm() {
             // the MOV, the far call, INC DX, the RETF and the JMP; one
             // reselection each for the loads, the call and the return.
             // Compiled identical reloads need no reselection (decision-34
-            // §5); the interpreted walks do not count their compiled block.
+            // §5); a chained far pair reports one combined context boundary.
+            // Interpreted walks do not count their compiled block.
             if !machine_forced::compiling() {
                 assert_eq!(blocks, 500);
                 assert_eq!(reselections, 300);
             } else {
-                assert_eq!(reselections, 200);
+                assert_eq!(reselections, 100);
             }
         }
     }

@@ -100,3 +100,5 @@ mod machine_page_chains;
 mod machine_store_filter;
 
 mod machine_j5c_v86;
+
+mod machine_far_pairs;

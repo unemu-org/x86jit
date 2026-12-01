@@ -110,11 +110,12 @@ const PATHS: [&str; 28] = [
     "machine-protected32seg-bg",
     "machine-paged-v86-bg",
 ];
-const WORKS: [&str; 10] = [
+const WORKS: [&str; 11] = [
     "register",
     "memory",
     "callret",
     "farseg",
+    "farpair",
     "farcall",
     "segmix",
     "cr3switch",
@@ -305,9 +306,9 @@ fn setup(path: &str, work: &str) -> (Vm, x86jit_core::Vcpu) {
             let rpl = if user { 3 } else { 0 };
             segmix_code(16 | rpl, 32 | rpl, if seg32 { 32 } else { 16 })
         }
-    } else if work == "farseg" || work == "farcall" {
+    } else if work == "farseg" || work == "farpair" || work == "farcall" {
         let short = seg16 || v86;
-        let mut bytes = if work == "farseg" {
+        let mut bytes = if work == "farseg" || work == "farpair" {
             // MOV DX,DS; MOV DS,DX; MOV ES,DX.
             vec![0x8c, 0xda, 0x8e, 0xda, 0x8e, 0xc2]
         } else {
@@ -330,13 +331,22 @@ fn setup(path: &str, work: &str) -> (Vm, x86jit_core::Vcpu) {
         let target = CODE + bytes.len() as u64 + if short { 9 } else { 11 };
         bytes.push(0x9a); // CALL FAR sub.
         if short {
-            bytes.extend(((target - CODE) as u16).to_le_bytes());
+            bytes.extend(
+                (if work == "farpair" {
+                    0u16
+                } else {
+                    (target - CODE) as u16
+                })
+                .to_le_bytes(),
+            );
         } else if seg32 {
             bytes.extend(((target - CODE) as u32).to_le_bytes());
         } else {
             bytes.extend((target as u32).to_le_bytes());
         }
-        let selector: u16 = if v86 {
+        let selector: u16 = if work == "farpair" {
+            32 | 4 | if user { 3 } else { 0 }
+        } else if v86 {
             0x1000
         } else if user {
             11
@@ -352,6 +362,9 @@ fn setup(path: &str, work: &str) -> (Vm, x86jit_core::Vcpu) {
         code(work, real || seg16 || v86)
     };
     vm.write_bytes(CODE, &bytes).unwrap();
+    if work == "farpair" {
+        vm.write_bytes(CODE + 0x1000, &[0x40, 0xcb]).unwrap();
+    }
     if work == "segmix" {
         // Far callee at offset 0 of the second code segment: XOR DX,AX; RETF.
         vm.write_bytes(CODE + 0x1000, &[0x31, 0xc2, 0xcb]).unwrap();
@@ -484,6 +497,19 @@ fn setup(path: &str, work: &str) -> (Vm, x86jit_core::Vcpu) {
             }
         }
     }
+    if work == "farpair" {
+        assert!(path.starts_with("machine-paged16-cpl3"));
+        let mut descriptor = [0; 8];
+        vm.read_bytes(gdt + 32, &mut descriptor).unwrap();
+        vm.write_bytes(gdt + 0x1000 + 32, &descriptor).unwrap();
+        cpu.cpu.legacy.ldtr.selector = 40;
+        cpu.cpu.legacy.ldtr.cache = x86jit_core::legacy::SegmentCache {
+            base: (gdt + 0x1000) as u32,
+            limit: 39,
+            attributes: 0x82,
+            ..Default::default()
+        };
+    }
     if v86 {
         cpu.cpu = CpuState::legacy_real_entry([
             0x1000,
@@ -604,11 +630,12 @@ fn main() {
                 let seg16 = path.contains("protected16") || path.contains("paged16");
                 let seg32 = path.contains("32seg");
                 let real_mix = base_work == "segmix" && path.starts_with("machine-real16");
-                if ((base_work == "farseg" || base_work == "segmix")
-                    && !seg16
-                    && !seg32
-                    && !v86
-                    && !real_mix)
+                if (base_work == "farpair" && !path.starts_with("machine-paged16-cpl3"))
+                    || ((base_work == "farseg" || base_work == "segmix")
+                        && !seg16
+                        && !seg32
+                        && !v86
+                        && !real_mix)
                     || (base_work == "popds" && !seg16 && !seg32)
                     || (base_work == "segmix" && sliced)
                     || (base_work == "cr3switch"
@@ -688,7 +715,7 @@ fn main() {
                 }
                 let count = (match base_work {
                     "page-pair" | "page-cross" => 6,
-                    "farseg" => 8 + u64::from(sliced),
+                    "farseg" | "farpair" => 8 + u64::from(sliced),
                     "farcall" => farcall_interval(),
                     "segmix" => 25,
                     "segload" => 7,

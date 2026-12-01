@@ -1872,6 +1872,18 @@ fn far_descriptor<const ROUTED: bool, const ORDER: u8>(
     returning: bool,
     generation: crate::CpuGeneration,
 ) -> Result<(Descriptor, bool), Exit> {
+    checked_far_descriptor(cpu, value, returning, generation, |cpu| {
+        descriptor(cpu, mem, value, generation)
+    })
+}
+
+fn checked_far_descriptor(
+    cpu: &mut CpuState,
+    value: u16,
+    returning: bool,
+    generation: crate::CpuGeneration,
+    read: impl FnOnce(&mut CpuState) -> Result<Descriptor, Exit>,
+) -> Result<(Descriptor, bool), Exit> {
     // SDM Vol 3A §6.8; Vol 2A §3.3 CALL/IRET/JMP; Vol 2B §4.3 RET;
     // 80386 PRM §17 pp. 17-39, 17-76–77, 17-85, 17-142–143 (scan checked).
     // I286 PRM §§7.4.2–7.5 pp. 7-13–15; Appendix B IRET pp. B-51–52,
@@ -1886,7 +1898,7 @@ fn far_descriptor<const ROUTED: bool, const ORDER: u8>(
     }
     // A return to an outer ring takes `privilege::outward` before this.
     debug_assert!(!returning || rpl == cpl, "outward return");
-    let d = descriptor(cpu, mem, value, generation)?;
+    let d = read(cpu)?;
     let attr = d.cache.attributes;
     if attr & 0x10 == 0 {
         // Task gates and TSSs were dispatched by `tasks::transfer` before

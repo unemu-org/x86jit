@@ -334,6 +334,9 @@ pub struct MachineTarget {
     /// frame (decision-32 §4): one compare tests both; an unequal page
     /// requires the proposed amendment's fetch-TLB validation.
     pub edge: u64,
+    /// CS cache and FP mode of the complete compiled key.
+    pub code_segment: (u32, u32, u16),
+    pub mxcsr_mode: u32,
 }
 
 /// Shared by a backend and every cache publishing its units. No registry lock is

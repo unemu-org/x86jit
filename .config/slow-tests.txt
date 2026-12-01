@@ -277,3 +277,5 @@ x86jit-tests::legacy legacy_paged_insns::far_access_faults_match_transactions_at
 x86jit-tests::legacy machine_j5c_v86::paragraph_load_forms_cover_every_selector_and_a20_wrap
 x86jit-tests::legacy machine_j5c_v86::paragraph_load_boundaries_observe_irq_nmi_and_tf
 x86jit-tests::legacy legacy_paged_insns::metadata_matches_scans_at_every_budget
+x86jit-tests::legacy machine_far_pairs::far_pairs_match_at_every_budget
+x86jit-tests::legacy machine_far_pairs::stack_descriptor_and_page_refusals_preserve_fault_order

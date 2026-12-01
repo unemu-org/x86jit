@@ -1021,3 +1021,49 @@ reaching 400 requires saving about 575 per loop. MOV/POP segment cache writes
 already inline; dispatcher re-entry remains work (xj-to9.137). The maintainer
 accepted a ceiling of 430 for this cell on 2026-12-01; the rest of the stage is
 unchanged.
+
+## Same-level far CALL and RETF (2026-12-01, accepted by the maintainer 2026-12-01)
+
+Segmented compiled units may complete direct and memory-indirect far CALL and
+same-level RETF, including imm16, on the 386 and 486, paged or unpaged, at CPL 0
+and 3. This extends the far-transfer admission of §6. Gates, task switches,
+privilege changes, conforming descriptors, faults, devices and accesses without
+an existing permitted translation defer to the interpreter without a helper
+commit. Other accepted decisions remain unchanged.
+
+The helper uses the interpreter's code-descriptor checks, stack-cache access
+rules and SP adjustment. It proves every descriptor read, frame slot and any
+accessed-byte write before committing. A paged descriptor access is supervisor;
+frame accesses use the current CPL. A write requires an existing dirty
+translation. A miss, a crossing slot, a refused descriptor or stack check leaves
+architectural state and paging A/D bits unchanged. Re-execution retains the
+interpreter's fault and access order. Sources: SDM Vol 3A §§3.4.3, 3.4.5.1,
+5.6.1, 6.3, 6.8; Vol 2A §3.3 CALL; Vol 2B §4.3 RET.
+
+After proof, the helper sets the accessed bit with the interpreter's byte-CAS
+policy, writes a CALL's CS then return-IP slots, adjusts the SS.B-selected
+pointer, installs CS and reloads RIP. It never changes EFLAGS. A successful
+transfer clears the near-return ring; far returns use their own per-site slot.
+
+Each far site owns an ordinary lifetime-managed link slot, used as a monomorphic
+prediction. The existing `link_exit` hint also marks Segmented far candidates
+at publication, keeping admission of other refused instructions to a field
+check. Their context change continues to suppress interpreted successor links.
+A far edge tags its link completion so ordinary same-CS
+edges keep their existing comparison. The cold continuation packs its final
+exit and ordinal into a distinct dispatcher result, preserving the ordinary
+guard-drop and accounting path. The cold far edge checks the live RIP,
+complete CS cache, context flags (including default sizes and class), FP mode,
+word, epoch and remaining budget. A paged target also needs a previously fetched,
+currently permitted TLB translation to its recorded linear page and bus frame.
+A mismatch returns to the dispatcher and may refill the site. No helper refills
+the source TLB. Data-cache inputs remain live. A chain that completed a far
+transfer reports a context change before the dispatcher resumes; a later data
+load cannot retain the pre-transfer selection. A taken far edge advances both
+the position and the visible CS of the in-block device hook before a callee
+access, preserving the interpreter's complete device request.
+
+`machine32_loops farpair` supplies the paged 16-bit CPL-3 case: two data-segment
+loads per pass, CALL to another LDT code segment, and RETF. Witnesses compare
+state, stops, counts, RAM and paging translations at each budget boundary;
+independent image checks pin the frame and accessed byte.

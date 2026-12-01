@@ -1172,6 +1172,7 @@ impl InBlock {
         self.retired.set(self.retired.get() + completed);
         self.steps.set(self.steps.get() + completed);
     }
+
     /// Whether the armed run keeps a result whose handoff the walk has not
     /// issued yet (`Run::decided`).
     pub fn decided(&self) -> bool {
@@ -1180,6 +1181,13 @@ impl InBlock {
         // Run, which it does not touch.
         !run.is_null() && unsafe { (*run).decided.is_some() }
     }
+
+    /// A far chain edge changes the selector reported by later transfers.
+    #[inline(always)]
+    pub(crate) fn reload_code_segment(&self, selector: u16) {
+        self.code_segment.set(selector);
+    }
+
     /// `sole_access(block, ip)`, from the kept verdicts when one names this
     /// block and instruction. A kept block stays alive, so its address
     /// names no other block.

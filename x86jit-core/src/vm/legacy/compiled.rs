@@ -6,9 +6,11 @@ use super::*;
 use crate::code_lifetime::MachineTarget;
 use crate::interp::legacy::machine_jit;
 use crate::interp::legacy::Progress;
+mod far;
+
 use crate::jit_abi::{
     MemCtx, RET_CHAIN, RET_CONTINUE, RET_LINK, RET_MACHINE_BOUNDARY, RET_MACHINE_DEFER,
-    RET_MACHINE_STOP, RET_MACHINE_STRING, RET_RETURN_MISS,
+    RET_MACHINE_FAR_RESULT, RET_MACHINE_STOP, RET_MACHINE_STRING, RET_RETURN_MISS,
 };
 
 use crate::jit_abi::machine::HELPER_DEFER;
@@ -142,6 +144,12 @@ pub struct MachineJitCounters {
     /// MOV/POP data-segment loads whose completed unit chained onward.
     /// Counted only with test-hooks; zero without.
     pub chained_loads: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub compiled_far_calls: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub compiled_far_returns: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub far_chains: u64,
 }
 
 /// Entry refusals (`MachineJitCounters::refusals`): E2's class tests, then
@@ -1395,7 +1403,10 @@ fn segmented_admitted(
     } else {
         matches!(walk, BlockWalk::Direct) && checked_page(cpu, ir)
     };
-    walked && (state.admitted_ir(ir, Admission::Segmented) || machine_jit::segmented_block(ir))
+    if !walked {
+        return ir.link_exit && far::admitted(cpu, ir);
+    }
+    state.admitted_ir(ir, Admission::Segmented) || machine_jit::segmented_block(ir)
 }
 
 /// Decision-34 §2 (J5d): whether a real-mode Direct block is admitted: a
@@ -1577,6 +1588,12 @@ fn fill_slot(
         ir: ir.clone(),
         icount: ir.icount,
         flags: fill.flags,
+        code_segment: (
+            fill.code_segment.base,
+            fill.code_segment.limit,
+            fill.code_segment.attributes,
+        ),
+        mxcsr_mode: 0,
         // xj-to9.76: no chain enters a string singleton, whose steps are
         // bounded by the budget the turn hands it (`MachineTlb::budget`);
         // its edge matches no chain's, so a chain ends before it and the
@@ -2528,7 +2545,7 @@ impl Vcpu {
         if code == RET_CHAIN && !chain {
             census(counters, CHAIN_END_UNCHAINED);
         }
-        let (cur, prefix, flags) = if chain {
+        let (mut cur, mut prefix, flags) = if chain {
             let chain_flags = key_flags(context, &self.cpu);
             let chain_edge = edge_key(
                 chain_flags,
@@ -2560,18 +2577,47 @@ impl Vcpu {
         } else {
             (None, 0, None)
         };
-        let last = cur.map(|t| t.ir.clone());
-        let n_last = cur.map_or(n, |t| u64::from(t.icount));
         if code == RET_LINK {
-            *next_fill = Some(Fill {
-                slot: ctx.link_slot,
-                target: self.cpu.rip,
-                flags: flags.unwrap_or_else(|| key_flags(context, &self.cpu)),
-                epoch,
-                retired: retired + prefix + n_last,
-                code_segment: self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize],
-            });
+            if ctx.machine_ordinal & crate::jit_abi::machine::FAR_TRANSFER != 0 {
+                let (next_code, next_cur, next_prefix) = far::finish(far::Turn {
+                    cpu: &mut self.cpu,
+                    ctx,
+                    ir,
+                    guard: &guard,
+                    lifetime,
+                    exit_word,
+                    remaining,
+                    model: self.legacy_model,
+                    cur,
+                    prefix,
+                    context,
+                    paging: execution.paging.as_deref(),
+                    chained: &mut self.chained,
+                    hook,
+                    boundary,
+                    vm,
+                    epoch,
+                    retired,
+                    next_fill,
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    counters,
+                });
+                code = next_code;
+                cur = next_cur;
+                prefix = next_prefix;
+            } else {
+                let n_last = cur.map_or(n, |t| u64::from(t.icount));
+                *next_fill = Some(Fill {
+                    slot: ctx.link_slot,
+                    target: self.cpu.rip,
+                    flags: flags.unwrap_or_else(|| key_flags(context, &self.cpu)),
+                    epoch,
+                    retired: retired + prefix + n_last,
+                    code_segment: self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize],
+                });
+            }
         }
+        let last = cur.map(|t| t.ir.clone());
         drop(guard);
         if vm.time_enabled {
             crate::time_stats::interpreted();
@@ -2921,6 +2967,15 @@ impl Vcpu {
             RET_MACHINE_STRING => {
                 self.string_result::<ROUTED, ORDER>(vm, ir, context, ordinal, remaining, exit_word)
             }
+            RET_MACHINE_FAR_RESULT => self.far_result::<ROUTED, ORDER>(
+                vm,
+                ir,
+                context,
+                (ordinal >> 32) & 0x1f,
+                ordinal & (HELPER_DEFER | u64::from(u32::MAX)),
+                remaining,
+                exit_word,
+            ),
             other => panic!("compiled Machine block returned invalid ABI code {other}"),
         }
     }
@@ -4109,6 +4164,7 @@ fn static_successor(ir: &IrBlock, rip: u64) -> bool {
             target: crate::ir::Val::Imm(target),
         }) => rip == *target,
         Some(IrOp::Jump { .. }) => true,
+        Some(op) if machine_jit::far_op(op) => true,
         _ => rip == ir.guest_start + u64::from(ir.guest_len),
     }
 }

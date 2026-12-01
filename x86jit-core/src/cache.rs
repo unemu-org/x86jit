@@ -4717,6 +4717,8 @@ mod tests {
                 icount: 2,
                 flags: 0,
                 edge: 0,
+                code_segment: (0, 0, 0),
+                mxcsr_mode: 0,
             };
             let slot = Arc::new(AtomicU64::new(0));
             lifetime.register_slot(&slot);

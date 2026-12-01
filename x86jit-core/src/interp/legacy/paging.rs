@@ -536,7 +536,7 @@ impl SegmentClasses {
         }
     }
     /// The proved same-level far-transfer window changes only CS.
-    fn refresh_code(&mut self, cpu: &CpuState) {
+    pub(crate) fn refresh_code(&mut self, cpu: &CpuState) {
         if !self.valid {
             self.seed(cpu);
             return;
@@ -982,6 +982,18 @@ pub(crate) fn compiled_system_translation(
     }
     let entry = tlb.entries[Tlb::index(linear)].filter(|entry| entry.page == linear >> 12)?;
     if !permitted(cpu, AccessKind::Read, Privilege::Supervisor, entry.rights) {
+        return None;
+    }
+    Some((entry.translation.physical & FRAME) | (linear & 0xfff))
+}
+
+/// A descriptor accessed-bit update needs an existing supervisor write
+/// translation with D already set (SDM Vol 3A §§3.4.5.1, 5.6.1).
+pub(crate) fn compiled_system_write(cpu: &CpuState, tlb: &Tlb, linear: u32) -> Option<u32> {
+    let entry = tlb.entries[Tlb::index(linear)].filter(|entry| entry.page == linear >> 12)?;
+    if !permitted(cpu, AccessKind::Write, Privilege::Supervisor, entry.rights)
+        || entry.translation.pte & DIRTY == 0
+    {
         return None;
     }
     Some((entry.translation.physical & FRAME) | (linear & 0xfff))

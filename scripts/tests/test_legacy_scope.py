@@ -92,12 +92,20 @@ REVIEWED_ENTRY_POINTS = {
         # The cfg(test) fetch-entry witnesses construct Machine model state.
         "model::CpuModel",
     },
+    # Decision-34: far-chain page validation runs only after a compiled
+    # Machine far-transfer helper completes in a segmented unit.
+    "x86jit-core/src/vm/legacy/compiled/far.rs": {
+        "interp::legacy::paging",
+    },
     # Device callback witnesses explicitly select Machine catalogue entries.
     "x86jit-core/src/vm/device/tests.rs": {"model::CpuModel"},
     # Machine-only Exit/completion census across catalogue families.
     "x86jit-core/src/vm/legacy/exit_census.rs": {"model::CpuModel"},
     # The cfg(test) paged-link lifetime witness creates a Machine vCPU.
-    "x86jit-core/src/vm/legacy/links.rs": {"model::CpuModel"},
+    # Far-op classification requires a segmented Machine legacy_context.
+    "x86jit-core/src/vm/legacy/links.rs": {
+        "model::CpuModel", "interp::legacy::machine_jit",
+    },
     # Machine-only successor-link witnesses across catalogue families.
     "x86jit-core/src/vm/legacy/link_witness.rs": {
         "model::CpuModel",

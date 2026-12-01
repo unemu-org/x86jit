@@ -5051,7 +5051,7 @@ impl Shared {
                     NeedsDefault
                 ),
                 machine_store: helper!(
-                    machine_store_sig,
+                    machine_store_sig.clone(),
                     x86jit_core::jit_abi::machine::machine_store,
                     NeedsDefault
                 ),
@@ -5173,6 +5173,11 @@ impl Shared {
                 xstate: helper!(xstate_sig, xstate_helper, NeedsDefault),
                 crc32: helper!(crc_sig, crc32_helper, IntegerOnly),
                 note_watch: helper!(note_watch_sig, note_write_helper, IntegerOnly),
+                machine_far: helper!(
+                    machine_store_sig.clone(),
+                    x86jit_core::jit_abi::machine::machine_far,
+                    NeedsDefault
+                ),
                 machine_segment_paged: helper!(
                     machine_segment_sig,
                     x86jit_core::jit_abi::machine::machine_segment_paged,

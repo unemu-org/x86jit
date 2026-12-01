@@ -282,9 +282,19 @@ pub(in crate::vm) fn ends_near_return(ir: &IrBlock) -> bool {
 }
 
 /// Whether the Machine dispatcher consults the successor links after
-/// `ir` (`IrBlock::link_exit`): a direct exit or a near RET.
+/// `ir` (`IrBlock::link_exit`): a direct exit or a near RET. Segmented far
+/// candidates also carry the hint for compiled admission; their context
+/// change suppresses interpreted successor links (decision-34 §7).
 pub(in crate::vm) fn link_exit(ir: &IrBlock) -> bool {
-    ir.ends_direct() || ends_near_return(ir)
+    ir.ends_direct()
+        || ends_near_return(ir)
+        || (ir
+            .legacy_context
+            .is_some_and(|c| c.segment_class == crate::SegmentClass::Segmented)
+            && ir
+                .ops
+                .last()
+                .is_some_and(crate::interp::legacy::machine_jit::far_op))
 }
 
 // The derived comparison is out of line; a context is eight bytes.

@@ -4,6 +4,9 @@
 //! a compiled block deferred one.
 use super::*;
 
+mod far;
+pub(crate) use far::far_transfer;
+
 /// An op a compiled Machine block lowers itself (decision-29 §4 condition 1,
 /// widened by decision-30 §3). None of them sets an [`Outcome`] field in the
 /// interpreter (`plain_outcome` below, asserted in the walk), so an
@@ -393,9 +396,34 @@ pub(crate) fn segmented_op(op: &IrOp) -> bool {
     match op {
         IrOp::Legacy(L::Address { .. } | L::SegmentedAddress { .. } | L::Loop { .. }) => true,
         IrOp::Legacy(L::LoadSegment { .. }) => load_op(op),
+        op if far_op(op) => true,
         IrOp::Legacy(L::Flat32Address { .. }) => false,
         _ => lowered_op(op),
     }
+}
+
+/// Same-level far CALL and RETF are terminating helper operations.
+#[inline(always)]
+pub(crate) fn far_op(op: &IrOp) -> bool {
+    matches!(
+        op,
+        IrOp::Legacy(
+            L::Transfer {
+                cs: Some(_),
+                size: 2 | 4,
+                return_ip: Some(_),
+                ..
+            } | L::Return {
+                far: true,
+                size: 2 | 4,
+                ..
+            }
+        )
+    )
+}
+
+pub(crate) fn far_block(ir: &IrBlock) -> bool {
+    ir.icount == 1 && ir.ops.last().is_some_and(far_op) && segmented_block(ir)
 }
 
 /// Whether a block is a protected-mode Segmented block a compiled Machine
@@ -404,7 +432,7 @@ pub(crate) fn segmented_op(op: &IrOp) -> bool {
 /// lowering completes. The dispatcher admits it on its ordinary walk
 /// (unpaged `BlockWalk::Direct`, paged `BlockWalk::Paged`). The 80286 stays
 /// interpreted (decision-23 §8, Q7), and so do CPL 1 and 2 (Q6).
-#[inline]
+#[inline(never)]
 pub(crate) fn segmented_block(ir: &IrBlock) -> bool {
     let Some(c) = ir.legacy_context else {
         return false;
@@ -666,6 +694,8 @@ fn fallible(op: &IrOp) -> bool {
                     }
                     | L::LoadSegment { .. }
                     | L::Leave { .. }
+                    | L::Transfer { cs: Some(_), .. }
+                    | L::Return { far: true, .. }
             )
             | IrOp::PortIo { .. }
     ) || string_op(op)

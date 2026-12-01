@@ -112,6 +112,10 @@ pub const RET_MACHINE_BOUNDARY: u64 = 19;
 /// element in the same turn. The dispatcher builds the interpreted walk's
 /// result of as many turns; no chain crosses it.
 pub const RET_MACHINE_STRING: u64 = 20;
+/// Rust's completed far-continuation summary. `machine_ordinal` holds the
+/// final return code in bits 32..36 and its original ordinal/helper-defer bit.
+/// Generated units use tagged RET_LINK; the cold dispatcher creates this code.
+pub const RET_MACHINE_FAR_RESULT: u64 = 21;
 
 /// Maximum distinct guest-access descriptors in one compiled block or region.
 /// Cranelift user trap codes below 250 are reserved for these descriptors.

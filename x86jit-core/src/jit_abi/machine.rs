@@ -7,6 +7,7 @@
 //! [`RET_MACHINE_STOP`](super::RET_MACHINE_STOP) with the completed count in
 //! [`MemCtx::machine_ordinal`](super::MemCtx::machine_ordinal); the dispatcher
 //! charges it and, after a defer, walks the rest of the block on the interpreter.
+
 use super::MemCtx;
 use crate::ir::IrOp;
 use crate::state::CpuState;
@@ -15,6 +16,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Marks a run-time defer (an access helper's or an inline check's) in
 /// `MemCtx::machine_ordinal`; an unconditional defer leaves it clear.
 pub const HELPER_DEFER: u64 = 1 << 63;
+
+/// A completed far transfer returns RET_LINK with this ordinal tag. Only
+/// its cold continuation reads it; ordinary filled edges are unchanged.
+pub const FAR_TRANSFER: u64 = 1 << 62;
 
 /// Helper status: the access completed.
 pub const ACCESS_DONE: u64 = 0;
@@ -2044,6 +2049,66 @@ pub const CONFIG_ROUTED: u64 = 1 << 32;
 /// A20 was enabled in the unit key. Direct reloads may preserve their
 /// chain only when they cannot change `raw_direct` (decision-34 §7).
 pub const CONFIG_A20_ENABLED: u64 = 1 << 35;
+
+/// Whether a singleton is a compiled same-level far CALL or RETF.
+pub fn far_block(ir: &crate::ir::IrBlock) -> bool {
+    crate::interp::legacy::machine_jit::far_block(ir)
+}
+
+/// Same-level far-transfer helper; meta contains width, return bit (8),
+/// RETF release (16..32), and CALL return IP (32..64).
+///
+/// # Safety
+/// As [`machine_load`]; `ret_stack` names this vCPU's Machine view.
+pub unsafe extern "C" fn machine_far(
+    cpu: *mut u8,
+    mem: *mut u8,
+    meta: u64,
+    ip: u64,
+    selector: u64,
+    config: u64,
+    _time_enabled: u64,
+) -> u64 {
+    // SAFETY: the compiled ABI supplies live per-vCPU state and run context.
+    let (cpu, ctx) = unsafe { (&mut *(cpu as *mut CpuState), &mut *(mem as *mut MemCtx)) };
+    // SAFETY: the run retains its memory and view throughout the compiled call.
+    let memory = unsafe { &*(ctx.mem_self as *const crate::Memory) };
+    let (mask, routed, order) = split(config);
+    let tlb = if cpu.legacy.cr0 & PAGING != 0 {
+        if ctx.ret_stack == 0 {
+            return ACCESS_DEFER;
+        }
+        // SAFETY: the run owns this view, synced with its paging source.
+        let source = unsafe { (*(ctx.ret_stack as *const MachineTlb)).source };
+        if source == 0 {
+            return ACCESS_DEFER;
+        }
+        // SAFETY: the paging source outlives this call.
+        Some(unsafe { &*(source as *const PagedTlb) })
+    } else {
+        None
+    };
+    if !crate::interp::legacy::machine_jit::far_transfer(
+        cpu,
+        memory,
+        tlb,
+        mask,
+        routed,
+        order,
+        meta,
+        ip,
+        selector as u16,
+    ) {
+        return ACCESS_DEFER;
+    }
+    if ctx.ret_stack != 0 {
+        // SAFETY: the view and return ring are private to the calling vCPU.
+        unsafe {
+            (*(ctx.ret_stack as *mut MachineTlb)).ring.sp = 0;
+        }
+    }
+    ACCESS_DONE
+}
 
 #[cfg(test)]
 mod tests {

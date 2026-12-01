@@ -3593,6 +3593,8 @@ pub struct IrBlock {
     /// publishes the block. Only the cost of consulting its successor links
     /// reads it (xj-to9.27, xj-to9.30); a block that leaves it `false` takes
     /// the full lookup after it.
+    /// Segmented far transfers carry the hint for compiled admission, while
+    /// their context change suppresses interpreted links (decision-34 §7).
     pub link_exit: bool,
 }
 

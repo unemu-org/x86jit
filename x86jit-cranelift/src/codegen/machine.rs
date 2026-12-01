@@ -606,6 +606,25 @@ impl Translator<'_, '_> {
                 self.set(*rem, r);
                 Some(false)
             }
+            IrOp::Legacy(LegacyOp::Transfer {
+                cs: Some(cs),
+                ip,
+                size,
+                return_ip: Some(return_ip),
+            }) => {
+                let meta = u64::from(*size) | (u64::from(*return_ip) << 32);
+                self.machine_far(meta, Some(*ip), Some(*cs));
+                Some(true)
+            }
+            IrOp::Legacy(LegacyOp::Return {
+                size,
+                far: true,
+                pop_extra,
+            }) => {
+                let meta = u64::from(*size) | (1 << 8) | (u64::from(*pop_extra) << 16);
+                self.machine_far(meta, None, None);
+                Some(true)
+            }
             // LOOP, LOOPE, LOOPNE, JECXZ: the count and the branch, as the
             // interpreter's `execute_loop`. The target cannot fault: CS's
             // limit is 0xFFFFFFFF (SDM Vol 2A LOOP/LOOPcc p. 3-571).
@@ -1334,6 +1353,39 @@ impl Translator<'_, '_> {
             self.machine_stack_check(sp, size);
             sp
         }
+    }
+
+    fn machine_far(&mut self, meta: u64, ip: Option<Val>, cs: Option<Val>) {
+        let meta = self.iconst(meta);
+        let ip = match ip {
+            Some(value) => self.val(value),
+            None => self.iconst(0),
+        };
+        let cs = match cs {
+            Some(value) => self.val(value),
+            None => self.iconst(0),
+        };
+        let config = self.iconst(self.machine.as_ref().unwrap().config);
+        self.sync_guest_fault_state();
+        let call = self.call_helper(
+            self.helpers.machine_far,
+            &[self.cpu, self.mem, meta, ip, cs, config],
+        );
+        let status = self.builder.inst_results(call)[0];
+        let refused = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, status, abi::ACCESS_DEFER as i64);
+        self.machine_defer_if(refused);
+        self.reload_gprs();
+        let slot_addr = (self.alloc_slot)();
+        let slot = self.iconst(slot_addr);
+        let entry = self.load_slot(slot);
+        self.store_mem(x86jit_core::jit_abi::MEMCTX_LINK_SLOT, slot);
+        self.store_mem(x86jit_core::jit_abi::MEMCTX_NEXT_ENTRY, entry);
+        let far = self.iconst(abi::FAR_TRANSFER);
+        self.store_mem(std::mem::offset_of!(MemCtx, machine_ordinal) as i32, far);
+        self.ret(x86jit_core::jit_abi::RET_LINK);
     }
 
     /// A static exit (decision-31 §2.1): RIP holds the target; chain through
