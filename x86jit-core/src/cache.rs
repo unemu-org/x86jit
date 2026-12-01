@@ -545,12 +545,16 @@ struct MachineSpans {
     interpreter_only: HashSet<MachineBlockKey>,
     pending_bytes: HashMap<MachineBlockKey, Arc<MachineLiftImage>>,
     unit_bytes: HashMap<MachineBlockKey, Arc<MachineLiftImage>>,
+    // The block a published or suspect unit was compiled from, when it reads
+    // a field live (`target_ir`): its sources leave the field out.
+    unit_irs: HashMap<MachineBlockKey, Arc<IrBlock>>,
     suspect: SourceIndex<MachineBlockKey>,
     suspect_order: std::collections::BTreeMap<u64, MachineBlockKey>,
     suspect_age: HashMap<MachineBlockKey, u64>,
     next_suspect: u64,
-    // Each cache owner charges the full allocation; sharing can only lower
-    // retained memory relative to this conservative weight.
+    // Each cache owner charges the full allocation, of a byte image or of a
+    // unit's block; sharing can only lower retained memory relative to this
+    // conservative weight.
     snapshot_bytes: u64,
     #[cfg(feature = "test-hooks")]
     missing_images: HashMap<MachineBlockKey, &'static str>,
@@ -564,6 +568,7 @@ impl MachineSpans {
             + self.pending_sources.bytes()
             + table_bytes::<(MachineBlockKey, Arc<MachineLiftImage>)>(self.pending_bytes.capacity())
             + table_bytes::<(MachineBlockKey, Arc<MachineLiftImage>)>(self.unit_bytes.capacity())
+            + table_bytes::<(MachineBlockKey, Arc<IrBlock>)>(self.unit_irs.capacity())
             + self.suspect.bytes()
             + (self.suspect_order.len()
                 * (std::mem::size_of::<(u64, MachineBlockKey)>()
@@ -571,6 +576,33 @@ impl MachineSpans {
                 * 2) as u64
             + table_bytes::<(MachineBlockKey, u64)>(self.suspect_age.capacity())
             + self.snapshot_bytes
+    }
+
+    /// The block to walk for the deferred rest of a chained `entry` of `key`
+    /// that `lookup`, the block its turn resolved, entered: `lookup`, unless
+    /// the unit reads a field live. A unit that bakes its bytes owns them all:
+    /// any store into them revokes the unit and its chain edges before a
+    /// lift of them goes stale. One that reads a field live outlives the
+    /// field's demotion, kept as a suspect whose other bytes were rewritten
+    /// unchanged, while `lookup` bakes the field's value: a patch of the field
+    /// then drops `lookup`'s proof, but not the unit nor its edges. The block
+    /// the unit was compiled from reads live exactly what the unit does.
+    /// `None` when `entry` is not `key`'s unit.
+    fn target_ir(
+        &self,
+        map: &HashMap<MachineBlockKey, CachedBlock>,
+        key: &MachineBlockKey,
+        entry: CompiledPtr,
+        lookup: &Arc<IrBlock>,
+    ) -> Option<Arc<IrBlock>> {
+        match map.get(key) {
+            Some(CachedBlock::Compiled { entry: unit })
+                if unit.0 == entry.0 && unit.generation() == entry.generation() =>
+            {
+                Some(self.unit_irs.get(key).unwrap_or(lookup).clone())
+            }
+            _ => None,
+        }
     }
 
     fn remove_suspect(&mut self, key: &MachineBlockKey) -> Option<Vec<(u64, u32)>> {
@@ -693,7 +725,17 @@ pub(crate) enum Unclaimed {
     Generation,
 }
 
+/// The weight a retained block is charged with.
+fn ir_weight(ir: &IrBlock) -> u64 {
+    (std::mem::size_of::<IrBlock>()
+        + 2 * std::mem::size_of::<usize>()
+        + ir.ops.capacity() * std::mem::size_of::<crate::IrOp>()) as u64
+}
+
 struct PendingTierUp {
+    // A Machine request's block that reads a field live, until it publishes
+    // (`MachineSpans::unit_irs`). `None` once cancelled.
+    live_ir: Option<Arc<IrBlock>>,
     queued_at: Option<crate::time_stats::MonotonicTime>,
     id: u64,
     cancelled: bool,
@@ -1154,15 +1196,7 @@ impl TranslationCache {
     ) {
         fn values(block: Option<&CachedBlock>, spans: usize) -> [u64; 4] {
             match block {
-                Some(CachedBlock::Interpreted(ir)) => [
-                    1,
-                    0,
-                    0,
-                    (std::mem::size_of::<IrBlock>()
-                        + 2 * std::mem::size_of::<usize>()
-                        + ir.ops.capacity() * std::mem::size_of::<crate::IrOp>())
-                        as u64,
-                ],
+                Some(CachedBlock::Interpreted(ir)) => [1, 0, 0, ir_weight(ir)],
                 Some(CachedBlock::Compiled { .. }) if spans > 1 => [0, 0, 1, 0],
                 Some(CachedBlock::Compiled { .. }) => [0, 1, 0, 0],
                 None => [0; 4],
@@ -1471,18 +1505,35 @@ impl TranslationCache {
 
     /// [`Self::publish_entry_if_current`] for a Machine link slot: the
     /// target descriptor is registered only when the publication is allowed
-    /// (decision-31 §2.4), and `store` receives its address.
+    /// (decision-31 §2.4), and `store` receives its address. `target` is the
+    /// descriptor of `key`'s unit as the filling turn resolved it; its block
+    /// becomes the one the unit's chained DEFER must walk
+    /// (`MachineSpans::target_ir`).
     pub(crate) fn publish_machine_target_if_current(
         &self,
         since_epoch: u64,
-        entry: CompiledPtr,
-        target: crate::code_lifetime::MachineTarget,
+        key: &MachineBlockKey,
+        mut target: crate::code_lifetime::MachineTarget,
         store: impl FnOnce(u64),
     ) -> bool {
-        let _spans = self.spans.write().unwrap();
+        // Exclusive, as every slot publication ([`Self::publish_if_current`]).
+        #[allow(clippy::readonly_write_lock)]
+        let spans = self.spans.write().unwrap();
+        let (Some(machine), Some(units)) = (&spans.machine, self.machine.get()) else {
+            return false;
+        };
+        let Some(ir) = machine.target_ir(&units.map.read().unwrap(), key, target.entry, &target.ir)
+        else {
+            return false;
+        };
+        target.ir = ir;
         let _publication = self.map.publication();
-        self.code_lifetime()
-            .publish_machine_target_if_current(since_epoch, entry, target, store)
+        self.code_lifetime().publish_machine_target_if_current(
+            since_epoch,
+            target.entry,
+            target,
+            store,
+        )
     }
 
     /// Execution and predictor lifetime shared with the compiling backend.
@@ -2147,6 +2198,7 @@ impl TranslationCache {
             .unit_bytes
             .remove(key)
             .map_or(0, |b| b.weight() as u64);
+        machine.snapshot_bytes -= machine.unit_irs.remove(key).map_or(0, |ir| ir_weight(&ir));
         machine.interpreter_only.remove(key);
         #[cfg(feature = "test-hooks")]
         if crate::churn::on() && !defer_sources {
@@ -2333,13 +2385,16 @@ impl TranslationCache {
     /// proof generation the requesting proof was reconciled to (decision-27
     /// §2.4): an absorbed live-field store does not move it, any other code
     /// write does. Refused, with why, when the key is suppressed, a request
-    /// is in flight, or the generation moved.
+    /// is in flight, or the generation moved. `live_ir` is the block to
+    /// compile when it reads a field live; the unit keeps it
+    /// (`MachineSpans::target_ir`).
     pub(crate) fn begin_machine_tier_up(
         &self,
         key: MachineBlockKey,
         generation: u64,
         source_spans: Vec<(u64, u32)>,
         image: Option<&Arc<MachineLiftImage>>,
+        live_ir: Option<&Arc<IrBlock>>,
         on_mark: impl FnOnce(&[(u64, u32)]),
     ) -> Result<u64, Unclaimed> {
         let mut spans = self.spans.write().unwrap();
@@ -2367,6 +2422,7 @@ impl TranslationCache {
         spans.machine_spans().pending.insert(
             key,
             PendingTierUp {
+                live_ir: live_ir.cloned(),
                 queued_at: crate::time_stats::enabled().then(crate::time_stats::MonotonicTime::now),
                 id,
                 cancelled: false,
@@ -2378,6 +2434,7 @@ impl TranslationCache {
             .pending_sources
             .insert(key, source_spans);
         let machine = spans.machine_spans();
+        machine.snapshot_bytes += live_ir.map_or(0, |ir| ir_weight(ir));
         let exact = image.filter(|image| image.generation <= generation && image.key == key);
         #[cfg(feature = "test-hooks")]
         if crate::churn::on() {
@@ -2430,7 +2487,11 @@ impl TranslationCache {
         let source = {
             let mut spans = self.spans.write().unwrap();
             let machine = spans.machine_spans();
-            machine.pending.remove(&key);
+            machine.snapshot_bytes -= machine
+                .pending
+                .remove(&key)
+                .and_then(|pending| pending.live_ir)
+                .map_or(0, |ir| ir_weight(&ir));
             machine.snapshot_bytes -= machine
                 .pending_bytes
                 .remove(&key)
@@ -2472,7 +2533,8 @@ impl TranslationCache {
         }
         let pending = spans.machine_spans().pending.remove(&key).unwrap();
         let bytes = spans.machine_spans().pending_bytes.remove(&key);
-        spans.machine_spans().snapshot_bytes -= bytes.as_ref().map_or(0, |b| b.weight() as u64);
+        spans.machine_spans().snapshot_bytes -= bytes.as_ref().map_or(0, |b| b.weight() as u64)
+            + pending.live_ir.as_deref().map_or(0, ir_weight);
         let source_spans = spans.machine_spans().pending_sources.remove(&key);
         self.coverage_bytes
             .store(spans.coverage_bytes(), Ordering::Relaxed);
@@ -2546,6 +2608,10 @@ impl TranslationCache {
         if let Some(bytes) = bytes {
             spans.machine_spans().snapshot_bytes += bytes.weight() as u64;
             spans.machine_spans().unit_bytes.insert(key, bytes);
+        }
+        if let Some(ir) = pending.live_ir {
+            spans.machine_spans().snapshot_bytes += ir_weight(&ir);
+            spans.machine_spans().unit_irs.insert(key, ir);
         }
         spans.machine_spans().interpreter_only.remove(&key);
         spans.machine_spans().cached.insert(key, source_spans);
@@ -2702,7 +2768,9 @@ impl TranslationCache {
                 if crate::churn::on() {
                     crate::churn::note(crate::churn::Event::RequestCancelled);
                 }
-                machine.pending.get_mut(&key).unwrap().cancelled = true;
+                let pending = machine.pending.get_mut(&key).unwrap();
+                pending.cancelled = true;
+                machine.snapshot_bytes -= pending.live_ir.take().map_or(0, |ir| ir_weight(&ir));
                 machine.snapshot_bytes -= machine
                     .pending_bytes
                     .remove(&key)
@@ -2744,6 +2812,7 @@ impl TranslationCache {
         spans.pending.insert(
             key,
             PendingTierUp {
+                live_ir: None,
                 queued_at: None,
                 id,
                 cancelled: false,
@@ -4418,6 +4487,7 @@ mod tests {
                 cache.proof_generation(),
                 vec![(key.physical_pc, key.guest_len)],
                 _image_ir.as_ref(),
+                None,
                 |_| {},
             )
             .unwrap();
@@ -4448,6 +4518,7 @@ mod tests {
                 cache.proof_generation(),
                 vec![(key.physical_pc, key.guest_len)],
                 Some(&image),
+                None,
                 |_| {},
             )
             .unwrap();
@@ -4479,6 +4550,7 @@ mod tests {
                             cache.proof_generation(),
                             coverage.clone(),
                             Some(&original),
+                            None,
                             |_| {},
                         )
                         .unwrap();
@@ -4545,6 +4617,151 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A unit that reads a field live owns the block it was compiled from,
+    /// as suspect too: its target takes that block whatever lift fills the
+    /// slot. Retirement, cancellation, abandonment, rejection, a cleared
+    /// cache and teardown each release it and its charge.
+    #[test]
+    fn a_live_field_unit_gives_its_targets_its_own_block_until_it_retires() {
+        let lifetime = Arc::new(crate::code_lifetime::CodeLifetime::managed());
+        let cache = TranslationCache::with_code_lifetime(Some(lifetime.clone()));
+        let key = machine_key_for_test(0x1000);
+        let other = machine_key_for_test(0x1010);
+        let live = machine_ir(key);
+        let weight = ir_weight(&live);
+        let sources = vec![(0x1000, 1), (0x1002, 1)];
+        let charged = |cache: &TranslationCache| {
+            let spans = cache.spans.read().unwrap();
+            let machine = spans.machine.as_ref().unwrap();
+            let images: usize = machine
+                .unit_bytes
+                .values()
+                .chain(machine.pending_bytes.values())
+                .map(|image| image.weight())
+                .sum();
+            machine.snapshot_bytes - images as u64
+        };
+        let request = |cache: &TranslationCache| {
+            let image =
+                cache.machine_lift_image(key, cache.proof_generation(), vec![0x40, 1, 0xfd]);
+            let id = cache
+                .begin_machine_tier_up(
+                    key,
+                    cache.proof_generation(),
+                    sources.clone(),
+                    image.as_ref(),
+                    Some(&live),
+                    |_| {},
+                )
+                .unwrap();
+            assert_eq!((Arc::strong_count(&live), charged(cache)), (2, weight));
+            id
+        };
+        let released = |cache: &TranslationCache| {
+            assert_eq!((Arc::strong_count(&live), charged(cache)), (1, 0));
+        };
+        let start = std::cell::Cell::new(0x300000usize);
+        let publish = |cache: &TranslationCache, id| {
+            start.set(start.get() + 64);
+            let entry = lifetime
+                .register(CompiledPtr::new(start.get() as *const u8), 64)
+                .entry();
+            let block = CachedBlock::Compiled { entry };
+            let published = cache.publish_machine(key, block, None, id, |_| {});
+            cache.machine_request(id);
+            (entry, published)
+        };
+        let fill = |cache: &TranslationCache, key, entry, lookup: &Arc<IrBlock>| {
+            let target = crate::code_lifetime::MachineTarget {
+                entry,
+                ir: lookup.clone(),
+                icount: 2,
+                flags: 0,
+                edge: 0,
+            };
+            let mut stored = None;
+            let filled =
+                cache.publish_machine_target_if_current(cache.epoch(), key, target, |address| {
+                    // SAFETY: the registered descriptor is live in this epoch.
+                    let target =
+                        unsafe { &*(address as *const crate::code_lifetime::MachineTarget) };
+                    stored = Some(target.ir.clone());
+                });
+            assert_eq!(filled, stored.is_some());
+            stored
+        };
+        // A published unit, then a suspect one that a fresh lift revives.
+        let (entry, published) = publish(&cache, request(&cache));
+        assert!(published);
+        let baked = machine_ir(key);
+        assert!(Arc::ptr_eq(
+            &fill(&cache, &key, entry, &baked).unwrap(),
+            &live
+        ));
+        assert!(fill(&cache, &other, entry, &baked).is_none(), "not its key");
+        cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
+        assert!(fill(&cache, &key, entry, &baked).is_none(), "suspect");
+        assert_eq!(charged(&cache), weight);
+        let image = cache.machine_lift_image(key, cache.proof_generation(), vec![0x40, 2, 0xfd]);
+        assert!(cache
+            .revalidate_machine_unit(
+                &key,
+                cache.proof_generation(),
+                &baked,
+                image.as_ref(),
+                |_| {}
+            )
+            .is_some());
+        assert!(Arc::ptr_eq(
+            &fill(&cache, &key, entry, &baked).unwrap(),
+            &live
+        ));
+        // Retired: the descriptors hold it until grace.
+        cache.invalidate_overlapping(0x1000, 0x1001, || {});
+        lifetime.collect_ibtc_descriptors();
+        released(&cache);
+        // A unit that bakes every byte takes the block of the filling turn.
+        let baker = machine_publication(&cache, other, &[0x40, 0xeb, 0xfd]);
+        let lookup = machine_ir(other);
+        assert!(Arc::ptr_eq(
+            &fill(&cache, &other, baker, &lookup).unwrap(),
+            &lookup
+        ));
+        // Cancelled by a store, abandoned, refused as already published.
+        let id = request(&cache);
+        cache.invalidate_written_recorded(0x1002, 0x1003, |_| {});
+        released(&cache);
+        assert!(!publish(&cache, id).1);
+        let id = request(&cache);
+        cache.machine_request(id);
+        cache.abandon_machine_tier_up(
+            key,
+            &crate::Memory::new(crate::MemoryModel::Flat { size: 0x2000 }),
+        );
+        released(&cache);
+        let (_, published) = publish(&cache, request(&cache));
+        assert!(published);
+        let id = cache
+            .begin_machine_tier_up(
+                key,
+                cache.proof_generation(),
+                sources.clone(),
+                None,
+                Some(&live),
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!((Arc::strong_count(&live), charged(&cache)), (3, 2 * weight));
+        assert!(!publish(&cache, id).1);
+        assert_eq!((Arc::strong_count(&live), charged(&cache)), (2, weight));
+        // A cleared cache and a dropped one.
+        cache.invalidate_overlapping(0, u64::MAX, || {});
+        released(&cache);
+        assert!(publish(&cache, request(&cache)).1);
+        drop(cache);
+        assert_eq!(Arc::strong_count(&live), 1);
     }
 
     #[test]
@@ -4631,7 +4848,14 @@ mod tests {
             let generation = cache.proof_generation();
             let image = cache.machine_lift_image(key, generation, vec![0xb8, 1, 0, 0, 0]);
             let id = cache
-                .begin_machine_tier_up(key, generation, vec![(0x10000, 5)], image.as_ref(), |_| {})
+                .begin_machine_tier_up(
+                    key,
+                    generation,
+                    vec![(0x10000, 5)],
+                    image.as_ref(),
+                    None,
+                    |_| {},
+                )
                 .unwrap();
             let entry = lifetime
                 .register(CompiledPtr::new((0x100000 + variant * 64) as *const u8), 64)
@@ -5005,6 +5229,7 @@ mod tests {
                 cache.proof_generation(),
                 vec![(0x1000, 3)],
                 _image_ir.as_ref(),
+                None,
                 |_| {},
             )
             .unwrap();
@@ -5102,6 +5327,7 @@ mod tests {
                 generation,
                 vec![(0x1000, 3)],
                 _image_a.as_ref(),
+                None,
                 |_| {},
             )
             .unwrap();
@@ -5152,6 +5378,7 @@ mod tests {
                 cache.proof_generation(),
                 vec![(0x1000, 3)],
                 _image_a.as_ref(),
+                None,
                 |_| {},
             )
             .unwrap();
@@ -5220,6 +5447,7 @@ mod tests {
                 cache.proof_generation(),
                 vec![(0x1000, 3)],
                 image.as_ref(),
+                None,
                 |_| {}
             ),
             Err(Unclaimed::Generation)
@@ -5310,6 +5538,7 @@ mod tests {
                     cache.proof_generation(),
                     vec![(0x1000, 3)],
                     _image_ir.as_ref(),
+                    None,
                     |_| {},
                 )
                 .unwrap();
@@ -5322,6 +5551,7 @@ mod tests {
                 cache.proof_generation(),
                 vec![(0x1000, 3)],
                 _image_ir.as_ref(),
+                None,
                 |_| {},
             )
             .unwrap();
@@ -5371,6 +5601,7 @@ mod tests {
                 cache.proof_generation(),
                 vec![(0x1000, 3)],
                 _image_ir.as_ref(),
+                None,
                 |_| {},
             )
             .unwrap();
@@ -5410,6 +5641,7 @@ mod tests {
                 cache.proof_generation(),
                 vec![(0x1000, 3)],
                 _image_ir.as_ref(),
+                None,
                 |_| {},
             )
             .unwrap();

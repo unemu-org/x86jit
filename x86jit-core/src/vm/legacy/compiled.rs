@@ -1428,16 +1428,18 @@ fn edge_key(flags: u32, linear: u64, bus: u64) -> u64 {
 /// Publish a `RET_LINK`'s slot with the unit this turn enters (decision-31
 /// §2.4): a descriptor, stored with Release under the lifetime's lock only
 /// while `fill.epoch` is current and `entry` live, so a slot that a
-/// retirement cleared is never refilled with a dead entry.
+/// retirement cleared is never refilled with a dead entry. `ir` is the block
+/// the turn resolved and `key` its unit's; a unit that reads a field live
+/// gives the target its own block (`MachineSpans::target_ir`).
 #[cold]
 #[inline(never)]
 fn fill_slot(
     vm: &Vm,
     fill: Fill,
     entry: crate::CompiledPtr,
+    key: &crate::cache::MachineBlockKey,
     ir: &Arc<IrBlock>,
     linear: u64,
-    bus: u64,
 ) {
     let target = MachineTarget {
         entry,
@@ -1451,13 +1453,13 @@ fn fill_slot(
         edge: if machine_jit::string_singleton(ir) {
             STRING_EDGE
         } else {
-            edge_key(fill.flags, linear, bus)
+            edge_key(fill.flags, linear, key.physical_pc)
         },
     };
     let slot = fill.slot as *const AtomicU64;
     let _ = vm
         .cache
-        .publish_machine_target_if_current(fill.epoch, entry, target, |target| {
+        .publish_machine_target_if_current(fill.epoch, key, target, |target| {
             // SAFETY: the slot belongs to a unit live in `fill.epoch`, which is
             // current under the lifetime's lock: no retirement has cleared and
             // released it.
@@ -1495,6 +1497,30 @@ fn stale_proofs(cpu: &CpuState, ir: &IrBlock, c: u64) -> bool {
             }
             _ => false,
         })
+}
+
+/// `ir` with each segment proof the live cache's: what a chained DEFER walks
+/// when the turn may not end at it. An operand whose segment an earlier
+/// instruction of the block loads holds no proof (`specialize_segments`).
+#[cold]
+#[inline(never)]
+fn live_proofs(cpu: &CpuState, ir: &IrBlock) -> IrBlock {
+    let mut ir = ir.clone();
+    for op in &mut ir.ops {
+        if let IrOp::Legacy(crate::legacy::LegacyOp::SegmentedAddress {
+            segment,
+            access,
+            proof,
+            ..
+        }) = op
+        {
+            *proof = crate::legacy::SegmentAccessProof::new(
+                cpu.legacy.segments[*segment as usize],
+                *access,
+            );
+        }
+    }
+    ir
 }
 
 /// The bytes a compiled unit of `ir` depends on: its bus span minus the live
@@ -2295,7 +2321,8 @@ impl Vcpu {
                 &self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize],
             ) {
                 let linear = code_linear(&self.cpu, ir.guest_start & 0xffff_ffff);
-                fill_slot(vm, fill, entry, ir, linear, slot.bus);
+                let key = machine_key(ir, slot.bus, context, &self.cpu, model);
+                fill_slot(vm, fill, entry, &key, ir, linear);
             }
         }
         // Continuation slots pushed in an earlier epoch may name retired
@@ -2388,7 +2415,7 @@ impl Vcpu {
         let ordinal = ctx.machine_ordinal;
         #[cfg(not(any(test, feature = "test-hooks")))]
         let before = 0;
-        let Some(last) = last else {
+        let Some(mut last) = last else {
             let result = self.machine_result::<ROUTED, ORDER>(
                 vm, ir, context, code, ordinal, remaining, exit_word,
             );
@@ -2409,9 +2436,16 @@ impl Vcpu {
             && context.segment_class == crate::SegmentClass::Segmented
             && stale_proofs(&self.cpu, &last, ordinal & !HELPER_DEFER)
         {
-            let result = self.chained_defer(&last, ordinal);
-            self.count_privilege(paged, cpl, before);
-            return Some((result, Some(Chain { prefix, ir: last })));
+            // A device access whose handler already ran must hand its result
+            // over before any boundary (decision-31, the J2b amendment's item
+            // 5): the turn goes on, under the proofs the live caches give.
+            if hook.is_some_and(crate::vm::device::InBlock::decided) {
+                last = Arc::new(live_proofs(&self.cpu, &last));
+            } else {
+                let result = self.chained_defer(&last, ordinal);
+                self.count_privilege(paged, cpl, before);
+                return Some((result, Some(Chain { prefix, ir: last })));
+            }
         }
         #[cfg(any(test, feature = "test-hooks"))]
         if code == RET_MACHINE_DEFER && context.segment_class == crate::SegmentClass::Segmented {
@@ -3635,10 +3669,12 @@ fn tier_up(
         }
     };
     let sources = unit_sources(ir, physical);
-    let id = match vm
-        .cache
-        .begin_machine_tier_up(key, generation, sources.clone(), image, mark)
-    {
+    // A unit whose sources leave out a byte reads that field live.
+    let live_ir = (sources != [(physical, ir.guest_len)]).then_some(ir);
+    let claimed =
+        vm.cache
+            .begin_machine_tier_up(key, generation, sources.clone(), image, live_ir, mark);
+    let id = match claimed {
         Ok(id) => id,
         Err(why) => {
             #[cfg(feature = "test-hooks")]
@@ -3837,7 +3873,14 @@ mod fill_tests {
             .machine_lift_image(key, generation, vec![0x40, 0xeb, 0xfd]);
         let id = vm
             .cache
-            .begin_machine_tier_up(key, generation, vec![(0x1000, 3)], image.as_ref(), |_| {})
+            .begin_machine_tier_up(
+                key,
+                generation,
+                vec![(0x1000, 3)],
+                image.as_ref(),
+                None,
+                |_| {},
+            )
             .unwrap();
         let lifetime = vm.cache.code_lifetime();
         let entry = lifetime

@@ -96,8 +96,10 @@ struct MachineTargets {
 }
 
 /// What a filled Machine link slot points to (decision-31 §2.2): the
-/// successor unit's entry, the block it was entered for, its instruction count
-/// and its key flags, which a chain edge reads after one dependent load.
+/// successor unit's entry, the block a chained DEFER walks (the one it was
+/// entered for, or, when the unit reads a field live, the one it was compiled
+/// from: `cache::MachineSpans::target_ir`), its instruction count and its key
+/// flags, which a chain edge reads after one dependent load.
 /// Immutable once published, and retired with the IBTC descriptors: when
 /// slots are cleared, then freed after execution grace.
 pub struct MachineTarget {

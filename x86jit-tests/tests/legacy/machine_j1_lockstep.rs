@@ -40,7 +40,7 @@ pub(crate) enum Subject {
     Background(u32),
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Setup {
     pub(crate) a20_off: bool,
     /// Sparse backing (`Vm::with_backend_sparse`) over the same span as the

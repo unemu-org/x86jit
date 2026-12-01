@@ -1172,6 +1172,14 @@ impl InBlock {
         self.retired.set(self.retired.get() + completed);
         self.steps.set(self.steps.get() + completed);
     }
+    /// Whether the armed run keeps a result whose handoff the walk has not
+    /// issued yet (`Run::decided`).
+    pub fn decided(&self) -> bool {
+        let run = self.run.get();
+        // SAFETY: as `armed_for`: while armed, `run` names the dispatcher's
+        // Run, which it does not touch.
+        !run.is_null() && unsafe { (*run).decided.is_some() }
+    }
     /// `sole_access(block, ip)`, from the kept verdicts when one names this
     /// block and instruction. A kept block stays alive, so its address
     /// names no other block.

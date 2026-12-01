@@ -72,6 +72,7 @@ mod legacy_x87_absent;
 mod legacy_x87_bcd;
 mod machine_after_demo;
 mod machine_big_real;
+mod machine_chain_ir;
 mod machine_churn_census;
 mod machine_determinism;
 mod machine_flag_elision;

@@ -99,6 +99,13 @@ published with Release. `icount` serves the edge's budget test, `flags` (the tar
 `ir` is the block the filling turn entered, another lift of the same bytes under the same key,
 which decision-30 §5 makes interchangeable.
 
+*Amended 2026-12-01 (accepted by the maintainer, xj-to9.139):* the descriptor's block is the one its
+unit was compiled from when that unit reads a field live, not the block the filling turn looked up. A
+unit that reads a field live outlives the field's demotion (its sources leave the field out), so a
+later lift can bake the value and still revive it; a chained DEFER must walk the block that reads the
+field live, as the unit does. Units that bake every byte keep the lookup block: any store into their
+bytes revokes them and their edges.
+
 **2.3 The chain loop** runs inside `machine_progress`, under the one participation guard the
 first call already enters:
 
