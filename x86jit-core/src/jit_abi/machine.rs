@@ -1408,6 +1408,7 @@ pub const SEGMENT_FLAT: u64 = 1 << 8;
 ///
 /// # Safety
 /// As [`machine_load`]; `MemCtx::ret_stack` names the vCPU's view.
+#[inline(always)]
 pub unsafe extern "C" fn machine_segment(
     cpu: *mut u8,
     mem: *mut u8,
@@ -1415,6 +1416,18 @@ pub unsafe extern "C" fn machine_segment(
     value: u64,
     config: u64,
     _time_enabled: u64,
+) -> u64 {
+    // SAFETY: this entry forwards the compiled helper's pointer contract.
+    unsafe { machine_segment_impl::<false>(cpu, mem, meta, value, config) }
+}
+
+#[inline(always)]
+unsafe fn machine_segment_impl<const PAGED: bool>(
+    cpu: *mut u8,
+    mem: *mut u8,
+    meta: u64,
+    value: u64,
+    config: u64,
 ) -> u64 {
     use crate::legacy::SegmentId;
     // SAFETY: the compiled-block ABI supplies these live, per-vCPU pointers.
@@ -1471,17 +1484,51 @@ pub unsafe extern "C" fn machine_segment(
         fill(ctx, cpu, memory, mask, routed, u64::from(linear), 4);
         Some(value)
     };
-    if crate::interp::legacy::machine_jit::segment_load(
-        cpu,
-        segment,
-        value as u16,
-        meta & SEGMENT_FLAT != 0,
-        read,
-    ) {
+    let loaded = if PAGED {
+        crate::interp::legacy::machine_jit::segment_load_observed(
+            cpu,
+            segment,
+            value as u16,
+            meta & SEGMENT_FLAT != 0,
+            read,
+            |cpu, segment, new| {
+                tlb.unwrap()
+                    .borrow_mut()
+                    .segments
+                    .loaded(segment as usize, new, cpu.legacy.cpl);
+            },
+        )
+    } else {
+        crate::interp::legacy::machine_jit::segment_load(
+            cpu,
+            segment,
+            value as u16,
+            meta & SEGMENT_FLAT != 0,
+            read,
+        )
+    };
+    if loaded {
         ACCESS_DONE
     } else {
         ACCESS_DEFER
     }
+}
+
+/// Paged segment-load entry: update only the cache contribution that changed.
+///
+/// # Safety
+/// As [`machine_segment`]; this entry is used only with paging enabled.
+pub unsafe extern "C" fn machine_segment_paged(
+    cpu: *mut u8,
+    mem: *mut u8,
+    meta: u64,
+    value: u64,
+    config: u64,
+    time_enabled: u64,
+) -> u64 {
+    let _ = time_enabled;
+    // SAFETY: this entry forwards the compiled helper's pointer contract.
+    unsafe { machine_segment_impl::<true>(cpu, mem, meta, value, config) }
 }
 
 /// Machine PUSHF helper (xj-to9.79): the image the interpreter pushes

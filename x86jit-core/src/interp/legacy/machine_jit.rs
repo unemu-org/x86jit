@@ -1007,7 +1007,20 @@ pub(crate) fn segment_load(
     segment: SegmentId,
     value: u16,
     flat: bool,
+    read: impl FnMut(&mut CpuState, u32) -> Option<u32>,
+) -> bool {
+    segment_load_observed(cpu, segment, value, flat, read, |_, _, _| {})
+}
+
+/// The same load, with its committing cache available before installation.
+#[inline(always)]
+pub(crate) fn segment_load_observed(
+    cpu: &mut CpuState,
+    segment: SegmentId,
+    value: u16,
+    flat: bool,
     mut read: impl FnMut(&mut CpuState, u32) -> Option<u32>,
+    observe: impl FnOnce(&CpuState, SegmentId, &legacy::SegmentCache),
 ) -> bool {
     debug_assert!(
         cpu.legacy.cr0 & 1 != 0 && segment != SegmentId::Cs && segment != SegmentId::Ss,
@@ -1051,6 +1064,7 @@ pub(crate) fn segment_load(
         set_cause(CAUSE_LOAD_FLAT);
         return false;
     }
+    observe(cpu, segment, &cache);
     install(cpu, segment, value, cache);
     true
 }

@@ -77,6 +77,7 @@ fn pair(
         seed,
     );
     tweak(&bvm, &mut b);
+    b.set_complete_paged_identity_for_test(true);
     let (avm, mut a) = machine(JitBackend::new(), model, code, subject, setup, seed);
     tweak(&avm, &mut a);
     ((avm, a), (bvm, b))

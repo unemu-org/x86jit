@@ -793,3 +793,7 @@ of DS, ES, FS and GS in Segmented IR.
   now lifts its Segmented blocks once, not once per ES segment.
   `tlb_context_edits_keep_stale_translations_and_reuse_prior_blocks` keeps its proof
   through a DS limit, DS selector or IOPL edit, and splits it on a CPL or CS limit edit.
+
+## Amendment (2026-12-01, accepted by the maintainer)
+
+Paged Execution may use the live-segment identity. The class is rederived after reloads, reselection is skipped only when class and identity match, and retry/event stamps stay complete.

@@ -247,7 +247,7 @@ struct Recent {
     id: u64,
     quick: u64,
     used: u64,
-    // The `Execution` identity id whose complete stamp this is, or
+    // The `Execution` identity id that determines this stamp, or
     // `u64::MAX` (`Execution::paging_selection`).
     complete: u64,
 }
@@ -398,9 +398,9 @@ impl State {
     /// `Execution::paging_selection` for the dispatcher's per-turn resolve,
     /// `None` for every other caller: while its serial is the one this
     /// identity was last compared at, no stamped field has changed, and the
-    /// stamp is not compared again; an identity id it names is the live
-    /// state's complete stamp, so the recent entry recorded for that id is
-    /// it, unread (xj-to9.59).
+    /// stamp is not compared again. Its identity id determines the proof
+    /// identity (a complete stamp or a live-segment selection with a rederived
+    /// class), so a recent entry recorded for that id is it, unread.
     pub(super) fn reconcile(
         &mut self,
         vm: &Vm,
@@ -617,14 +617,12 @@ impl State {
     // kinds never meet: a live-segment identity names CR0.PG set, an
     // unpaged reduced one clear.
     //
-    // `live` holds, for a live-segment identity, the dispatcher's identity
-    // id when its complete stamp is the live state's
-    // (`Execution::paging_selection`), or `Some(None)` without one; it is
-    // `None` for the other reduced classes. The live-segment identity is a function of the complete
-    // stamp, the class included (`legacy::derive_context` reads only stamped
-    // fields), so a recent entry recorded for that id is it, unread, as for
-    // a complete identity (xj-to9.59). Several complete stamps share one
-    // live-segment identity; the entry records the last one compared.
+    // `live` holds the dispatcher's id that determines the live-segment
+    // identity (`Execution::paging_selection`), or `Some(None)` without one;
+    // it is `None` for other reduced classes. A complete stamp determines
+    // the class and live-segment identity; a reduced selection names that
+    // identity directly and rederives the class after changes. A recent
+    // entry recorded for either id can therefore be reused without comparison.
     fn reconcile_reduced(
         &mut self,
         cpu: &CpuState,
@@ -1262,7 +1260,7 @@ impl State {
 
 /// The vCPU's paging state, made on first use.
 #[inline(always)]
-fn paging_state(paging: &mut Option<Box<State>>) -> &mut State {
+pub(super) fn paging_state(paging: &mut Option<Box<State>>) -> &mut State {
     if paging.is_none() {
         new_paging_state(paging);
     }
@@ -1855,7 +1853,7 @@ impl Vcpu {
             // exit reports no context change (`BlockPass::reloaded`): the
             // next resolve compares the paging stamp again (xj-to9.59).
             if progress.outcome.as_ref().is_some_and(|o| o.is_err()) {
-                execution.context_dirty();
+                execution.paged_walk_failed(&self.cpu, self.legacy_model.unwrap());
             }
             return progress;
         }
@@ -1916,6 +1914,7 @@ impl Vcpu {
         } else {
             None
         };
+        let observed = fast.is_some();
         let result = if let Some(result) = fast {
             result.map(|outcome| (outcome, None))
         } else if v86 {
@@ -1945,17 +1944,20 @@ impl Vcpu {
             state.port_input = input;
             if outcome.translations_invalidated {
                 state.load_cr3();
+                state.tlb.get_mut().segments.refresh(&self.cpu);
             } else if outcome.context_changed {
+                if !observed {
+                    state.tlb.get_mut().segments.refresh(&self.cpu);
+                }
                 // The dispatcher's `sync_class` follows.
                 state.reconcile_translation(&self.cpu);
             }
             outcome
         });
-        if !outcome
-            .as_ref()
-            .is_ok_and(|o| !o.context_changed && !o.translations_invalidated)
-        {
-            execution.context_dirty();
+        match &outcome {
+            Ok(o) if !o.context_changed && !o.translations_invalidated => {}
+            Ok(_) => execution.context_dirty(),
+            Err(_) => execution.paged_walk_failed(&self.cpu, self.legacy_model.unwrap()),
         }
         if let Some(saved) = execution.rep_flags.as_mut() {
             let fault = outcome.as_ref().is_err_and(|exit| {
@@ -2018,7 +2020,7 @@ impl Vcpu {
             from,
         );
         if progress.outcome.as_ref().is_some_and(|o| o.is_err()) {
-            execution.context_dirty();
+            execution.paged_walk_failed(&self.cpu, self.legacy_model.unwrap());
         }
         progress
     }
@@ -2119,6 +2121,7 @@ impl Vcpu {
             );
         }
         let execution = self.legacy_execution.as_mut().unwrap();
+        execution.forget_segment_classes();
         let state = execution.paging.get_or_insert_with(Default::default);
         let result = state.resolve(
             vm,
@@ -2284,8 +2287,9 @@ impl Vcpu {
         paging_state(&mut execution.paging).test_bound = Some(blocks);
     }
 
-    /// Key the paged proofs of paged Segmented and Checked states (V86
-    /// among them) by the complete stamp and bake their data segments, as
+    /// Select complete dispatcher stamps and key the paged proofs of paged
+    /// Segmented and Checked states (V86 among them) by the complete stamp,
+    /// baking their data segments, as
     /// before xj-to9.104, instead of the live-segment identity: the
     /// reference machine of the identity's lockstep witnesses. Diagnostics
     /// only; set it before the first run.
@@ -2295,6 +2299,7 @@ impl Vcpu {
         let execution = self
             .legacy_execution
             .get_or_insert_with(|| Box::new(super::Execution::new()));
+        execution.recent.complete_paged_selection = complete;
         paging_state(&mut execution.paging).test_complete = complete;
     }
 
@@ -2399,6 +2404,313 @@ impl Vcpu {
             .as_ref()
             .and_then(|e| e.paging.as_ref())
             .map_or(0, |s| s.skips)
+    }
+}
+
+impl Execution {
+    /// A path that writes class inputs outside the incremental loads, or
+    /// that may have written some and failed: `SegmentClasses` lists them.
+    /// The next reselection seeds the bits from the live state. The selected
+    /// paged identity, if still selected, is compared with it whole.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn forget_segment_classes(&mut self) {
+        if let Some(state) = self.paging.as_mut() {
+            state.tlb.get_mut().segments.invalidate();
+        }
+    }
+
+    /// As `forget_segment_classes`, where the selected identity is no paged
+    /// one or leaves the recent slots: the next class is derived.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn forget_paged_selection(&mut self) {
+        self.recent.paged_current = None;
+        self.forget_segment_classes();
+    }
+
+    /// The A20 line changed under a selection whose identity names it, and
+    /// no reselection follows.
+    #[cold]
+    #[inline(never)]
+    pub(in crate::vm) fn a20_changed(&mut self) {
+        self.context_dirty();
+        self.forget_segment_classes();
+    }
+
+    /// A paged walk or event delivery ended in an exit. Segment loads it
+    /// completed first were observed but not reselected: the state the
+    /// selection stands for may come back (a restore), or this one be run
+    /// on, so neither the bits nor a validated context of another state
+    /// outlives it. The paging identity compares its stamp again.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn paged_walk_failed(&mut self, cpu: &CpuState, model: LegacyCpuModel) {
+        self.context_dirty();
+        self.forget_segment_classes();
+        if self.validated_context(cpu, model).is_none() {
+            self.validated = None;
+        }
+    }
+
+    /// Selection uses the same live inputs as the paged proofs. The reference
+    /// hook keeps complete dispatcher selections as well as complete proofs.
+    pub(super) fn live_selection(&self, cpu: &CpuState, class: crate::SegmentClass) -> bool {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.recent.complete_paged_selection {
+            return false;
+        }
+        cpu.legacy.cr0 & (1 << 31) != 0
+            && (class == crate::SegmentClass::Flat32
+                || LegacyContextStamp::live_segments(cpu, class))
+    }
+
+    /// Called only after rederiving the live class. Retention advances the
+    /// observation stamps without changing the identity, recent slot or links.
+    pub(super) fn retain_paged_selection(
+        &mut self,
+        cpu: &CpuState,
+        model: LegacyCpuModel,
+        class: crate::SegmentClass,
+    ) -> Option<MachineContext> {
+        if !self.live_selection(cpu, class)
+            || !self.stamp.as_ref().is_some_and(|s| {
+                (class == crate::SegmentClass::Flat32
+                    || s.state.segments[0].base == cpu.legacy.segments[0].base)
+                    && s.is_paged_identity(
+                        cpu,
+                        model,
+                        class,
+                        LegacyContextStamp::live_segments(cpu, class),
+                    )
+            })
+        {
+            return None;
+        }
+        self.advance_retained_selection()
+    }
+
+    pub(super) fn reselect_paged_recent(
+        &mut self,
+        cpu: &CpuState,
+        model: LegacyCpuModel,
+        class: crate::SegmentClass,
+    ) -> Option<MachineContext> {
+        if !self.live_selection(cpu, class) {
+            return None;
+        }
+        let live = LegacyContextStamp::live_segments(cpu, class);
+        let slot = self.recent.slots.iter().position(|r| {
+            r.as_ref().is_some_and(|r| {
+                r.context.is_some()
+                    && r.stamp.state.segments[0].base == cpu.legacy.segments[0].base
+                    && r.stamp.is_paged_identity(cpu, model, class, live)
+            })
+        })?;
+        let context = self.recent.slots[slot].as_ref()?.context?;
+        if !self.resync_recent(slot, true) {
+            return None;
+        }
+        self.context_dirty();
+        self.checked_reduced = false;
+        self.recent.paged_current = Some(slot);
+        self.recent.complete = Some((self.recent.selection, self.context_id));
+        debug_assert_eq!(derive_legacy_context(model, cpu), Ok(context));
+        Some(context)
+    }
+
+    #[inline(always)]
+    pub(super) fn advance_retained_selection(&mut self) -> Option<MachineContext> {
+        let slot = self.recent.paged_current?;
+        let next = self.context_epoch.checked_add(1)?;
+        let entry = self.recent.slots[slot].as_mut()?;
+        debug_assert_eq!(entry.id, self.context_id);
+        let context = entry.context?;
+        entry.epoch = next;
+        self.context_dirty();
+        self.context_epoch = next;
+        self.recent.complete = Some((self.recent.selection, self.context_id));
+        #[cfg(feature = "test-hooks")]
+        {
+            self.recent.skipped_selections += 1;
+        }
+        Some(context)
+    }
+
+    /// A completed compiled data load changes only DS/ES/FS/GS. A fresh
+    /// matching class therefore preserves every live-segment identity input;
+    /// Flat32 additionally names the data caches' D/B bits and compares them.
+    #[inline(always)]
+    pub(super) fn retain_paged_load(&mut self, cpu: &CpuState, context: MachineContext) -> bool {
+        let class = context.segment_class;
+        if !matches!(
+            class,
+            crate::SegmentClass::Segmented | crate::SegmentClass::Flat32
+        ) {
+            return false;
+        }
+        // This is the completed DS/ES/FS/GS boundary of the selected unit.
+        // Equal contribution bits also preserve the Flat32 D/B key inputs.
+        debug_assert_eq!(
+            self.recent
+                .paged_current
+                .and_then(|slot| self.recent.slots[slot].as_ref().and_then(|r| r.context)),
+            Some(context)
+        );
+        debug_assert!(self.stamp.as_ref().is_some_and(|s| {
+            s.is_paged_identity(
+                cpu,
+                self.stamp.as_ref().unwrap().model,
+                class,
+                LegacyContextStamp::live_segments(cpu, class),
+            )
+        }));
+        self.advance_retained_selection().is_some()
+    }
+
+    #[inline(always)]
+    pub(super) fn sync_for_context(
+        &mut self,
+        cpu: &CpuState,
+        model: LegacyCpuModel,
+        force: bool,
+        context: MachineContext,
+    ) {
+        if context.paging_enabled {
+            paging_state(&mut self.paging)
+                .tlb
+                .get_mut()
+                .segments
+                .refresh(cpu);
+            self.sync_paged_class(cpu, model, force, context);
+        } else {
+            self.forget_paged_selection();
+            self.sync_class(cpu, model, force, context.segment_class);
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn sync_paged_class(
+        &mut self,
+        cpu: &CpuState,
+        model: LegacyCpuModel,
+        force: bool,
+        context: MachineContext,
+    ) {
+        let class = context.segment_class;
+        self.context_dirty();
+        if self.live_selection(cpu, class) {
+            self.select_paged_reduced(cpu, model, force, class);
+            self.checked_reduced = false;
+            self.recent.complete = Some((self.recent.selection, self.context_id));
+        } else {
+            self.select_complete(cpu, model, force, class);
+            self.checked_reduced = false;
+            self.recent.complete = Some((self.recent.selection, self.context_id));
+        }
+        self.recent.paged_current = self
+            .recent
+            .slots
+            .iter()
+            .position(|r| r.as_ref().is_some_and(|r| r.id == self.context_id));
+        if let Some(slot) = self.recent.paged_current {
+            self.recent.slots[slot].as_mut().unwrap().context =
+                self.task_switch.context().is_none().then_some(context);
+        }
+        let state = paging_state(&mut self.paging);
+        if !state.tlb.get_mut().segments.valid() {
+            state.tlb.get_mut().segments.seed(cpu);
+        }
+        debug_assert!(state.tlb.get_mut().segments.describes(cpu));
+        self.recent.paged_bits = state.tlb.get_mut().segments.bits();
+    }
+
+    pub(super) fn select_paged_reduced(
+        &mut self,
+        cpu: &CpuState,
+        model: LegacyCpuModel,
+        force: bool,
+        class: crate::SegmentClass,
+    ) {
+        // A reduced identity is compared with the recent ones before it
+        // is built (`is_reduced_identity`): a hit takes the recent path
+        // without building the stamp.
+        let live = self.live_selection(cpu, class) && LegacyContextStamp::live_segments(cpu, class);
+        if let Some(slot) = self.recent.slots.iter().position(|r| {
+            r.as_ref()
+                .is_some_and(|r| r.stamp.is_paged_identity(cpu, model, class, live))
+        }) {
+            if self.resync_recent(slot, force) {
+                return;
+            }
+        }
+        let stamp = if live {
+            LegacyContextStamp::live_identity(cpu, model, class)
+        } else {
+            LegacyContextStamp::reduced_identity(cpu, model, class)
+        };
+        let same = self.stamp == Some(stamp);
+        #[cfg(feature = "test-hooks")]
+        if !same {
+            diag::note_context(diag::ContextNote::Switch);
+        }
+        if force || !same {
+            self.advance_epoch();
+            self.context_id = if let Some(slot) = self
+                .recent
+                .slots
+                .iter()
+                .position(|r| r.as_ref().is_some_and(|r| r.stamp == stamp))
+            {
+                self.use_recent(slot)
+            } else {
+                self.enter_context(stamp, 0)
+            };
+            self.stamp = Some(stamp);
+            self.recent.quick = 0;
+        }
+    }
+}
+
+impl Vcpu {
+    /// Decision-34 §5: equality with the selected identity proves that a
+    /// completed reload left the context and every baked proof unchanged.
+    /// This compares the dispatcher's stamp, never the compiled unit key,
+    /// which deliberately omits data caches and SS. Paged classes are derived
+    /// again before comparing; unpaged Checked takes full reselection.
+    #[inline(never)]
+    pub(super) fn unchanged_paged_load_context(&mut self, context: MachineContext) -> bool {
+        let execution = self.legacy_execution.as_mut().unwrap();
+        #[cfg(any(test, feature = "test-hooks"))]
+        if execution.recent.complete_paged_selection {
+            return false;
+        }
+        // A compiled unit is entered with no task continuation open.
+        debug_assert!(execution.task_switch.context().is_none());
+        let Some(state) = execution.paging.as_mut() else {
+            return false;
+        };
+        if !state
+            .tlb
+            .get_mut()
+            .segments
+            .matches(execution.recent.paged_bits)
+        {
+            return false;
+        }
+        debug_assert!(state.tlb.get_mut().segments.describes(&self.cpu));
+        debug_assert_eq!(
+            derive_legacy_context(self.legacy_model.unwrap(), &self.cpu),
+            Ok(context)
+        );
+        let identity = state.context_id;
+        if execution.retain_paged_load(&self.cpu, context) {
+            execution
+                .links
+                .retained_paged_load(&self.cpu, identity, execution.recent.selection);
+            return true;
+        }
+        false
     }
 }
 

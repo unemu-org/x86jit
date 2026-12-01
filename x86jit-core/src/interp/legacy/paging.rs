@@ -443,6 +443,149 @@ struct Entry {
 pub(crate) const TLB_ENTRIES: usize = 256;
 const _: () = assert!(TLB_ENTRIES.is_power_of_two());
 
+/// Per-segment inputs of the paged class predicate (decision-20). These
+/// memoize classification, never an access verdict: operands read live caches.
+///
+/// While `valid`, `bits` is the contribution of the live state's six caches,
+/// CPL, EFLAGS.VM and CR0.PE, all of the class's inputs that a guest can
+/// change (SDM Vol 3A §§2.3, 2.5, 3.4.3, 6.5). Only these keep it current:
+/// - `loaded`: a DS, ES, FS or GS load that a paged walk
+///   (`LegacyOp::LoadSegment`) or the compiled protected-mode load helper
+///   (`machine_segment_paged`) completes. A compiled V86 load keeps every
+///   contribution (`virtual8086_cache`), though not the cache kept here.
+/// - `refresh_code`, `refresh`: what else a paged singleton completes: far
+///   transfers, gates, IRET, SS loads, task switches, MOV CR0 and LMSW
+///   (`execute_far_fast`, `Vcpu::execute_paged`); and a run entry with a
+///   state other than the validated one, so every embedder edit or restore
+///   (`Execution::sync_for_context`).
+///
+/// Every other path that writes these inputs, and every path that may have
+/// written some of them and then failed, invalidates
+/// (`Execution::forget_segment_classes`, `forget_paged_selection`):
+/// - CR0.PG clear, where loads are not observed: the walk that cleared it
+///   (the dispatcher's unpaged reselection) and an unpaged run entry
+///   (`sync_for_context`).
+/// - a paged walk that ends in an exit, after loads that stay completed or
+///   in a lane that was undone, the interpreted rest of a compiled block
+///   included (`Execution::paged_walk_failed`).
+/// - the delivery of an exception, interrupt, NMI or single-step trap,
+///   through a gate or a task (`Vcpu::finish_legacy_event`), and one that
+///   fails or waits for a bus handoff (`Vcpu::deliver_legacy_event`).
+/// - a reselection whose live state has no context
+///   (`Vcpu::reselect_paged_context`).
+/// - a handoff served inside the run (`Vcpu::reselect_after_handoff`).
+/// - the dispatcher's identities restarting, after a CR3 load or an epoch
+///   rollover (`Execution::invalidate_translations`).
+/// - an A20 change, also one applied inside the run: no input of the class,
+///   but a retained load trusts the bits for the selected identity, which
+///   names the line (`Execution::a20_changed`).
+/// - reset (`Execution::reset_execution_state`).
+#[derive(Default)]
+pub(crate) struct SegmentClasses {
+    caches: [legacy::SegmentCache; 6],
+    bits: u64,
+    cpl: u8,
+    valid: bool,
+}
+impl SegmentClasses {
+    // SDM Vol 3A §3.4.5: descriptor size, type and inclusive limit.
+    fn contribution(cache: &legacy::SegmentCache, index: usize, cpl: u8) -> u8 {
+        let flat = cache.base == 0 && legacy::flat32_cache(cache, index, cpl);
+        let admitted = (cache.unusable != 0 || cache.attributes & 0x90 == 0x90)
+            && (index != 0 || cache.attributes & 0x98 == 0x98);
+        let limit = if cache.limit == u32::MAX {
+            2
+        } else {
+            u8::from(cache.limit > 0xffff)
+        };
+        u8::from(flat)
+            | (u8::from(admitted) << 1)
+            | (u8::from(cache.attributes & 0x4000 != 0) << 2)
+            | (u8::from(cache.attributes & 4 != 0) << 3)
+            | (limit << 4)
+            | (u8::from(cache.unusable != 0) << 6)
+    }
+    fn control(cpu: &CpuState) -> u64 {
+        (u64::from(cpu.legacy.cpl) << 48)
+            | ((cpu.rflags_system & (1 << 17)) << 35)
+            | (u64::from(cpu.legacy.cr0 & 1) << 53)
+    }
+    pub(crate) fn seed(&mut self, cpu: &CpuState) {
+        self.cpl = cpu.legacy.cpl;
+        self.caches = cpu.legacy.segments;
+        self.bits = Self::control(cpu);
+        for (i, cache) in self.caches.iter().enumerate() {
+            self.bits |= u64::from(Self::contribution(cache, i, self.cpl)) << (8 * i);
+        }
+        self.valid = true;
+    }
+    pub(crate) fn refresh(&mut self, cpu: &CpuState) {
+        if !self.valid || self.cpl != cpu.legacy.cpl {
+            self.seed(cpu);
+            return;
+        }
+        self.bits = (self.bits & ((1 << 48) - 1)) | Self::control(cpu);
+        for i in 0..6 {
+            self.loaded(i, &cpu.legacy.segments[i], cpu.legacy.cpl);
+        }
+    }
+    /// The proved same-level far-transfer window changes only CS.
+    fn refresh_code(&mut self, cpu: &CpuState) {
+        if !self.valid {
+            self.seed(cpu);
+            return;
+        }
+        debug_assert_eq!(self.cpl, cpu.legacy.cpl);
+        self.loaded(0, &cpu.legacy.segments[0], self.cpl);
+        debug_assert!(self.describes(cpu));
+    }
+    /// `index` was loaded with `new`, which is compared with the cache the
+    /// contribution describes, never with the one the load replaced.
+    #[inline]
+    pub(crate) fn loaded(&mut self, index: usize, new: &legacy::SegmentCache, cpl: u8) {
+        let old = &self.caches[index];
+        if old == new {
+            return;
+        }
+        if !self.valid || cpl != self.cpl {
+            self.valid = false;
+            return;
+        }
+        // Classification uses a base only to distinguish zero from nonzero.
+        // A far transfer between nonzero bases keeps that contribution.
+        if (old.base == 0) == (new.base == 0)
+            && old.limit == new.limit
+            && old.attributes == new.attributes
+            && old.unusable == new.unusable
+        {
+            self.caches[index] = *new;
+            return;
+        }
+        let shift = index * 8;
+        self.bits = (self.bits & !(0xff << shift))
+            | (u64::from(Self::contribution(new, index, cpl)) << shift);
+        self.caches[index] = *new;
+    }
+    pub(crate) fn bits(&self) -> u64 {
+        self.bits
+    }
+    pub(crate) fn valid(&self) -> bool {
+        self.valid
+    }
+    /// Debug check: not valid, or `bits` is the live state's contribution.
+    pub(crate) fn describes(&self, cpu: &CpuState) -> bool {
+        let mut live = Self::default();
+        live.seed(cpu);
+        !self.valid || self.bits == live.bits
+    }
+    pub(crate) fn matches(&self, selected: u64) -> bool {
+        self.valid && self.bits == selected
+    }
+    pub(crate) fn invalidate(&mut self) {
+        self.valid = false;
+    }
+}
+
 /// Paging design §3.2 / decision-27: tokens are issued by the VM namespace,
 /// never per-vCPU counters. Removing or replacing an entry that an instruction
 /// fetch used advances the generation: a source proof whose code pages were
@@ -453,6 +596,7 @@ const _: () = assert!(TLB_ENTRIES.is_power_of_two());
 /// CR3 load, equal values included, or a change of another walk input
 /// empties the TLB, and every proof walks its code pages again.
 pub(crate) struct Tlb {
+    pub(crate) segments: SegmentClasses,
     entries: [Option<Entry>; TLB_ENTRIES],
     pub(crate) generation: u64,
     context: Option<(u32, u32, u8, u32)>,
@@ -469,6 +613,7 @@ pub(crate) struct Tlb {
 impl Default for Tlb {
     fn default() -> Self {
         Self {
+            segments: SegmentClasses::default(),
             entries: [None; TLB_ENTRIES],
             generation: 0,
             context: None,
@@ -4547,6 +4692,7 @@ pub(crate) fn execute_far_fast<const ROUTED: bool, const ORDER: u8, const V86: b
             },
         );
         if result.is_some() {
+            tlb.borrow_mut().segments.refresh_code(cpu);
             return result;
         }
     }
@@ -4566,6 +4712,7 @@ pub(crate) fn execute_far_fast<const ROUTED: bool, const ORDER: u8, const V86: b
             )
         });
         if result.is_some() {
+            tlb.borrow_mut().segments.refresh(cpu);
             return result;
         }
     }
@@ -7163,5 +7310,100 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod segment_class_tests {
+    use super::*;
+
+    #[test]
+    fn segment_contributions_distinguish_class_and_key_inputs() {
+        let model = crate::LegacyCpuModel {
+            generation: crate::CpuGeneration::I386,
+            model_semantics_id: 1,
+        };
+        let mut cpu = CpuState::default();
+        cpu.legacy.cr0 = 0x80000001;
+        for (i, cache) in cpu.legacy.segments.iter_mut().enumerate() {
+            cache.limit = u32::MAX;
+            cache.attributes = if i == 0 { 0x409b } else { 0x4093 };
+        }
+        let initial = cpu.clone();
+        let mut memo = SegmentClasses::default();
+        memo.seed(&cpu);
+        let original = memo.bits();
+        // The size bit participates in Flat32 identity even for a data cache.
+        cpu.legacy.segments[1].attributes ^= 0x4000;
+        memo.loaded(1, &cpu.legacy.segments[1], 0);
+        assert_eq!(memo.bits() ^ original, 1 << 10);
+        cpu = initial;
+        memo.seed(&cpu);
+        let mut classes = std::collections::HashMap::new();
+        classes.insert(
+            memo.bits(),
+            legacy::derive_legacy_context(model, &cpu).unwrap(),
+        );
+        let mut random = 0x12345678u32;
+        for ordinal in 0..8192 {
+            if ordinal == 4096 {
+                cpu.legacy.cpl = 3;
+                memo.refresh(&cpu);
+                assert_eq!((memo.bits() >> 48) & 3, 3);
+            }
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            let index = if ordinal < 2 { 1 } else { random as usize % 6 };
+            let old = cpu.legacy.segments[index];
+            let mut new = old;
+            if ordinal < 2 {
+                new.base = 1;
+                if ordinal == 1 {
+                    new.attributes &= !0x80;
+                }
+            } else {
+                new.base = random & 0x1fff;
+                new.limit = match random % 5 {
+                    0 => u32::MAX,
+                    1 => 0xffff,
+                    2 => 0x7f,
+                    3 => 0x1ffff,
+                    _ => random,
+                };
+                new.attributes =
+                    (if index == 0 { 0x9b } else { 0x93 }) | ((random as u16) & 0x4004);
+                if random & 0x10 != 0 {
+                    new.attributes &= !0x80;
+                }
+                new.unusable = u8::from(index != 0 && index != 3 && random & 0x20 != 0);
+            }
+            cpu.legacy.segments[index] = new;
+            memo.loaded(index, &new, cpu.legacy.cpl);
+            let mut fresh = SegmentClasses::default();
+            fresh.seed(&cpu);
+            assert_eq!(memo.bits(), fresh.bits(), "edit {ordinal}");
+            let class = legacy::derive_legacy_context(model, &cpu).unwrap();
+            assert_eq!(
+                *classes.entry(memo.bits()).or_insert(class),
+                class,
+                "edit {ordinal}"
+            );
+        }
+        cpu.legacy.cpl = 3;
+        cpu.rflags_system = 0;
+        for (i, cache) in cpu.legacy.segments.iter_mut().enumerate() {
+            *cache = legacy::virtual8086_cache(0, i == 0);
+        }
+        memo.seed(&cpu);
+        let protected = legacy::derive_legacy_context(model, &cpu).unwrap();
+        let before = memo.bits();
+        cpu.rflags_system |= 1 << 17;
+        memo.refresh(&cpu);
+        assert_eq!(memo.bits() ^ before, 1 << 52);
+        assert_ne!(
+            legacy::derive_legacy_context(model, &cpu).unwrap(),
+            protected
+        );
     }
 }

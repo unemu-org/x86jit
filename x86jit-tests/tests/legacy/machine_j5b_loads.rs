@@ -1005,7 +1005,7 @@ fn an_interrupt_between_reload_turns_keeps_live_proofs() {
                     let env = Env { code32, ..ENV };
                     let mut a = assembler(env);
                     let mut top = a.create_label();
-                    a.mov(cx, 30u32).unwrap();
+                    a.mov(cx, 100u32).unwrap();
                     a.mov(dx, u32::from(DS | rpl(setup))).unwrap();
                     a.set_label(&mut top).unwrap();
                     a.mov(ds, dx).unwrap();
@@ -1032,34 +1032,47 @@ fn an_interrupt_between_reload_turns_keeps_live_proofs() {
                             cpu.cpu.flags.if_ = true;
                             (vm, cpu)
                         };
-                        let (avm, mut a) = build(subject);
-                        let (bvm, mut b) = build(Subject::Mode(MachineJitMode::Off));
-                        let mut delivered = 0;
-                        let mut done = false;
-                        for call in 0..200 {
-                            if [4, 8, 12].contains(&call) {
-                                assert!(a.irq_ready() && b.irq_ready(), "{what}");
-                                a.inject_irq(0x80);
-                                b.inject_irq(0x80);
-                                delivered += 1;
+                        for budget in if paged {
+                            (1..=24).collect::<Vec<_>>()
+                        } else {
+                            vec![7]
+                        } {
+                            let (avm, mut a) = build(subject);
+                            let (bvm, mut b) = build(Subject::Mode(MachineJitMode::Off));
+                            b.set_complete_paged_identity_for_test(true);
+                            let mut delivered = 0;
+                            let mut done = false;
+                            for call in 0..2000 {
+                                if delivered < 3 && call >= 4 * (delivered + 1) && a.irq_ready() {
+                                    assert!(a.irq_ready() && b.irq_ready(), "{what}");
+                                    a.inject_irq(0x80);
+                                    b.inject_irq(0x80);
+                                    delivered += 1;
+                                }
+                                let ar = a.run_steps(&avm, budget, StepOptions::default()).unwrap();
+                                let br = b.run_steps(&bvm, budget, StepOptions::default()).unwrap();
+                                assert_eq!(
+                                    format!("{ar:?}"),
+                                    format!("{br:?}"),
+                                    "{what} call={call}"
+                                );
+                                same(&a, &b, &what);
+                                same_memory(&avm, &bvm, &SPANS, &what);
+                                if !matches!(ar.stop(), StepStop::Exit(Exit::BudgetExhausted)) {
+                                    ended(ar.stop(), setup, &what);
+                                    done = true;
+                                    break;
+                                }
                             }
-                            let ar = a.run_steps(&avm, 7, StepOptions::default()).unwrap();
-                            let br = b.run_steps(&bvm, 7, StepOptions::default()).unwrap();
-                            assert_eq!(format!("{ar:?}"), format!("{br:?}"), "{what} call={call}");
-                            same(&a, &b, &what);
-                            same_memory(&avm, &bvm, &SPANS, &what);
-                            if !matches!(ar.stop(), StepStop::Exit(Exit::BudgetExhausted)) {
-                                ended(ar.stop(), setup, &what);
-                                done = true;
-                                break;
+                            assert!(done, "{what}");
+                            assert_eq!(delivered, 3, "{what}");
+                            if subject == Subject::Mode(MachineJitMode::Forced) {
+                                let c = a.machine_jit_counters_for_test();
+                                if budget >= 7 {
+                                    assert!(c.compiled_retired > 80, "{what}: {c:?}");
+                                    assert!(boundaries(&c) > 15, "{what}: {c:?}");
+                                }
                             }
-                        }
-                        assert!(done, "{what}");
-                        assert_eq!(delivered, 3, "{what}");
-                        if subject == Subject::Mode(MachineJitMode::Forced) {
-                            let c = a.machine_jit_counters_for_test();
-                            assert!(c.compiled_retired > 80, "{what}: {c:?}");
-                            assert!(boundaries(&c) > 15, "{what}: {c:?}");
                         }
                     }
                 }
@@ -1111,6 +1124,98 @@ fn paged_defer_after_a_compiled_load_preserves_reselection() {
         if budget == 1000 {
             assert!(counters.compiled_retired > 32, "{counters:?}");
             assert!(cause(&counters, "tlb miss") >= 31, "{counters:?}");
+        }
+    }
+}
+
+// SDM Vol 3A §§3.4.2, 3.4.5.1, 6.3: loaded caches, null selectors,
+// presence, inclusive limits and the B-dependent expand-down upper bound.
+#[test]
+fn paged_data_register_loads_match_complete_selections() {
+    for (name, setup) in setups(true) {
+        for (index, register) in [ds, es, fs, gs].into_iter().enumerate() {
+            for kind in 0..8 {
+                let mut a = assembler(ENV);
+                a.mov(cx, 12u32).unwrap();
+                let mut top = a.create_label();
+                let mut body = a.create_label();
+                a.set_label(&mut top).unwrap();
+                a.mov(
+                    ax,
+                    if kind == 6 {
+                        0
+                    } else {
+                        u32::from(MANY | rpl(setup))
+                    },
+                )
+                .unwrap();
+                a.mov(register, ax).unwrap();
+                a.jmp(body).unwrap();
+                a.set_label(&mut body).unwrap();
+                let offset = if (2..=4).contains(&kind) {
+                    0xffff
+                } else {
+                    0x80
+                };
+                let operand = match index {
+                    0 => word_ptr(offset).ds(),
+                    1 => word_ptr(offset).es(),
+                    2 => word_ptr(offset).fs(),
+                    _ => word_ptr(offset).gs(),
+                };
+                a.mov(bx, operand).unwrap();
+                a.dec(cx).unwrap();
+                a.jne(top).unwrap();
+                a.hlt().unwrap();
+                let code = a.assemble(ENTRY).unwrap();
+                let extra = |vm: &Vm, cpu: &mut Vcpu| {
+                    tables(vm, cpu, ENV);
+                    let dpl = u16::from(cpu.cpu.legacy.cpl) << 5;
+                    let (limit, attributes) = match kind {
+                        0 => (u32::MAX, 0xc093),
+                        1 => (0x7f, 0x93),
+                        2 => (0x1f, 0x97),
+                        3 => (0x1f, 0x4097),
+                        4 => (0x1ffff, 0x4093),
+                        5 => (0xffff, 0x13),
+                        _ => (0xffff, 0x93),
+                    };
+                    fixture::descriptor(vm, GDT + u64::from(MANY), 0x6000, limit, attributes | dpl);
+                    vm.write_bytes(0x6080, &0x1234u16.to_le_bytes()).unwrap();
+                    vm.write_bytes(0x15fff, &0x5678u16.to_le_bytes()).unwrap();
+                };
+                let mut random = 0xabcdef01u32;
+                let (counts, stop) = run(
+                    CpuModel::I80386,
+                    &code,
+                    ENV,
+                    setup,
+                    Subject::Mode(MachineJitMode::Forced),
+                    &mut |call| {
+                        random ^= random << 13;
+                        random ^= random >> 17;
+                        random ^= random << 5;
+                        if call < 24 {
+                            call as u64 + 1
+                        } else {
+                            1 + u64::from(random % 97)
+                        }
+                    },
+                    &extra,
+                    &format!("{name} register={index} kind={kind}"),
+                );
+                match kind {
+                    1 | 2 | 6 => fault(&stop, 13, 0, name),
+                    5 => fault(&stop, 11, MANY, name),
+                    _ => ended(&stop, setup, name),
+                }
+                if matches!(kind, 0 | 3 | 4 | 7) {
+                    assert!(
+                        counts.compiled_retired > 10,
+                        "{name} {index} {kind}: {counts:?}"
+                    );
+                }
+            }
         }
     }
 }

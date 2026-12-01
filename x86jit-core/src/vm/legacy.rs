@@ -83,6 +83,15 @@ macro_rules! why {
 use why;
 
 impl Vcpu {
+    /// Same-class, same-identity paged selections retained since the last call.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn take_skipped_paged_selections_for_test(&mut self) -> u64 {
+        self.legacy_execution
+            .as_mut()
+            .map_or(0, |e| std::mem::take(&mut e.recent.skipped_selections))
+    }
+
     /// Thread-local Machine dispatch counters since the last call: blocks
     /// executed, context reselections, lifts, proof hits, the op walks of
     /// the protected and paged instruction walks and successor links
@@ -259,40 +268,12 @@ impl LegacyContextStamp {
     /// its identity and its proofs. The class itself is part of the
     /// identity, in the output-only CR2 slot.
     ///
-    /// Paged Flat32 identities are reduced the same way (xj-to9.75), with
-    /// CR0.PG added. A paged lift also reads its code through the page
-    /// tables: the proof key names the bus address its first byte
-    /// translates to and CR0 (less MP, EM and TS) itself (`paging::Key`),
-    /// the U/S check of each fetch reads the CPL, named
-    /// here, and a proof translates its code pages again after any TLB
-    /// generation advance (`paging::pages_hold`), so no translation fact
-    /// rests on a field this identity leaves out. A kernel whose 16-bit and
-    /// V86 transitions reload DS, ES, FS and GS while the same flat code
-    /// runs keeps that code's proofs. The dispatcher's identity of a paged
-    /// Segmented state keeps the whole stamp: its complete identities carry
-    /// the derived context and the dispatcher's identity id
-    /// (`Execution::reselect_recent`, `paging_selection`, xj-to9.59), which
-    /// paged far calls and segment reloads lean on. The paged proofs of a
-    /// paged Segmented or Checked state are keyed by the live-segment
-    /// identity instead (`live_segments`, xj-to9.104).
-    ///
-    /// Unpaged Checked identities (big real, unpaged V86, the reset fetch
-    /// and other real or protected states outside Direct and Segmented) are
-    /// reduced too (xj-to9.103). A Checked lift addresses every data and
-    /// stack operand through a live `Address` op of the live cache
-    /// (`legacy::access`, `legacy::virtual8086_access`); `specialize_segments`
-    /// bakes no cache of that class. Besides the inputs above it reads the CS
-    /// cache whole (base, limit and rights for each fetched byte, D for the
-    /// decode), SS.B (`stack_address_bits`) and EFLAGS.VM (the regime), which
-    /// this identity names; the DS, ES, FS and GS caches and the selectors
-    /// are read live, so a firmware routine that reloads ES keeps its proofs.
-    ///
-    /// This: whether `class` at this state takes such a reduced identity
-    /// (`reduced_identity`); otherwise (Direct, and paged Segmented, Checked
-    /// and V86) the dispatcher's identity is the whole stamp. The dispatcher also selects
-    /// the Checked class for the one-instruction blocks of a Direct state (a
-    /// page that self-modifying code rewrites); such a state keeps the whole
-    /// stamp, as before, and so its one-instruction blocks.
+    /// Paged dispatcher selections use `live_identity` for Segmented and
+    /// Checked, and `reduced_identity` for Flat32 (decision-20 amendment,
+    /// 2026-12-01). The class is rederived after context changes, since data
+    /// caches omitted by the identity still decide class admission.
+    /// Unpaged Checked identities name CS and SS.B; their data accesses are live.
+    /// Direct states keep complete stamps, including their Checked SMC blocks.
     #[inline(always)]
     fn reduced(cpu: &CpuState, class: crate::SegmentClass) -> bool {
         match class {
@@ -305,10 +286,8 @@ impl LegacyContextStamp {
 
     /// Whether the paged proofs' identity of `class` at this paged state is
     /// the live-segment identity (`live_identity`, xj-to9.104): a paged
-    /// Segmented or Checked state, V86 among them. The dispatcher's identity
-    /// of such a state stays the whole stamp (`reduced`), with the context
-    /// it keeps for it (`Execution::reselect_recent`); only the paging
-    /// state, which keys the paged proofs, takes this one.
+    /// Segmented or Checked state, V86 among them. The dispatcher uses the
+    /// same identity after deriving the class from the live state.
     ///
     /// A paged Segmented or Checked lift reads what an unpaged Checked one
     /// reads (`reduced`): the code bytes through the CS cache, the CPL (the
@@ -508,7 +487,6 @@ impl LegacyContextStamp {
     /// the `new_paged` stamp.
     /// `live` is whether the paging state takes the live-segment identity
     /// here (`paging::State::live`).
-    #[cfg(any(test, debug_assertions))]
     #[inline(always)]
     fn is_paged_identity(
         &self,
@@ -708,6 +686,12 @@ struct RetainedContext {
 #[derive(Default)]
 struct Recent {
     slots: [Option<RecentContext>; RECENT_CONTEXTS],
+    paged_current: Option<usize>,
+    paged_bits: u64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    complete_paged_selection: bool,
+    #[cfg(feature = "test-hooks")]
+    skipped_selections: u64,
     // `LegacyContextStamp::quick` of `stamp` when it is a complete identity.
     quick: u64,
     // The selection serial (xj-to9.59): advances at every `sync_class`, at
@@ -718,9 +702,9 @@ struct Recent {
     // so `paging::State` need not compare its stamp again.
     selection: u64,
     // The selection serial right after the last selection and its identity
-    // id, when that identity is the complete stamp of the live state (a
-    // class other than Direct or Flat32, not reduced): `paging::State` keys
-    // its identities by it while the serial holds still.
+    // id, when that identity determines the paged proof identity: a complete
+    // stamp or a live-segment selection whose class was rederived.
+    // `paging::State` maps that id to its identity while the serial holds still.
     complete: Option<(u64, u64)>,
 }
 
@@ -733,8 +717,8 @@ struct RecentContext {
     epoch: u64,
     // `LegacyContextStamp::quick` of a complete identity; zero for a reduced one.
     quick: u64,
-    // The context derived from a complete identity of a class that keeps the
-    // whole stamp (`Execution::reselect_recent`): a pure function of it.
+    // The context derived for this identity: a pure function of its fields
+    // and class. Reduced selections must rederive the class before reuse.
     context: Option<MachineContext>,
 }
 
@@ -1406,6 +1390,7 @@ impl Execution {
         self.last_direct_fetch = None;
         self.stall_count = 0;
         self.context_dirty();
+        self.forget_paged_selection();
         if let Some(paging) = &mut self.paging {
             paging.reset();
         }
@@ -1548,6 +1533,7 @@ impl Execution {
         if let Some(paging) = &mut self.paging {
             paging.forget_dispatch_ids();
         }
+        self.forget_paged_selection();
         self.direct_proofs.clear();
         self.blocks.clear();
         self.flat32 = flat32::State::default();
@@ -1625,8 +1611,8 @@ impl Execution {
     pub(super) fn context_dirty(&mut self) {
         self.recent.selection = self.recent.selection.wrapping_add(1);
     }
-    /// The selection serial, and the identity id that names the complete
-    /// stamp of the live state while that serial holds still, if one does.
+    /// The selection serial and an id that determines the paged proof
+    /// identity while that serial holds still, if one is selected.
     pub(super) fn paging_selection(&self) -> (u64, Option<u64>) {
         (
             self.recent.selection,
@@ -1636,6 +1622,7 @@ impl Execution {
                 .map(|(_, id)| id),
         )
     }
+
     fn sync_class(
         &mut self,
         cpu: &CpuState,
@@ -1950,8 +1937,8 @@ impl Execution {
         context
     }
     /// Keeps `context`, derived from the live state, with the identity
-    /// `sync_class` just selected for it, when that identity is the complete
-    /// stamp: a class other than Direct or Flat32 that is not reduced.
+    /// `sync_class` just selected for it: complete stamps or paged live-segment
+    /// identities, whose class is rederived before reusing this context.
     fn keep_context(&mut self, cpu: &CpuState, context: MachineContext) {
         let class = context.segment_class;
         if matches!(
@@ -3347,7 +3334,7 @@ impl Vcpu {
     /// the dispatcher's reselection after a walk changed the context with
     /// paging on. A recent complete identity that is the live state's keeps
     /// the context derived for it, which is not derived again (xj-to9.59).
-    /// Flat32 and Segmented identities are reduced, which keep none.
+    /// Live-segment selections rederive their class before reusing that context.
     #[inline(never)]
     fn reselect_paged_context(&mut self) -> Result<MachineContext, Exit> {
         let model = self.legacy_model.expect("legacy model");
@@ -3364,13 +3351,69 @@ impl Vcpu {
                     & 0x20ff
                     != 0)
         {
+            let state = paging::paging_state(&mut execution.paging);
+            if !state.tlb.get_mut().segments.valid() {
+                state.tlb.get_mut().segments.refresh(&self.cpu);
+            }
+            debug_assert!(state.tlb.get_mut().segments.describes(&self.cpu));
+            let bits = state.tlb.get_mut().segments.bits();
+            let class = if bits == execution.recent.paged_bits {
+                execution
+                    .recent
+                    .paged_current
+                    .and_then(|slot| {
+                        execution.recent.slots[slot]
+                            .as_ref()
+                            .and_then(|r| r.context)
+                    })
+                    .map(|c| c.segment_class)
+            } else {
+                None
+            };
+            if let Some(class) = class {
+                if let Some(context) = execution.retain_paged_selection(&self.cpu, model, class) {
+                    debug_assert_eq!(derive_legacy_context(model, &self.cpu), Ok(context));
+                    return Ok(context);
+                }
+                if let Some(context) = execution.reselect_paged_recent(&self.cpu, model, class) {
+                    return Ok(context);
+                }
+                if execution.live_selection(&self.cpu, class) {
+                    let context = execution
+                        .recent
+                        .paged_current
+                        .and_then(|slot| {
+                            execution.recent.slots[slot]
+                                .as_ref()
+                                .and_then(|r| r.context)
+                        })
+                        .unwrap();
+                    debug_assert_eq!(derive_legacy_context(model, &self.cpu), Ok(context));
+                    execution.sync_paged_class(&self.cpu, model, true, context);
+                    return Ok(context);
+                }
+            }
             if let Some(context) = execution.reselect_recent(&self.cpu, model) {
                 return Ok(context);
             }
         }
-        let context = self.legacy_context_for_run()?;
+        let context = match self.legacy_context_for_run() {
+            Ok(context) => context,
+            Err(exit) => {
+                self.legacy_execution
+                    .as_mut()
+                    .unwrap()
+                    .paged_walk_failed(&self.cpu, model);
+                return Err(exit);
+            }
+        };
         let execution = self.legacy_execution.as_mut().unwrap();
-        execution.sync_class(&self.cpu, model, true, context.segment_class);
+        if context.paging_enabled {
+            execution.sync_paged_class(&self.cpu, model, true, context);
+        } else {
+            execution.sync_class(&self.cpu, model, true, context.segment_class);
+            execution.forget_paged_selection();
+        }
         if paged && context.paging_enabled && execution.task_switch.context().is_none() {
             execution.keep_context(&self.cpu, context);
         }
@@ -3387,6 +3430,9 @@ impl Vcpu {
         let model = self.legacy_model.expect("legacy model");
         let execution = self.legacy_execution.as_mut().unwrap();
         execution.context_dirty();
+        if context.paging_enabled {
+            execution.forget_segment_classes();
+        }
         let class = context.segment_class;
         if execution.task_switch.context().is_none()
             && execution.stamp.as_ref().is_some_and(|stamp| {
@@ -3412,12 +3458,10 @@ impl Vcpu {
             return Ok(());
         }
         *context = self.legacy_context_for_run()?;
-        self.legacy_execution.as_mut().unwrap().sync_class(
-            &self.cpu,
-            model,
-            false,
-            context.segment_class,
-        );
+        self.legacy_execution
+            .as_mut()
+            .unwrap()
+            .sync_for_context(&self.cpu, model, false, *context);
         Ok(())
     }
 
@@ -3575,11 +3619,11 @@ impl Vcpu {
             .unwrap()
             .direct_proofs
             .clear();
-        self.legacy_execution.as_mut().unwrap().sync_class(
+        self.legacy_execution.as_mut().unwrap().sync_for_context(
             &self.cpu,
             self.legacy_model.unwrap(),
             false,
-            context.segment_class,
+            context,
         );
         let execution = self.legacy_execution.as_mut().unwrap();
         execution.validated_direct_bus = raw_direct(&self.cpu);
@@ -3683,7 +3727,15 @@ impl Vcpu {
         };
 
         if context.paging_enabled {
-            return self.deliver_legacy_event_impl::<ROUTED, ORDER, true>(vm, context, event);
+            let delivered =
+                self.deliver_legacy_event_impl::<ROUTED, ORDER, true>(vm, context, event);
+            if delivered.is_err() {
+                self.legacy_execution
+                    .as_mut()
+                    .unwrap()
+                    .paged_walk_failed(&self.cpu, self.legacy_model.unwrap());
+            }
+            return delivered;
         }
         self.deliver_legacy_event_impl::<ROUTED, ORDER, false>(vm, context, event)
     }
@@ -4183,6 +4235,9 @@ impl Vcpu {
             // their namespace, even when the context epoch did not advance.
             execution.validated = None;
             execution.context_dirty();
+            // A later restore of the incoming image must not revive its validated context.
+            execution.advance_epoch();
+            execution.forget_segment_classes();
         } else {
             let class = self
                 .legacy_context_for_run()
@@ -4195,6 +4250,12 @@ impl Vcpu {
                 true,
                 class,
             );
+            if self.cpu.legacy.cr0 & (1 << 31) != 0 {
+                self.legacy_execution
+                    .as_mut()
+                    .unwrap()
+                    .forget_paged_selection();
+            }
         }
     }
 
@@ -5555,6 +5616,12 @@ impl Vcpu {
                                     }
                                 };
                             } else {
+                                if context.paging_enabled {
+                                    self.legacy_execution
+                                        .as_mut()
+                                        .unwrap()
+                                        .forget_paged_selection();
+                                }
                                 context = match self.legacy_context_for_run() {
                                     Ok(context) => context,
                                     Err(exit) => {
@@ -7919,6 +7986,191 @@ mod tests {
                     .0
             })
             .collect()
+    }
+
+    #[test]
+    fn a_paged_event_invalidates_the_validated_run_entry_before_restoring_state() {
+        // SDM Vol 3A §§3.4.5, 4.3, 6.12.1.1: cached descriptors, two-level
+        // paging, and a same-level interrupt gate to a 16-bit code segment.
+        let mut vm = Vm::new(VmConfig::flat(0x10000));
+        vm.set_cpu_model(crate::CpuModel::I80386);
+        vm.map(0, 0x10000, Prot::RWX, RegionKind::Ram).unwrap();
+        vm.write_bytes(0x2000, &0x3007u32.to_le_bytes()).unwrap();
+        for page in 0..16u32 {
+            vm.write_bytes(
+                0x3000 + 4 * u64::from(page),
+                &((page << 12) | 7).to_le_bytes(),
+            )
+            .unwrap();
+        }
+        vm.write_bytes(0x1000, &[0x43, 0xeb, 0xfd]).unwrap();
+        vm.write_bytes(0x4000, &[0x43, 0xeb, 0xfd]).unwrap();
+        for (at, image) in [
+            (0x5008, 0x00cf_9b00_0000_ffffu64),
+            (0x5010, 0x00cf_9300_0000_ffff),
+            (0x5018, 0x0000_9b00_4000_ffff),
+        ] {
+            vm.write_bytes(at, &image.to_le_bytes()).unwrap();
+        }
+        vm.write_bytes(
+            0x6000 + 0x40 * 8,
+            &((0x8e00u64 << 32) | (0x18 << 16)).to_le_bytes(),
+        )
+        .unwrap();
+        let mut cpu = vm.new_vcpu();
+        cpu.cpu.legacy.cr0 = 0x80000001;
+        cpu.cpu.legacy.cr3 = 0x2000;
+        cpu.cpu.legacy.a20_enabled = 1;
+        cpu.cpu.legacy.gdtr.base = 0x5000;
+        cpu.cpu.legacy.gdtr.limit = 0x1f;
+        cpu.cpu.legacy.idtr.base = 0x6000;
+        cpu.cpu.legacy.idtr.limit = 0x207;
+        for (i, cache) in cpu.cpu.legacy.segments.iter_mut().enumerate() {
+            cache.limit = u32::MAX;
+            cache.attributes = if i == 0 { 0x409b } else { 0x4093 };
+        }
+        cpu.cpu.cs = 8;
+        cpu.cpu.ss = 16;
+        cpu.cpu.ds = 16;
+        cpu.cpu.es = 16;
+        cpu.cpu.rip = 0x1000;
+        cpu.cpu.gpr[4] = 0xf000;
+        cpu.cpu.gpr[3] = 0x1_fffe;
+        cpu.cpu.flags.if_ = true;
+        cpu.run_steps(&vm, 1, StepOptions::default()).unwrap();
+        let mut saved = cpu.cpu.clone();
+        saved.rip = 0x1000;
+        let epoch = cpu.legacy_execution.as_ref().unwrap().context_epoch;
+        cpu.inject_irq(0x40);
+        cpu.run_steps(&vm, 1, StepOptions::default()).unwrap();
+        assert_eq!(cpu.cpu.cs, 0x18);
+        assert_eq!(cpu.cpu.legacy.segments[0].base, 0x4000);
+        assert!(cpu.legacy_execution.as_ref().unwrap().context_epoch > epoch);
+        cpu.cpu = saved.clone();
+        assert!(cpu
+            .legacy_execution
+            .as_ref()
+            .unwrap()
+            .validated_context(&cpu.cpu, cpu.legacy_model.unwrap())
+            .is_none());
+        let mut reference = vm.new_vcpu();
+        reference.cpu = saved;
+        let a = cpu.run_steps(&vm, 1, StepOptions::default());
+        let b = reference.run_steps(&vm, 1, StepOptions::default());
+        assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        assert_eq!(format!("{:?}", cpu.cpu), format!("{:?}", reference.cpu));
+        assert_eq!(cpu.cpu.gpr[3], 0x2_0000);
+    }
+
+    #[test]
+    fn paged_selection_rederives_class_and_keeps_live_data_identity() {
+        fn reselect(cpu: &mut Vcpu) -> Result<MachineContext, Exit> {
+            let execution = cpu.legacy_execution.as_mut().unwrap();
+            paging::paging_state(&mut execution.paging)
+                .tlb
+                .get_mut()
+                .segments
+                .refresh(&cpu.cpu);
+            cpu.reselect_paged_context()
+        }
+        let mut vm = Vm::new(VmConfig::flat(0x10000));
+        vm.set_cpu_model(crate::CpuModel::I80386);
+        let mut cpu = vm.new_vcpu();
+        cpu.cpu.legacy.cr0 = 0x80000001;
+        cpu.cpu.legacy.a20_enabled = 1;
+        for (i, cache) in cpu.cpu.legacy.segments.iter_mut().enumerate() {
+            cache.limit = u32::MAX;
+            cache.attributes = if i == 0 { 0x409b } else { 0x4093 };
+        }
+        cpu.legacy_execution = Some(Box::new(Execution::new()));
+        let context = reselect(&mut cpu).unwrap();
+        assert_eq!(context.segment_class, crate::SegmentClass::Flat32);
+        let initial = cpu.cpu.clone();
+        let mut random = 0x2468ace1u32;
+        // B, expand-down, limit, unusable and presence change admission or
+        // live access checks (SDM Vol 3A §§3.4.3, 3.4.5.1, 6.3).
+        for register in [1, 2, 4, 5] {
+            cpu.cpu = initial.clone();
+            cpu.cpu.legacy.segments[0].attributes &= !0x4000;
+            let context = reselect(&mut cpu).unwrap();
+            assert_eq!(context.segment_class, crate::SegmentClass::Segmented);
+            let id = cpu.legacy_execution.as_ref().unwrap().context_id;
+            for i in 0..1024 {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                let c = &mut cpu.cpu.legacy.segments[register];
+                c.base = random;
+                c.limit = random.rotate_left(11);
+                c.attributes = 0x93 | ((random as u16) & 0x4004);
+                c.unusable = u8::from(i % 7 == 0);
+                let before = cpu.legacy_execution.as_ref().unwrap();
+                let (epoch, serial) = (before.context_epoch, before.recent.selection);
+                let context = reselect(&mut cpu).unwrap();
+                assert_eq!(context.segment_class, crate::SegmentClass::Segmented);
+                let after = cpu.legacy_execution.as_ref().unwrap();
+                assert_eq!(after.context_id, id);
+                assert_eq!(after.context_epoch, epoch + 1);
+                assert_ne!(after.recent.selection, serial);
+                assert!(after.contexts.len() <= 2);
+                assert_eq!(after.links.cleared, 0);
+            }
+        }
+        for edit in 0..7 {
+            cpu.cpu = initial.clone();
+            reselect(&mut cpu).unwrap();
+            match edit {
+                0 => cpu.cpu.legacy.segments[1].limit = 0xffff,
+                1 => cpu.cpu.legacy.segments[2].attributes |= 4,
+                2 => cpu.cpu.legacy.segments[3].attributes &= !0x4000,
+                3 => cpu.cpu.legacy.segments[0].attributes &= !0x4000,
+                4 => cpu.cpu.legacy.segments[5].attributes &= !0x80,
+                5 => {
+                    cpu.cpu.legacy.segments[1].limit = 0xffff;
+                    cpu.cpu.legacy.segments[5].attributes &= !0x80;
+                }
+                _ => {
+                    cpu.cpu.rflags_system |= 1 << 17;
+                    cpu.cpu.legacy.cpl = 3;
+                    for (i, c) in cpu.cpu.legacy.segments.iter_mut().enumerate() {
+                        *c = crate::legacy::virtual8086_cache(0, i == 0);
+                    }
+                }
+            }
+            let expected = derive_legacy_context(cpu.legacy_model.unwrap(), &cpu.cpu).unwrap();
+            assert_eq!(reselect(&mut cpu).unwrap(), expected, "edit {edit}");
+            cpu.cpu = initial.clone();
+            assert_eq!(reselect(&mut cpu).unwrap(), context);
+        }
+    }
+
+    #[test]
+    fn a_pending_task_context_is_not_cached_as_the_live_paged_context() {
+        let mut vm = Vm::new(VmConfig::flat(0x10000));
+        vm.set_cpu_model(crate::CpuModel::I80386);
+        let mut cpu = vm.new_vcpu();
+        cpu.cpu.legacy.cr0 = 0x80000001;
+        cpu.cpu.legacy.a20_enabled = 1;
+        for (i, cache) in cpu.cpu.legacy.segments.iter_mut().enumerate() {
+            cache.limit = u32::MAX;
+            cache.attributes = if i == 0 { 0x409b } else { 0x4093 };
+        }
+        let model = cpu.legacy_model.unwrap();
+        let outgoing = derive_legacy_context(model, &cpu.cpu).unwrap();
+        cpu.cpu.legacy.segments[0].attributes &= !0x4000;
+        let incoming = derive_legacy_context(model, &cpu.cpu).unwrap();
+        assert_ne!(outgoing, incoming);
+        let mut execution = Execution::new();
+        // A retained continuation may supply its outgoing decode context
+        // while the CPU already contains the incoming caches.
+        execution.task_switch =
+            crate::interp::legacy::tasks::SwitchState::with_pending_context_for_test(
+                &cpu.cpu, outgoing,
+            );
+        cpu.legacy_execution = Some(Box::new(execution));
+        assert_eq!(cpu.reselect_paged_context().unwrap(), outgoing);
+        cpu.legacy_execution.as_mut().unwrap().task_switch.reset();
+        assert_eq!(cpu.reselect_paged_context().unwrap(), incoming);
     }
 
     #[test]

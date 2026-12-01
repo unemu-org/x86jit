@@ -1159,7 +1159,7 @@ fn paged_links_reconcile_selections_when_their_ids_restart() {
             cpu.cpu.legacy.segments[0].base += 0x1000;
             execution.invalidate_translations();
         }
-        execution.sync_class(&cpu.cpu, model, true, context.segment_class);
+        execution.sync_paged_class(&cpu.cpu, model, true, context);
         let after = execution.paging_selection();
         assert_ne!(before.0, after.0);
         assert_eq!(before.1, after.1);

@@ -5079,7 +5079,7 @@ impl Shared {
                     NeedsDefault
                 ),
                 machine_segment: helper!(
-                    machine_segment_sig,
+                    machine_segment_sig.clone(),
                     x86jit_core::jit_abi::machine::machine_segment,
                     NeedsDefault
                 ),
@@ -5169,6 +5169,11 @@ impl Shared {
                 xstate: helper!(xstate_sig, xstate_helper, NeedsDefault),
                 crc32: helper!(crc_sig, crc32_helper, IntegerOnly),
                 note_watch: helper!(note_watch_sig, note_write_helper, IntegerOnly),
+                machine_segment_paged: helper!(
+                    machine_segment_sig,
+                    x86jit_core::jit_abi::machine::machine_segment_paged,
+                    NeedsDefault
+                ),
             };
             // The names are the same for every unit; parallel workers
             // translate without holding them.

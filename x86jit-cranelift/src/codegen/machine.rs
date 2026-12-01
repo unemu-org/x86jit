@@ -70,6 +70,7 @@ pub(crate) struct MachineLowering {
     /// change where the block ends, and so ends any chain (§7).
     loaded: bool,
     stack_bytes: u8,
+    paged: bool,
 }
 
 impl MachineLowering {
@@ -97,6 +98,7 @@ impl MachineLowering {
                 .is_some_and(|c| c.segment_class == x86jit_core::SegmentClass::Flat32),
             loaded: false,
             stack_bytes: ir.legacy_context.unwrap().stack_address_bits / 8,
+            paged: ir.legacy_context.is_some_and(|c| c.paging_enabled),
         }
     }
 }
@@ -458,12 +460,16 @@ impl Translator<'_, '_> {
                     }
                 } else {
                     let meta = *segment as u64 | if machine.flat { abi::SEGMENT_FLAT } else { 0 };
+                    let paged = machine.paged;
                     let meta = self.iconst(meta);
                     let config = self.iconst(config);
-                    let call = self.call_helper(
-                        self.helpers.machine_segment,
-                        &[self.cpu, self.mem, meta, selector, config],
-                    );
+                    let helper = if paged {
+                        self.helpers.machine_segment_paged
+                    } else {
+                        self.helpers.machine_segment
+                    };
+                    let call =
+                        self.call_helper(helper, &[self.cpu, self.mem, meta, selector, config]);
                     let status = self.builder.inst_results(call)[0];
                     let deferred = self.builder.ins().icmp_imm_s(
                         IntCC::NotEqual,

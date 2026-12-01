@@ -6292,7 +6292,26 @@ where
                     value,
                     inhibit,
                 } => {
-                    if V86 {
+                    if PAGED {
+                        if V86 {
+                            reload_virtual8086(cpu, *segment, read_val(*value, temps) as u16);
+                        } else {
+                            load_segment(
+                                cpu,
+                                mem,
+                                *segment,
+                                read_val(*value, temps) as u16,
+                                context.generation,
+                            )?;
+                        }
+                        if let Some(tlb) = mem.tlb() {
+                            tlb.borrow_mut().segments.loaded(
+                                *segment as usize,
+                                &cpu.legacy.segments[*segment as usize],
+                                cpu.legacy.cpl,
+                            );
+                        }
+                    } else if V86 {
                         reload_virtual8086(cpu, *segment, read_val(*value, temps) as u16);
                     } else {
                         load_segment(

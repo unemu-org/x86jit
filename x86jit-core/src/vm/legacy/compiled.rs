@@ -551,29 +551,43 @@ impl Vcpu {
 #[inline(never)]
 fn edge_hook(vm: &Vm, exit_word: &AtomicU64, retired: u64) {
     EDGE_HOOK.with(|hook| {
-        let (edge, action, raised) = hook.get();
-        let Some(action) = action else {
-            return;
-        };
-        if edge != 0 {
-            hook.set((edge - 1, Some(action), raised));
-            return;
+        if hook.get().1.is_some() {
+            active_edge_hook(vm, exit_word, retired, hook);
         }
-        match action {
-            ChainEdgeAction::ExitRequest => {
-                exit_word.fetch_or(crate::vm::EXIT_REQUESTED, Ordering::Release);
-            }
-            ChainEdgeAction::NmiEdge => {
-                exit_word.fetch_or(crate::vm::NMI_EDGE, Ordering::Release);
-            }
-            ChainEdgeAction::CodeWrite(address) => vm.mem.note_write(address, 1),
-            ChainEdgeAction::Retire => vm.cache.code_lifetime().flush_predictions(),
-            ChainEdgeAction::CodeSpaceExhausted => {
-                exit_word.fetch_or(crate::vm::CODE_SPACE_EXHAUSTED, Ordering::Release);
-            }
-        }
-        hook.set((0, None, Some(retired)));
     });
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[cold]
+#[inline(never)]
+fn active_edge_hook(
+    vm: &Vm,
+    exit_word: &AtomicU64,
+    retired: u64,
+    hook: &std::cell::Cell<(u64, Option<ChainEdgeAction>, Option<u64>)>,
+) {
+    let (edge, action, raised) = hook.get();
+    let Some(action) = action else {
+        return;
+    };
+    if edge != 0 {
+        hook.set((edge - 1, Some(action), raised));
+        return;
+    }
+    match action {
+        ChainEdgeAction::ExitRequest => {
+            exit_word.fetch_or(crate::vm::EXIT_REQUESTED, Ordering::Release);
+        }
+        ChainEdgeAction::NmiEdge => {
+            exit_word.fetch_or(crate::vm::NMI_EDGE, Ordering::Release);
+        }
+        ChainEdgeAction::CodeWrite(address) => vm.mem.note_write(address, 1),
+        ChainEdgeAction::Retire => vm.cache.code_lifetime().flush_predictions(),
+        ChainEdgeAction::CodeSpaceExhausted => {
+            exit_word.fetch_or(crate::vm::CODE_SPACE_EXHAUSTED, Ordering::Release);
+        }
+    }
+    hook.set((0, None, Some(retired)));
 }
 
 #[inline(always)]
@@ -2772,7 +2786,11 @@ impl Vcpu {
                 }
                 census(counters, CHAIN_END_BOUNDARY);
                 if ordinal == BOUNDARY_CONTEXT | BOUNDARY_SEGMENT_LOAD
-                    && self.unchanged_load_context(context)
+                    && if context.paging_enabled {
+                        self.unchanged_paged_load_context(context)
+                    } else {
+                        self.unchanged_load_context(context)
+                    }
                 {
                     return Compiled::Done {
                         count: n,
@@ -4151,5 +4169,85 @@ mod operand_view_tests {
             // SAFETY: this test is the sole accessor of the retained cell.
             assert_eq!(unsafe { &*cell.get() }.entries[5].bus_read_tag, 6);
         }
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn a_completed_paged_load_rederives_class_and_advances_observation_stamps() {
+        let mut vm = Vm::new(VmConfig::flat(0x10000));
+        vm.set_cpu_model(crate::CpuModel::I80386);
+        let mut cpu = vm.new_vcpu();
+        cpu.cpu.legacy.cr0 = 0x80000001;
+        cpu.cpu.legacy.a20_enabled = 1;
+        for (i, cache) in cpu.cpu.legacy.segments.iter_mut().enumerate() {
+            cache.limit = u32::MAX;
+            cache.attributes = if i == 0 { 0x409b } else { 0x4093 };
+        }
+        cpu.cpu.legacy.segments[1].limit = 0xffff;
+        cpu.legacy_execution = Some(Box::new(Execution::new()));
+        let context = cpu.reselect_paged_context().unwrap();
+        assert_eq!(context.segment_class, crate::SegmentClass::Segmented);
+        let before = cpu.legacy_execution.as_ref().unwrap();
+        let (id, epoch, serial, slot) = (
+            before.context_id,
+            before.context_epoch,
+            before.recent.selection,
+            before.recent.paged_current,
+        );
+        cpu.cpu.legacy.segments[1].base = 0x100;
+        cpu.legacy_execution
+            .as_mut()
+            .unwrap()
+            .paging
+            .as_mut()
+            .unwrap()
+            .tlb
+            .get_mut()
+            .segments
+            .refresh(&cpu.cpu);
+        assert!(cpu.unchanged_paged_load_context(context));
+        let after = cpu.legacy_execution.as_ref().unwrap();
+        assert_eq!(after.context_id, id);
+        assert_eq!(after.context_epoch, epoch + 1);
+        assert_ne!(after.recent.selection, serial);
+        assert_eq!(after.recent.paged_current, slot);
+        // An A20 change is no class input, but the identity names the line.
+        cpu.set_a20_enabled(false);
+        assert!(!cpu.unchanged_paged_load_context(context));
+        cpu.set_a20_enabled(true);
+        assert!(!cpu.unchanged_paged_load_context(context));
+        assert_eq!(cpu.reselect_paged_context().unwrap(), context);
+        assert!(cpu.unchanged_paged_load_context(context));
+        cpu.cpu.legacy.segments[1].base = 0;
+        cpu.cpu.legacy.segments[1].limit = u32::MAX;
+        cpu.legacy_execution
+            .as_mut()
+            .unwrap()
+            .paging
+            .as_mut()
+            .unwrap()
+            .tlb
+            .get_mut()
+            .segments
+            .refresh(&cpu.cpu);
+        assert!(!cpu.unchanged_paged_load_context(context));
+        let flat = cpu.reselect_paged_context().unwrap();
+        assert_eq!(flat.segment_class, crate::SegmentClass::Flat32);
+        cpu.cpu.legacy.segments[1].attributes ^= 0x4000;
+        cpu.legacy_execution
+            .as_mut()
+            .unwrap()
+            .paging
+            .as_mut()
+            .unwrap()
+            .tlb
+            .get_mut()
+            .segments
+            .refresh(&cpu.cpu);
+        assert!(!cpu.unchanged_paged_load_context(flat));
     }
 }

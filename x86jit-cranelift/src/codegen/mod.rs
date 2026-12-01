@@ -203,6 +203,7 @@ pub struct Helpers {
     pub xstate: Helper,
     pub crc32: Helper,
     pub note_watch: Helper,
+    pub machine_segment_paged: Helper,
 }
 
 impl Helpers {
@@ -324,6 +325,7 @@ impl Helpers {
             xstate: mk(),
             crc32: mk(),
             note_watch,
+            machine_segment_paged: mk(),
         }
     }
 }

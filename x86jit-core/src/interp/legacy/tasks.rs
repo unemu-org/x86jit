@@ -36,6 +36,26 @@ pub(crate) struct SwitchState {
     pub regs: Option<crate::DeliveryRegs>,
 }
 impl SwitchState {
+    #[cfg(test)]
+    pub(crate) fn with_pending_context_for_test(cpu: &CpuState, context: MachineContext) -> Self {
+        Self {
+            pending: Some(Pending {
+                owner: Owner::new(cpu),
+                context,
+                single_step: false,
+                cause: Cause::Jump,
+                incoming: cpu.legacy.tr,
+                stores: Vec::new(),
+                old_access: 0,
+                error_code: None,
+                ext: 0,
+                stage: Stage::Complete,
+                committed: true,
+                software: false,
+            }),
+            ..Self::default()
+        }
+    }
     /// Copy the registers a delivery begins with (spec.md §17.10, Delivery
     /// log). Out of line: a delivery with the option off pays one test.
     #[cold]

@@ -139,6 +139,24 @@ impl Links {
             self.paged[index] = None;
         }
     }
+    /// A compiled data reload retained its class and identity. The next
+    /// target's segment assumptions still hold; normal entry checks retain
+    /// the run, source, translation, proof-version and MXCSR guards.
+    pub(super) fn retained_paged_load(&mut self, cpu: &CpuState, identity: u64, after: u64) {
+        if let Some(link) = self
+            .paged
+            .get_mut(paged_slot(cpu.rip))
+            .and_then(Option::as_mut)
+        {
+            if link.rip == cpu.rip
+                && link.identity[0] == identity
+                && link.identity[3] == u64::from(cpu.legacy.cr0 & super::PAGED_IDENTITY_CR0)
+            {
+                link.selection = after;
+            }
+        }
+    }
+
     pub(super) fn invalidate_unpaged(&mut self) {
         self.slots.iter_mut().for_each(|slot| *slot = None);
         #[cfg(test)]
