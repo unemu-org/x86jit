@@ -226,12 +226,13 @@ fn reloading_fs_keeps_flat32_proofs() {
 
 /// A paged loop: a hot inner loop of 10 blocks, which links, then a sweep
 /// of 4200 blocks, more than the 4096 paged proofs a test bound keeps, each
-/// adding its own immediate. The sweep fills the map, which drops a quarter of its proofs
+/// adding its own immediate. The sweep fills the map, which targets fifteen
+/// sixteenths of the count and byte bounds
 /// (the links into them end with the map's version); the hot loop entered
 /// again relinks, and every block executes its own bytes, so the sum is
 /// exact, and most sweep proofs stay (xj-to9.53).
 #[test]
-fn a_full_paged_proof_map_drops_a_quarter_and_relinks() {
+fn a_full_paged_proof_map_sweeps_and_relinks() {
     const PD: u32 = 0x4000;
     const PT: u32 = 0x5000;
     const HOT: u32 = 10;
@@ -274,7 +275,7 @@ fn a_full_paged_proof_map_drops_a_quarter_and_relinks() {
     }
     cpu.cpu.legacy.cr3 = PD;
     cpu.cpu.legacy.cr0 = 0x8000_0001;
-    // The bound at 4096 of its 16384 (xj-to9.75), so the sweep exceeds it.
+    // Use a count limit of 4096 so the sweep exceeds it.
     cpu.set_paged_proof_bound_for_test(4096);
     vm.relift_diagnostics(true);
     Vcpu::take_machine_counters_for_test();

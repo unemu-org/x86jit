@@ -467,15 +467,19 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         let Some(entry) = self.proofs.remove(key) else {
             return;
         };
+        self.release_entry(*key, entry, _why, _write);
+    }
+
+    fn release_entry(&mut self, key: K, entry: Entry<V>, _why: Why, _write: Option<(u64, u64)>) {
         if let Some(images) = &mut self.index.images {
-            if let Some((id, _)) = images.by_key.remove(key) {
+            if let Some((id, _)) = images.by_key.remove(&key) {
                 images.by_ir.remove(&id);
             }
         }
         self.weight -= entry.weight;
         self.index.release(entry.slot, entry.group, entry.spans);
         #[cfg(feature = "test-hooks")]
-        self.index.remember(*key, _why, _write, entry.sources);
+        self.index.remember(key, _why, _write, entry.sources);
     }
 
     /// Why the proof for `key` was last dropped; `None` for a key this map
@@ -610,6 +614,102 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         for key in gone {
             self.remove_because(&key, why, None);
         }
+        true
+    }
+
+    /// Sample victims without replacement in the map's own storage. A changing
+    /// per-map seed spreads losses across cyclic working sets. Used and linked
+    /// proofs survive when cold proofs can meet both sweep targets.
+    /// A sixteenth is removed per sweep: the bounded number of full traversals
+    /// costs constant work per eviction, amortized, without a key buffer.
+    #[inline(always)]
+    pub(super) fn make_room_paged(
+        &mut self,
+        bound: usize,
+        budget: usize,
+        incoming: usize,
+        why: Why,
+        hot: impl Fn(&V) -> bool,
+    ) -> bool {
+        if self.proofs.len() < bound && self.weight + incoming <= budget {
+            return false;
+        }
+        self.evict(bound, budget, incoming, why, hot)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn evict(
+        &mut self,
+        bound: usize,
+        budget: usize,
+        incoming: usize,
+        why: Why,
+        hot: impl Fn(&V) -> bool,
+    ) -> bool {
+        let count = (bound - bound / 16).min(bound.saturating_sub(usize::from(incoming != 0)));
+        let target = (budget - budget / 16).max(incoming);
+        let average = (self.weight / self.proofs.len().max(1)).max(1);
+        let (mut left, mut heavy) = (self.proofs.len(), self.weight + incoming);
+        let mut proofs = std::mem::take(&mut self.proofs);
+        // The existing version counter changes on eviction; mixing it gives
+        // each sweep a new seed without widening the cache's cold storage.
+        let mut random = crate::cache::cache_hash::dispatch_hash(self.version);
+        let mut cold = 0;
+        let mut cold_weight = 0;
+        // A compiler can release its IR while the sweep runs. Snapshot hotness
+        // once so candidate counting and selection see the same membership.
+        for entry in proofs.values() {
+            let protected = entry.used.get() || hot(&entry.proof);
+            entry.used.set(protected);
+            cold += usize::from(!protected);
+            if !protected {
+                cold_weight += entry.weight;
+            }
+        }
+        for fallback in [false, true] {
+            let mut eligible = if fallback { proofs.len() } else { cold };
+            let mut available = if fallback { self.weight } else { cold_weight };
+            for (key, entry) in proofs.extract_if(|_, entry| {
+                if left <= count && heavy <= target {
+                    return false;
+                }
+                if !fallback && entry.used.get() {
+                    return false;
+                }
+                let needed = left
+                    .saturating_sub(count)
+                    .max(heavy.saturating_sub(target).div_ceil(average))
+                    .min(eligible);
+                random = random.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let draw = ((u128::from(crate::cache::cache_hash::dispatch_hash(random))
+                    * eligible as u128)
+                    >> 64) as usize;
+                eligible -= 1;
+                available -= entry.weight;
+                // Do not skip a weight the remaining candidates cannot replace.
+                // The average chooses a sample size, not whether cold proofs suffice.
+                let required = heavy.saturating_sub(target) > available;
+                if required || draw < needed {
+                    left -= 1;
+                    heavy -= entry.weight;
+                    true
+                } else {
+                    false
+                }
+            }) {
+                self.version = self.version.wrapping_add(1);
+                self.release_entry(key, entry, why, None);
+            }
+            if left <= count && heavy <= target {
+                break;
+            }
+        }
+        for entry in proofs.values() {
+            entry.used.set(false);
+        }
+        self.proofs = proofs;
+        debug_assert!(self.weight + incoming <= budget);
         true
     }
 
@@ -827,6 +927,92 @@ mod tests {
         }
         assert_eq!(seen + free, index.nodes.len());
         assert_eq!(map.proofs.len() + index.free_keys.len(), index.keys.len());
+    }
+
+    #[test]
+    fn unpaged_second_chance_removes_a_quarter_and_keeps_hot_proofs() {
+        let mut map: ProofMap<u64, bool> = ProofMap::default();
+        for key in 0..64 {
+            map.insert(key, key < 8, &[(key * 64, 1)], 1);
+        }
+        for key in 0..4 {
+            assert!(map.get(&key).is_some());
+        }
+        assert!(map.make_room(64, usize::MAX, 1, why!(Bound), |hot| *hot));
+        assert_eq!(map.len(), 48);
+        assert!((0..8).all(|key| map.contains_key(&key)));
+    }
+
+    #[test]
+    fn skewed_cold_weights_never_require_a_protected_victim() {
+        for seed in 0..256 {
+            let mut map: ProofMap<u64, bool> = ProofMap::default();
+            for key in 0..64 {
+                let weight = if key != 0 && key % 11 == 0 { 1000 } else { 1 };
+                map.insert(key, key < 8, &[(key * 64, 1)], weight);
+            }
+            for key in 0..4 {
+                assert!(map.get(&key).is_some());
+            }
+            map.version = seed;
+            let budget = map.weight() + 1;
+            assert!(map.make_room_paged(64, budget, 1, why!(Bound), |hot| *hot));
+            assert!(
+                (0..8).all(|key| map.contains_key(&key)),
+                "protected proof dropped at seed {seed}"
+            );
+            assert!(map.len() <= 60);
+            assert!(map.weight() < budget - budget / 16);
+        }
+    }
+
+    #[test]
+    fn changing_hotness_cannot_change_the_candidate_count_mid_sweep() {
+        let mut map: ProofMap<u64, ()> = ProofMap::default();
+        for key in 0..64 {
+            map.insert(key, (), &[(key * 64, 1)], 1);
+        }
+        let calls = Cell::new(0);
+        map.make_room_paged(64, usize::MAX, 1, why!(Bound), |_| {
+            let n = calls.get();
+            calls.set(n + 1);
+            n < 64
+        });
+        assert_eq!(calls.get(), 64);
+        assert_eq!(map.len(), 60);
+    }
+
+    #[test]
+    fn overfull_cycles_hit_at_least_half_and_choose_deterministically() {
+        for capacity in [64, 256, 1024] {
+            let working = capacity * 5 / 4;
+            let mut maps: [ProofMap<u64, ()>; 2] = std::array::from_fn(|_| ProofMap::default());
+            let mut total = 0;
+            for turn in 0..20 {
+                let mut hits = [0; 2];
+                for (i, map) in maps.iter_mut().enumerate() {
+                    for key in 0..working as u64 {
+                        if map.get(&key).is_some() {
+                            hits[i] += 1;
+                        } else {
+                            map.make_room_paged(capacity, usize::MAX, 1, why!(Bound), |_| false);
+                            map.insert(key, (), &[(key * 64, 1)], 1);
+                        }
+                    }
+                }
+                assert_eq!(hits[0], hits[1]);
+                assert!(maps[0].keys().all(|key| maps[1].contains_key(key)));
+                if turn != 0 {
+                    total += hits[0];
+                }
+            }
+            eprintln!("capacity {capacity}: {total}/{} resolves hit", working * 20);
+            assert!(
+                total * 2 >= working * 20,
+                "capacity {capacity}: {total} / {}",
+                working * 20
+            );
+        }
     }
 
     // A paged lift's per-instruction ranges, contiguous within a page,

@@ -192,7 +192,7 @@ x86jit-tests::legacy legacy_rollback_sweep::checked_fault_atomicity_sweep
 x86jit-tests::legacy legacy_paged_segment_identity::paged_segment_reload_loops_match_the_complete_identity
 x86jit-tests::threads interp_ordering::fulltso_interpreter_closes_store_buffering_window only=*-aarch64
 x86jit-tests::legacy machine_j34_paged::the_view_follows_tlb_turnover
-x86jit-tests::legacy legacy_relift_diag::a_full_paged_proof_map_drops_a_quarter_and_relinks
+x86jit-tests::legacy legacy_relift_diag::a_full_paged_proof_map_sweeps_and_relinks
 x86jit-tests::legacy machine_system_ops::popf_of_tf_nt_ac_and_id_equals_the_interpreter
 x86jit-tests::legacy machine_big_real::compiled_checked_device_outcomes_equal_the_interpreter
 x86jit-tests::legacy machine_big_real::compiled_checked_stack_limits_fault_at_every_ordinal

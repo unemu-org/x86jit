@@ -10,8 +10,12 @@
 //! xj-to9.85), `contexts:B:N` (B resident blocks, then N ES data segments
 //! in turn, N Segmented stamps before xj-to9.104), and
 //! `seg16:T` and `v86seg:T` (16-bit code at CPL 3 or in V86 that loads DS
-//! and ES from T pairs at distinct bases each iteration, xj-to9.104). Prints host
-//! instructions per retired guest instruction and, with `--features
+//! and ES from T pairs at distinct bases each iteration, xj-to9.104).
+//! `blocks:B:I` selects B blocks of I instructions and reports lifts per loop
+//! with `--features test-hooks`; `unpaged:B:I` selects the same blocks without
+//! paging. `proofs` cycles 40,000 paged blocks. Append `-bg` to select background
+//! compilation for any cell. Prints host instructions per retired guest
+//! instruction and, with `--features
 //! test-hooks`, the relift diagnostics and lifts per thousand retired.
 use std::time::Instant;
 use x86jit_core::{CpuModel, Exit};
@@ -46,6 +50,7 @@ enum Variant {
     Churn(u32),
     // `wide:B:K`: B blocks under K CR3 values.
     Wide(u32, u32),
+    Blocks(u32, u32),
     // `stores:B:S` / `datastores:B:S`: B blocks, a store every S.
     Stores(u32, u32, paged_churn::Stores),
     // `contexts:B:N`: B resident blocks, N Segmented stamps in turn.
@@ -60,6 +65,7 @@ enum Variant {
 }
 
 fn variant(arg: Option<&str>) -> Variant {
+    let arg = arg.map(|s| s.strip_suffix("-bg").unwrap_or(s));
     let Some(arg) = arg else {
         return Variant::Churn(paged_churn::FIXED);
     };
@@ -67,6 +73,13 @@ fn variant(arg: Option<&str>) -> Variant {
         let mut parts = rest.split(':').map(|p| p.parse().unwrap());
         (parts.next().unwrap(), parts.next().unwrap())
     };
+    if let Some(rest) = arg
+        .strip_prefix("blocks:")
+        .or_else(|| arg.strip_prefix("unpaged:"))
+    {
+        let (b, i) = numbers(rest);
+        return Variant::Blocks(b, i);
+    }
     if let Some(rest) = arg.strip_prefix("wide:") {
         let (b, k) = numbers(rest);
         return Variant::Wide(b, k);
@@ -96,6 +109,7 @@ fn variant(arg: Option<&str>) -> Variant {
         "fargate" => Variant::FarGate,
         "denied" => Variant::Denied,
         "strings" => Variant::StringRun,
+        "proofs" => Variant::Wide(40_000, 1),
         _ => Variant::Churn(paged_churn::FIXED),
     }
 }
@@ -114,7 +128,9 @@ fn bench() {
     let args: Vec<String> = std::env::args().collect();
     let n: u32 = args.get(1).map_or(200_000, |s| s.parse().unwrap());
     let rounds: usize = args.get(2).map_or(3, |s| s.parse().unwrap());
+    let background = args.get(3).is_some_and(|s| s.ends_with("-bg"));
     let variant = variant(args.get(3).map(String::as_str));
+    let unpaged = args.get(3).is_some_and(|s| s.starts_with("unpaged:"));
     let workload = match (variant, args.get(3)) {
         (Variant::Churn(paged_churn::ROTATE), _) => "paged-churn-rotate",
         (Variant::Churn(paged_churn::ROTATE_MANY), _) => "paged-churn-rotate128",
@@ -122,10 +138,23 @@ fn bench() {
         (_, Some(arg)) => arg.as_str(),
         (_, None) => unreachable!(),
     };
-    println!("workload,round,iterations,retired,seconds,mips,host_per_step,lifts_per_k");
+    println!(
+        "workload,round,iterations,retired,seconds,mips,host_per_step,lifts_per_k,lifts_per_loop"
+    );
     for round in 0..rounds {
         let model = CpuModel::I80486Dx;
         let (vm, mut cpu) = match variant {
+            Variant::Blocks(blocks, width) => {
+                if !cfg!(feature = "test-hooks") {
+                    eprintln!("blocks cells require test-hooks");
+                    std::process::exit(2);
+                }
+                if unpaged {
+                    paged_churn::setup_unpaged_blocks(model, n, blocks, width)
+                } else {
+                    paged_churn::setup_blocks(model, n, blocks, width, 1)
+                }
+            }
             Variant::Wide(blocks, directories) => {
                 paged_churn::setup_wide(model, n, blocks, directories)
             }
@@ -154,17 +183,50 @@ fn bench() {
             next.cpu = cpu.cpu;
             cpu = next;
             compiled
+        } else if background {
+            let backend =
+                x86jit_cranelift::JitBackend::with_opt_level(x86jit_cranelift::OptLevel::Speed);
+            let mut compiled = vm.fork_with_backend(Box::new(backend)).unwrap();
+            compiled.set_tier_up_after(Some(50));
+            compiled.set_tier_up_background(true);
+            let mut next = compiled.new_vcpu();
+            next.cpu = cpu.cpu.clone();
+            cpu = next;
+            compiled
         } else {
             vm
         };
         #[cfg(feature = "test-hooks")]
         {
-            vm.relift_diagnostics(true);
+            vm.relift_diagnostics(!matches!(variant, Variant::Blocks(..)));
             x86jit_core::Vcpu::take_machine_counters_for_test();
         }
         let host_before = instructions();
         let start = Instant::now();
-        let mut exit = cpu.run(&vm, None);
+        #[allow(unused_mut)]
+        let mut loop_lifts: Vec<u64> = Vec::new();
+        let mut exit = if let Variant::Blocks(blocks, width) = variant {
+            for _ in 0..n {
+                #[cfg(feature = "test-hooks")]
+                let before = cpu.paging_cache_for_test().2;
+                let steps = u64::from(blocks) * u64::from(width) + 6;
+                assert_eq!(
+                    cpu.run_steps(&vm, steps, Default::default())
+                        .unwrap()
+                        .steps(),
+                    steps
+                );
+                #[cfg(feature = "test-hooks")]
+                loop_lifts.push(if unpaged {
+                    x86jit_core::Vcpu::take_machine_counters_for_test()[2]
+                } else {
+                    cpu.paging_cache_for_test().2 - before
+                });
+            }
+            cpu.run(&vm, None)
+        } else {
+            cpu.run(&vm, None)
+        };
         while let Exit::PortIo { dir, .. } = exit {
             if dir == x86jit_core::PortDir::In {
                 cpu.complete_port_in(0x5a);
@@ -176,6 +238,10 @@ fn bench() {
         assert!(matches!(exit, Exit::Hlt), "{exit:?}");
         let retired = cpu.retired_instructions();
         match variant {
+            Variant::Blocks(blocks, width) => assert_eq!(
+                retired,
+                (u64::from(blocks) * u64::from(width) + 6) * u64::from(n) + 1
+            ),
             Variant::Wide(blocks, _) => {
                 assert_eq!(retired, paged_churn::expected_retired_wide(n, blocks));
             }
@@ -207,23 +273,36 @@ fn bench() {
         #[cfg(feature = "test-hooks")]
         {
             lifts = x86jit_core::Vcpu::take_machine_counters_for_test()[2];
+            if unpaged {
+                lifts += loop_lifts.iter().sum::<u64>();
+            }
             if round == 0 {
                 eprintln!("{}", vm.relift_diagnostics(true));
-                let (now, peak, count) = cpu.take_paged_proof_bytes_for_test();
-                let index = cpu.paged_proof_index_bytes_for_test();
-                eprintln!(
-                    "paged proofs: {count}, {now} bytes now ({} per proof), peak {peak}; \
+                if unpaged {
+                    let (now, peak) = cpu.take_proof_bytes_for_test();
+                    eprintln!("unpaged proofs: {now} bytes now, peak {peak}");
+                } else {
+                    let (now, peak, count) = cpu.take_paged_proof_bytes_for_test();
+                    let index = cpu.paged_proof_index_bytes_for_test();
+                    eprintln!(
+                        "paged proofs: {count}, {now} bytes now ({} per proof), peak {peak}; \
                      source index {index} bytes ({} per proof)",
-                    now / count.max(1),
-                    index / count.max(1)
-                );
+                        now / count.max(1),
+                        index / count.max(1)
+                    );
+                }
             }
         }
         println!(
-            "{workload},{round},{n},{retired},{seconds:.6},{:.3},{:.1},{:.3}",
+            "{workload},{round},{n},{retired},{seconds:.6},{:.3},{:.1},{:.3},{}",
             retired as f64 / seconds / 1e6,
             host as f64 / retired as f64,
-            lifts as f64 * 1000.0 / retired as f64
+            lifts as f64 * 1000.0 / retired as f64,
+            loop_lifts
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(";")
         );
     }
 }

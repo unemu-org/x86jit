@@ -283,6 +283,12 @@ Rules 4 and 5 address that:
    above those figures. The unpaged map's 32 MiB is per vCPU as well: a vCPU that
    fills both reaches about 64 MiB of counted bytes, plus that overhead.
 
+   *Amended 2026-12-01 (accepted by the maintainer):* the paged map keeps the 32 MiB bound
+   of IR and instruction tables per vCPU; a block count is only a far safety limit.
+   Eviction takes a deterministic pseudo-random victim, hot blocks of the current run
+   excepted. (A 64 MiB bound was measured first: it raised peak memory by about 100 MiB
+   in an embedder's boot for about 1 % more speed.)
+
 **Why it is as sound as the unpaged reduction.**
 
 - **The lift reads nothing more.** A paged lift reads the same inputs as an unpaged

@@ -1436,7 +1436,7 @@ fn paged_fetch_proofs_are_bounded_and_reset_discards_them() {
     // Bounded retention/reset are derived-state policies (paging design §§3.5, 3.7).
     for model in MODELS {
         let mut f = Fixture::new(model, true, 0);
-        // The bound at 4096 of its 16384 (xj-to9.75), so two pages exceed it.
+        // Use a count limit of 4096 so two pages exceed it.
         f.cpu.set_paged_proof_bound_for_test(4096);
         // Two code pages of INC EAX: more one-byte proofs than the 4096 kept.
         f.code_mapping(0, CODE_FRAME);

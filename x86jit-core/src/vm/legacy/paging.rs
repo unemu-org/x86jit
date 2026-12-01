@@ -7,20 +7,12 @@ use crate::interp::legacy::paging::{optimization_enabled, Insn, METADATA, STRING
 use crate::interp::legacy::paging::{publish_cr2, translate_fetch};
 use std::cell::Cell;
 
-// Checked V86 loops retain one proof per instruction, including multiple
-// unrolled bodies. Keep their working set independently of context identities.
-// Proofs outlive TLB evictions (xj-to9.70) and CR3 loads, so a paged
-// kernel's working set across its interrupt, scheduler and driver paths
-// stays proved. A protected-mode operating system's boot outgrew 4096
-// blocks once its proofs stopped being dropped and relifted under new
-// contexts (xj-to9.75): a loop over more blocks than the bound relifts a
-// quarter of them per pass. 16384 blocks, as the unpaged map's 8192 plus
-// room for a kernel's 16-bit and V86 paths, and at most 32 MiB of IR,
-// instruction tables and source-index nodes (`flat32::weight`), the
-// unpaged map's budget:
-// measured paged blocks of 3-10 instructions weigh 1.1-1.3 KiB, so the
-// count binds first; 1000 blocks of 32 instructions reach the bytes.
-const MAX_BLOCKS: usize = 16384;
+// Bytes bind before this defensive count limit, even for singleton proofs.
+const MAX_BLOCKS: usize = 1 << 20;
+// Worst case: 32 MiB of charged paged proofs per vCPU, the unpaged map's
+// bound: 64 MiB of charged proof storage per vCPU for both. Hash/slab spare
+// capacity, registrations, successor links and allocator overhead are
+// additional; this is not a resident-memory cap.
 const MAX_BLOCK_BYTES: usize = 32 << 20;
 const MAX_CONTEXTS: usize = 64;
 // Evicted interned stamps whose ids (and proofs) are kept for their return
@@ -298,7 +290,7 @@ impl State {
     /// that returned it still holds it, alive, and its address names it.
     /// It does not mark the proof used: the resolve that returned the block
     /// just did (a hit) or just inserted it, and the link made from it then
-    /// holds the block, which `make_room`'s `hot` counts while it does.
+    /// holds the block, which `make_room_paged`'s `hot` counts while it does.
     pub(super) fn holds(&self, ir: &Arc<IrBlock>) -> bool {
         self.last == Some((Arc::as_ptr(ir) as usize, self.blocks.version()))
     }
@@ -943,7 +935,14 @@ impl State {
                 let mut held = true;
                 if proof.validated.get() != generation {
                     let wrote = Cell::new(false);
-                    held = pages_hold(vm, cpu, &proof.pages, &self.tlb, &wrote);
+                    // The key lookup already translated the first byte. A
+                    // one-page proof has no other translation to validate.
+                    held = if let [(first, physical)] = &*proof.pages {
+                        debug_assert_eq!((*first, *physical), (linear, key.bus));
+                        true
+                    } else {
+                        pages_hold(vm, cpu, &proof.pages, &self.tlb, &wrote)
+                    };
                     walk_wrote.set(walk_wrote.get() | wrote.get());
                     #[cfg(feature = "test-hooks")]
                     vm.live_fields.diag.revalidated(held);
@@ -1233,7 +1232,7 @@ impl State {
                 #[cfg(not(feature = "test-hooks"))]
                 let bound = MAX_BLOCKS;
                 self.blocks
-                    .make_room(bound, MAX_BLOCK_BYTES, weight, why!(Bound), |proof| {
+                    .make_room_paged(bound, MAX_BLOCK_BYTES, weight, why!(Bound), |proof| {
                         Arc::strong_count(&proof.ir) > 1
                     });
             }
@@ -2274,7 +2273,7 @@ impl Vcpu {
         )
     }
 
-    /// Bound the paged proofs at `blocks` instead of 16384, so a witness of
+    /// Override the defensive paged proof count limit with `blocks`, so a witness of
     /// the bound's sweep fits a small guest. Diagnostics only.
     #[doc(hidden)]
     #[cfg(feature = "test-hooks")]
@@ -3187,11 +3186,12 @@ mod tests {
                 assert_eq!(table(&mut state, &c).0, planted, "the slot is consulted");
                 if evict {
                     // An eviction sweep with only A cold.
-                    let swept = state
-                        .blocks
-                        .make_room(1, usize::MAX, 0, why!(Bound), |proof| {
-                            !Arc::ptr_eq(&proof.ir, &a)
-                        });
+                    let swept =
+                        state
+                            .blocks
+                            .make_room_paged(1, usize::MAX, 0, why!(Bound), |proof| {
+                                !Arc::ptr_eq(&proof.ir, &a)
+                            });
                     assert!(swept);
                     assert!(state.blocks.entries().all(|(_, p)| !Arc::ptr_eq(&p.ir, &a)));
                     assert!(state.blocks.entries().any(|(_, p)| Arc::ptr_eq(&p.ir, &b)));

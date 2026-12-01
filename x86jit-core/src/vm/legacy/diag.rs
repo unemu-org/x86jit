@@ -92,8 +92,9 @@ pub enum ReliftCause {
     Promotion,
     /// A gap in the write record dropped every proof.
     Gap(GapKind),
-    /// The proof map reached its bound (8192 unpaged, 4096 paged, or their IR budgets) and swept
-    /// a quarter of its proofs.
+    /// The proof map reached its count or IR-byte bound and swept proofs.
+    /// Unpaged sweeps target three quarters of the bounds; paged sweeps target
+    /// fifteen sixteenths, with the incoming proof included in the byte total.
     Bound,
     /// The proof's context identity was evicted from the retained contexts
     /// (paged only: an unpaged proof of an evicted identity is never

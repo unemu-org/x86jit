@@ -375,24 +375,72 @@ pub fn expected_sum(iterations: u32) -> u32 {
 /// `directories` CR3 values. Directories at 8000h + 1000h k, the CR3 table
 /// at 7000h, the stack below 80000h, the code at 100000h.
 pub fn setup_wide(model: CpuModel, iterations: u32, blocks: u32, directories: u32) -> (Vm, Vcpu) {
+    setup_blocks(model, iterations, blocks, 3, directories)
+}
+
+/// Cyclic paged blocks of `instructions` alternating ADD/INC operations,
+/// ending in a jump. The iteration ends with the wide variant's six steps.
+pub fn setup_blocks(
+    model: CpuModel,
+    iterations: u32,
+    blocks: u32,
+    instructions: u32,
+    directories: u32,
+) -> (Vm, Vcpu) {
+    setup_block_loop(model, iterations, blocks, instructions, directories, true)
+}
+
+/// The unpaged version of `setup_blocks`.
+pub fn setup_unpaged_blocks(
+    model: CpuModel,
+    iterations: u32,
+    blocks: u32,
+    instructions: u32,
+) -> (Vm, Vcpu) {
+    setup_block_loop(model, iterations, blocks, instructions, 1, false)
+}
+
+fn setup_block_loop(
+    model: CpuModel,
+    iterations: u32,
+    blocks: u32,
+    instructions: u32,
+    directories: u32,
+    paged: bool,
+) -> (Vm, Vcpu) {
+    assert!((3..=32).contains(&instructions));
     use iced_x86::code_asm::*;
     assert!(directories.is_power_of_two() && directories <= 32);
     let (vm, mut cpu) = flat_ring0(model, directories);
+    if !paged {
+        cpu.cpu.legacy.cr0 &= 0x7fff_ffff;
+    }
     let mut a = CodeAssembler::new(32).unwrap();
     let mut top = a.create_label();
     a.set_label(&mut top).unwrap();
     for _ in 0..blocks {
         let mut next = a.create_label();
-        a.add(ebp, ebx).unwrap();
-        a.inc(ebx).unwrap();
+        for i in 0..instructions - 1 {
+            if i % 2 == 0 {
+                a.add(ebp, ebx).unwrap();
+            } else {
+                a.inc(ebx).unwrap();
+            }
+        }
         a.jmp(next).unwrap();
         a.set_label(&mut next).unwrap();
     }
-    // 80386 PRM §5.2.5 p. 5-11: the load flushes the TLB.
-    a.mov(eax, edi).unwrap();
-    a.and(eax, (directories - 1) as i32).unwrap();
-    a.mov(eax, dword_ptr(eax * 4 + 0x7000)).unwrap();
-    a.mov(cr3, eax).unwrap();
+    if paged {
+        // 80386 PRM §5.2.5 p. 5-11: the load flushes the TLB.
+        a.mov(eax, edi).unwrap();
+        a.and(eax, (directories - 1) as i32).unwrap();
+        a.mov(eax, dword_ptr(eax * 4 + 0x7000)).unwrap();
+        a.mov(cr3, eax).unwrap();
+    } else {
+        for _ in 0..4 {
+            a.nop().unwrap();
+        }
+    }
     a.dec(edi).unwrap();
     a.jne(top).unwrap();
     a.hlt().unwrap();
