@@ -271,3 +271,6 @@ x86jit-tests::legacy machine_rewrite_churn::compatibility_identity::opcode_rewri
 x86jit-tests::legacy machine_rewrite_churn::opcode_rewrites_measure_the_demoted_turn_cost
 x86jit-tests::legacy machine_j5b_loads::an_interrupt_between_reload_turns_keeps_live_proofs
 x86jit-tests::legacy machine_page_chains::self_device_and_second_vcpu_writes_to_the_chained_target
+x86jit-tests::legacy legacy_paged_segment_identity::leaving::embedder_edits_between_slices_match_the_complete_identity
+x86jit-tests::legacy machine_store_filter::stores_at_every_edge_of_a_code_byte_range
+x86jit-tests::legacy legacy_paged_insns::far_access_faults_match_transactions_at_every_budget
