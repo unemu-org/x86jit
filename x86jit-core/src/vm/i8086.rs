@@ -509,6 +509,7 @@ fn lift_block(
     ops: &mut Vec<IrOp>,
     resume: Option<Resume>,
     mut bounds: Option<&mut Vec<Boundary>>,
+    mut image: Vec<IrOp>,
 ) -> Result<(IrBlock, bool), Exit> {
     let nec_model = profile.isa == crate::ModelIsa::NecV20;
     let (mut combined, mut tg, mut ip, done) = match resume {
@@ -670,11 +671,12 @@ fn lift_block(
         ir.icount,
         ir.guest_start
     );
-    // One allocation of the block's size; `ops` keeps its capacity for the
-    // next lift.
-    let mut block = Vec::with_capacity(ops.len());
-    block.append(ops);
-    ir.ops = block;
+    // Scratch and retained images keep separate capacities across relifts;
+    // moving ops leaves the scratch ready for the next instruction.
+    image.clear();
+    image.reserve_exact(ops.len());
+    image.append(ops);
+    ir.ops = image;
     Ok((ir, complete))
 }
 
@@ -713,6 +715,7 @@ pub(super) fn resolve(
             &mut ops,
             None,
             None,
+            Vec::new(),
         )?;
         if !source.validate() || permit.as_ref().is_some_and(|p| !p.is_current()) {
             continue;
@@ -897,13 +900,21 @@ pub(super) fn resolve_retained(
             let whole = kept == block.bounds.len();
             let last = &mut block.bounds[kept - 1];
             ops.clear();
-            if whole {
-                ops.extend_from_slice(&block.ir.ops);
+            let end = if whole {
+                block.ir.ops.len()
             } else {
+                last.ops - 2
+            };
+            if let Some(ir) = Arc::get_mut(&mut block.ir) {
+                ir.ops.truncate(end);
+                ops.append(&mut ir.ops);
+            } else {
+                ops.extend_from_slice(&block.ir.ops[..end]);
+            }
+            if !whole {
                 // The kept instruction's terminator, which the next one
                 // replaced.
                 let tail = last.tail.take().expect("a replaced terminator");
-                ops.extend_from_slice(&block.ir.ops[..last.ops - 2]);
                 ops.extend(tail);
             }
             resume = Some(Resume {
@@ -970,8 +981,13 @@ fn lift_retained(
         return resolve(vm, cpu, word, physical);
     }
     // The previous block's vectors, reused.
-    let (mut spans, mut snapshot, mut bounds) = match entry {
-        Some(block) => (block.spans, block.bytes, block.bounds),
+    let (mut spans, mut snapshot, mut bounds, image) = match entry {
+        Some(mut block) => {
+            let image = Arc::get_mut(&mut block.ir)
+                .map(|ir| std::mem::take(&mut ir.ops))
+                .unwrap_or_default();
+            (block.spans, block.bytes, block.bounds, image)
+        }
         None => Default::default(),
     };
     let (ir, complete) = lift_block(
@@ -984,6 +1000,7 @@ fn lift_retained(
         &mut retained.ops,
         resume,
         Some(&mut bounds),
+        image,
     )?;
     // The entry page was checked at this epoch, through the kept block's
     // spans or before the lift.
@@ -1117,6 +1134,21 @@ mod tests {
             }
             assert!(resumed > 100, "{resumed}");
         }
+    }
+
+    #[test]
+    fn a_shared_retained_image_survives_a_relift() {
+        let word = AtomicU64::new(0);
+        let (vm, cpu) = self::vm(crate::CpuModel::I8086, CODE);
+        let mut retained = RetainedBlocks::default();
+        let old = resolve_retained(&vm, &cpu.cpu, &word, IP, &mut retained, &mut Vec::new())
+            .unwrap()
+            .0;
+        let before = format!("{old:?}");
+        vm.write_bytes(IP + 4, &[7]).unwrap();
+        let next = resolve_retained(&vm, &cpu.cpu, &word, IP, &mut retained, &mut Vec::new());
+        assert_eq!(format!("{old:?}"), before);
+        assert_eq!(shown(next), shown(resolve(&vm, &cpu.cpu, &word, IP)));
     }
 
     #[test]

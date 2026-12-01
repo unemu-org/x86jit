@@ -615,6 +615,15 @@ enum Request {
     Failed,
 }
 
+/// How a block's unit was admitted, as the slot remembers it: an answer that
+/// depends on the block's IR only. The slot's live tests still run every turn.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Direct,
+    Segmented,
+    Other,
+}
+
 /// A block's compiled entry as this vCPU caches it: the slot a proof or a
 /// link reaches through the block it returns (decision-30 §2, §6).
 pub(super) struct Slot {
@@ -624,6 +633,7 @@ pub(super) struct Slot {
     // vCPU's 256 slots would otherwise pin up to 256 proofs.
     ir: std::sync::Weak<IrBlock>,
     entry: Option<(crate::CompiledPtr, u64)>,
+    admission: Admission,
     hot: u32,
     request: Request,
     delay: u32,
@@ -845,10 +855,14 @@ fn prune(ways: &mut [Option<Slot>]) {
 /// the least, if it saves at least as much.
 #[cold]
 #[inline(never)]
-fn save_victim(victims: &mut Option<Box<[Option<Slot>]>>, slot: Slot) {
+fn save_victim(victims: &mut Option<Box<[Option<Slot>]>>, slot: &mut Option<Slot>) {
+    let value = victim_value(slot.as_ref().unwrap());
+    if value == 0 {
+        return;
+    }
     let victims =
         victims.get_or_insert_with(|| (0..VICTIM_SETS * VICTIM_WAYS).map(|_| None).collect());
-    let set = victim_set(slot.ir.as_ptr());
+    let set = victim_set(slot.as_ref().unwrap().ir.as_ptr());
     let ways = &mut victims[set..set + VICTIM_WAYS];
     prune(ways);
     let (way, least) = ways
@@ -857,8 +871,8 @@ fn save_victim(victims: &mut Option<Box<[Option<Slot>]>>, slot: Slot) {
         .map(|(i, way)| (i, way.as_ref().map_or(0, victim_value)))
         .min_by_key(|&(_, value)| value)
         .unwrap();
-    if victim_value(&slot) >= least {
-        ways[way] = Some(slot);
+    if value >= least {
+        ways[way] = slot.take();
     }
 }
 
@@ -993,6 +1007,26 @@ impl Default for Compiling {
             ports_wanted: false,
             suffixes: (0..DIRECT_SUFFIXES).map(|_| None).collect(),
         }
+    }
+}
+
+impl State {
+    #[inline(always)]
+    fn admitted_ir(&self, ir: &Arc<IrBlock>, admission: Admission) -> bool {
+        let Some(slot) = self
+            .compiling
+            .as_deref()
+            .and_then(|state| state.memo[memo_index(ir)].as_ref())
+        else {
+            return false;
+        };
+        slot.admission == admission
+            && std::ptr::eq(slot.ir.as_ptr(), Arc::as_ptr(ir))
+            && slot.entry.is_some_and(|(_, epoch)| {
+                self.lifetime
+                    .as_ref()
+                    .is_some_and(|lifetime| lifetime.epoch() == epoch)
+            })
     }
 }
 
@@ -1300,13 +1334,19 @@ fn checked_page(cpu: &CpuState, ir: &IrBlock) -> bool {
 /// and a block `machine_jit::segmented_block` lowers. Out of line, so the
 /// Flat32 turn keeps its code.
 #[inline(never)]
-fn segmented_admitted(cpu: &CpuState, ir: &IrBlock, walk: BlockWalk, paged: bool) -> bool {
+fn segmented_admitted(
+    cpu: &CpuState,
+    ir: &Arc<IrBlock>,
+    walk: BlockWalk,
+    paged: bool,
+    state: &State,
+) -> bool {
     let walked = if paged {
         matches!(walk, BlockWalk::Paged)
     } else {
         matches!(walk, BlockWalk::Direct) && checked_page(cpu, ir)
     };
-    walked && machine_jit::segmented_block(ir)
+    walked && (state.admitted_ir(ir, Admission::Segmented) || machine_jit::segmented_block(ir))
 }
 
 /// Decision-34 §2 (J5d): whether a real-mode Direct block is admitted: a
@@ -1319,14 +1359,14 @@ fn segmented_admitted(cpu: &CpuState, ir: &IrBlock, walk: BlockWalk, paged: bool
 /// time, and stays interpreted. Out of line, so the Flat32 turn keeps its
 /// code.
 #[inline(never)]
-fn direct_admitted(cpu: &CpuState, ir: &IrBlock, walk: BlockWalk) -> bool {
+fn direct_admitted(cpu: &CpuState, ir: &Arc<IrBlock>, walk: BlockWalk, state: &State) -> bool {
     let shared = machine_jit::shared_walk(ir);
     let walked = match walk {
         BlockWalk::Shared => shared,
         BlockWalk::Direct => !shared && super::raw_direct(cpu),
         _ => false,
     };
-    walked && machine_jit::direct_block(ir)
+    walked && (state.admitted_ir(ir, Admission::Direct) || machine_jit::direct_block(ir))
 }
 
 /// Decision-32 §2: a paged block may enter a compiled unit when its bytes
@@ -1526,23 +1566,26 @@ fn unit_sources(ir: &IrBlock, physical: u64) -> Vec<(u64, u32)> {
     for op in &ir.ops {
         if let IrOp::Legacy(crate::legacy::LegacyOp::LiveField { bus, bytes, .. }) = op {
             let (lo, hi) = (*bus, *bus + u64::from(*bytes));
-            sources = sources
-                .into_iter()
-                .flat_map(|(start, len)| {
-                    let end = start + u64::from(len);
-                    if hi <= start || end <= lo {
-                        return vec![(start, len)];
-                    }
-                    let mut parts = Vec::new();
-                    if start < lo {
-                        parts.push((start, (lo - start) as u32));
-                    }
+            let mut index = 0;
+            while index < sources.len() {
+                let (start, len) = sources[index];
+                let end = start + u64::from(len);
+                if hi <= start || end <= lo {
+                    index += 1;
+                } else if start < lo {
+                    sources[index].1 = (lo - start) as u32;
+                    index += 1;
                     if hi < end {
-                        parts.push((hi, (end - hi) as u32));
+                        sources.insert(index, (hi, (end - hi) as u32));
+                        index += 1;
                     }
-                    parts
-                })
-                .collect();
+                } else if hi < end {
+                    sources[index] = (hi, (end - hi) as u32);
+                    index += 1;
+                } else {
+                    sources.remove(index);
+                }
+            }
         }
     }
     sources
@@ -1988,7 +2031,7 @@ impl Vcpu {
         // the ordinary Direct walk, which a block holding a segment load
         // takes (`direct_ordinary_admitted`).
         let direct = context.segment_class == crate::SegmentClass::Direct
-            && direct_admitted(&self.cpu, ir, walk);
+            && direct_admitted(&self.cpu, ir, walk, &execution.machine_jit);
         // Decision-34 §2 (J5e): an unpaged Checked block, big real or V86,
         // on its ordinary walk (`BlockWalk::for_checked`), whose bytes lie
         // in one linear page (`checked_page`).
@@ -2003,7 +2046,7 @@ impl Vcpu {
         // ordinary one, paged the paged one. Its bytes lie in one linear
         // page (`checked_page`; with paging on, `paged_entry`).
         let segmented = context.segment_class == crate::SegmentClass::Segmented
-            && segmented_admitted(&self.cpu, ir, walk, paged);
+            && segmented_admitted(&self.cpu, ir, walk, paged, &execution.machine_jit);
         if !(direct
             || checked
             || segmented
@@ -2131,10 +2174,8 @@ impl Vcpu {
                 // Take this block's kept slot before saving the evicted one,
                 // which may land in the same set and would otherwise replace it.
                 let kept = take_victim(&mut state.victims, ir);
-                if let Some(old) = state.memo[index].take() {
-                    if old.ir.strong_count() != 0 {
-                        save_victim(&mut state.victims, old);
-                    }
+                if state.memo[index].is_some() {
+                    save_victim(&mut state.victims, &mut state.memo[index]);
                 }
                 #[cfg(any(test, feature = "test-hooks"))]
                 if let Some(cold) = state.cold.as_deref_mut() {
@@ -2143,6 +2184,7 @@ impl Vcpu {
                 state.memo[index] = Some(kept.unwrap_or_else(|| Slot {
                     ir: Arc::downgrade(ir),
                     entry: None,
+                    admission: Admission::Other,
                     hot: 0,
                     request: Request::None,
                     delay: match vm.machine_jit {
@@ -3500,6 +3542,13 @@ fn acquire_machine_entry<const ROUTED: bool, const ORDER: u8>(
     };
     counters.compiled += u64::from(compiled);
     slot.entry = Some((found, epoch));
+    slot.admission = if machine_jit::direct_block(ir) {
+        Admission::Direct
+    } else if machine_jit::segmented_block(ir) {
+        Admission::Segmented
+    } else {
+        Admission::Other
+    };
     slot.bus = physical;
     #[cfg(feature = "test-hooks")]
     if let Some(churn) = churn_census.as_deref_mut() {
@@ -3933,6 +3982,52 @@ mod fill_tests {
             .revalidate_machine_unit(&key, vm.cache.proof_generation(), &ir, None, |_| {})
             .is_none());
         assert_eq!(vm.cache.memory_stats().compiled_entries, 0);
+    }
+
+    #[test]
+    fn live_fields_leave_exact_ordered_unit_sources() {
+        let mut ir = crate::IrBlock {
+            ops: Vec::new(),
+            guest_start: 0x1000,
+            temp_count: 1,
+            guest_len: 16,
+            icount: 1,
+            mode: crate::CpuMode::Compat32,
+            legacy_context: None,
+            link_exit: false,
+        };
+        for fields in [
+            vec![(0x1004, 2), (0x100c, 2)],
+            vec![(0x1000, 4), (0x100c, 4)],
+            vec![(0x0ffe, 4), (0x1008, 8)],
+            vec![(0x1004, 8), (0x1006, 2), (0x1002, 4)],
+            vec![(0x1000, 16)],
+        ] {
+            ir.ops = fields
+                .iter()
+                .map(|&(bus, bytes)| {
+                    crate::IrOp::Legacy(crate::legacy::LegacyOp::LiveField {
+                        dst: 0,
+                        bus,
+                        bytes,
+                        extend: 0,
+                    })
+                })
+                .collect();
+            let spans = super::unit_sources(&ir, 0x1000);
+            let found: Vec<_> = spans
+                .iter()
+                .flat_map(|&(start, len)| start..start + u64::from(len))
+                .collect();
+            let expected: Vec<_> = (0x1000..0x1010)
+                .filter(|byte| {
+                    !fields
+                        .iter()
+                        .any(|&(bus, len)| bus <= *byte && *byte < bus + u64::from(len))
+                })
+                .collect();
+            assert_eq!(found, expected);
+        }
     }
 
     fn key_for_model(

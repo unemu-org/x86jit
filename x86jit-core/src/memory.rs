@@ -1061,14 +1061,27 @@ pub(crate) struct CodeRegistration {
 impl Drop for CodeRegistration {
     fn drop(&mut self) {
         let mut aliases = self.aliases.lock().unwrap();
-        for page in &self.pages {
-            let count = aliases.lifting.get_mut(page).unwrap();
+        for &page in &self.pages {
+            let count = aliases.lifting.get_mut(&page).unwrap();
             *count -= 1;
             if *count != 0 {
                 continue;
             }
-            aliases.lifting.remove(page);
-            let connected = aliases.connected(*page);
+            aliases.lifting.remove(&page);
+            // Without an alias edge, no other page can keep this tag live.
+            if !aliases.pages.contains_key(&page) {
+                if !aliases.translated.contains(&page)
+                    && !aliases.fetching.contains(&page)
+                    && !aliases.retained_code.contains(&page)
+                {
+                    let (w, m) = word_bit(page.wrapping_sub(self.base_page));
+                    if let Some(word) = self.code_page.get(w) {
+                        word.fetch_and(!m, Ordering::Relaxed);
+                    }
+                }
+                continue;
+            }
+            let connected = aliases.connected(page);
             if connected.iter().any(|p| {
                 aliases.translated.contains(p)
                     || aliases.lifting.contains_key(p)
@@ -2593,11 +2606,19 @@ impl Memory {
     /// Serialize invalidation and this vcpu's acknowledgement with notifications
     /// and other dispatchers. A running vcpu must retain its own notice until it
     /// reaches dispatch, even if another vcpu already drained the global list.
+    #[inline(always)]
     pub(crate) fn dispatch_smc(&self, word: &AtomicU64, invalidate: impl FnOnce(&[(u64, u64)])) {
         let notices = DISPATCH_DIRTY | crate::child::DISPATCH_CHILD_DIRTY;
         if word.load(Ordering::Acquire) & notices == 0 && !self.has_dirty_code() {
             return;
         }
+        self.drain_dispatch_smc(word, invalidate);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_dispatch_smc(&self, word: &AtomicU64, invalidate: impl FnOnce(&[(u64, u64)])) {
+        let notices = DISPATCH_DIRTY | crate::child::DISPATCH_CHILD_DIRTY;
         let _words = self.dispatch_words.lock().unwrap();
         let child_epoch = self.child_dispatch.epoch(word);
         let before = child_epoch.map(|epoch| epoch.load(Ordering::Acquire));
@@ -4523,6 +4544,36 @@ fn apply_rmw(old: u64, src: u64, op: RmwOp, size: u8) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_source_registration_drops_only_its_last_unaliased_tag() {
+        let vm = crate::Vm::new(crate::VmConfig::flat(0x6000));
+        let first = vm.mem.register_code_sources(&[(0x1000, 4), (0x1002, 4)]);
+        assert_eq!(first.pages.iter().copied().collect::<Vec<_>>(), [1]);
+        let second = vm.mem.register_code_sources(&[(0x1000, 4), (0x2000, 1)]);
+        drop(first);
+        assert!(vm.mem.is_code_page(1));
+        assert!(vm.mem.is_code_page(2));
+        vm.mem.mark_code(0x2000, 1);
+        drop(second);
+        assert!(!vm.mem.is_code_page(1));
+        assert!(vm.mem.is_code_page(2));
+    }
+
+    #[test]
+    fn private_source_registration_preserves_live_alias_tags() {
+        let vm = crate::Vm::new(crate::VmConfig::flat(0x6000));
+        vm.mem.declare_code_alias(0x1000, 0x3000, 0x1000).unwrap();
+        let first = vm.mem.register_code_sources(&[(0x1000, 4)]);
+        let second = vm.mem.register_code_sources(&[(0x3000, 4)]);
+        drop(first);
+        assert!(vm.mem.is_code_page(1));
+        assert!(vm.mem.is_code_page(3));
+        drop(second);
+        // Declared aliases retain their tags until the declaration is removed.
+        assert!(vm.mem.is_code_page(1));
+        assert!(vm.mem.is_code_page(3));
+    }
 
     #[test]
     fn source_barrier_stats_batch_new_pages_and_skip_synchronized_tags() {

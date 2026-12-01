@@ -142,6 +142,21 @@ fn bench() {
             Variant::StringRun => paged_churn::setup_string_run(model, n),
             Variant::Segments(tuples, v86) => paged_churn::setup_segments(model, n, tuples, v86),
         };
+        let vm = if std::env::var_os("PAGED_CHURN_JIT").is_some() {
+            let backend =
+                x86jit_cranelift::JitBackend::with_opt_level(x86jit_cranelift::OptLevel::None);
+            let mut compiled = vm.fork_with_backend(Box::new(backend)).unwrap();
+            compiled.set_tier_up_after(Some(1));
+            compiled.set_tier_up_background(true);
+            #[cfg(feature = "test-hooks")]
+            compiled.set_machine_jit_for_test(x86jit_core::MachineJitMode::Forced);
+            let mut next = compiled.new_vcpu();
+            next.cpu = cpu.cpu;
+            cpu = next;
+            compiled
+        } else {
+            vm
+        };
         #[cfg(feature = "test-hooks")]
         {
             vm.relift_diagnostics(true);
