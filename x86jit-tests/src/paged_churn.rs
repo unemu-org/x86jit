@@ -880,6 +880,79 @@ pub fn setup_os16(model: CpuModel, iterations: u32) -> (Vm, Vcpu) {
     (vm, cpu)
 }
 
+/// A short V86 body refused by its CPL check, delivered to a ring-0 monitor on
+/// every iteration. The counter records exactly one completed delivery.
+pub fn setup_denied(model: CpuModel, iterations: u32) -> (Vm, Vcpu) {
+    use iced_x86::code_asm::*;
+    let (vm, cpu) = setup_with(model, iterations, FIXED);
+    let mut a = CodeAssembler::new(32).unwrap();
+    let mut top = a.create_label();
+    a.set_label(&mut top).unwrap();
+    for value in [
+        0,
+        0,
+        u32::from(V86_DS),
+        u32::from(V86_DS),
+        u32::from(V86_DS),
+        0xfffe,
+        0x20002,
+        u32::from(V86_CS),
+        0,
+    ] {
+        a.push(value as i32).unwrap();
+    }
+    a.iretd().unwrap();
+    a.clts().unwrap();
+    a.dec(edi).unwrap();
+    a.jnz(top).unwrap();
+    a.hlt().unwrap();
+    let code = a.assemble(u64::from(KERNEL)).unwrap();
+    vm.write_bytes(u64::from(KERNEL), &code).unwrap();
+    vm.write_bytes(u64::from(MONITOR), &monitor(kernel_back(&code)))
+        .unwrap();
+    // SDM Vol 2A §3.3 CLTS: the instruction requires CPL 0.
+    vm.write_bytes(u64::from(V86_CS) << 4, &[0x0f, 0x06])
+        .unwrap();
+    (vm, cpu)
+}
+
+/// A memory-pointer call through a 32-bit gate from 16-bit CPL 3 code,
+/// followed by an outward RETF. The mixed loop's other phases are retained.
+pub fn setup_far_gate(model: CpuModel, iterations: u32) -> (Vm, Vcpu) {
+    let (vm, mut cpu) = setup_os16(model, iterations);
+    // SDM Vol 3A §6.8.3: call-gate selector 93h, target 8:14000h,
+    // DPL 3, present, 32-bit, no copied parameters.
+    let gate = 0x0001_ec00_0008_4000u64;
+    vm.write_bytes(0x500 + 18 * 8, &gate.to_le_bytes()).unwrap();
+    cpu.cpu.legacy.gdtr.limit = 0x97;
+    vm.write_bytes(0x70040, &[0, 0, 0x93, 0]).unwrap();
+    vm.write_bytes(
+        0x60000,
+        &[
+            0xb8, 0x7b, 0, 0x8e, 0xd8, // MOV AX,7Bh; MOV DS,AX
+            0xff, 0x1e, 0x40, 0, // CALL FAR [40h]
+            0xcd, 0x30, // INT 30h
+        ],
+    )
+    .unwrap();
+    vm.write_bytes(0x14000, &[0x40, 0xcb]).unwrap(); // INC EAX; RETF
+    (vm, cpu)
+}
+
+/// The mixed loop with a longer protected-mode REP MOVSW run.
+pub fn setup_string_run(model: CpuModel, iterations: u32) -> (Vm, Vcpu) {
+    let (vm, cpu) = setup_os16(model, iterations);
+    let mut code = [0; 512];
+    vm.read_bytes(0x60000, &mut code).unwrap();
+    let at = code
+        .windows(3)
+        .position(|bytes| bytes == [0xb9, 8, 0])
+        .unwrap();
+    vm.write_bytes(0x60000 + at as u64 + 1, &512u16.to_le_bytes())
+        .unwrap();
+    (vm, cpu)
+}
+
 // The layout `setup_segments` and `setup_segment_faults` share, beyond
 // `setup_with`'s: ring-0 entry at 12000h, the INT 30h handler (HLT) at
 // 31800h, the #GP and #SS handlers at 32000h and 32800h, the GDT at 200000h,

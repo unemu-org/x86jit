@@ -52,6 +52,9 @@ enum Variant {
     Contexts(u32, u32),
     // `os16`: ring 0, V86 and 16-bit CPL 3 in each iteration.
     Os16,
+    FarGate,
+    Denied,
+    StringRun,
     // `seg16:T` / `v86seg:T`: T DS and ES pairs, CPL 3 or V86.
     Segments(u32, bool),
 }
@@ -90,11 +93,24 @@ fn variant(arg: Option<&str>) -> Variant {
         "rotate" => Variant::Churn(paged_churn::ROTATE),
         "rotate128" => Variant::Churn(paged_churn::ROTATE_MANY),
         "os16" => Variant::Os16,
+        "fargate" => Variant::FarGate,
+        "denied" => Variant::Denied,
+        "strings" => Variant::StringRun,
         _ => Variant::Churn(paged_churn::FIXED),
     }
 }
 
 fn main() {
+    #[cfg(feature = "test-hooks")]
+    {
+        let mask = std::env::args().nth(4).map_or(0, |s| s.parse().unwrap());
+        x86jit_core::interp::without_paged_optimizations_for_test(mask, bench);
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    bench();
+}
+
+fn bench() {
     let args: Vec<String> = std::env::args().collect();
     let n: u32 = args.get(1).map_or(200_000, |s| s.parse().unwrap());
     let rounds: usize = args.get(2).map_or(3, |s| s.parse().unwrap());
@@ -121,6 +137,9 @@ fn main() {
             }
             Variant::Churn(rotate) => paged_churn::setup_with(model, n, rotate),
             Variant::Os16 => paged_churn::setup_os16(model, n),
+            Variant::FarGate => paged_churn::setup_far_gate(model, n),
+            Variant::Denied => paged_churn::setup_denied(model, n),
+            Variant::StringRun => paged_churn::setup_string_run(model, n),
             Variant::Segments(tuples, v86) => paged_churn::setup_segments(model, n, tuples, v86),
         };
         #[cfg(feature = "test-hooks")]
@@ -157,7 +176,7 @@ fn main() {
             Variant::Segments(_, v86) => {
                 assert_eq!(retired, paged_churn::expected_retired_segments(n, v86));
             }
-            Variant::Os16 => {
+            Variant::Os16 | Variant::FarGate | Variant::StringRun | Variant::Denied => {
                 let mut word = [0; 4];
                 vm.read_bytes(paged_churn::MONITOR_COUNTER, &mut word)
                     .unwrap();

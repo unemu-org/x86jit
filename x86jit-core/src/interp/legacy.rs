@@ -2832,6 +2832,26 @@ pub(crate) fn flat32_ordinary(ir: &IrBlock) -> bool {
     })
 }
 
+/// The paged ordinary walk also admits stack helpers whose accesses use a
+/// TLB lane. POPF reports a boundary when its system flags change.
+pub(crate) fn paged_ordinary(ir: &IrBlock) -> bool {
+    if !paging::optimization_enabled(paging::STACK_WALK) {
+        return flat32_ordinary(ir);
+    }
+    ir.ops.iter().all(|op| match op {
+        IrOp::Legacy(
+            L::Flags { .. }
+            | L::All { .. }
+            | L::Leave { .. }
+            | L::Privileged {
+                kind: legacy::PrivilegeCheck::Iopl,
+            },
+        ) => true,
+        IrOp::Legacy(op) => flat32_ordinary_op(op),
+        _ => supported(op),
+    })
+}
+
 /// The ordinary walk of an unpaged Checked block (xj-to9.103): the
 /// `flat32_ordinary` ops, and IN and OUT with the I/O permission test of
 /// the protected and V86 regimes. The test reads IOPL, the TR cache and the
@@ -4014,6 +4034,7 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
                 paging::strict_instruction::<ROUTED, ORDER, V86>(
                     ir,
                     view,
+                    self.tlb.expect("paged walk").2[self.start],
                     cpu,
                     self.paged.as_mut().expect("paged walk"),
                     temps,
@@ -4028,12 +4049,12 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
                 if let Some((tlb, _, insns)) = self.tlb {
                     let class = insns[self.start].class;
                     if class == paging::Class::Tlb
-                        || (matches!(class, paging::Class::Fast { .. })
-                            && paging::tlb_shape(view.ops))
+                        || (matches!(class, paging::Class::Fast { .. }) && insns[self.start].tlb)
                     {
                         if let Some(result) = paging::execute_tlb_fast::<ROUTED, ORDER, V86>(
                             ir,
                             view,
+                            insns[self.start],
                             cpu,
                             self.memory,
                             temps,
@@ -4996,6 +5017,21 @@ where
 
 // The shared opcode iterator delegates only the Machine-specific accesses and
 // system helpers here; scalar arithmetic has one interpretation (spec.md §8.1).
+// SDM Vol 3A §§7.8.1, 7.15; 80386 PRM §12.3.1.4: a paged
+// POPF walk ends when IF, TF or AC changes its boundary policy.
+#[cold]
+#[inline(never)]
+fn load_paged_flags(
+    cpu: &mut CpuState,
+    generation: crate::CpuGeneration,
+    image: u32,
+) -> Result<bool, Exit> {
+    let before_if = cpu.flags.if_;
+    let before = cpu.rflags_system;
+    privilege::load_flags(cpu, generation, image)?;
+    Ok((before ^ cpu.rflags_system) & 0x47100 != 0 || before_if != cpu.flags.if_)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_op<const ROUTED: bool, const ORDER: u8, const PAGED: bool, const V86: bool>(
     op: &IrOp,
@@ -6012,9 +6048,14 @@ where
                         if *size == 2 {
                             image |= cpu.rflags_system as u32 & cpu.machine_flags_mask;
                         }
-                        let before = cpu.rflags_system;
-                        privilege::load_flags(cpu, context.generation, image)?;
-                        outcome.context_changed |= (before ^ cpu.rflags_system) & 0x7000 != 0;
+                        if PAGED && context.paging_enabled {
+                            outcome.context_changed |=
+                                load_paged_flags(cpu, context.generation, image)?;
+                        } else {
+                            let before = cpu.rflags_system;
+                            privilege::load_flags(cpu, context.generation, image)?;
+                            outcome.context_changed |= (before ^ cpu.rflags_system) & 0x7000 != 0;
+                        }
                         adjust(cpu, context, u32::from(*size));
                     } else {
                         // SDM Vol 2B §4.3 PUSHF: the pushed RF/VM image is zero.

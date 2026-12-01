@@ -359,6 +359,15 @@ pub(super) fn transfer<const ROUTED: bool, const ORDER: u8>(
     if attr & 0x10 != 0 || (!is_tss(attr, context.generation) && attr & 31 != 5) {
         return Ok(false);
     }
+    // A task switch saves the outgoing image before reading the incoming
+    // one (80386 PRM §7.5); only the transaction can replay that boundary.
+    if mem
+        .fast_operand()
+        .is_some_and(paging::FastOperand::proves_each_access)
+    {
+        mem.fast_miss();
+        return Err(paging::fast_miss_exit(cpu));
+    }
     if ((attr >> 5) & 3) < u16::from(context.cpl).max(value & 3) {
         // 386 PRM §9.8.13 p. 9-17 and SDM Vol 2A CALL p. 3-134:
         // task/gate DPL failures use #GP; CALL p. 17-41 says #TS.

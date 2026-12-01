@@ -204,7 +204,9 @@ REVIEWED_ENTRY_POINTS = {
         "interp::legacy::Outcome", "interp::legacy::Progress",
         "interp::legacy::paging", "interp::legacy::finish_port_input",
         # Paged Flat32 and Segmented blocks reuse the ordinary-IR effect proof.
-        "interp::legacy::flat32_ordinary", "model::CpuModel", "model::decode",
+        # Proof metadata is constructed only by the Machine paging resolver.
+        "interp::legacy::paged_ordinary",
+        "model::CpuModel", "model::decode",
         # CR0.AM for the Machine paged proof lift.
         "lift::legacy::alignment_mask",
     },

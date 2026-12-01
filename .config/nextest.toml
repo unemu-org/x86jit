@@ -30,6 +30,10 @@ binary(fuzz_robustness)
 [profile.fast.junit]
 path = "junit.xml"
 
+[[profile.default.overrides]]
+filter = 'test(=legacy_paged_insns::two_vcpus_keep_independent_string_progress_and_hooks)'
+threads-required = 2
+
 # BEGIN generated fast-tier filter
 # Written by `python3 -B scripts/test-tiers.py sync` from .config/slow-tests.txt;
 # edit the list, not this block.

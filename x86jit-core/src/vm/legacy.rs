@@ -897,15 +897,12 @@ fn checked_blocks(vm: &Vm) -> bool {
 }
 
 /// Whether a block can set IF before its last instruction
-/// (`device::sets_if_before_last`), for a stop-when-ready run's cap. The
-/// walk the lift chose answers without a scan for every block but a
-/// multi-instruction one of the Direct class: a singleton has no instruction
-/// before its last, and an ordinary Flat32, Segmented or paged block
-/// (`flat32_ordinary`, `BlockWalk::for_flat32`) holds no op that sets IF.
+/// (`device::sets_if_before_last`), for a stop-when-ready run's cap. A
+/// singleton has no earlier instruction; ordinary unpaged Flat32 and
+/// Segmented blocks hold no op that sets IF. Paged POPF blocks use the scan.
 #[inline(always)]
 fn may_set_if_before_last(ir: &IrBlock, walk: BlockWalk) -> bool {
     let proven = ir.icount <= 1
-        || matches!(walk, BlockWalk::Paged)
         || (matches!(walk, BlockWalk::Direct)
             && ir.legacy_context.is_some_and(|c| {
                 matches!(
@@ -4160,17 +4157,29 @@ impl Vcpu {
         if self.twenty_bit_model() {
             return;
         }
-        let class = self
-            .legacy_context_for_run()
-            .map_or(crate::SegmentClass::Checked, |context| {
-                context.segment_class
-            });
-        self.legacy_execution.as_mut().unwrap().sync_class(
-            &self.cpu,
-            self.legacy_model.unwrap(),
-            true,
-            class,
-        );
+        if self.cpu.legacy.cr0 & (1 << 31) != 0
+            && crate::interp::legacy::paging::optimization_enabled(
+                crate::interp::legacy::paging::SINGLE_PASS,
+            )
+        {
+            let execution = self.legacy_execution.as_mut().unwrap();
+            // Restoring entry CPU inputs after delivery must also reselect
+            // their namespace, even when the context epoch did not advance.
+            execution.validated = None;
+            execution.context_dirty();
+        } else {
+            let class = self
+                .legacy_context_for_run()
+                .map_or(crate::SegmentClass::Checked, |context| {
+                    context.segment_class
+                });
+            self.legacy_execution.as_mut().unwrap().sync_class(
+                &self.cpu,
+                self.legacy_model.unwrap(),
+                true,
+                class,
+            );
+        }
     }
 
     fn route_legacy_exception<const ROUTED: bool, const ORDER: u8>(

@@ -3,7 +3,7 @@
 use super::*;
 #[cfg(feature = "test-hooks")]
 use crate::interp::legacy::paging::execute_for_test;
-use crate::interp::legacy::paging::Insn;
+use crate::interp::legacy::paging::{optimization_enabled, Insn, METADATA, STRING_RUN};
 use crate::interp::legacy::paging::{publish_cr2, translate_fetch};
 use std::cell::Cell;
 
@@ -90,8 +90,9 @@ struct Proof {
     ir: Arc<IrBlock>,
     // Computed once at lift: whether the block takes the ordinary walk.
     ordinary: bool,
-    // An ordinary block's instruction table, built with the proof.
+    // The instruction table, built with the proof.
     lanes: Option<Arc<[Insn]>>,
+    plan: Plan,
     permit: Option<crate::FetchPermit>,
     // Each code page's first fetched byte: its linear address and the bus
     // address its fetch translated it to (xj-to9.70).
@@ -174,6 +175,39 @@ struct LaneSlot {
     ir: usize,
     version: u64,
     insns: Arc<[Insn]>,
+    plan: Plan,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Plan {
+    ordinary: bool,
+    comparing: bool,
+    string: bool,
+}
+
+impl Plan {
+    fn of(ir: &IrBlock) -> Self {
+        Self {
+            ordinary: crate::interp::legacy::paged_ordinary(ir),
+            string: ir.icount == 1
+                && ir.ops.iter().any(|op| {
+                    matches!(op,
+                        IrOp::Legacy(crate::legacy::LegacyOp::String { kind, .. })
+                            if !matches!(kind, crate::ir::StrOp::Ins | crate::ir::StrOp::Outs)
+                    )
+                }),
+            comparing: ir.ops.iter().any(|op| {
+                matches!(
+                    op,
+                    IrOp::Legacy(crate::legacy::LegacyOp::String {
+                        kind: crate::ir::StrOp::Cmps | crate::ir::StrOp::Scas,
+                        rep: crate::ir::RepKind::Repe | crate::ir::RepKind::Repne,
+                        ..
+                    })
+                )
+            }),
+        }
+    }
 }
 
 const LANE_SLOTS: usize = 512;
@@ -192,6 +226,7 @@ fn remember_lanes(
     version: u64,
     ir: &Arc<IrBlock>,
     lanes: Option<&Arc<[Insn]>>,
+    plan: Plan,
 ) {
     let Some(lanes) = lanes else {
         return;
@@ -209,6 +244,7 @@ fn remember_lanes(
             ir: address,
             version,
             insns: lanes.clone(),
+            plan,
         });
     }
 }
@@ -308,7 +344,11 @@ impl State {
     ) {
         let version = self.blocks.version();
         let insns: &[Insn] = match self.lane_slots.get(lanes_slot(Arc::as_ptr(ir))) {
-            Some(Some(slot)) if slot.ir == Arc::as_ptr(ir) as usize && slot.version == version => {
+            Some(Some(slot))
+                if optimization_enabled(METADATA)
+                    && slot.ir == Arc::as_ptr(ir) as usize
+                    && slot.version == version =>
+            {
                 &slot.insns
             }
             _ => {
@@ -317,6 +357,20 @@ impl State {
             }
         };
         (insns, &mut self.transaction, &self.tlb)
+    }
+
+    #[inline]
+    pub(super) fn plan_for(&self, ir: &IrBlock) -> Plan {
+        match self.lane_slots.get(lanes_slot(ir as *const IrBlock)) {
+            Some(Some(slot))
+                if optimization_enabled(METADATA)
+                    && slot.ir == ir as *const IrBlock as usize
+                    && slot.version == self.blocks.version() =>
+            {
+                slot.plan
+            }
+            _ => Plan::of(ir),
+        }
     }
 
     /// The proof generation the paged proofs were last reconciled to.
@@ -911,6 +965,7 @@ impl State {
                         version,
                         &proof.ir,
                         proof.lanes.as_ref(),
+                        proof.plan,
                     );
                     return Ok((proof.ir.clone(), proof.ordinary));
                 }
@@ -1020,6 +1075,7 @@ impl State {
                         version,
                         &proof.ir,
                         proof.lanes.as_ref(),
+                        proof.plan,
                     );
                     return Ok((proof.ir.clone(), proof.ordinary));
                 }
@@ -1164,7 +1220,8 @@ impl State {
             } else {
                 None
             };
-            let lanes = ordinary.then(|| crate::interp::legacy::paging::lanes(&ir));
+            let lanes = Some(crate::interp::legacy::paging::lanes(&ir));
+            let plan = Plan::of(&ir);
             let weight = image.as_ref().map_or(0, |i| i.weight())
                 + super::flat32::weight(&ir, &key, &sources)
                 + lanes
@@ -1186,6 +1243,7 @@ impl State {
                     ir: ir.clone(),
                     ordinary,
                     lanes: lanes.clone(),
+                    plan,
                     permit,
                     pages: pages.into(),
                     validated: Cell::new(validated),
@@ -1197,7 +1255,7 @@ impl State {
             );
             self.last = Some((Arc::as_ptr(&ir) as usize, self.blocks.version()));
             let version = self.blocks.version();
-            remember_lanes(&mut self.lane_slots, version, &ir, lanes.as_ref());
+            remember_lanes(&mut self.lane_slots, version, &ir, lanes.as_ref(), plan);
             return Ok((ir, ordinary));
         }
     }
@@ -1220,7 +1278,19 @@ fn new_paging_state(paging: &mut Option<Box<State>>) {
 
 /// Whether a paged block takes the ordinary Flat32, Segmented or V86 walk.
 fn ordinary_block(context: MachineContext, ir: &IrBlock) -> bool {
-    ordinary_context(context) && crate::interp::legacy::flat32_ordinary(ir)
+    ordinary_context(context)
+        && crate::interp::legacy::paged_ordinary(ir)
+        // Flat32 system helpers retain their accepted singleton compiled
+        // boundary. The interpreter still selects the proof's ordinary walk.
+        && !(context.segment_class == crate::SegmentClass::Flat32
+            && ir.ops.iter().any(|op| {
+                matches!(op, IrOp::Legacy(
+                    crate::legacy::LegacyOp::Flags { .. }
+                    | crate::legacy::LegacyOp::Privileged {
+                        kind: crate::legacy::PrivilegeCheck::Iopl
+                    }
+                ))
+            }))
 }
 
 /// Paged contexts whose ordinary instructions share blocks. V86 addresses
@@ -1330,8 +1400,21 @@ fn lift_body<const CAPTURE: bool>(
         let loads = super::flat32::specialize_segments(&mut instruction, cpu, reloaded, baked);
         let ordinary = blocks
             && ordinary_context(context)
-            && crate::interp::legacy::flat32_ordinary(&instruction);
-        if !ordinary {
+            && crate::interp::legacy::paged_ordinary(&instruction);
+        // Flat32 system helpers have a singleton compiled boundary.
+        let singleton = context.segment_class == crate::SegmentClass::Flat32
+            && instruction.ops.iter().any(|op| {
+                matches!(
+                    op,
+                    IrOp::Legacy(
+                        crate::legacy::LegacyOp::Flags { .. }
+                            | crate::legacy::LegacyOp::Privileged {
+                                kind: crate::legacy::PrivilegeCheck::Iopl
+                            }
+                    )
+                )
+            });
+        if !ordinary || singleton {
             if let Some(block) = block.take() {
                 return Ok((block, sources, pages, snapshot));
             }
@@ -1369,6 +1452,7 @@ fn lift_body<const CAPTURE: bool>(
             block = Some(instruction);
         }
         if !ordinary
+            || singleton
             || insn.flow_control() != iced_x86::FlowControl::Next
             || cursor.rip >= page_end
             || block.as_ref().unwrap().icount == 32
@@ -1693,6 +1777,54 @@ impl Vcpu {
 
     #[cold]
     #[inline(never)]
+    fn execute_paged_string<const ROUTED: bool, const ORDER: u8>(
+        &mut self,
+        vm: &Vm,
+        ir: &Arc<IrBlock>,
+        context: MachineContext,
+        limit: u64,
+        ordinary: bool,
+    ) -> crate::interp::legacy::Progress {
+        let state = paging_state(&mut self.legacy_execution.as_mut().unwrap().paging);
+        let generation = state.tlb.borrow().generation;
+        let mut steps = 0;
+        loop {
+            let mut progress = self.execute_paged::<ROUTED, ORDER>(vm, ir, context, 1, ordinary);
+            steps += progress.steps;
+            let continuing = progress.outcome.as_ref().is_some_and(|result| {
+                result.as_ref().is_ok_and(|o| {
+                    !o.retired
+                        && o.exit.is_none()
+                        && !o.context_changed
+                        && !o.translations_invalidated
+                })
+            });
+            if continuing && self.cpu.mmio_retry_active {
+                self.cpu.finish_mmio_retry(None);
+            }
+            if !continuing
+                || steps >= limit
+                || self.exit_request.word.load(Ordering::Relaxed) != 0
+                || self
+                    .legacy_execution
+                    .as_ref()
+                    .unwrap()
+                    .paging
+                    .as_ref()
+                    .unwrap()
+                    .tlb
+                    .borrow()
+                    .generation
+                    != generation
+            {
+                progress.steps = steps;
+                return progress;
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
     pub(super) fn execute_paged<const ROUTED: bool, const ORDER: u8>(
         &mut self,
         vm: &Vm,
@@ -1702,8 +1834,9 @@ impl Vcpu {
         ordinary: bool,
     ) -> crate::interp::legacy::Progress {
         let execution = self.legacy_execution.as_mut().unwrap();
+        let plan = (!ordinary).then(|| paging_state(&mut execution.paging).plan_for(ir));
         // A retained retry slice arrives as Protected; classify it here.
-        if ordinary || ordinary_block(context, ir) {
+        if ordinary || (ordinary_context(context) && plan.unwrap().ordinary) {
             execution.rep_flags = None;
             let state = paging_state(&mut execution.paging);
             let (insns, transaction, tlb) = state.lanes_for(ir);
@@ -1727,16 +1860,11 @@ impl Vcpu {
             }
             return progress;
         }
-        let comparing = ir.ops.iter().any(|op| {
-            matches!(
-                op,
-                IrOp::Legacy(crate::legacy::LegacyOp::String {
-                    kind: crate::ir::StrOp::Cmps | crate::ir::StrOp::Scas,
-                    rep: crate::ir::RepKind::Repe | crate::ir::RepKind::Repne,
-                    ..
-                })
-            )
-        });
+        let plan = plan.unwrap();
+        if limit > 1 && plan.string && optimization_enabled(STRING_RUN) {
+            return self.execute_paged_string::<ROUTED, ORDER>(vm, ir, context, limit, ordinary);
+        }
+        let comparing = plan.comparing;
         if comparing {
             let continuing = execution.rep_flags.as_ref().is_some_and(|saved| {
                 Arc::ptr_eq(&saved.ir, ir)
@@ -1757,12 +1885,14 @@ impl Vcpu {
             execution.rep_flags = None;
         }
         let state = paging_state(&mut execution.paging);
+        let insn = state.lanes_for(ir).0[0];
         let v86 = context.regime == MachineRegime::Virtual8086;
         // Same-level far transfers of the ordinary classes skip the operand
         // transaction when their descriptor and frame are proved RAM.
         let fast = if v86 {
             crate::interp::legacy::paging::execute_far_fast::<ROUTED, ORDER, true>(
                 ir,
+                insn,
                 &mut self.cpu,
                 &vm.mem,
                 context,
@@ -1776,6 +1906,7 @@ impl Vcpu {
         ) {
             crate::interp::legacy::paging::execute_far_fast::<ROUTED, ORDER, false>(
                 ir,
+                insn,
                 &mut self.cpu,
                 &vm.mem,
                 context,
@@ -1791,6 +1922,7 @@ impl Vcpu {
         } else if v86 {
             crate::interp::legacy::paging::execute_retained::<ROUTED, ORDER, true>(
                 ir,
+                insn,
                 &mut self.cpu,
                 &vm.mem,
                 context,
@@ -1801,6 +1933,7 @@ impl Vcpu {
         } else {
             execute_retained::<ROUTED, ORDER>(
                 ir,
+                insn,
                 &mut self.cpu,
                 &vm.mem,
                 context,
@@ -2040,6 +2173,7 @@ impl Vcpu {
         let outcome = if context.paging_enabled {
             crate::interp::legacy::paging::execute_retained::<false, 0, V86>(
                 &ir,
+                state.lanes_for(&ir).0[0],
                 &mut self.cpu,
                 &vm.mem,
                 context,
@@ -2229,8 +2363,10 @@ impl Vcpu {
 
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn execute_retained<const ROUTED: bool, const ORDER: u8>(
     ir: &IrBlock,
+    insn: Insn,
     cpu: &mut CpuState,
     memory: &Memory,
     context: MachineContext,
@@ -2246,6 +2382,7 @@ fn execute_retained<const ROUTED: bool, const ORDER: u8>(
 > {
     crate::interp::legacy::paging::execute_retained::<ROUTED, ORDER, false>(
         ir,
+        insn,
         cpu,
         memory,
         context,
@@ -3017,6 +3154,10 @@ mod tests {
             ir: Arc::as_ptr(other) as usize,
             version: state.blocks.version(),
             insns,
+            plan: Plan {
+                comparing: !Plan::of(other).comparing,
+                ..Plan::of(other)
+            },
         });
         planted
     }
@@ -3058,7 +3199,9 @@ mod tests {
                     let key = key_of(&state, &a);
                     state.blocks.remove_unpublished(&key);
                 }
-                // Neither block takes the table filled before.
+                // Neither block takes the table or bits filled before.
+                assert_eq!(state.plan_for(&c), Plan::of(&c));
+                assert_eq!(state.plan_for(&a), Plan::of(&a));
                 let (insns, len) = table(&mut state, &c);
                 assert_ne!(insns, planted, "{model:?} evict={evict}");
                 assert_eq!(len, c.ops.len(), "{model:?} evict={evict}");

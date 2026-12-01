@@ -14617,6 +14617,15 @@ pub fn without_paging_fast_lanes_for_test<R>(run: impl FnOnce() -> R) -> R {
     legacy::paging::without_fast_lanes_for_test(run)
 }
 
+/// Run with selected paged interpreter optimizations disabled. Bits 0..5
+/// select proof metadata, stack walk, single-pass faults, rollback groups,
+/// far transfers and string runs respectively.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn without_paged_optimizations_for_test<R>(mask: u8, run: impl FnOnce() -> R) -> R {
+    legacy::paging::without_optimizations_for_test(mask, run)
+}
+
 /// How many of those lanes have completed on this thread.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]

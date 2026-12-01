@@ -2854,7 +2854,9 @@ impl Vcpu {
         // #GP, consults the I/O bitmap and issues the port exit itself.
         if !checked && !direct && ir.icount == 1 && !machine_jit::ordinary_walk(ir) {
             let suffix = if context.paging_enabled {
-                self.execute_paged::<ROUTED, ORDER>(vm, ir, context, remaining, false)
+                // A compiled string resumes after filling its missing view
+                // entry; only the deferred element belongs to this suffix.
+                self.execute_paged::<ROUTED, ORDER>(vm, ir, context, 1, false)
             } else {
                 let model = self.legacy_model.unwrap();
                 let retired = self.retired;

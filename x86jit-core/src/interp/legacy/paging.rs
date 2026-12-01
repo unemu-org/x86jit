@@ -411,7 +411,7 @@ fn walk_faults<const ROUTED: bool, const ORDER: u8>(
 
 /// The stop of a strict lane's unproved access; never leaves the lane.
 #[cold]
-fn fast_miss_exit(cpu: &CpuState) -> Exit {
+pub(super) fn fast_miss_exit(cpu: &CpuState) -> Exit {
     refusal(cpu, crate::UnsupportedSystemOperation::LegacyExecution)
 }
 
@@ -854,6 +854,46 @@ fn permitted(cpu: &CpuState, access: AccessKind, privilege: Privilege, rights: u
     let wp = cpu.machine_flags_mask != 0 && cpu.legacy.cr0 & (1 << 16) != 0;
     (!privilege.user() || rights & USER != 0)
         && (access != AccessKind::Write || (!privilege.user() && !wp) || rights & WRITE != 0)
+}
+
+pub(crate) const METADATA: u8 = 1;
+pub(crate) const STACK_WALK: u8 = 2;
+pub(crate) const SINGLE_PASS: u8 = 4;
+pub(crate) const ROLLBACK_GROUPS: u8 = 8;
+pub(crate) const FAR_TRANSFER: u8 = 16;
+pub(crate) const STRING_RUN: u8 = 32;
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static DISABLED_OPTIMIZATIONS: Cell<u8> = const { Cell::new(0) };
+}
+
+#[inline(always)]
+pub(crate) fn optimization_enabled(mask: u8) -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    return DISABLED_OPTIMIZATIONS.with(|disabled| disabled.get() & mask == 0);
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    {
+        let _ = mask;
+        true
+    }
+}
+
+/// Disable selected paged optimizations on this thread: metadata (1), stack
+/// walk (2), single-pass faults (4), rollback groups (8), far transfers (16)
+/// and string runs (32). Nested scopes restore their predecessor. Lift
+/// inside this scope when disabling stack lowering.
+#[cfg(feature = "test-hooks")]
+pub fn without_optimizations_for_test<R>(mask: u8, run: impl FnOnce() -> R) -> R {
+    struct Reset(u8);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DISABLED_OPTIMIZATIONS.with(|disabled| disabled.set(self.0));
+        }
+    }
+    let _reset =
+        Reset(DISABLED_OPTIMIZATIONS.with(|disabled| disabled.replace(disabled.get() | mask)));
+    run()
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -3081,7 +3121,7 @@ instruction_images! {
 /// [`Destinations`] or [`Ledger`] image holds those only. `CORE` is in
 /// every set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Groups(u8);
+pub(crate) struct Groups(u8);
 
 impl Groups {
     pub(super) const CORE: Self = Self(0);
@@ -3902,8 +3942,10 @@ pub(super) fn task_image<const ROUTED: bool, const ORDER: u8>(
 
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_retained<const ROUTED: bool, const ORDER: u8, const V86: bool>(
     ir: &IrBlock,
+    insn: Insn,
     cpu: &mut CpuState,
     memory: &Memory,
     context: MachineContext,
@@ -3923,6 +3965,7 @@ pub(crate) fn execute_retained<const ROUTED: bool, const ORDER: u8, const V86: b
     let lane = match lane {
         None if iret => execute_iret_fast::<ROUTED, ORDER, V86>(
             ir,
+            insn,
             cpu,
             memory,
             context,
@@ -3942,10 +3985,11 @@ pub(crate) fn execute_retained<const ROUTED: bool, const ORDER: u8, const V86: b
         proven: false,
     };
     with_zeroed_temps(ir.temp_count as usize, |scratch| {
-        if !iret && tlb_shape(&ir.ops) {
+        if !iret && insn.tlb {
             if let Some(result) = execute_tlb_fast::<ROUTED, ORDER, V86>(
                 ir,
                 &view,
+                insn,
                 cpu,
                 memory,
                 scratch,
@@ -3967,7 +4011,7 @@ pub(crate) fn execute_retained<const ROUTED: bool, const ORDER: u8, const V86: b
             scratch,
             context,
             task_switch,
-            None,
+            Some(insn.writes),
             retry,
         )
     })
@@ -3982,14 +4026,16 @@ pub(crate) fn execute_retained<const ROUTED: bool, const ORDER: u8, const V86: b
 /// interrupt takes the lane only through an interrupt or trap gate that the
 /// TLB already holds (`deliver_fast` names why a task gate does not): the
 /// gate is peeked at without a walk, so a refusal changes nothing, and read
-/// again inside the lane. A miss or an exit restores the inputs and returns None: the
-/// transaction path then runs the instruction, faults included.
+/// again inside the lane. A miss restores the inputs and returns None for
+/// the transaction. An architectural fault is returned with its inputs
+/// restored and CR2 published, as the transaction's preview would return it.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn execute_tlb_fast<const ROUTED: bool, const ORDER: u8, const V86: bool>(
     block: &IrBlock,
     view: &InstructionView<'_>,
+    insn: Insn,
     cpu: &mut CpuState,
     memory: &Memory,
     temps: &mut [u64],
@@ -4005,10 +4051,7 @@ pub(super) fn execute_tlb_fast<const ROUTED: bool, const ORDER: u8, const V86: b
     {
         return None;
     }
-    let vector = view.ops.iter().find_map(|op| match op {
-        IrOp::Legacy(L::Interrupt { vector, .. }) => Some(*vector),
-        _ => None,
-    });
+    let vector = insn.interrupt;
     if let Some(vector) = vector {
         // The gate type, bits 12:8 of its high doubleword (80386 PRM §9.5
         // Fig. 9-3 p. 9-7): 6/7 and 14/15 are interrupt and trap gates.
@@ -4036,7 +4079,12 @@ pub(super) fn execute_tlb_fast<const ROUTED: bool, const ORDER: u8, const V86: b
         memory,
         tlb,
         task_switch,
-        false,
+        optimization_enabled(SINGLE_PASS),
+        if insn.far {
+            Groups::SEGMENTS.with(Groups::LEDGER)
+        } else {
+            insn.writes
+        },
         |cpu, mem, task_switch| {
             // The test again, inside the lane on its reconciled TLB, as
             // `deliver_fast` makes it: the gate's page is held, so the read
@@ -4370,6 +4418,7 @@ fn fast_far(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_far_fast<const ROUTED: bool, const ORDER: u8, const V86: bool>(
     ir: &IrBlock,
+    insn: Insn,
     cpu: &mut CpuState,
     memory: &Memory,
     context: MachineContext,
@@ -4377,7 +4426,8 @@ pub(crate) fn execute_far_fast<const ROUTED: bool, const ORDER: u8, const V86: b
     retry: &Option<Transaction>,
     tlb: &std::cell::RefCell<Tlb>,
 ) -> Option<Result<Outcome, Exit>> {
-    if retry.is_some()
+    if !insn.far
+        || retry.is_some()
         || task_switch.context().is_some()
         || memory.host_fault_recovery()
         || cpu.mmio_retry_active
@@ -4387,29 +4437,66 @@ pub(crate) fn execute_far_fast<const ROUTED: bool, const ORDER: u8, const V86: b
     {
         return None;
     }
-    let windows = fast_far(&ir.ops, cpu, memory, &tlb.borrow(), context)?;
-    let mut temps = [0u64; 16];
-    let temps = temps.get_mut(..ir.temp_count as usize)?;
-    let mut mem = LegacyAccess::<ROUTED, ORDER, true>::new(memory, u32::MAX);
-    mem.paging.tlb = Some(tlb);
-    mem.paging.fast_operand = Some(windows);
     let view = InstructionView {
         guest_start: ir.guest_start,
         guest_len: ir.guest_len,
         ops: &ir.ops,
         proven: false,
     };
-    strict_lane(cpu, &mem, task_switch, |cpu, task_switch| {
-        execute_instruction::<ROUTED, ORDER, true, V86>(
-            ir,
-            &view,
+    let windows = fast_far(&ir.ops, cpu, memory, &tlb.borrow(), context);
+    if let Some(windows) = windows {
+        let mut temps = [0u64; 16];
+        let temps = temps.get_mut(..ir.temp_count as usize)?;
+        let mut mem = LegacyAccess::<ROUTED, ORDER, true>::new(memory, u32::MAX);
+        mem.paging.tlb = Some(tlb);
+        mem.paging.fast_operand = Some(windows);
+        let view = InstructionView {
+            guest_start: ir.guest_start,
+            guest_len: ir.guest_len,
+            ops: &ir.ops,
+            proven: false,
+        };
+        let result = strict_lane(
             cpu,
             &mem,
-            temps,
-            context,
             task_switch,
-        )
-    })
+            Groups::SEGMENTS.with(Groups::LEDGER),
+            |cpu, task_switch| {
+                execute_instruction::<ROUTED, ORDER, true, V86>(
+                    ir,
+                    &view,
+                    cpu,
+                    &mem,
+                    temps,
+                    context,
+                    task_switch,
+                )
+            },
+        );
+        if result.is_some() {
+            return result;
+        }
+    }
+    if insn.tlb && optimization_enabled(FAR_TRANSFER) {
+        let result = with_zeroed_temps(ir.temp_count as usize, |temps| {
+            execute_tlb_fast::<ROUTED, ORDER, V86>(
+                ir,
+                &view,
+                insn,
+                cpu,
+                memory,
+                temps,
+                context,
+                task_switch,
+                retry,
+                tlb,
+            )
+        });
+        if result.is_some() {
+            return result;
+        }
+    }
+    None
 }
 
 /// Whether a lane may skip the two-phase transaction at all: no retained
@@ -4450,6 +4537,7 @@ fn tlb_lane<const ROUTED: bool, const ORDER: u8, T>(
     tlb: &std::cell::RefCell<Tlb>,
     task_switch: &mut tasks::SwitchState,
     keep_exits: bool,
+    writes: Groups,
     run: impl FnOnce(
         &mut CpuState,
         &LegacyAccess<'_, ROUTED, ORDER, true>,
@@ -4460,16 +4548,23 @@ fn tlb_lane<const ROUTED: bool, const ORDER: u8, T>(
     let mut mem = LegacyAccess::<ROUTED, ORDER, true>::new(memory, u32::MAX);
     mem.paging.tlb = Some(tlb);
     mem.paging.fast_operand = Some(FastOperand::each_access());
-    let saved = (
-        cpu.gpr,
-        cpu.flags,
-        cpu.rflags_system,
-        cpu.legacy,
-        [cpu.cs, cpu.ds, cpu.es, cpu.ss, cpu.fs, cpu.gs],
-        cpu.rip,
+    let groups = Groups::written(
+        if optimization_enabled(ROLLBACK_GROUPS) {
+            writes
+        } else {
+            Groups::ALL
+        },
+        cpu,
+        task_switch,
     );
-    let saved_tasks = task_switch.clone();
+    let saved = Destinations::of(cpu, groups);
+    let saved_tasks = groups.has(Groups::TABLES).then(|| task_switch.clone());
+    let marks = (task_switch.committed, task_switch.completed);
+    #[cfg(debug_assertions)]
+    let untouched = Untouched::of(cpu);
     let result = run(cpu, &mem, task_switch);
+    #[cfg(debug_assertions)]
+    untouched.check(cpu, groups);
     let missed = mem.paging.fast_missed.get();
     if !missed && result.is_ok() {
         return Some(result);
@@ -4477,17 +4572,14 @@ fn tlb_lane<const ROUTED: bool, const ORDER: u8, T>(
     // The lane restores registers, not RAM: nothing it runs may fail
     // after its first store.
     debug_assert!(!tlb.borrow().lane.stored, "a TLB lane failed after a store");
-    (
-        cpu.gpr,
-        cpu.flags,
-        cpu.rflags_system,
-        cpu.legacy,
-        [cpu.cs, cpu.ds, cpu.es, cpu.ss, cpu.fs, cpu.gs],
-        cpu.rip,
-    ) = saved;
-    *task_switch = saved_tasks;
+    saved.restore(cpu);
+    if let Some(saved_tasks) = saved_tasks {
+        *task_switch = saved_tasks;
+    } else {
+        (task_switch.committed, task_switch.completed) = marks;
+    }
     cpu.clear_mmio_parts();
-    if missed || !keep_exits {
+    if missed || !keep_exits || !matches!(result, Err(Exit::Exception { .. })) {
         tlb.borrow_mut().undo_lane();
         return None;
     }
@@ -4529,6 +4621,7 @@ fn deliver_fast<const ROUTED: bool, const ORDER: u8>(
         tlb,
         task_switch,
         false,
+        Groups::SEGMENTS.with(Groups::LEDGER),
         |cpu, mem, task_switch| {
             // The gate type, bits 12:8 of its high doubleword (80386 PRM
             // §9.5 Fig. 9-3 p. 9-7): 6/7 and 14/15 are interrupt and trap
@@ -4554,6 +4647,7 @@ fn deliver_fast<const ROUTED: bool, const ORDER: u8>(
 #[allow(clippy::too_many_arguments)]
 fn execute_iret_fast<const ROUTED: bool, const ORDER: u8, const V86: bool>(
     ir: &IrBlock,
+    insn: Insn,
     cpu: &mut CpuState,
     memory: &Memory,
     context: MachineContext,
@@ -4565,20 +4659,7 @@ fn execute_iret_fast<const ROUTED: bool, const ORDER: u8, const V86: bool>(
     // 386 PRM §17 IRET p. 17-74); V86 IRET ignores NT.
     if !tlb_lane_admits(cpu, memory, task_switch, retry)
         || (!V86 && cpu.rflags_system & 0x4000 != 0)
-        || !ir.ops.iter().all(|op| {
-            matches!(
-                op,
-                IrOp::InsnStart { .. }
-                    | IrOp::Fence { .. }
-                    | IrOp::Legacy(
-                        L::Checkpoint
-                            | L::I486Gate
-                            | L::Privileged { .. }
-                            | L::CheckTaskReturn
-                            | L::Iret { .. }
-                    )
-            )
-        })
+        || !insn.iret
     {
         return None;
     }
@@ -4596,6 +4677,7 @@ fn execute_iret_fast<const ROUTED: bool, const ORDER: u8, const V86: bool>(
         tlb,
         task_switch,
         false,
+        insn.writes,
         |cpu, mem, task_switch| {
             execute_instruction::<ROUTED, ORDER, true, V86>(
                 ir,
@@ -4618,8 +4700,8 @@ fn execute_iret_fast<const ROUTED: bool, const ORDER: u8, const V86: bool>(
 /// before any operand or port access (spec.md §17.10; SDM Vol 3B §23.2.8.1
 /// p. 23-11; 386 PRM §8.3 pp. 8-4–5). The check reads at most the TSS's I/O
 /// map base and two bitmap bytes, proved by `tlb_lane`; when it refuses, the
-/// instruction runs there to its fault, which is returned with the inputs
-/// restored, as the transaction path's preview returns it. A permitted
+/// check's fault is returned with the inputs restored, as the transaction
+/// path's preview returns it. A permitted
 /// instruction keeps that path, which owns its port handoff.
 #[cold]
 #[inline(never)]
@@ -4642,47 +4724,70 @@ fn execute_denied_fast<const ROUTED: bool, const ORDER: u8, const V86: bool>(
     {
         return None;
     }
-    let refused =
-        tlb_lane::<ROUTED, ORDER, bool>(cpu, memory, tlb, task_switch, false, |cpu, mem, _| {
-            match privilege::check::<ROUTED, ORDER, V86>(cpu, mem, context.generation, *kind) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if !optimization_enabled(SINGLE_PASS) {
+        let refused = tlb_lane::<ROUTED, ORDER, bool>(
+            cpu,
+            memory,
+            tlb,
+            task_switch,
+            false,
+            Groups::CORE,
+            |cpu, mem, _| match privilege::check::<ROUTED, ORDER, V86>(
+                cpu,
+                mem,
+                context.generation,
+                *kind,
+            ) {
                 Ok(()) => Ok(false),
                 Err(Exit::Exception { vector: 13, .. }) => Ok(true),
                 Err(exit) => Err(exit),
-            }
-        })?
+            },
+        )?
         .ok()?;
-    if !refused {
-        return None;
+        if !refused {
+            return None;
+        }
+        let view = InstructionView {
+            guest_start: ir.guest_start,
+            guest_len: ir.guest_len,
+            ops: &ir.ops,
+            proven: false,
+        };
+        return with_zeroed_temps(ir.temp_count as usize, |temps| {
+            let result = tlb_lane::<ROUTED, ORDER, Outcome>(
+                cpu,
+                memory,
+                tlb,
+                task_switch,
+                true,
+                Groups::of_ops(&ir.ops),
+                |cpu, mem, tasks| {
+                    execute_instruction::<ROUTED, ORDER, true, V86>(
+                        ir, &view, cpu, mem, temps, context, tasks,
+                    )
+                },
+            )?;
+            count_fast_lane();
+            Some(result)
+        });
     }
-    let mut temps = [0u64; 16];
-    let temps = temps.get_mut(..ir.temp_count as usize)?;
-    let view = InstructionView {
-        guest_start: ir.guest_start,
-        guest_len: ir.guest_len,
-        ops: &ir.ops,
-        proven: false,
-    };
-    let result = tlb_lane::<ROUTED, ORDER, Outcome>(
+    let result = tlb_lane::<ROUTED, ORDER, ()>(
         cpu,
         memory,
         tlb,
         task_switch,
         true,
-        |cpu, mem, task_switch| {
-            execute_instruction::<ROUTED, ORDER, true, V86>(
-                ir,
-                &view,
-                cpu,
-                mem,
-                temps,
-                context,
-                task_switch,
-            )
-        },
+        Groups::CORE,
+        |cpu, mem, _| privilege::check::<ROUTED, ORDER, V86>(cpu, mem, context.generation, *kind),
     )?;
-    debug_assert!(result.is_err(), "a refused instruction retired");
-    count_fast_lane();
-    Some(result)
+    match result {
+        Ok(()) => None,
+        Err(exit) => {
+            count_fast_lane();
+            Some(Err(exit))
+        }
+    }
 }
 
 /// A strict (system) lane inside an ordinary walk, or its transaction replay.
@@ -4692,6 +4797,7 @@ fn execute_denied_fast<const ROUTED: bool, const ORDER: u8, const V86: bool>(
 pub(super) fn strict_instruction<const ROUTED: bool, const ORDER: u8, const V86: bool>(
     ir: &IrBlock,
     view: &InstructionView<'_>,
+    insn: Insn,
     cpu: &mut CpuState,
     mem: &mut LegacyAccess<'_, ROUTED, ORDER, true>,
     temps: &mut [u64],
@@ -4699,7 +4805,7 @@ pub(super) fn strict_instruction<const ROUTED: bool, const ORDER: u8, const V86:
     task_switch: &mut tasks::SwitchState,
     retry: &mut Option<Transaction>,
 ) -> Result<Outcome, Exit> {
-    let lane = strict_lane(cpu, mem, task_switch, |cpu, task_switch| {
+    let lane = strict_lane(cpu, mem, task_switch, insn.writes, |cpu, task_switch| {
         execute_instruction::<ROUTED, ORDER, true, V86>(
             ir,
             view,
@@ -4722,7 +4828,7 @@ pub(super) fn strict_instruction<const ROUTED: bool, const ORDER: u8, const V86:
         temps,
         context,
         task_switch,
-        None,
+        Some(insn.writes),
         retry,
     )
     .map(|(outcome, _)| outcome)
@@ -4739,21 +4845,29 @@ fn strict_lane<const ROUTED: bool, const ORDER: u8>(
     cpu: &mut CpuState,
     mem: &LegacyAccess<'_, ROUTED, ORDER, true>,
     task_switch: &mut tasks::SwitchState,
+    writes: Groups,
     run: impl FnOnce(&mut CpuState, &mut tasks::SwitchState) -> Result<Outcome, Exit>,
 ) -> Option<Result<Outcome, Exit>> {
-    let saved = (
-        cpu.gpr,
-        cpu.flags,
-        cpu.rflags_system,
-        cpu.legacy,
-        [cpu.cs, cpu.ds, cpu.es, cpu.ss, cpu.fs, cpu.gs],
-        cpu.rip,
+    let groups = Groups::written(
+        if optimization_enabled(ROLLBACK_GROUPS) {
+            writes
+        } else {
+            Groups::ALL
+        },
+        cpu,
+        task_switch,
     );
-    let saved_tasks = task_switch.clone();
+    let saved = Destinations::of(cpu, groups);
+    let saved_tasks = groups.has(Groups::TABLES).then(|| task_switch.clone());
+    let marks = (task_switch.committed, task_switch.completed);
+    #[cfg(debug_assertions)]
+    let untouched = Untouched::of(cpu);
     mem.paging.fast_missed.set(false);
     #[cfg(debug_assertions)]
     LANE_COMMITTED.with(|committed| committed.set(false));
     let result = run(cpu, task_switch);
+    #[cfg(debug_assertions)]
+    untouched.check(cpu, groups);
     if !mem.paging.fast_missed.get() {
         return Some(result);
     }
@@ -4762,15 +4876,12 @@ fn strict_lane<const ROUTED: bool, const ORDER: u8>(
         !LANE_COMMITTED.with(Cell::get),
         "a strict lane missed after its descriptor CAS committed"
     );
-    (
-        cpu.gpr,
-        cpu.flags,
-        cpu.rflags_system,
-        cpu.legacy,
-        [cpu.cs, cpu.ds, cpu.es, cpu.ss, cpu.fs, cpu.gs],
-        cpu.rip,
-    ) = saved;
-    *task_switch = saved_tasks;
+    saved.restore(cpu);
+    if let Some(saved_tasks) = saved_tasks {
+        *task_switch = saved_tasks;
+    } else {
+        (task_switch.committed, task_switch.completed) = marks;
+    }
     cpu.clear_mmio_parts();
     None
 }
@@ -4804,7 +4915,7 @@ pub(crate) enum Class {
     Fast { write: bool, rmw: bool },
     /// No operand window is known before the instruction runs, but its
     /// accesses suit `tlb_lane` (`tlb_shape`): the lane proves each one as
-    /// it is made; a miss or an exit sends it to the transaction lane.
+    /// it is made; a miss sends it to the transaction lane.
     Tlb,
 }
 
@@ -4818,6 +4929,10 @@ pub(crate) struct Insn {
     pub(super) class: Class,
     /// The rollback groups its ops write (`Groups::of_ops`).
     pub(super) writes: Groups,
+    pub(super) tlb: bool,
+    pub(super) interrupt: Option<u8>,
+    pub(super) far: bool,
+    pub(super) iret: bool,
 }
 
 /// The instruction table of a paged ordinary block: one entry per op,
@@ -4833,6 +4948,10 @@ pub(crate) fn lanes_into(ir: &IrBlock, insns: &mut Vec<Insn>) {
             len: 0,
             class: Class::Transaction,
             writes: Groups::ALL,
+            tlb: false,
+            interrupt: None,
+            far: false,
+            iret: false,
         },
     );
     let mut at = 0;
@@ -4853,6 +4972,31 @@ pub(crate) fn lanes_into(ir: &IrBlock, insns: &mut Vec<Insn>) {
             len: (next - guest_addr) as u32,
             class: classify(&ops[at..end]),
             writes: Groups::of_ops(&ops[at..end]),
+            iret: ops[at..end].iter().all(|op| {
+                matches!(
+                    op,
+                    IrOp::InsnStart { .. }
+                        | IrOp::Fence { .. }
+                        | IrOp::Legacy(
+                            L::Checkpoint
+                                | L::I486Gate
+                                | L::Privileged { .. }
+                                | L::CheckTaskReturn
+                                | L::Iret { .. }
+                        )
+                )
+            }),
+            tlb: tlb_shape(&ops[at..end]),
+            far: ops[at..end].iter().any(|op| {
+                matches!(
+                    op,
+                    IrOp::Legacy(L::Transfer { cs: Some(_), .. } | L::Return { far: true, .. })
+                )
+            }),
+            interrupt: ops[at..end].iter().find_map(|op| match op {
+                IrOp::Legacy(L::Interrupt { vector, .. }) => Some(*vector),
+                _ => None,
+            }),
         };
         at = end;
     }
@@ -4934,6 +5078,12 @@ pub(super) fn tlb_shape(ops: &[IrOp]) -> bool {
                 | L::All { pop: false, .. }
                 | L::Interrupt { .. },
             ) => (true, true),
+            IrOp::Legacy(L::Return { far: true, .. }) if optimization_enabled(FAR_TRANSFER) => {
+                (true, false)
+            }
+            IrOp::Legacy(L::Transfer { cs: Some(_), .. }) if optimization_enabled(FAR_TRANSFER) => {
+                (true, true)
+            }
             _ => return false,
         };
         debug_assert!(!written || !access);
@@ -6050,7 +6200,7 @@ mod tests {
             tlb: false,
         });
         let mut tasks = tasks::SwitchState::default();
-        let result = strict_lane(&mut cpu, &mem, &mut tasks, |cpu, _| {
+        let result = strict_lane(&mut cpu, &mem, &mut tasks, Groups::ALL, |cpu, _| {
             cpu.gpr[0] = 7;
             cpu.ds = 0x20;
             cpu.legacy.segments[1].base = 0x1234;
@@ -6065,7 +6215,7 @@ mod tests {
         );
         assert!(!cpu.mmio_retry_active && cpu.mmio_parts_len == 0);
         // A lane without a miss keeps its result.
-        let result = strict_lane(&mut cpu, &mem, &mut tasks, |cpu, _| {
+        let result = strict_lane(&mut cpu, &mem, &mut tasks, Groups::ALL, |cpu, _| {
             cpu.gpr[0] = 7;
             Ok(Outcome::default())
         });
