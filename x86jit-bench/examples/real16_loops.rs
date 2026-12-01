@@ -242,6 +242,14 @@ impl Workload {
         }
     }
 
+    fn paths(&self) -> &[Path] {
+        if self.name == "int-iret-memory" {
+            &[Path::I286, Path::I386, Path::I286A20Off, Path::I386A20Off]
+        } else {
+            &PATHS
+        }
+    }
+
     fn setup(&self, path: Path) -> (Vm, Vcpu) {
         let (vm, mut cpu) = setup(path, self.cs, self.ip, self.ds);
         for &(reg, value) in &self.regs {
@@ -347,6 +355,7 @@ fn summary(mut values: Vec<f64>) -> (f64, f64, f64) {
 }
 
 fn bench(work: &Workload, scale: u64, rounds: usize) {
+    let paths = work.paths();
     let count = (work.count / scale).max(1);
     let warmup = (work.warmup / scale).max(1);
     let mut samples: [Vec<(f64, f64)>; PATHS.len()] = std::array::from_fn(|_| Vec::new());
@@ -360,9 +369,9 @@ fn bench(work: &Workload, scale: u64, rounds: usize) {
             assert_eq!(unsafe { libc::getloadavg(load.as_mut_ptr(), 3) }, 3);
             eprintln!("load,{},{round},{load:.2?}", work.name);
         }
-        for offset in 0..PATHS.len() {
-            let index = (round + offset) % PATHS.len();
-            let path = PATHS[index];
+        for offset in 0..paths.len() {
+            let index = (round + offset) % paths.len();
+            let path = paths[index];
             let (vm, mut cpu) = work.setup(path);
             let warmed = steps(&vm, &mut cpu, warmup, work.slices);
             let warmup_retired = cpu.retired_instructions();
@@ -390,7 +399,7 @@ fn bench(work: &Workload, scale: u64, rounds: usize) {
             samples[index].push((ns, inst));
         }
     }
-    for (path, samples) in PATHS.into_iter().zip(samples) {
+    for (path, samples) in paths.iter().copied().zip(samples) {
         let (ns, ns_min, ns_max) = summary(samples.iter().map(|s| s.0).collect());
         let (inst, inst_min, inst_max) = summary(samples.iter().map(|s| s.1).collect());
         let retired = expected_counts.unwrap().3;
@@ -519,6 +528,16 @@ fn main() {
         20_000_000,
         0x1000,
     ));
+    let mut interrupt = Vec::new();
+    for _ in 0..4 {
+        interrupt.extend_from_slice(&[0xa1, 0, 0x10, 0xa3, 0, 0x10]);
+    }
+    interrupt.extend_from_slice(&[0xcd, 0x40, 0xe9, 0xe3, 0xff]);
+    let mut work = Workload::new("int-iret-memory", interrupt, 20_000_000, 0x1000);
+    // SDM Vol 3B §23.1.4: the real-address interrupt vector names CS:IP.
+    work.writes.push((0x40 * 4, vec![0, 0x80, 0, 0]));
+    work.writes.push((0x8000, vec![0xcf]));
+    workloads.push(work);
     workloads.push(mixed());
     workloads.push(Workload::new(
         "rep-movsw",

@@ -862,8 +862,8 @@ pub(crate) fn access(
         ($routed:literal, $order:literal) => {{
             let mem = LegacyAccess::<$routed, $order>::new(memory, mask);
             match store {
-                Some(value) => write(cpu, &mem, addr, size, value).map(|()| 0),
-                None => read(cpu, &mem, addr, size),
+                Some(value) => write_slow(cpu, &mem, addr, size, value).map(|()| 0),
+                None => read_slow(cpu, &mem, addr, size),
             }
         }};
     }

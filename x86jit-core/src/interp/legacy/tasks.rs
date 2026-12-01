@@ -129,7 +129,7 @@ impl Owner {
                 let CpuState {
                     $($field: _,)*
                     flags: _, pending_mmio: _, pending_mmio_write: _,
-                    cpu_source: _, cpuid_table: _, port_string_in: _,
+                    cpu_source: _, cpuid_table: _, port_string_in: _, machine_operand_view: _,
                 } = cpu;
                 true $(&& self.cpu.$field == cpu.$field)*
             }};

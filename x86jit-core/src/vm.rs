@@ -2070,8 +2070,11 @@ impl Vm {
                 self.devices().add_cpu(&word, !self.device_table.is_empty());
             fault_entry.devices.id = id;
         }
-        let legacy_execution =
+        let mut legacy_execution =
             (self.profile == ExecutionProfile::Machine).then(|| Box::new(legacy::Execution::new()));
+        fault_entry.operand_view = legacy_execution
+            .as_deref_mut()
+            .map_or(0, legacy::Execution::operand_view_address);
         Vcpu {
             time_dispatch: crate::time_stats::DispatchCounts::default(),
             time_record: self.time_registry.lock().unwrap().register(),
@@ -2464,6 +2467,8 @@ pub struct Vcpu {
 struct VcpuCold {
     record: crate::jit_abi::fault::EntryRecord,
     devices: device::Cpu,
+    // Non-owning address into the vCPU's retained Machine execution box.
+    operand_view: usize,
 }
 impl std::ops::Deref for VcpuCold {
     type Target = crate::jit_abi::fault::EntryRecord;
@@ -2536,6 +2541,7 @@ impl DispatchGuard<'_> {
         mut self,
         exit: Option<&Exit>,
     ) -> (crate::time_stats::Outside, crate::time_stats::RunTimer) {
+        self.cpu.cpu.machine_operand_view.clear();
         let (chains, counts) = self.take_counts();
         let cpu = &mut *self.cpu;
         let finished = cpu
@@ -2548,6 +2554,7 @@ impl DispatchGuard<'_> {
 
 impl Drop for DispatchGuard<'_> {
     fn drop(&mut self) {
+        self.cpu.cpu.machine_operand_view.clear();
         let (chains, counts) = self.take_counts();
         let cpu = &mut *self.cpu;
         cpu.time_run.unwind(&cpu.time_record, chains, counts);
@@ -6310,5 +6317,29 @@ mod tests {
         assert_eq!(c.cpu.rip, 0x400000);
         assert_eq!(c.cpu.fs_base, 0x7fff_0000);
         assert_eq!(c.cpu.gs_base, 0x7fff_1000);
+    }
+    #[test]
+    fn operand_view_run_guard_clears_on_return_and_unwind() {
+        for unwind in [false, true] {
+            let vm = Vm::new(VmConfig::flat(0x1000));
+            let mut cpu = vm.new_vcpu();
+            let view = crate::jit_abi::machine::OperandView::default();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                cpu.time_run
+                    .enter(&cpu.time_record, false, &mut cpu.time_outside);
+                let guard = DispatchGuard::new(&mut cpu, &vm);
+                // SAFETY: both locals stay fixed and live until the guard clears
+                // this handle, including the deliberate unwind below.
+                unsafe {
+                    guard.cpu.cpu.machine_operand_view.publish(&view);
+                }
+                if unwind {
+                    panic!("run guard witness");
+                }
+                guard.finish(None);
+            }));
+            assert_eq!(result.is_err(), unwind);
+            assert!(!cpu.cpu.machine_operand_view.is_active());
+        }
     }
 }

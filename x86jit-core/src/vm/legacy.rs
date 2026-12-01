@@ -1303,6 +1303,10 @@ pub(super) struct Execution {
     recent: Box<Recent>,
 }
 impl Execution {
+    pub(super) fn operand_view_address(&mut self) -> usize {
+        std::ptr::addr_of_mut!(self.machine_jit.view) as usize
+    }
+
     pub(super) fn device_event(&self) -> Option<crate::DeviceEvent> {
         let event = self.event_retry?;
         let (vector, error_code) = match event.source {
@@ -3666,6 +3670,18 @@ impl Vcpu {
         context: MachineContext,
         event: PendingEvent,
     ) -> Result<(), Exit> {
+        let _operand_scope = if context.generation != CpuGeneration::I8086
+            && !self.cpu.machine_operand_view.is_active()
+        {
+            let view = self.begin_operand_view(vm);
+            // SAFETY: this exclusive helper retains the CPU and boxed view.
+            Some(unsafe {
+                crate::jit_abi::machine::OperandScope::enter(std::ptr::addr_of_mut!(self.cpu), view)
+            })
+        } else {
+            None
+        };
+
         if context.paging_enabled {
             return self.deliver_legacy_event_impl::<ROUTED, ORDER, true>(vm, context, event);
         }
@@ -4403,6 +4419,22 @@ impl Vcpu {
         });
     }
 
+    /// Prepare the interpreter view before entering the dispatcher. Its boxed
+    /// execution storage stays fixed for the exclusive run, including tier-up.
+    #[inline(always)]
+    pub(super) fn begin_operand_view(
+        &mut self,
+        vm: &Vm,
+    ) -> *const crate::jit_abi::machine::OperandView {
+        let address = self.fault_entry.operand_view;
+        debug_assert_ne!(address, 0);
+        // SAFETY: new_vcpu cached this address in its cold allocation. The
+        // Execution and machine_jit boxes stay fixed for this vCPU's lifetime.
+        let view = unsafe { &mut *(address as *mut crate::jit_abi::machine::OperandView) };
+        view.begin_memory(&vm.mem);
+        std::ptr::from_mut(view)
+    }
+
     // Profile constants keep compiled chaining free of interpreted context checks.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
@@ -4462,6 +4494,14 @@ impl Vcpu {
             // per run; the rest is out of line (xj-to9.66).
             if vm.machine_compile_requested {
                 ctx.ret_stack = self.begin_machine_compile(vm);
+            }
+        }
+        if KIND == MACHINE_DISPATCH {
+            let view = self.begin_operand_view(vm);
+            // SAFETY: the enclosing DispatchGuard retains the CPU and boxed
+            // view, clearing this handle on return or unwind.
+            unsafe {
+                self.cpu.machine_operand_view.publish(view);
             }
         }
         if KIND == APPLICATION_DISPATCH {
@@ -5273,7 +5313,8 @@ impl Vcpu {
                         }
                     }
                     macro_rules! execute_block {
-                        ($device:literal) => {
+                        ($device:literal) => {{
+                            let execution = self.legacy_execution.as_mut().unwrap();
                             crate::interp::legacy::execute_block::<ROUTED, ORDER, $device>(
                                 walk,
                                 &ir,
@@ -5282,13 +5323,13 @@ impl Vcpu {
                                 &mut self.interp_scratch,
                                 remaining,
                                 exit_word,
-                                &mut self.legacy_execution.as_mut().unwrap().task_switch,
+                                &mut execution.task_switch,
                                 self.sti_shadow,
                                 self.ss_shadow,
                                 boundary.irq_pending,
                                 self.nmi_state & NMI_BLOCKED != 0,
                             )
-                        };
+                        }};
                     }
                     if let Some(hook) = hook {
                         let progress = execute_block!(true);

@@ -516,6 +516,7 @@ where
     /// The frozen Real16 alias (decision-23 §6) keeps its whole-frame stack
     /// checks; see `wraps_in_segment`.
     frozen_alias: bool,
+    prepared_view: bool,
     paging: <PagingMode<PAGED> as PagingStorage>::State<'a>,
 }
 impl<'a, const ROUTED: bool, const ORDER: u8, const PAGED: bool>
@@ -530,8 +531,13 @@ where
             writes: None,
             physical_mask,
             frozen_alias: false,
+            prepared_view: false,
             paging: Default::default(),
         }
+    }
+    fn prepared(mut self) -> Self {
+        self.prepared_view = true;
+        self
     }
     fn skip_read(&self, cpu: &mut CpuState, mut linear: u64, mut bytes: u8) -> Result<(), Exit> {
         if PAGED {
@@ -569,6 +575,9 @@ struct Supervisor<'a, M>(&'a M);
 // view carries its model's physical-address mask (`legacy::physical_mask`).
 trait LegacyMemory<const ROUTED: bool, const ORDER: u8> {
     const PAGED: bool = false;
+    fn prepared_view(&self) -> bool {
+        false
+    }
     fn fast_operand(&self) -> Option<&paging::FastOperand> {
         None
     }
@@ -615,6 +624,9 @@ impl<const ROUTED: bool, const ORDER: u8, M: LegacyMemory<ROUTED, ORDER>>
     LegacyMemory<ROUTED, ORDER> for AddressKeyed<'_, M>
 {
     const PAGED: bool = M::PAGED;
+    fn prepared_view(&self) -> bool {
+        self.memory.prepared_view()
+    }
     fn fast_operand(&self) -> Option<&paging::FastOperand> {
         let operand = self.memory.fast_operand();
         debug_assert!(
@@ -667,6 +679,9 @@ impl<const ROUTED: bool, const ORDER: u8, M: LegacyMemory<ROUTED, ORDER>>
     // Windows carry their privilege; a supervisor access finds only a
     // supervisor-proved window (`paging::FastOperand`). Only strict lanes
     // make system accesses: the `Fast` class admits none (`paging::classify`).
+    fn prepared_view(&self) -> bool {
+        self.0.prepared_view()
+    }
     fn fast_operand(&self) -> Option<&paging::FastOperand> {
         let operand = self.0.fast_operand();
         debug_assert!(
@@ -716,6 +731,9 @@ where
     PagingMode<PAGED>: PagingStorage,
 {
     const PAGED: bool = PAGED;
+    fn prepared_view(&self) -> bool {
+        self.prepared_view
+    }
     fn fast_operand(&self) -> Option<&paging::FastOperand> {
         PagingMode::<PAGED>::fast_operand(&self.paging)
     }
@@ -756,6 +774,97 @@ where
     }
 }
 
+#[inline(always)]
+fn count_view_lane<const ROUTED: bool, const ORDER: u8>(mem: &impl LegacyMemory<ROUTED, ORDER>) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        use crate::jit_abi::machine::{count_operand_lane, OperandViewLane};
+        count_operand_lane(if !mem.paged() {
+            OperandViewLane::Unpaged
+        } else if mem
+            .fast_operand()
+            .is_some_and(|operand| operand.proves_each_access())
+        {
+            OperandViewLane::Tlb
+        } else {
+            OperandViewLane::Fast
+        });
+    }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let _ = mem;
+}
+
+#[inline(always)]
+fn view_read<const ROUTED: bool, const ORDER: u8>(
+    cpu: &mut CpuState,
+    mem: &impl LegacyMemory<ROUTED, ORDER>,
+    addr: u64,
+    size: u8,
+) -> Option<u64> {
+    if !mem.paged() && !mem.prepared_view() {
+        cpu.machine_operand_view
+            .token()
+            .with(|view| view.prepare_unpaged(cpu, mem.physical_mask()));
+    }
+    let value = cpu
+        .machine_operand_view
+        .token()
+        .with(|view| {
+            view.read::<ROUTED, ORDER>(
+                cpu,
+                &mem.raw().0,
+                mem.tlb(),
+                mem.physical_mask(),
+                addr,
+                size,
+                mem.supervisor() || cpu.legacy.cpl != 3,
+                mem.paged() && mem.prepared_view(),
+            )
+        })
+        .flatten()?;
+    count_view_lane(mem);
+    if !mem.paged() {
+        mem.read_key(addr);
+    }
+    Some(value)
+}
+
+#[inline(always)]
+fn view_write<const ROUTED: bool, const ORDER: u8>(
+    cpu: &CpuState,
+    mem: &impl LegacyMemory<ROUTED, ORDER>,
+    addr: u64,
+    size: u8,
+    value: u64,
+) -> Option<()> {
+    if !mem.paged() && !mem.prepared_view() {
+        cpu.machine_operand_view
+            .token()
+            .with(|view| view.prepare_unpaged(cpu, mem.physical_mask()));
+    }
+    let bus = cpu
+        .machine_operand_view
+        .token()
+        .with(|view| {
+            view.write::<ROUTED, ORDER>(
+                cpu,
+                &mem.raw().0,
+                mem.tlb(),
+                mem.physical_mask(),
+                addr,
+                size,
+                value,
+                mem.supervisor() || cpu.legacy.cpl != 3,
+                mem.paged() && mem.prepared_view(),
+            )
+        })
+        .flatten()?;
+    count_view_lane(mem);
+    mem.note_write(bus, size);
+    Some(())
+}
+
+#[inline(always)]
 fn read<const ROUTED: bool, const ORDER: u8>(
     cpu: &mut CpuState,
     mem: &impl LegacyMemory<ROUTED, ORDER>,
@@ -765,13 +874,25 @@ fn read<const ROUTED: bool, const ORDER: u8>(
     if mem.paged() {
         return paging::read(cpu, mem, addr, size, AccessKind::Read);
     }
+    if let Some(value) = view_read(cpu, mem, addr, size) {
+        return Ok(value);
+    }
+    read_slow(cpu, mem, addr, size)
+}
+
+fn read_slow<const ROUTED: bool, const ORDER: u8>(
+    cpu: &mut CpuState,
+    mem: &impl LegacyMemory<ROUTED, ORDER>,
+    addr: u64,
+    size: u8,
+) -> Result<u64, Exit> {
     let (physical, part) = legacy::physical_span(cpu, mem.physical_mask(), addr, size);
     let low = read_physical(cpu, mem, addr, physical, part)?;
     if part == size {
         return Ok(low);
     }
     let next = u64::from((addr as u32).wrapping_add(u32::from(part)));
-    Ok(low | (read(cpu, mem, next, size - part)? << (part * 8)))
+    Ok(low | (read_slow(cpu, mem, next, size - part)? << (part * 8)))
 }
 
 fn read_physical<const ROUTED: bool, const ORDER: u8>(
@@ -1042,6 +1163,7 @@ pub(crate) fn mmio_evidence(cpu: &CpuState) -> Box<[(u64, u64)]> {
     transfers.into_boxed_slice()
 }
 
+#[inline(always)]
 fn write<const ROUTED: bool, const ORDER: u8>(
     cpu: &mut CpuState,
     mem: &impl LegacyMemory<ROUTED, ORDER>,
@@ -1052,6 +1174,19 @@ fn write<const ROUTED: bool, const ORDER: u8>(
     if mem.paged() {
         return paging::write(cpu, mem, addr, size, value);
     }
+    if view_write(cpu, mem, addr, size, value).is_some() {
+        return Ok(());
+    }
+    write_slow(cpu, mem, addr, size, value)
+}
+
+fn write_slow<const ROUTED: bool, const ORDER: u8>(
+    cpu: &mut CpuState,
+    mem: &impl LegacyMemory<ROUTED, ORDER>,
+    addr: u64,
+    size: u8,
+    value: u64,
+) -> Result<(), Exit> {
     let value = value & mask(size);
     let (physical, part) = legacy::physical_span(cpu, mem.physical_mask(), addr, size);
     if part == size {
@@ -1066,11 +1201,11 @@ fn write<const ROUTED: bool, const ORDER: u8>(
         // read-modify-write reads the operand it read the first time. This
         // order is an engine choice for restartability; no pinned manual gives
         // the order of the two bus cycles.
-        write(cpu, mem, next, size - part, value >> (part * 8))?;
+        write_slow(cpu, mem, next, size - part, value >> (part * 8))?;
         return write_physical(cpu, mem, addr, physical, part, value);
     }
     write_physical(cpu, mem, addr, physical, part, value)?;
-    write(cpu, mem, next, size - part, value >> (part * 8))
+    write_slow(cpu, mem, next, size - part, value >> (part * 8))
 }
 
 #[cold]
@@ -3077,6 +3212,7 @@ impl Progress {
 /// Instruction boundaries for system helpers and their transaction state. All
 /// instruction bodies use the shared opcode walk (spec.md §8.1), in one pass
 /// over the block ([`BlockPass`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_instructions<const ROUTED: bool, const ORDER: u8>(
     ir: &IrBlock,
     cpu: &mut CpuState,
@@ -3183,6 +3319,9 @@ fn pass_from<const ROUTED: bool, const ORDER: u8, const V86: bool>(
     #[cfg(debug_assertions)]
     debug_assert!(ir.verify_temp_defs().is_ok(), "{:?}", ir.verify_temp_defs());
     let context = ir.legacy_context.expect("Direct context");
+    cpu.machine_operand_view
+        .token()
+        .with(|view| view.prepare_unpaged(cpu, legacy::physical_mask(context.generation)));
     let temps = scratch.reused(ir.temp_count as usize);
     let mask = legacy::physical_mask(context.generation);
     let mut pass = BlockPass::<ROUTED, ORDER, false, V86>::new(
@@ -3190,7 +3329,7 @@ fn pass_from<const ROUTED: bool, const ORDER: u8, const V86: bool>(
         &[],
         context,
         memory,
-        LegacyAccess::new(memory, mask),
+        LegacyAccess::new(memory, mask).prepared(),
         None,
         task_switch,
         exit_word,
@@ -3520,6 +3659,70 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
         self.in_flight = true;
     }
 
+    /// Complete a lazy operand with one view probe. A read-modify-write load
+    /// probes the write tag, so it proves its later store as well.
+    #[inline(always)]
+    fn lazy_view(
+        &mut self,
+        cpu: &CpuState,
+        linear: u64,
+        size: u8,
+        store: Option<u64>,
+    ) -> Option<u64> {
+        let Lane::Lazy { write } = self.lane else {
+            return None;
+        };
+        let mem = self.paged.as_ref()?;
+        let (value, bus) = cpu
+            .machine_operand_view
+            .token()
+            .with(|view| {
+                if let Some(value) = store {
+                    let bus = view.write::<ROUTED, ORDER>(
+                        cpu,
+                        self.memory,
+                        mem.paging.tlb,
+                        u32::MAX,
+                        linear,
+                        size,
+                        value,
+                        cpu.legacy.cpl != 3,
+                        false,
+                    )?;
+                    mem.note_write(bus, size);
+                    Some((0, bus))
+                } else {
+                    view.read_proven::<ROUTED, ORDER>(
+                        cpu,
+                        self.memory,
+                        mem.paging.tlb,
+                        u32::MAX,
+                        linear,
+                        size,
+                        cpu.legacy.cpl != 3,
+                        write,
+                        false,
+                    )
+                }
+            })
+            .flatten()?;
+        crate::jit_abi::machine::count_operand_lane(crate::jit_abi::machine::OperandViewLane::Lazy);
+        self.lane = Lane::Fast;
+        self.fast = Some(paging::FastOperand::single(
+            linear,
+            bus,
+            size,
+            if write {
+                AccessKind::Write
+            } else {
+                AccessKind::Read
+            },
+            cpu,
+        ));
+        self.paged.as_mut().unwrap().paging.fast_operand = self.fast;
+        Some(value)
+    }
+
     /// An op of a `Fast` instruction before its operand is proved, on the
     /// Fast lane's adapter. Its first Load or Store proves the window its
     /// class names (`paging::access_operand`) for the linear address the
@@ -3533,6 +3736,30 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
         let Lane::Lazy { write } = self.lane else {
             unreachable!("a lazy Fast instruction")
         };
+        match op {
+            IrOp::Load {
+                dst, addr, size, ..
+            } => {
+                if let Some(value) = self.lazy_view(cpu, read_val(*addr, temps), *size, None) {
+                    temps[*dst as usize] = value;
+                    return None;
+                }
+            }
+            IrOp::Store {
+                addr, src, size, ..
+            } if self
+                .lazy_view(
+                    cpu,
+                    read_val(*addr, temps),
+                    *size,
+                    Some(read_val(*src, temps)),
+                )
+                .is_some() =>
+            {
+                return None;
+            }
+            _ => {}
+        }
         let access = matches!(op, IrOp::Load { .. } | IrOp::Store { .. });
         if let IrOp::Load { addr, size, .. } | IrOp::Store { addr, size, .. } = op {
             let (tlb, ..) = self.tlb.expect("paged walk");
@@ -3672,15 +3899,17 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
             }
         }
         let address = temps[t + 3];
-        if LANES {
-            if let Some(stop) = self.fused_prove(cpu, address, bytes) {
-                return Fused::Stop(stop);
-            }
-        }
         let value = read_val(src, temps);
-        if let Err(exit) = self.fused_access(cpu, address, bytes, Some(value), fault) {
-            if let Some(stop) = self.failed(&sequence[4], exit, cpu, temps) {
-                return Fused::Stop(stop);
+        if !LANES || self.lazy_view(cpu, address, bytes, Some(value)).is_none() {
+            if LANES {
+                if let Some(stop) = self.fused_prove(cpu, address, bytes) {
+                    return Fused::Stop(stop);
+                }
+            }
+            if let Err(exit) = self.fused_access(cpu, address, bytes, Some(value), fault) {
+                if let Some(stop) = self.failed(&sequence[4], exit, cpu, temps) {
+                    return Fused::Stop(stop);
+                }
             }
         }
         super::write_reg(cpu, crate::Reg::Rsp, temps[t + 2], 4);
@@ -3718,12 +3947,20 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
             }
         }
         let address = temps[t + 2];
-        if LANES {
+        let hit = if LANES {
+            self.lazy_view(cpu, address, bytes, None)
+        } else {
+            None
+        };
+        if LANES && hit.is_none() {
             if let Some(stop) = self.fused_prove(cpu, address, bytes) {
                 return Fused::Stop(stop);
             }
         }
-        match self.fused_access(cpu, address, bytes, None, fault) {
+        match hit
+            .map(Ok)
+            .unwrap_or_else(|| self.fused_access(cpu, address, bytes, None, fault))
+        {
             Ok(value) => temps[t + 3] = value,
             // A device answer completed in place (`device`) leaves the value
             // in its temporary, as the Load arm does.
@@ -4349,25 +4586,41 @@ pub(super) fn execute_shared_string<const ROUTED: bool, const STOP: bool, M: Int
     }
     let src_base = u64::from(selector(cpu, source)) << 4;
     let dst_base = u64::from(cpu.es) << 4;
-    let result = super::string_run_real_bounded::<ROUTED, STOP, _>(
-        cpu,
-        mem,
-        kind,
-        elem,
-        rep,
-        ip,
-        address_bits,
-        src_base,
-        dst_base,
-        exit_word,
-        steps,
-        shadows,
-        retired,
-    );
-    if matches!(result, Some(WalkResult::Fault)) {
-        return Some(shared_string_fault(mem, elem));
+    macro_rules! run {
+        ($mem:expr) => {{
+            let mem = $mem;
+            let result = super::string_run_real_bounded::<ROUTED, STOP, _>(
+                cpu,
+                mem,
+                kind,
+                elem,
+                rep,
+                ip,
+                address_bits,
+                src_base,
+                dst_base,
+                exit_word,
+                steps,
+                shadows,
+                retired,
+            );
+            if matches!(result, Some(WalkResult::Fault)) {
+                Some(shared_string_fault(mem, elem))
+            } else {
+                result
+            }
+        }};
     }
-    result
+    if let Some(result) = cpu.machine_operand_view.token().with(|view| {
+        let viewed = crate::memory::OperandMemory {
+            memory: &mem.0,
+            view,
+        };
+        run!(Access::<ROUTED, 0, _>::new(&viewed))
+    }) {
+        return result;
+    }
+    run!(mem)
 }
 
 #[cold]
@@ -5127,8 +5380,8 @@ where
                 } else {
                     // Same split-RAM atomicity limitation as AtomicRmw below.
                     probe_locked(cpu, mem, linear, *size)?;
-                    let value = read(cpu, mem, linear, *size)?;
-                    write(cpu, mem, linear, *size, update.apply(value, src, *size))?;
+                    let value = read_slow(cpu, mem, linear, *size)?;
+                    write_slow(cpu, mem, linear, *size, update.apply(value, src, *size))?;
                     value
                 }
             };
@@ -5248,7 +5501,7 @@ where
                 {
                     0
                 } else {
-                    read(cpu, mem, linear, *size)?
+                    read_slow(cpu, mem, linear, *size)?
                 };
                 let src = read_val(*src, temps);
                 let updated = match op {
@@ -5260,7 +5513,7 @@ where
                     crate::ir::RmwOp::Xor => value ^ src,
                     crate::ir::RmwOp::Xchg => src,
                 };
-                write(cpu, mem, linear, *size, updated)?;
+                write_slow(cpu, mem, linear, *size, updated)?;
                 temps[*old as usize] = value;
             }
             None

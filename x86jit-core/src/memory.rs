@@ -2179,7 +2179,12 @@ impl Memory {
     }
 
     #[inline(always)]
-    fn note_write_observed(&self, addr: u64, len: usize, observer: &impl InterpreterMemory) {
+    pub(crate) fn note_write_observed(
+        &self,
+        addr: u64,
+        len: usize,
+        observer: &impl InterpreterMemory,
+    ) {
         self.source_barrier.writer_fence();
         let host = (self.host_base() as u64).wrapping_add(addr.wrapping_sub(self.guest_base));
         observer.note_host_block_write(host, addr, len);
@@ -6094,6 +6099,11 @@ pub(crate) trait InterpreterMemory {
     /// [`Self::write_preflighted_contained`].
     const SPLIT: bool = false;
     fn normal(&self) -> &Memory;
+    /// The running block's first bus page, when its provider tracks one.
+    /// A store there can go straight to the observed path.
+    fn running_code_page(&self) -> Option<u64> {
+        None
+    }
     fn note_block_write(&self, _addr: u64, _len: usize) {}
     fn note_host_block_write(&self, _host: u64, _addr: u64, _len: usize) {}
     /// A store made through [`Self::normal`], whose code-page notification
@@ -6278,6 +6288,85 @@ impl RunningViews {
     };
 }
 
+/// Machine-only RAM probes, retaining the underlying provider's observers.
+pub(crate) struct OperandMemory<'a, M> {
+    pub memory: &'a M,
+    pub view: &'a crate::jit_abi::machine::OperandView,
+}
+impl<M: InterpreterMemory> InterpreterMemory for OperandMemory<'_, M> {
+    const SPLIT: bool = M::SPLIT;
+    fn normal(&self) -> &Memory {
+        self.memory.normal()
+    }
+    fn note_block_write(&self, addr: u64, len: usize) {
+        self.memory.note_block_write(addr, len)
+    }
+    fn note_host_block_write(&self, host: u64, addr: u64, len: usize) {
+        self.memory.note_host_block_write(host, addr, len)
+    }
+    fn note_unobserved_write(&self, addr: u64, len: usize) {
+        self.memory.note_unobserved_write(addr, len)
+    }
+    #[inline(always)]
+    fn read<const ROUTED: bool>(&self, addr: u64, size: u8) -> Result<u64, MemTrap> {
+        if let Some(value) = self.view.read_bus::<ROUTED>(self.normal(), addr, size) {
+            return Ok(value);
+        }
+        self.memory.read::<ROUTED>(addr, size)
+    }
+    #[inline(always)]
+    fn write<const ROUTED: bool>(&self, addr: u64, value: u64, size: u8) -> Result<(), MemTrap> {
+        if self
+            .view
+            .write_bus::<ROUTED>(self.memory, addr, value, size)
+            .is_some()
+        {
+            return Ok(());
+        }
+        self.memory.write::<ROUTED>(addr, value, size)
+    }
+    fn write_preflighted<const ROUTED: bool>(
+        &self,
+        addr: u64,
+        value: u64,
+        size: u8,
+    ) -> Result<(), MemTrap> {
+        if self
+            .view
+            .write_bus::<ROUTED>(self.memory, addr, value, size)
+            .is_some()
+        {
+            return Ok(());
+        }
+        self.memory.write_preflighted::<ROUTED>(addr, value, size)
+    }
+    fn write_preflighted_contained<const ROUTED: bool>(
+        &self,
+        addr: u64,
+        value: u64,
+        size: u8,
+    ) -> Result<(), MemTrap> {
+        if self
+            .view
+            .write_bus::<ROUTED>(self.memory, addr, value, size)
+            .is_some()
+        {
+            return Ok(());
+        }
+        self.memory
+            .write_preflighted_contained::<ROUTED>(addr, value, size)
+    }
+    fn probe_write<const ROUTED: bool>(&self, addr: u64, size: u8) -> Result<(), MemTrap> {
+        self.memory.probe_write::<ROUTED>(addr, size)
+    }
+    fn wide_read<const ROUTED: bool>(&self, addr: u64, buf: &mut [u8]) -> Result<(), u64> {
+        self.memory.wide_read::<ROUTED>(addr, buf)
+    }
+    fn wide_write<const ROUTED: bool>(&self, addr: u64, bytes: &[u8]) -> Result<(), u64> {
+        self.memory.wide_write::<ROUTED>(addr, bytes)
+    }
+}
+
 /// The interpreter walk's provider, tracking the running block's bytes
 /// `start..end` (and their host addresses) and, when any alias is declared,
 /// every other declared view of them. Every store the walk makes, through its
@@ -6357,6 +6446,10 @@ impl<const DEVICE: bool> InterpreterMemory for RunningMemory<'_, DEVICE> {
     #[inline(always)]
     fn normal(&self) -> &Memory {
         self.memory
+    }
+    #[inline(always)]
+    fn running_code_page(&self) -> Option<u64> {
+        Some(self.start >> CODE_PAGE_BITS)
     }
     #[inline(always)]
     fn note_block_write(&self, addr: u64, len: usize) {

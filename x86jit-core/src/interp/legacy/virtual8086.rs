@@ -114,6 +114,9 @@ pub(crate) fn execute_block<const ROUTED: bool, const ORDER: u8>(
     task_switch: &mut tasks::SwitchState,
 ) -> Progress {
     let context = ir.legacy_context.expect("V86 context");
+    cpu.machine_operand_view
+        .token()
+        .with(|view| view.prepare_unpaged(cpu, legacy::physical_mask(context.generation)));
     let outcome = execute_instruction::<ROUTED, ORDER, false, true>(
         ir,
         &InstructionView {
@@ -123,7 +126,7 @@ pub(crate) fn execute_block<const ROUTED: bool, const ORDER: u8>(
             proven: false,
         },
         cpu,
-        &LegacyAccess::new(memory, legacy::physical_mask(context.generation)),
+        &LegacyAccess::new(memory, legacy::physical_mask(context.generation)).prepared(),
         scratch.zeroed(ir.temp_count as usize),
         context,
         task_switch,

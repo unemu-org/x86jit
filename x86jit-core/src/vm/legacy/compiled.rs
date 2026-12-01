@@ -901,6 +901,8 @@ const DEMOTION_WINDOW: u64 = 1 << 20;
 
 #[derive(Default)]
 pub(super) struct State {
+    /// Shared by interpreted operands and compiled entries, allocated on first use.
+    pub(super) view: crate::jit_abi::machine::OperandView,
     /// Allocated by the first run that compiles (`begin_run`): a vCPU that
     /// compiles no Machine code allocates nothing for it.
     pub(super) compiling: Option<Box<Compiling>>,
@@ -921,10 +923,9 @@ pub(super) struct Compiling {
     /// first such conflict.
     victims: Option<Box<[Option<Slot>]>>,
     hot_pages: [HotPage; 16],
-    /// The compiled view of the TLB (decision-30 §4), at a stable address
-    /// for `MemCtx::ret_stack` (its Machine meaning), and the mapping its entries were filled from.
-    pub(super) tlb: crate::jit_abi::machine::MachineTlb,
-    mapping: Option<Arc<()>>,
+    /// Inline compiled view, shared with interpreter probes through its owning
+    /// vCPU's OperandView. The cell permits those probes during admission reads.
+    pub(super) tlb: std::cell::UnsafeCell<crate::jit_abi::machine::MachineTlb>,
     fill: Option<Fill>,
     /// The epoch the shadow return ring's continuation slots belong to: a new
     /// epoch discards them (decision-31 §5), as Application's `fast_clear`.
@@ -975,8 +976,7 @@ impl Default for Compiling {
             memo: (0..MEMO).map(|_| None).collect(),
             victims: None,
             hot_pages: [HotPage::default(); 16],
-            tlb: crate::jit_abi::machine::MachineTlb::default(),
-            mapping: None,
+            tlb: std::cell::UnsafeCell::new(crate::jit_abi::machine::MachineTlb::default()),
             fill: None,
             ring_epoch: 0,
             ring_base: crate::legacy::SegmentCache::default(),
@@ -1183,18 +1183,12 @@ impl State {
         mapping: Arc<()>,
     ) {
         let compiling = self.compiling.get_or_insert_with(Box::default);
+        // A census can allocate this state before the first compiling run.
+        self.view.attach(&compiling.tlb);
         // A link is filled only in the run that left it (decision-31 §2.4).
         compiling.fill = None;
         compiling.direct_images.clear();
-        // Regions change only between runs (`Vm::map` takes `&mut Vm`).
-        if compiling
-            .mapping
-            .as_ref()
-            .is_none_or(|current| !Arc::ptr_eq(current, &mapping))
-        {
-            compiling.tlb.flush();
-            compiling.mapping = Some(mapping);
-        }
+        self.view.begin_run(mapping);
         if self
             .lifetime
             .as_ref()
@@ -1205,7 +1199,8 @@ impl State {
         compiling.memo.iter_mut().for_each(|slot| *slot = None);
         compiling.victims = None;
         // Epoch numbers belong to a domain.
-        compiling.tlb.ring.sp = 0;
+        // SAFETY: this vCPU alone accesses its compiled cell.
+        unsafe { &mut *compiling.tlb.get() }.ring.sp = 0;
         compiling.ring_epoch = 0;
         self.participant = Some(lifetime.participant());
         self.lifetime = Some(lifetime);
@@ -1637,9 +1632,7 @@ impl Vcpu {
                 .as_deref()
                 .is_some_and(|c| c.churn.is_some()),
         );
-        std::ptr::from_ref::<crate::jit_abi::machine::MachineTlb>(
-            &state.compiling.as_deref().unwrap().tlb,
-        ) as u64
+        state.compiling.as_deref().unwrap().tlb.get() as u64
     }
 
     /// Decision-27 §2.5: a drained code write dropped shared units while this
@@ -2097,18 +2090,26 @@ impl Vcpu {
             });
         {
             // `begin_run` allocated the share: this run compiles.
-            let state = execution.machine_jit.compiling.as_deref_mut().unwrap();
-            state.tlb.reconcile(
+            // SAFETY: this vCPU alone accesses the cell throughout its run.
+            let tlb = unsafe {
+                &mut *execution
+                    .machine_jit
+                    .compiling
+                    .as_deref()
+                    .unwrap()
+                    .tlb
+                    .get()
+            };
+            tlb.reconcile(
                 self.cpu.legacy.a20_enabled != 0,
                 crate::legacy::physical_mask(context.generation),
                 paged,
             );
             if paged {
                 // `paged_entry` found the paging state.
-                state
-                    .tlb
-                    .sync(&self.cpu, &execution.paging.as_deref().unwrap().tlb);
+                tlb.sync(&self.cpu, &execution.paging.as_deref().unwrap().tlb);
             }
+            let state = execution.machine_jit.compiling.as_deref_mut().unwrap();
             if !state.memo[index]
                 .as_ref()
                 .is_some_and(|slot| std::ptr::eq(slot.ir.as_ptr(), Arc::as_ptr(ir)))
@@ -2238,9 +2239,9 @@ impl Vcpu {
         }
         let Compiling {
             counters,
-            memo,
             direct_images,
             tlb,
+            memo,
             ring_epoch,
             ring_base,
             fill: next_fill,
@@ -2252,6 +2253,8 @@ impl Vcpu {
                 churn: churn_census,
             ..
         } = state;
+        // SAFETY: the compiled call and interpreter probes never overlap.
+        let tlb = unsafe { &mut *tlb.get() };
         // Participation precedes probing or calling any executable pointer
         // (`code_lifetime::ExecutionParticipant`); it lasts through the call.
         let guard = participant
@@ -4029,5 +4032,29 @@ mod fill_tests {
             )
         }))
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod operand_view_tests {
+    use super::*;
+
+    #[test]
+    fn preallocated_compiling_state_shares_the_operand_view() {
+        let mut vm = Vm::new(crate::VmConfig::flat(0x10000));
+        vm.map(0, 0x10000, crate::Prot::RWX, crate::RegionKind::Ram)
+            .unwrap();
+        vm.write_bytes(0x5000, &[17]).unwrap();
+        let mut state = State {
+            compiling: Some(Box::default()),
+            ..State::default()
+        };
+        for _ in 0..2 {
+            state.begin_run(vm.cache.code_lifetime(), vm.mem.mapping_identity());
+            assert_eq!(state.view.read_bus::<false>(&vm.mem, 0x5000, 1), Some(17));
+            let cell = &state.compiling.as_deref().unwrap().tlb;
+            // SAFETY: this test is the sole accessor of the retained cell.
+            assert_eq!(unsafe { &*cell.get() }.entries[5].bus_read_tag, 6);
+        }
     }
 }

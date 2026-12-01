@@ -2385,7 +2385,7 @@ fn walk_ops<
                         size,
                     )
                 } else {
-                    exec_load::<MACHINE, ROUTED, ORDER>(
+                    exec_load::<MACHINE, DIRECT20, ROUTED, ORDER>(
                         cpu,
                         mem,
                         temps,
@@ -2406,15 +2406,51 @@ fn walk_ops<
                 size,
                 ..
             } => {
-                // SDM Vol 3A §5.6 permits reads from write-protected pages;
-                // §7.5 restores pre-instruction state on faults. Expose entry
-                // flags during the write, including a host fault inside mem.write.
-                let result = cpu.flags;
-                cpu.flags = entry_flags;
-                if let Some(r) = exec_store(cpu, mem, temps, cur_addr.get(), addr, src, size) {
-                    return walk_classify_access(r, cur_addr.get(), read_val(*addr, temps), *fault);
+                let address = if MACHINE && !DIRECT20 {
+                    read_val(*addr, temps)
+                } else {
+                    0
+                };
+                if !MACHINE
+                    || DIRECT20
+                    || !try_view_store::<ROUTED, ORDER>(cpu, mem, temps, address, src, *size)
+                {
+                    // SDM Vol 3A §5.6 permits reads from write-protected pages;
+                    // §7.5 restores pre-instruction state on faults. Expose entry
+                    // flags during the write, including a host fault inside mem.write.
+                    let result = cpu.flags;
+                    cpu.flags = entry_flags;
+                    let stored = if MACHINE && !DIRECT20 {
+                        exec_store::<ROUTED, ORDER>(
+                            cpu,
+                            mem,
+                            temps,
+                            cur_addr.get(),
+                            move |_| address,
+                            src,
+                            size,
+                        )
+                    } else {
+                        exec_store_plain::<ROUTED, ORDER>(
+                            cpu,
+                            mem,
+                            temps,
+                            cur_addr.get(),
+                            addr,
+                            src,
+                            size,
+                        )
+                    };
+                    if let Some(r) = stored {
+                        return walk_classify_access(
+                            r,
+                            cur_addr.get(),
+                            read_val(*addr, temps),
+                            *fault,
+                        );
+                    }
+                    cpu.flags = result;
                 }
-                cpu.flags = result;
             }
             IrOp::AtomicRmw {
                 fault,
@@ -9640,13 +9676,17 @@ fn fused_push<const ROUTED: bool, const ORDER: u8, const MACHINE: bool>(
         fused_stack_fault::<MACHINE, ROUTED, ORDER>(exit, ir, cpu, mem, vector, ip)
     })?;
     temps[t + 3] = address;
-    // The `Store` arm: entry flags are visible during the write.
-    let result = cpu.flags;
-    cpu.flags = entry_flags;
-    if let Some(r) = exec_store(cpu, mem, temps, ip, &Val::Imm(address), &src, &bytes) {
-        return Err(walk_classify_access(r, ip, address, fault));
+    if !MACHINE || !try_view_store::<ROUTED, ORDER>(cpu, mem, temps, address, &src, bytes) {
+        // The `Store` arm: entry flags are visible during the write.
+        let result = cpu.flags;
+        cpu.flags = entry_flags;
+        if let Some(r) =
+            exec_store::<ROUTED, ORDER>(cpu, mem, temps, ip, move |_| address, &src, &bytes)
+        {
+            return Err(walk_classify_access(r, ip, address, fault));
+        }
+        cpu.flags = result;
     }
-    cpu.flags = result;
     cpu.write_gpr(RSP, offset, 2);
     Ok(())
 }
@@ -9686,7 +9726,7 @@ fn fused_pop<const RETRY: bool, const ROUTED: bool, const ORDER: u8, const MACHI
     let result = if !MACHINE && RETRY {
         exec_load_retry::<ROUTED, ORDER>(cpu, mem, temps, ip, ir, &dst, &at, &bytes)
     } else {
-        exec_load::<MACHINE, ROUTED, ORDER>(cpu, mem, temps, ip, &dst, &at, &bytes)
+        exec_load::<MACHINE, false, ROUTED, ORDER>(cpu, mem, temps, ip, &dst, &at, &bytes)
     };
     if let Some(r) = result {
         return Err(walk_classify_access(r, ip, address, fault));

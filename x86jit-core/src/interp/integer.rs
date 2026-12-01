@@ -505,7 +505,12 @@ pub(crate) fn exec_get_cond(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn exec_load<const MACHINE: bool, const ROUTED: bool, const ORDER: u8>(
+pub(crate) fn exec_load<
+    const MACHINE: bool,
+    const DIRECT20: bool,
+    const ROUTED: bool,
+    const ORDER: u8,
+>(
     cpu: &mut CpuState,
     mem: &Access<ROUTED, ORDER, impl InterpreterMemory>,
     temps: &mut [u64],
@@ -523,6 +528,19 @@ pub(crate) fn exec_load<const MACHINE: bool, const ROUTED: bool, const ORDER: u8
         if let Some(value) = cpu.mmio_part(cur_addr, a) {
             temps[*dst as usize] = value & mask(*size);
             return None;
+        }
+        if !DIRECT20 {
+            if let Some(value) = cpu
+                .machine_operand_view
+                .token()
+                .with(|view| view.read_bus::<ROUTED>(mem.0.normal(), a, *size))
+                .flatten()
+            {
+                #[cfg(test)]
+                ordering::EVENTS.with(|events| events.borrow_mut().push("read"));
+                temps[*dst as usize] = value;
+                return None;
+            }
         }
         match mem.read(a, *size) {
             Ok(value) => temps[*dst as usize] = value,
@@ -577,7 +595,7 @@ pub(crate) fn exec_load_retry<const ROUTED: bool, const ORDER: u8>(
     size: &u8,
 ) -> Option<InterpResult> {
     if ir.mode == crate::CpuMode::Real16 && super::legacy::unified_read_retry(&ir.ops, cur_addr) {
-        return exec_load::<true, ROUTED, ORDER>(cpu, mem, temps, cur_addr, dst, addr, size);
+        return exec_load::<true, false, ROUTED, ORDER>(cpu, mem, temps, cur_addr, dst, addr, size);
     }
     let _ordering = ordering::Barrier::<ORDER>::new(Some(ordering::Direction::Read), false);
     let mem = mem.unordered();
@@ -677,8 +695,57 @@ fn record_bound_answer(cpu: &mut CpuState, ir: &IrBlock, cur_addr: u64, key: u64
     cpu.record_mmio_part(cur_addr, key, value);
 }
 
+/// A complete, non-routed RAM store. The view proof precedes the ordering
+/// guard; a miss makes no transfer and leaves the original fault path to run.
+#[inline(always)]
+pub(crate) fn try_view_store<const ROUTED: bool, const ORDER: u8>(
+    cpu: &CpuState,
+    mem: &Access<ROUTED, ORDER, impl InterpreterMemory>,
+    temps: &[u64],
+    address: u64,
+    src: &Val,
+    size: u8,
+) -> bool {
+    if mem.0.running_code_page() == Some(address >> crate::memory::CODE_PAGE_BITS) {
+        return false;
+    }
+    store_through_view(cpu, mem, temps, address, src, size)
+}
+
+#[inline(never)]
+fn store_through_view<const ROUTED: bool, const ORDER: u8>(
+    cpu: &CpuState,
+    mem: &Access<ROUTED, ORDER, impl InterpreterMemory>,
+    temps: &[u64],
+    address: u64,
+    src: &Val,
+    size: u8,
+) -> bool {
+    let Some((host, bus)) = cpu
+        .machine_operand_view
+        .token()
+        .with(|view| view.bus_entry::<ROUTED>(mem.0.normal(), address, size, true))
+        .flatten()
+    else {
+        return false;
+    };
+    let _ordering = ordering::Barrier::<ORDER>::new(Some(ordering::Direction::Write), false);
+    // SAFETY: the view proves the whole operand in one writable, non-code RAM
+    // frame, with host-fault routing disabled for this transfer.
+    unsafe {
+        crate::memory::atomic_store_le(host as *mut u8, read_val(*src, temps), size);
+    }
+    #[cfg(test)]
+    ordering::EVENTS.with(|events| events.borrow_mut().push("write"));
+    mem.0
+        .normal()
+        .note_write_observed(bus, usize::from(size), &mem.0);
+    true
+}
+
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn exec_store<const ROUTED: bool, const ORDER: u8>(
+pub(crate) fn exec_store_plain<const ROUTED: bool, const ORDER: u8>(
     cpu: &mut CpuState,
     mem: &Access<ROUTED, ORDER, impl InterpreterMemory>,
     temps: &mut [u64],
@@ -687,9 +754,30 @@ pub(crate) fn exec_store<const ROUTED: bool, const ORDER: u8>(
     src: &Val,
     size: &u8,
 ) -> Option<InterpResult> {
+    exec_store(
+        cpu,
+        mem,
+        temps,
+        cur_addr,
+        move |temps| read_val(*addr, temps),
+        src,
+        size,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exec_store<const ROUTED: bool, const ORDER: u8>(
+    cpu: &mut CpuState,
+    mem: &Access<ROUTED, ORDER, impl InterpreterMemory>,
+    temps: &mut [u64],
+    cur_addr: u64,
+    address: impl FnOnce(&[u64]) -> u64,
+    src: &Val,
+    size: &u8,
+) -> Option<InterpResult> {
     let _ordering = ordering::Barrier::<ORDER>::new(Some(ordering::Direction::Write), false);
     let mem = mem.unordered();
-    let a = read_val(*addr, &*temps);
+    let a = address(temps);
     let v = read_val(*src, &*temps);
     if let Err(t) = mem.write(a, v, *size) {
         // Resume after an MMIO write (§5.2): the block re-executes from
@@ -1510,4 +1598,51 @@ pub(crate) fn exec_bcd(cpu: &mut CpuState, cur_addr: u64, kind: &BcdKind) -> Opt
         }
     }
     None
+}
+
+#[cfg(test)]
+mod operand_view_tests {
+    use super::*;
+
+    #[test]
+    fn direct20_loads_do_not_probe_an_attached_view() {
+        use crate::jit_abi::machine::{operand_view_hits_for_test, OperandScope, OperandView};
+        let mut vm = crate::Vm::new(crate::VmConfig::flat(0x10000));
+        vm.map(0, 0x10000, crate::Prot::RWX, crate::RegionKind::Ram)
+            .unwrap();
+        vm.write_bytes(0x5000, &0x1234_5678_9abc_def0_u64.to_le_bytes())
+            .unwrap();
+        let view = OperandView::default();
+        let mut cpu = CpuState::default();
+        // SAFETY: this test retains the CPU and view until the scope clears the handle.
+        let _scope = unsafe { OperandScope::enter(std::ptr::addr_of_mut!(cpu), &view) };
+        let memory = Access::<false, 0>::new(&vm.mem);
+        let mut temps = [0];
+        for size in [1, 2, 4, 8] {
+            let before = operand_view_hits_for_test();
+            assert!(exec_load::<true, true, false, 0>(
+                &mut cpu,
+                memory,
+                &mut temps,
+                0,
+                &0,
+                &Val::Imm(0x5000),
+                &size,
+            )
+            .is_none());
+            assert_eq!(temps[0], 0x1234_5678_9abc_def0 & mask(size));
+            assert_eq!(operand_view_hits_for_test(), before);
+            assert!(exec_load::<true, false, false, 0>(
+                &mut cpu,
+                memory,
+                &mut temps,
+                0,
+                &0,
+                &Val::Imm(0x5000),
+                &size,
+            )
+            .is_none());
+            assert_eq!(operand_view_hits_for_test(), before + 1);
+        }
+    }
 }

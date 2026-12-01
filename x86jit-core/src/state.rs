@@ -534,6 +534,9 @@ pub struct CpuState {
     pub numeric_error_route: NumericErrorRoute,
     /// Checkpointed notification and board-interlock state; ES remains the source.
     pub external_numeric_error: ExternalNumericErrorState,
+    /// Transient Machine operand view; appended for compiled ABI stability.
+    #[doc(hidden)]
+    pub machine_operand_view: crate::jit_abi::machine::OperandViewHandle,
 }
 
 /// Numeric-error wiring for supported Machine I80286/I80386 contexts.
@@ -806,6 +809,7 @@ impl Default for CpuState {
             machine_flags_mask: 0,
             numeric_error_route: NumericErrorRoute::Internal,
             external_numeric_error: ExternalNumericErrorState::default(),
+            machine_operand_view: Default::default(),
         }
     }
 }

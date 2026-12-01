@@ -74,8 +74,8 @@ REVIEWED_ENTRY_POINTS = {
     # Decisions 29-30 (J1, J2): the compiled Machine helpers and classifier,
     # called only from compiled Machine blocks. Decision-32 (J3+J4): the
     # compiled TLB view is a subset of the paged interpreter's TLB, synced
-    # and filled from it, and the paged miss helper reads it; only compiled
-    # Machine blocks of paged Flat32 code reach them.
+    # and filled from it. Machine interpreter operands share that view;
+    # Application providers carry no view.
     "x86jit-core/src/jit_abi/machine.rs": {
         "interp::legacy::machine_jit", "interp::legacy::paging",
     },

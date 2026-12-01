@@ -78,6 +78,21 @@ pub struct FastEntry {
     /// CPL-3 stores may go to this page inline: with paging, U and W set in
     /// both levels and PTE.D set.
     pub user_write_tag: u32,
+    /// Identity bus coordinates for shared interpreter walks. Appended in
+    /// the existing padding: compiled entry offsets and stride stay fixed.
+    pub bus_read_tag: u32,
+    pub bus_write_tag: u32,
+}
+
+impl FastEntry {
+    #[inline(always)]
+    fn code_tagged(&self) -> bool {
+        debug_assert_ne!(self.tag_word, 0);
+        // SAFETY: only called after a write-tag hit. The fill retained the
+        // backing's live tag word, and mapping changes clear its entries.
+        let word = unsafe { &*(self.tag_word as *const AtomicU64) };
+        word.load(Ordering::Relaxed) & (1u64 << self.tag_bit) != 0
+    }
 }
 
 /// Slots of the view: direct-mapped on the linear page's low bits.
@@ -112,10 +127,10 @@ pub fn tag_offsets(cpl: u8) -> (i32, i32) {
 ///
 /// With paging on it is a subset of the vCPU's interpreter TLB
 /// (`interp::legacy::paging::Tlb`): every valid entry equals a current entry
-/// there, with that entry's frame, rights and D bit. Only the miss helper
-/// fills it, and only from a TLB hit; compiled code never walks. The TLB
+/// there, with that entry's frame, rights and D bit. The access miss helpers
+/// fill it only from a TLB hit; compiled code never walks. The TLB
 /// logs the pages each of its mutations touches, and every compiled entry
-/// clears those slots before the call (`sync`), so the view never holds a
+/// and every interpreted probe clear those slots (`sync`), so the view never holds a
 /// translation the TLB has dropped while compiled code can read it.
 ///
 /// Code-tag words are read live, so a page tagged after the fill is seen by
@@ -141,6 +156,9 @@ pub struct MachineTlb {
     /// string singleton is the one unit whose steps are not its instruction
     /// count; no chain enters one (`compiled::fill_slot`).
     pub(crate) budget: u64,
+    sync_context: Option<(u32, u32, u8, u32)>,
+    // A pending mutation log is visible without borrowing its TLB.
+    sync_signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// Byte offset of [`MachineTlb::ring`], for generated code.
@@ -156,6 +174,8 @@ impl Default for MachineTlb {
             mask: 0,
             source: 0,
             budget: 0,
+            sync_context: None,
+            sync_signal: None,
         }
     }
 }
@@ -174,6 +194,8 @@ impl MachineTlb {
             self.mask = mask;
             self.paged = paged;
             self.source = 0;
+            self.sync_context = None;
+            self.sync_signal = None;
         }
     }
 
@@ -182,7 +204,7 @@ impl MachineTlb {
         self.entries = [FastEntry::default(); TLB_SLOTS];
     }
 
-    /// With paging on, before a compiled entry: clear the slots of every
+    /// With paging on, before a compiled entry or interpreted probe: clear the slots of every
     /// page the TLB changed since the last sync (decision-32 §3 rule 2), and
     /// name the TLB the miss helper fills from. Clearing is always safe:
     /// the view is a subset of the TLB, not a copy of it. The TLB is first
@@ -192,8 +214,27 @@ impl MachineTlb {
     #[inline(always)]
     pub(crate) fn sync(&mut self, cpu: &CpuState, tlb: &PagedTlb) {
         debug_assert!(self.paged);
-        self.source = std::ptr::from_ref(tlb) as usize;
+        let context = crate::interp::legacy::paging::translation_context(cpu);
+        let source = std::ptr::from_ref(tlb) as usize;
+        if self.source == source
+            && self.sync_context == Some(context)
+            && self
+                .sync_signal
+                .as_ref()
+                .is_some_and(|s| !s.load(Ordering::Relaxed))
+        {
+            return;
+        }
+        if self.source != source {
+            self.flush();
+            self.sync_signal = None;
+        }
+        self.source = source;
+        self.sync_context = Some(context);
         let mut tlb = tlb.borrow_mut();
+        if self.sync_signal.is_none() {
+            self.sync_signal = Some(tlb.view_signal());
+        }
         tlb.reconcile(cpu);
         if !tlb.view_log_empty() {
             self.clear_logged(&mut tlb);
@@ -218,12 +259,16 @@ impl MachineTlb {
     #[cold]
     #[inline(never)]
     fn fill(&mut self, cpu: &CpuState, memory: &crate::Memory, mask: u32, linear: u32) {
-        if self.paged || self.mask != mask || self.a20 != (cpu.legacy.a20_enabled != 0) {
+        self.fill_unpaged(cpu.legacy.a20_enabled != 0, memory, mask, linear);
+    }
+
+    fn fill_unpaged(&mut self, a20: bool, memory: &crate::Memory, mask: u32, linear: u32) {
+        if self.paged || self.mask != mask || self.a20 != a20 {
             return;
         }
         let page = linear >> 12;
         let base = u64::from(page) << 12;
-        let (frame, _) = crate::legacy::physical_span(cpu, mask, base, 1);
+        let (frame, _) = crate::legacy::physical_span_with_gate(a20, mask, base, 1);
         let slot = &mut self.entries[page as usize % TLB_SLOTS];
         let Some((host, writable)) = memory.fast_frame(frame) else {
             return;
@@ -244,6 +289,8 @@ impl MachineTlb {
             tag_bit: tag.map_or(0, |(_, bit)| bit),
             user_read_tag: page + 1,
             user_write_tag: write,
+            bus_read_tag: if frame == base { page + 1 } else { 0 },
+            bus_write_tag: if frame == base { write } else { 0 },
         };
     }
 
@@ -262,8 +309,19 @@ impl MachineTlb {
         // SAFETY: `sync` set it at this compiled entry from the vCPU's live
         // paging state, which outlives the compiled call.
         let cell = unsafe { &*(self.source as *const PagedTlb) };
-        let tlb = cell.borrow();
-        let Some(rights) = crate::interp::legacy::paging::view_rights(cpu, &tlb, linear) else {
+        self.fill_from(cpu, memory, &cell.borrow(), linear);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn fill_from(
+        &mut self,
+        cpu: &CpuState,
+        memory: &crate::Memory,
+        tlb: &crate::interp::legacy::paging::Tlb,
+        linear: u32,
+    ) {
+        let Some(rights) = crate::interp::legacy::paging::view_rights(cpu, tlb, linear) else {
             return;
         };
         let page = linear >> 12;
@@ -284,9 +342,11 @@ impl MachineTlb {
             tag_bit: tag.map_or(0, |(_, bit)| bit),
             user_read_tag: tag_of(rights.user_read),
             user_write_tag: tag_of(writes && rights.user_write),
+            bus_read_tag: 0,
+            bus_write_tag: 0,
         };
         #[cfg(debug_assertions)]
-        self.assert_subset(cpu, &tlb);
+        self.assert_subset(cpu, tlb);
     }
 
     /// Decision-32 §3: every valid entry equals a current TLB entry, with
@@ -313,6 +373,506 @@ impl MachineTlb {
             assert!(entry.user_write_tag == 0 || rights.user_write, "{page:#x}");
         }
     }
+}
+
+/// Transient dispatcher storage, excluded from cloned architectural images.
+#[repr(transparent)]
+#[derive(Default)]
+pub struct OperandViewHandle(usize);
+impl Clone for OperandViewHandle {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+impl std::fmt::Debug for OperandViewHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OperandViewHandle")
+    }
+}
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OperandViewToken(usize);
+impl OperandViewHandle {
+    #[inline(always)]
+    pub(crate) fn clear(&mut self) {
+        self.0 = 0;
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_active(&self) -> bool {
+        self.0 != 0
+    }
+
+    /// # Safety
+    /// The view stays fixed until this handle is cleared. The owning dispatch
+    /// guard clears it on every return and unwind from the exclusive run.
+    #[inline(always)]
+    pub(crate) unsafe fn publish(&mut self, view: *const OperandView) {
+        debug_assert!(self.0 == 0 || self.0 == view as usize);
+        self.0 = view as usize;
+    }
+
+    pub(crate) fn token(&self) -> OperandViewToken {
+        OperandViewToken(self.0)
+    }
+}
+impl OperandViewToken {
+    #[inline(always)]
+    pub(crate) fn with<R>(self, run: impl for<'a> FnOnce(&'a OperandView) -> R) -> Option<R> {
+        if self.0 == 0 {
+            return None;
+        }
+        // SAFETY: tokens originate in the dispatcher scope below and remain
+        // in that run's private adapters. The callback cannot return a borrow.
+        Some(run(unsafe { &*(self.0 as *const OperandView) }))
+    }
+}
+
+pub(crate) struct OperandScope {
+    cpu: std::ptr::NonNull<CpuState>,
+}
+impl OperandScope {
+    /// # Safety
+    /// Both pointers stay at these addresses until the dispatcher returns;
+    /// its private execution storage retains the view throughout that call.
+    /// No other scope for this CPU is active.
+    #[inline(always)]
+    pub(crate) unsafe fn enter(cpu: *mut CpuState, view: *const OperandView) -> Self {
+        // SAFETY: the dispatcher's pointers, as required above.
+        let handle = unsafe { std::ptr::addr_of_mut!((*cpu).machine_operand_view.0) };
+        // SAFETY: this scope alone publishes the transient handle.
+        unsafe {
+            debug_assert_eq!(*handle, 0);
+            *handle = view as usize;
+        }
+        // SAFETY: the live CPU pointer required by this scope is non-null.
+        Self {
+            cpu: unsafe { std::ptr::NonNull::new_unchecked(cpu) },
+        }
+    }
+}
+impl Drop for OperandScope {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // SAFETY: the dispatcher retains its CPU until this guard is dropped.
+        unsafe {
+            (*self.cpu.as_ptr()).machine_operand_view.0 = 0;
+        }
+    }
+}
+
+/// Per-vCPU view storage. No allocation until an operand or compiled entry uses it.
+#[derive(Default)]
+pub(crate) struct OperandView {
+    inner: std::cell::UnsafeCell<OperandStorage>,
+    mapping: Option<std::sync::Arc<()>>,
+}
+
+#[derive(Default)]
+struct OperandStorage {
+    active: usize,
+    owned: Option<Box<MachineTlb>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+impl OperandView {
+    pub(crate) fn begin_run(&mut self, mapping: std::sync::Arc<()>) {
+        if self
+            .mapping
+            .as_ref()
+            .is_none_or(|old| !std::sync::Arc::ptr_eq(old, &mapping))
+        {
+            let storage = self.inner.get_mut();
+            if storage.active != 0 {
+                // SAFETY: active names the owning box or the attached compiled
+                // cell, both retained by this vCPU's execution storage.
+                unsafe { &mut *(storage.active as *mut MachineTlb) }.flush();
+            }
+            self.mapping = Some(mapping);
+        }
+    }
+
+    /// Avoid cloning a mapping identity on every interpreted run. An unused
+    /// view has no addresses to invalidate; its first following run clears it.
+    #[inline(always)]
+    pub(crate) fn begin_memory(&mut self, memory: &crate::Memory) {
+        if self.inner.get_mut().active == 0
+            || self
+                .mapping
+                .as_ref()
+                .is_some_and(|id| memory.is_mapping_identity(id))
+        {
+            return;
+        }
+        self.begin_run(memory.mapping_identity());
+    }
+
+    /// Transfer the interpreted allocation into a stable compiled cell. This
+    /// happens before the run's first operand; no cell reference is active.
+    pub(crate) fn attach(&mut self, compiled: &std::cell::UnsafeCell<MachineTlb>) {
+        let storage = self.inner.get_mut();
+        if storage.active == compiled.get() as usize {
+            return;
+        }
+        debug_assert!(storage.active == 0 || storage.owned.is_some());
+        if let Some(owned) = storage.owned.take() {
+            // SAFETY: attachment precedes the run, with this vCPU as sole owner.
+            unsafe {
+                *compiled.get() = *owned;
+            }
+        }
+        storage.active = compiled.get() as usize;
+    }
+
+    #[inline(always)]
+    pub(crate) fn prepare_unpaged(&self, cpu: &CpuState, mask: u32) {
+        // Compiled paged helpers also use physical LegacyAccess adapters.
+        // They must retain the linear view and its source for later helpers.
+        if cpu.legacy.cr0 & PAGING != 0 {
+            return;
+        }
+        // SAFETY: this vCPU alone accesses its view; the borrow ends before
+        // any backing callback or compiled call can run.
+        let storage = unsafe { &mut *self.inner.get() };
+        if storage.active != 0 {
+            // SAFETY: the active cell is retained by this vCPU's owner.
+            unsafe { &mut *(storage.active as *mut MachineTlb) }.reconcile(
+                cpu.legacy.a20_enabled != 0,
+                mask,
+                false,
+            );
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn allocate(
+        storage: &mut OperandStorage,
+        a20: bool,
+        mask: u32,
+        paged: bool,
+    ) -> &mut MachineTlb {
+        let mut view = Box::<MachineTlb>::default();
+        #[cfg(any(test, feature = "test-hooks"))]
+        VIEW_ALLOCATIONS.with(|n| n.set(n.get() + 1));
+        view.reconcile(a20, mask, paged);
+        storage.active = std::ptr::from_mut(&mut *view) as usize;
+        storage.owned.insert(view)
+    }
+
+    #[inline(always)]
+    fn entry<const ROUTED: bool>(
+        &self,
+        cpu: &CpuState,
+        memory: &crate::Memory,
+        tlb: Option<&PagedTlb>,
+        mask: u32,
+        linear: u64,
+        size: u8,
+        write: bool,
+        supervisor: bool,
+        reconciled: bool,
+    ) -> Option<(u64, u64)> {
+        debug_assert!((1..=8).contains(&size));
+        if ROUTED
+            || linear > u64::from(u32::MAX)
+            || (linear & 0xfff) + u64::from(size) > 0x1000
+            || view_off()
+        {
+            return None;
+        }
+        // A replay retains its saved device transfers after a mapping change.
+        if cpu.mmio_parts_len != 0 || (tlb.is_none() && cpu.legacy.cr0 & PAGING != 0) {
+            return None;
+        }
+        // SAFETY: view access is confined to the owning vCPU's thread. No
+        // reference escapes this probe, which invokes no backing callbacks.
+        let storage = unsafe { &mut *self.inner.get() };
+        let paged = tlb.is_some();
+        let view = if storage.active == 0 {
+            Self::allocate(storage, cpu.legacy.a20_enabled != 0, mask, paged)
+        } else {
+            // SAFETY: the owner retains the active interpreted or compiled cell.
+            unsafe { &mut *(storage.active as *mut MachineTlb) }
+        };
+        let supervisor = !paged || supervisor;
+        if let Some(tlb) = tlb {
+            view.reconcile(cpu.legacy.a20_enabled != 0, mask, true);
+            // A TLB lane already reconciled the CPU context at begin_lane.
+            // Its mutations still require synchronization before each probe.
+            if !reconciled
+                || view.source != std::ptr::from_ref(tlb) as usize
+                || view
+                    .sync_signal
+                    .as_ref()
+                    .is_none_or(|signal| signal.load(Ordering::Relaxed))
+            {
+                view.sync(cpu, tlb);
+            }
+        }
+        let index = (linear >> 12) as usize % TLB_SLOTS;
+        let tag = (linear >> 12) as u32 + 1;
+        let permits = |e: &FastEntry| match (supervisor, write) {
+            (true, false) => e.read_tag,
+            (true, true) => e.write_tag,
+            (false, false) => e.user_read_tag,
+            (false, true) => e.user_write_tag,
+        } == tag;
+        if !permits(&view.entries[index]) {
+            if let Some(tlb) = tlb {
+                view.fill_from(cpu, memory, &tlb.borrow(), linear as u32);
+            } else {
+                view.fill(cpu, memory, mask, linear as u32);
+            }
+        }
+        let entry = view.entries[index];
+        if !permits(&entry) || (write && entry.code_tagged()) {
+            return None;
+        }
+        count_view_hit();
+        Some((
+            entry.addend.wrapping_add(linear),
+            (u64::from(entry.frame) << 12) | (linear & 0xfff),
+        ))
+    }
+
+    #[inline(always)]
+    pub(crate) fn read<const ROUTED: bool, const ORDER: u8>(
+        &self,
+        cpu: &CpuState,
+        memory: &crate::Memory,
+        tlb: Option<&PagedTlb>,
+        mask: u32,
+        linear: u64,
+        size: u8,
+        supervisor: bool,
+        reconciled: bool,
+    ) -> Option<u64> {
+        self.read_proven::<ROUTED, ORDER>(
+            cpu, memory, tlb, mask, linear, size, supervisor, false, reconciled,
+        )
+        .map(|(value, _)| value)
+    }
+
+    #[inline(always)]
+    pub(crate) fn read_proven<const ROUTED: bool, const ORDER: u8>(
+        &self,
+        cpu: &CpuState,
+        memory: &crate::Memory,
+        tlb: Option<&PagedTlb>,
+        mask: u32,
+        linear: u64,
+        size: u8,
+        supervisor: bool,
+        write: bool,
+        reconciled: bool,
+    ) -> Option<(u64, u64)> {
+        let (host, bus) = self.entry::<ROUTED>(
+            cpu, memory, tlb, mask, linear, size, write, supervisor, reconciled,
+        )?;
+        let _ordering = crate::interp::ordering::Barrier::<ORDER>::new(
+            Some(crate::interp::ordering::Direction::Read),
+            false,
+        );
+        // SAFETY: the synchronized view proves the whole operand lies in a
+        // retained backing frame; mappings cannot change during this borrow.
+        let value = unsafe { crate::memory::atomic_load_le(host as *const u8, size) };
+        #[cfg(test)]
+        crate::interp::ordering::EVENTS.with(|events| events.borrow_mut().push("read"));
+        Some((value, bus))
+    }
+
+    #[inline(always)]
+    pub(crate) fn write<const ROUTED: bool, const ORDER: u8>(
+        &self,
+        cpu: &CpuState,
+        memory: &crate::Memory,
+        tlb: Option<&PagedTlb>,
+        mask: u32,
+        linear: u64,
+        size: u8,
+        value: u64,
+        supervisor: bool,
+        reconciled: bool,
+    ) -> Option<u64> {
+        let (host, bus) = self.entry::<ROUTED>(
+            cpu, memory, tlb, mask, linear, size, true, supervisor, reconciled,
+        )?;
+        let _ordering = crate::interp::ordering::Barrier::<ORDER>::new(
+            Some(crate::interp::ordering::Direction::Write),
+            false,
+        );
+        // SAFETY: as for read, with a write tag and no registered code.
+        unsafe { crate::memory::atomic_store_le(host as *mut u8, value, size) };
+        #[cfg(test)]
+        crate::interp::ordering::EVENTS.with(|events| events.borrow_mut().push("write"));
+        memory.note_write_observed(bus, usize::from(size), memory);
+        Some(bus)
+    }
+
+    #[inline(always)]
+    pub(crate) fn bus_entry<const ROUTED: bool>(
+        &self,
+        memory: &crate::Memory,
+        bus: u64,
+        size: u8,
+        write: bool,
+    ) -> Option<(u64, u64)> {
+        debug_assert!((1..=8).contains(&size));
+        if ROUTED
+            || bus > u64::from(u32::MAX)
+            || (bus & 0xfff) + u64::from(size) > 0x1000
+            || view_off()
+        {
+            return None;
+        }
+        // SAFETY: as for entry; the vCPU is the view's sole accessor.
+        let storage = unsafe { &mut *self.inner.get() };
+        let view = if storage.active == 0 {
+            Self::allocate(storage, true, u32::MAX, false)
+        } else {
+            // SAFETY: the owner retains the active interpreted or compiled cell.
+            unsafe { &mut *(storage.active as *mut MachineTlb) }
+        };
+        let index = (bus >> 12) as usize % TLB_SLOTS;
+        let tag = (bus >> 12) as u32 + 1;
+        if (if write {
+            view.entries[index].bus_write_tag
+        } else {
+            view.entries[index].bus_read_tag
+        }) != tag
+        {
+            // Keep the linear view's key. Only pages whose gated frame
+            // equals their linear page receive bus-coordinate tags.
+            if view.paged {
+                return None;
+            }
+            // An attached compiled cell starts without an access key.
+            if view.mask == 0 {
+                view.reconcile(true, u32::MAX, false);
+            }
+            view.fill_unpaged(view.a20, memory, view.mask, bus as u32);
+        }
+        let e = view.entries[index];
+        if (if write {
+            e.bus_write_tag
+        } else {
+            e.bus_read_tag
+        }) != tag
+            || (write && e.code_tagged())
+        {
+            return None;
+        }
+        count_view_hit();
+        // A bus tag proves this page maps to its own bus frame.
+        count_operand_lane(OperandViewLane::Bus);
+        Some((e.addend.wrapping_add(bus), bus))
+    }
+
+    #[inline(always)]
+    pub(crate) fn read_bus<const ROUTED: bool>(
+        &self,
+        memory: &crate::Memory,
+        bus: u64,
+        size: u8,
+    ) -> Option<u64> {
+        let (host, _) = self.bus_entry::<ROUTED>(memory, bus, size, false)?;
+        // SAFETY: the synchronized identity view covers the whole operand.
+        Some(unsafe { crate::memory::atomic_load_le(host as *const u8, size) })
+    }
+
+    #[inline(always)]
+    pub(crate) fn write_bus<const ROUTED: bool>(
+        &self,
+        provider: &impl crate::memory::InterpreterMemory,
+        bus: u64,
+        value: u64,
+        size: u8,
+    ) -> Option<()> {
+        let memory = provider.normal();
+        let (host, bus) = self.bus_entry::<ROUTED>(memory, bus, size, true)?;
+        // SAFETY: the identity view grants the whole operand a RAM write.
+        unsafe { crate::memory::atomic_store_le(host as *mut u8, value, size) };
+        memory.note_write_observed(bus, usize::from(size), provider);
+        Some(())
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static VIEW_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static VIEW_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static VIEW_ALLOCATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+#[inline(always)]
+fn view_off() -> bool {
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        VIEW_OFF.with(std::cell::Cell::get)
+    }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    {
+        false
+    }
+}
+#[inline(always)]
+fn count_view_hit() {
+    #[cfg(any(test, feature = "test-hooks"))]
+    VIEW_HITS.with(|n| n.set(n.get() + 1));
+}
+/// Interpreter view allocations on this thread, for unused-view witnesses.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn operand_view_allocations_for_test() -> u64 {
+    VIEW_ALLOCATIONS.with(std::cell::Cell::get)
+}
+
+/// Run the interpreter with view probes disabled, on the calling thread only.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn without_operand_view_for_test<R>(run: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            VIEW_OFF.with(|off| off.set(self.0));
+        }
+    }
+    let _restore = Restore(VIEW_OFF.with(|off| off.replace(true)));
+    run()
+}
+/// Successful interpreter view probes on the calling thread.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn operand_view_hits_for_test() -> u64 {
+    VIEW_HITS.with(std::cell::Cell::get)
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum OperandViewLane {
+    Bus,
+    Unpaged,
+    Lazy,
+    Fast,
+    Tlb,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static VIEW_LANES: std::cell::Cell<[u64; 5]> = const { std::cell::Cell::new([0; 5]) };
+}
+
+#[inline(always)]
+pub(crate) fn count_operand_lane(lane: OperandViewLane) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    VIEW_LANES.with(|counts| {
+        let mut values = counts.get();
+        values[lane as usize] += 1;
+        counts.set(values);
+    });
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let _ = lane;
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn operand_view_lane_hits_for_test(lane: OperandViewLane) -> u64 {
+    VIEW_LANES.with(|counts| counts.get()[lane as usize])
 }
 
 /// Whether a J1 compiled block lowers this op itself.
@@ -1271,6 +1831,84 @@ mod tests {
     use super::*;
     use std::mem::{align_of, offset_of, size_of};
 
+    #[test]
+    fn operand_view_bus_misses_preserve_gated_entries() {
+        let mut vm = crate::Vm::new(crate::VmConfig::flat(0x10000));
+        vm.map(0, 0x10000, crate::Prot::RWX, crate::RegionKind::Ram)
+            .unwrap();
+        for (a20, mask) in [
+            (true, 0xffffff),
+            (false, 0xffffff),
+            (false, u32::MAX),
+            (true, u32::MAX),
+        ] {
+            let mut view = OperandView::default();
+            let mut cpu = CpuState::default();
+            cpu.legacy.a20_enabled = u8::from(a20);
+            assert_eq!(
+                view.read::<false, 0>(&cpu, &vm.mem, None, mask, 0x5000, 2, true, false),
+                Some(0)
+            );
+            assert_eq!(view.read_bus::<false>(&vm.mem, 0x6000, 2), Some(0));
+            let pointer = view.inner.get_mut().active as *const MachineTlb;
+            // SAFETY: this test is the sole accessor of the retained allocation.
+            let table = unsafe { &*pointer };
+            assert_eq!((table.a20, table.mask, table.paged), (a20, mask, false));
+            assert_eq!(
+                table.entries[5].read_tag, 6,
+                "bus miss discarded a gated entry"
+            );
+        }
+    }
+
+    #[test]
+    fn operand_view_attaches_without_losing_warm_entries() {
+        let mut vm = crate::Vm::new(crate::VmConfig::flat(0x10000));
+        vm.map(0, 0x10000, crate::Prot::RWX, crate::RegionKind::Ram)
+            .unwrap();
+        vm.write_bytes(0x5000, &[17]).unwrap();
+        let mut view = OperandView::default();
+        assert_eq!(view.read_bus::<false>(&vm.mem, 0x5000, 1), Some(17));
+        let compiled = Box::new(std::cell::UnsafeCell::new(MachineTlb::default()));
+        view.attach(&compiled);
+        assert!(view.inner.get_mut().owned.is_none());
+        assert_eq!(view.inner.get_mut().active, compiled.get() as usize);
+        // SAFETY: this test is the sole owner of the attached cell.
+        assert_eq!(unsafe { &*compiled.get() }.entries[5].bus_read_tag, 6);
+        assert!(view.write_bus::<false>(&vm.mem, 0x5000, 23, 1).is_some());
+        assert_eq!(view.read_bus::<false>(&vm.mem, 0x5000, 1), Some(23));
+        view.begin_memory(&vm.mem);
+        // The first following run names its mapping and clears that same cell.
+        // SAFETY: the test still owns it exclusively.
+        assert_eq!(unsafe { &*compiled.get() }.entries[5].bus_read_tag, 0);
+        assert_eq!(view.read_bus::<false>(&vm.mem, 0x5000, 1), Some(23));
+    }
+
+    #[test]
+    fn operand_scope_drops_and_clones_clear_the_handle() {
+        let mut cpu = CpuState::default();
+        let view = OperandView::default();
+        {
+            // SAFETY: both locals outlive the scope and stay at these addresses.
+            let _scope = unsafe { OperandScope::enter(std::ptr::addr_of_mut!(cpu), &view) };
+            assert!(cpu.machine_operand_view.token().with(|_| ()).is_some());
+            assert!(cpu
+                .clone()
+                .machine_operand_view
+                .token()
+                .with(|_| ())
+                .is_none());
+        }
+        assert!(cpu.machine_operand_view.token().with(|_| ()).is_none());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: as above; unwinding drops the scope before either local.
+            let _scope = unsafe { OperandScope::enter(std::ptr::addr_of_mut!(cpu), &view) };
+            panic!("scope unwind witness");
+        }));
+        assert!(result.is_err());
+        assert!(cpu.machine_operand_view.token().with(|_| ()).is_none());
+    }
+
     /// Generated code reads `FastEntry` fields at these offsets and indexes the
     /// view with `ENTRY_SHIFT` (decision-30 §4).
     #[test]
@@ -1280,6 +1918,8 @@ mod tests {
         assert_eq!(offset_of!(FastEntry, read_tag) as i32, ENTRY_READ_TAG);
         assert_eq!(offset_of!(FastEntry, write_tag) as i32, ENTRY_WRITE_TAG);
         assert_eq!(offset_of!(FastEntry, addend) as i32, ENTRY_ADDEND);
+        assert_eq!(offset_of!(FastEntry, bus_read_tag), 40);
+        assert_eq!(offset_of!(FastEntry, bus_write_tag), 44);
         assert_eq!(offset_of!(FastEntry, tag_word) as i32, ENTRY_TAG_WORD);
         assert_eq!(offset_of!(FastEntry, frame) as i32, ENTRY_FRAME);
         assert_eq!(offset_of!(FastEntry, tag_bit) as i32, ENTRY_TAG_BIT);

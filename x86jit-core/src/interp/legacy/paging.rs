@@ -96,6 +96,9 @@ pub(crate) struct FastOperand {
     /// TLB and the pages it already translated (`lane_window`), instead of
     /// from the two windows (`tlb_lane`). It makes no descriptor CAS.
     tlb: bool,
+    /// Whether this lane uses the view; cached in the operand's padding so
+    /// strict saved-window accesses keep one eligibility test.
+    view: bool,
 }
 
 impl FastOperand {
@@ -115,10 +118,17 @@ impl FastOperand {
             windows: [None, None],
             strict: true,
             tlb: true,
+            view: true,
         }
     }
 
-    fn single(linear: u64, bus: u64, size: u8, access: AccessKind, cpu: &CpuState) -> Self {
+    pub(super) fn single(
+        linear: u64,
+        bus: u64,
+        size: u8,
+        access: AccessKind,
+        cpu: &CpuState,
+    ) -> Self {
         Self {
             windows: [
                 Some(Window {
@@ -132,6 +142,7 @@ impl FastOperand {
             ],
             strict: false,
             tlb: false,
+            view: true,
         }
     }
 
@@ -143,7 +154,7 @@ impl FastOperand {
         linear: u64,
         size: u8,
         write: bool,
-    ) -> Option<Window> {
+    ) -> Option<&Window> {
         let supervisor = cpu.legacy.cpl != 3 || mem.supervisor();
         let fits = |w: &Window| {
             w.supervisor == supervisor
@@ -151,7 +162,7 @@ impl FastOperand {
                 && linear >= w.linear
                 && linear + u64::from(size) <= w.linear + u64::from(w.size)
         };
-        if let Some(w) = self.windows[0].filter(fits) {
+        if let Some(w) = self.windows[0].as_ref().filter(|w| fits(w)) {
             return Some(w);
         }
         self.second_window(mem, fits)
@@ -163,8 +174,8 @@ impl FastOperand {
         &self,
         mem: &impl LegacyMemory<ROUTED, ORDER>,
         fits: impl Fn(&Window) -> bool,
-    ) -> Option<Window> {
-        let found = self.windows[1].filter(fits);
+    ) -> Option<&Window> {
+        let found = self.windows[1].as_ref().filter(|w| fits(w));
         if found.is_none() {
             // A non-strict operand covers the whole access set of the
             // instructions of the `Fast` class (`classify`); no system access.
@@ -180,11 +191,11 @@ impl FastOperand {
 }
 
 impl Window {
-    fn bus(self, linear: u64) -> u64 {
+    fn bus(&self, linear: u64) -> u64 {
         self.bus + (linear - self.linear)
     }
 
-    fn failure(self, cpu: &mut CpuState, trap: MemTrap, access: AccessKind, value: u64) -> Exit {
+    fn failure(&self, cpu: &mut CpuState, trap: MemTrap, access: AccessKind, value: u64) -> Exit {
         let StepResult::Exit(exit) =
             trap_out(cpu, cpu.rip, trap, self.bus, self.size, access, value).into_step()
         else {
@@ -472,18 +483,30 @@ impl Default for Tlb {
 
 /// The pages a TLB's mutations touched, for the compiled view's clears; past
 /// its capacity, or on an invalidation, the whole view is cleared.
-#[derive(Clone, Copy)]
 struct ViewLog {
+    signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     pages: [u32; 8],
     len: u8,
 }
 impl ViewLog {
     const FLUSH: Self = Self {
+        signal: None,
         pages: [0; 8],
         len: u8::MAX,
     };
     #[inline(always)]
+    fn changed(&self) {
+        if let Some(signal) = &self.signal {
+            signal.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    fn flush(&mut self) {
+        self.len = u8::MAX;
+        self.changed();
+    }
+    #[inline(always)]
     fn page(&mut self, page: u32) {
+        self.changed();
         if let Some(slot) = self.pages.get_mut(usize::from(self.len)) {
             *slot = page;
             self.len += 1;
@@ -508,6 +531,19 @@ pub(crate) enum Advance {
     #[cfg(feature = "test-hooks")]
     LaneUndone,
 }
+#[inline(always)]
+pub(crate) fn translation_context(cpu: &CpuState) -> (u32, u32, u8, u32) {
+    (
+        cpu.legacy.cr3,
+        // Paging design §3.2: segment/CPL/flags and CR0's execution
+        // controls do not identify translations. Retain PE/CD/NW as
+        // conservative walk inputs alongside PG/WP. No model has CR4.
+        cpu.legacy.cr0 & 0xe001_0001,
+        cpu.legacy.a20_enabled,
+        cpu.machine_flags_mask,
+    )
+}
+
 impl Tlb {
     #[inline]
     pub(crate) fn index(linear: u32) -> usize {
@@ -545,7 +581,7 @@ impl Tlb {
         self.entries.fill(None);
         self.context = None;
         self.advance(why);
-        self.view = ViewLog::FLUSH;
+        self.view.flush();
     }
 
     /// INVLPG: remove the entry of `linear`'s page (paging design §3.2;
@@ -595,26 +631,24 @@ impl Tlb {
     /// The pages whose entries changed since the compiled view last synced,
     /// or `None` when it must be cleared whole; the log starts over.
     pub(crate) fn take_view_log(&mut self) -> Option<impl Iterator<Item = u32>> {
-        let log = std::mem::replace(
-            &mut self.view,
-            ViewLog {
-                pages: [0; 8],
-                len: 0,
-            },
-        );
-        (log.len != u8::MAX).then(|| log.pages.into_iter().take(usize::from(log.len)))
+        let pages = self.view.pages;
+        let len = std::mem::replace(&mut self.view.len, 0);
+        if let Some(signal) = &self.view.signal {
+            signal.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        (len != u8::MAX).then(|| pages.into_iter().take(usize::from(len)))
+    }
+
+    pub(crate) fn view_signal(&mut self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(
+            self.view.signal.get_or_insert_with(|| {
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true))
+            }),
+        )
     }
 
     pub(crate) fn reconcile(&mut self, cpu: &CpuState) {
-        let context = (
-            cpu.legacy.cr3,
-            // Paging design §3.2: segment/CPL/flags and CR0's execution
-            // controls do not identify translations. Retain PE/CD/NW as
-            // conservative walk inputs alongside PG/WP. No model has CR4.
-            cpu.legacy.cr0 & 0xe001_0001,
-            cpu.legacy.a20_enabled,
-            cpu.machine_flags_mask,
-        );
+        let context = translation_context(cpu);
         if self.context != Some(context) {
             // A flush leaves no context and no entries: naming the new one
             // needs no second flush.
@@ -638,17 +672,20 @@ impl Tlb {
     /// A `tlb_lane` replays: restore the slots its translations changed.
     fn undo_lane(&mut self) {
         let saved = std::mem::take(&mut self.lane.saved);
+        let mut restored = false;
         for (index, entry) in saved.into_iter().flatten().rev() {
             self.entries[index] = entry;
+            restored = true;
         }
         #[cfg(feature = "test-hooks")]
         if self.generation != self.lane.generation {
             self.advances[Advance::LaneUndone as usize] += 1;
         }
         self.generation = self.lane.generation;
-        // The compiled view needs no clear here: the lane's own inserts and
-        // removes logged every page whose slot it changed, and a restored
-        // entry is one the view was already cleared of.
+        // A lane may have filled the shared view before restoring old entries.
+        if restored {
+            self.view.flush();
+        }
     }
 
     /// The valid entries, for the witnesses: slot, page, frame, PTE, rights
@@ -1754,6 +1791,28 @@ fn transfer_write<const ROUTED: bool, const ORDER: u8>(
     Ok(())
 }
 
+// Keep the view probe's register frame off strict saved-window accesses.
+#[inline(never)]
+fn read_view<const ROUTED: bool, const ORDER: u8>(
+    cpu: &mut CpuState,
+    mem: &impl LegacyMemory<ROUTED, ORDER>,
+    addr: u64,
+    size: u8,
+) -> Option<u64> {
+    super::view_read(cpu, mem, addr, size)
+}
+
+#[inline(never)]
+fn write_view<const ROUTED: bool, const ORDER: u8>(
+    cpu: &CpuState,
+    mem: &impl LegacyMemory<ROUTED, ORDER>,
+    addr: u64,
+    size: u8,
+    value: u64,
+) -> Option<()> {
+    super::view_write(cpu, mem, addr, size, value)
+}
+
 pub(super) fn read<const ROUTED: bool, const ORDER: u8>(
     cpu: &mut CpuState,
     mem: &impl LegacyMemory<ROUTED, ORDER>,
@@ -1762,6 +1821,11 @@ pub(super) fn read<const ROUTED: bool, const ORDER: u8>(
     access: AccessKind,
 ) -> Result<u64, Exit> {
     if let Some(operand) = mem.fast_operand() {
+        if operand.view {
+            if let Some(value) = read_view(cpu, mem, addr, size) {
+                return Ok(value);
+            }
+        }
         let Some(window) = operand.window(cpu, mem, addr, size, false) else {
             return lane_read(cpu, mem, addr, size);
         };
@@ -1884,6 +1948,12 @@ pub(super) fn write<const ROUTED: bool, const ORDER: u8>(
     value: u64,
 ) -> Result<(), Exit> {
     if let Some(operand) = mem.fast_operand() {
+        if operand.view && write_view(cpu, mem, addr, size, value).is_some() {
+            if operand.tlb {
+                mem.tlb().unwrap().borrow_mut().lane.stored = true;
+            }
+            return Ok(());
+        }
         let Some(window) = operand.window(cpu, mem, addr, size, true) else {
             return lane_write(cpu, mem, addr, size, value);
         };
@@ -2376,7 +2446,7 @@ fn matches_cpu_inputs(inputs: &CpuState, cpu: &CpuState) -> bool {
                     pending_mmio: _, pending_mmio_write: _, port_string_in: _,
                     mmio_parts: _, mmio_parts_len: _, mmio_parts_rip: _,
                     mmio_retry_active: _, mmio_retry_cs: _,
-                    cpuid_table: _, cpu_source: _,
+                    cpuid_table: _, cpu_source: _, machine_operand_view: _,
                 } = cpu;
                 true $(&& inputs.$field == cpu.$field)*
             }};
@@ -2998,6 +3068,7 @@ macro_rules! instruction_images {
                     $($($($lfield: _,)*)?)*
                 },
                 $($excluded: _,)*
+                machine_operand_view: _,
             } = cpu;
         }
     };
@@ -4042,6 +4113,7 @@ pub(super) fn execute_tlb_fast<const ROUTED: bool, const ORDER: u8, const V86: b
     context: MachineContext,
     task_switch: &mut tasks::SwitchState,
     retry: &Option<Transaction>,
+
     tlb: &std::cell::RefCell<Tlb>,
 ) -> Option<Result<Outcome, Exit>> {
     debug_assert!(tlb_shape(view.ops));
@@ -4408,6 +4480,7 @@ fn fast_far(
         windows: [stack, descriptor],
         strict: true,
         tlb: false,
+        view: false,
     })
 }
 
@@ -4535,6 +4608,7 @@ fn tlb_lane<const ROUTED: bool, const ORDER: u8, T>(
     cpu: &mut CpuState,
     memory: &Memory,
     tlb: &std::cell::RefCell<Tlb>,
+
     task_switch: &mut tasks::SwitchState,
     keep_exits: bool,
     writes: Groups,
@@ -4545,7 +4619,7 @@ fn tlb_lane<const ROUTED: bool, const ORDER: u8, T>(
     ) -> Result<T, Exit>,
 ) -> Option<Result<T, Exit>> {
     tlb.borrow_mut().begin_lane(cpu);
-    let mut mem = LegacyAccess::<ROUTED, ORDER, true>::new(memory, u32::MAX);
+    let mut mem = LegacyAccess::<ROUTED, ORDER, true>::new(memory, u32::MAX).prepared();
     mem.paging.tlb = Some(tlb);
     mem.paging.fast_operand = Some(FastOperand::each_access());
     let groups = Groups::written(
@@ -5346,6 +5420,7 @@ fn segment_operand(
                 ],
                 strict: true,
                 tlb: false,
+                view: false,
             });
         }
         prepare(op, cpu, memory, temps, context)?;
@@ -6198,6 +6273,7 @@ mod tests {
             windows: [None, None],
             strict: true,
             tlb: false,
+            view: false,
         });
         let mut tasks = tasks::SwitchState::default();
         let result = strict_lane(&mut cpu, &mem, &mut tasks, Groups::ALL, |cpu, _| {
@@ -6391,6 +6467,264 @@ mod tests {
                 }
             }
         }
+    }
+
+    // SDM Vol 3A §§2.5, 5.6.1, 5.8, 5.10.4.1: paging controls,
+    // privilege rights, cached A/D and explicit translation invalidation.
+    #[test]
+    fn operand_view_tracks_tlb_mutations_and_rights() {
+        use crate::jit_abi::machine::OperandView;
+        use crate::{Prot, RegionKind, Vm, VmConfig};
+        let mut vm = Vm::new(VmConfig::flat(0x120000));
+        vm.map(0, 0x120000, Prot::RWX, RegionKind::Ram).unwrap();
+        let mut cpu = CpuState::default();
+        cpu.legacy.a20_enabled = 1;
+        cpu.legacy.cr0 = 0x8000_0001;
+        cpu.machine_flags_mask = crate::CpuModel::I80486Dx.machine_flags_mask();
+        let cell = std::cell::RefCell::new(Tlb::default());
+        cell.borrow_mut().reconcile(&cpu);
+        let view = OperandView::default();
+        let put = |frame, rights, dirty| {
+            cell.borrow_mut().insert(
+                0x8000,
+                Translation {
+                    physical: frame,
+                    bytes: 8,
+                    pte_address: 0x2000,
+                    pte: frame | PRESENT | ACCESSED | if dirty { DIRTY } else { 0 },
+                },
+                rights,
+                false,
+            );
+        };
+        let load = |cpu: &CpuState| {
+            view.read::<false, 0>(
+                cpu,
+                &vm.mem,
+                Some(&cell),
+                u32::MAX,
+                0x8000,
+                4,
+                cpu.legacy.cpl != 3,
+                false,
+            )
+        };
+        vm.write_bytes(0x5000, &0x11223344u32.to_le_bytes())
+            .unwrap();
+        vm.write_bytes(0x6000, &0x55667788u32.to_le_bytes())
+            .unwrap();
+        put(0x5000, PRESENT | WRITE | USER, true);
+        assert_eq!(load(&cpu), Some(0x11223344));
+        // Physical adapters inside compiled paged helpers cannot replace
+        // the linear view that the next descriptor helper still needs.
+        view.prepare_unpaged(&cpu, u32::MAX);
+        assert_eq!(
+            view.read::<false, 0>(&cpu, &vm.mem, None, u32::MAX, 0x5000, 4, true, false),
+            None
+        );
+        // A warmed hit must not borrow the interpreter TLB at all.
+        {
+            let _borrow = cell.borrow_mut();
+            assert_eq!(load(&cpu), Some(0x11223344));
+        }
+        put(0x6000, PRESENT | WRITE | USER, true);
+        assert_eq!(load(&cpu), Some(0x55667788));
+        cell.borrow_mut().invalidate_page(0x8000);
+        assert_eq!(load(&cpu), None);
+        put(0x5000, PRESENT | WRITE, true);
+        assert_eq!(load(&cpu), Some(0x11223344));
+        cpu.legacy.cpl = 3;
+        assert_eq!(load(&cpu), None, "CPL tag must reject a supervisor fill");
+        cpu.legacy.cpl = 0;
+        put(0x5000, PRESENT, true);
+        assert!(view
+            .write::<false, 0>(
+                &cpu,
+                &vm.mem,
+                Some(&cell),
+                u32::MAX,
+                0x8000,
+                4,
+                17,
+                true,
+                false
+            )
+            .is_some());
+        cpu.legacy.cr0 |= 1 << 16;
+        cell.borrow_mut().begin_lane(&cpu);
+        assert!(view
+            .write::<false, 0>(
+                &cpu,
+                &vm.mem,
+                Some(&cell),
+                u32::MAX,
+                0x8000,
+                4,
+                18,
+                true,
+                true
+            )
+            .is_none());
+        let prepared = |cpu: &CpuState| {
+            view.read::<false, 0>(cpu, &vm.mem, Some(&cell), u32::MAX, 0x8000, 4, true, true)
+        };
+        vm.write_bytes(0x105000, &0xabcdef01u32.to_le_bytes())
+            .unwrap();
+        cell.borrow_mut().begin_lane(&cpu);
+        put(0x105000, PRESENT | WRITE | USER, true);
+        assert_eq!(prepared(&cpu), Some(0xabcdef01));
+        cpu.legacy.a20_enabled = 0;
+        cell.borrow_mut().begin_lane(&cpu);
+        put(0x105000, PRESENT | WRITE | USER, true);
+        assert_eq!(
+            prepared(&cpu),
+            Some(17),
+            "a prepared lane must synchronize an A20 change"
+        );
+        cpu.legacy.a20_enabled = 1;
+        cell.borrow_mut().begin_lane(&cpu);
+        put(0x5000, PRESENT | WRITE | USER, false);
+        assert!(
+            view.write::<false, 0>(
+                &cpu,
+                &vm.mem,
+                Some(&cell),
+                u32::MAX,
+                0x8000,
+                4,
+                19,
+                true,
+                false
+            )
+            .is_none(),
+            "D must already be set"
+        );
+        put(0x5000, PRESENT | WRITE | USER, true);
+        assert!(load(&cpu).is_some());
+        cell.borrow_mut().load_cr3();
+        assert_eq!(load(&cpu), None, "equal CR3 loads flush too");
+        put(0x5000, PRESENT | WRITE | USER, true);
+        assert!(load(&cpu).is_some());
+        cpu.legacy.cr3 = 0x3000;
+        assert_eq!(load(&cpu), None);
+        put(0x5000, PRESENT | WRITE | USER, true);
+        assert!(load(&cpu).is_some());
+        let before_rollback = load(&cpu);
+        cell.borrow_mut().begin_lane(&cpu);
+        {
+            let mut tlb = cell.borrow_mut();
+            let index = Tlb::index(0x8000);
+            tlb.lane.saved[0] = Some((index, tlb.entries[index]));
+        }
+        put(0x6000, PRESENT | WRITE | USER, true);
+        assert_eq!(load(&cpu), Some(0x55667788));
+        cell.borrow_mut().undo_lane();
+        assert_eq!(
+            load(&cpu),
+            before_rollback,
+            "a restored TLB entry replaces its lane fill"
+        );
+    }
+
+    #[test]
+    fn operand_view_bus_wrap_code_watch_mapping_and_widths() {
+        use crate::jit_abi::machine::OperandView;
+        use crate::{Prot, RegionKind, Vm, VmConfig};
+        let mut vm = Vm::new(VmConfig::flat(0x120000));
+        for page in [0x5000, 0x6000, 0x105000] {
+            vm.map(page, 0x1000, Prot::RWX, RegionKind::Ram).unwrap();
+        }
+        let mut view = OperandView::default();
+        view.begin_memory(&vm.mem);
+        let mut cpu = CpuState::default();
+        cpu.legacy.a20_enabled = 1;
+        for size in [1, 2, 4, 8] {
+            assert!(view
+                .write::<false, 0>(
+                    &cpu,
+                    &vm.mem,
+                    None,
+                    u32::MAX,
+                    0x5001,
+                    size,
+                    u64::MAX,
+                    true,
+                    false
+                )
+                .is_some());
+            assert_eq!(
+                view.read::<false, 0>(&cpu, &vm.mem, None, u32::MAX, 0x5001, size, true, false),
+                Some(mask(size))
+            );
+            if size > 1 {
+                assert!(view
+                    .read::<false, 0>(&cpu, &vm.mem, None, u32::MAX, 0x5fff, size, true, false)
+                    .is_none());
+            }
+        }
+        assert!(view
+            .read::<true, 0>(&cpu, &vm.mem, None, u32::MAX, 0x5000, 4, true, false)
+            .is_none());
+        vm.write_bytes(0x5000, &[1]).unwrap();
+        vm.write_bytes(0x105000, &[2]).unwrap();
+        assert_eq!(
+            view.read::<false, 0>(&cpu, &vm.mem, None, u32::MAX, 0x105000, 1, true, false),
+            Some(2)
+        );
+        cpu.legacy.a20_enabled = 0;
+        view.prepare_unpaged(&cpu, u32::MAX);
+        assert_eq!(
+            view.read::<false, 0>(&cpu, &vm.mem, None, u32::MAX, 0x105000, 1, true, false),
+            Some(1)
+        );
+        // A bus-coordinate miss cannot discard this gated linear entry.
+        assert_eq!(view.read_bus::<false>(&vm.mem, 0x105000, 1), None);
+        assert_eq!(
+            view.read::<false, 0>(&cpu, &vm.mem, None, u32::MAX, 0x105000, 1, true, false),
+            Some(1)
+        );
+        view.prepare_unpaged(&cpu, u32::MAX);
+        vm.mem.mark_code(0x5000, 1);
+        assert!(
+            view.write::<false, 0>(&cpu, &vm.mem, None, u32::MAX, 0x5000, 1, 3, true, false)
+                .is_none(),
+            "code store must use the barrier path"
+        );
+        vm.mem.clear_code_page(5);
+        vm.watch_range(0x5000, 0x1000);
+        assert!(view
+            .write::<false, 0>(&cpu, &vm.mem, None, u32::MAX, 0x5000, 1, 4, true, false)
+            .is_some());
+        assert!(!vm.take_dirty_ranges().is_empty());
+        vm.unmap(0x5000, 0x1000).unwrap();
+        view.begin_memory(&vm.mem);
+        assert!(view
+            .read::<false, 0>(&cpu, &vm.mem, None, u32::MAX, 0x5000, 1, true, false)
+            .is_none());
+        vm.map(0x5000, 0x1000, Prot::RW, RegionKind::Trap).unwrap();
+        view.begin_memory(&vm.mem);
+        assert!(view
+            .read::<false, 0>(&cpu, &vm.mem, None, u32::MAX, 0x5000, 1, true, false)
+            .is_none());
+        assert!(view
+            .write::<false, 0>(&cpu, &vm.mem, None, u32::MAX, 0x5000, 1, 5, true, false)
+            .is_none());
+        vm.unmap(0x5000, 0x1000).unwrap();
+        vm.map(0x5000, 0x1000, Prot::RX, RegionKind::Rom).unwrap();
+        view.begin_memory(&vm.mem);
+        assert!(view
+            .read::<false, 0>(&cpu, &vm.mem, None, u32::MAX, 0x5000, 1, true, false)
+            .is_some());
+        assert!(view
+            .write::<false, 0>(&cpu, &vm.mem, None, u32::MAX, 0x5000, 1, 6, true, false)
+            .is_none());
+        vm.mem = crate::Memory::new(crate::MemoryModel::SoftMmu);
+        view.begin_memory(&vm.mem);
+        assert!(
+            view.read::<false, 0>(&cpu, &vm.mem, None, u32::MAX, 0x5000, 1, true, false)
+                .is_none(),
+            "a backing policy change must discard old host addresses"
+        );
     }
 
     #[test]
