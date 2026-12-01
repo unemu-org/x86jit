@@ -256,3 +256,12 @@ x86jit-tests::legacy machine_rewrite_churn::compatibility_identity::neighboring_
 x86jit-tests::legacy machine_rewrite_churn::compatibility_identity::a_warm_background_routine_revalidates_without_requests
 
 x86jit-tests::legacy machine_rewrite_churn::compatibility_identity::rewritten_routines_equal_the_interpreter
+x86jit-tests::legacy legacy_paged_insns::rollback_groups_match_full_images_at_every_budget
+x86jit-tests::legacy legacy_paged_insns::single_pass_faults_match_replay_at_every_budget
+x86jit-tests::legacy legacy_paged_insns::stack_walk_matches_singletons_at_every_budget
+x86jit-tests::legacy legacy_paged_insns::string_runs_match_elements_at_every_budget
+x86jit-tests::legacy machine_churn_census::generated_routines_with_data_on_their_code_page
+x86jit-tests::legacy machine_rewrite_churn::burst_shape::background_bursts_with_controlled_publication
+x86jit-tests::legacy machine_rewrite_churn::burst_shape::background_bursts_with_publication_latency
+x86jit-tests::legacy machine_rewrite_churn::compatibility_identity::opcode_rewrites_measure_the_demoted_turn_cost
+x86jit-tests::legacy machine_rewrite_churn::opcode_rewrites_measure_the_demoted_turn_cost
