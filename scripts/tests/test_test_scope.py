@@ -339,10 +339,12 @@ class Plans(unittest.TestCase):
         gates = re.findall(r"run: (bash scripts/ci-gate\.sh [^\n]+)", workflow)
         expected = {"bash scripts/ci-gate.sh fast"}
         full_tier = {'bash scripts/ci-gate.sh tests "$SHARD"',
-                     "bash scripts/ci-gate.sh release"}
+                     "bash scripts/ci-gate.sh release",
+                     'bash scripts/ci-gate.sh "$LEGACY_GATE"'}
         self.assertLessEqual(full_tier, set(gates))
         self.assertFalse([c for c in plan if c.startswith(("bash scripts/ci-gate.sh tests",
-                                                           "bash scripts/ci-gate.sh release"))],
+                                                           "bash scripts/ci-gate.sh release",
+                                                           "bash scripts/ci-gate.sh legacy"))],
                          "the full tier runs only in CI")
         for gate in gates:
             if gate.endswith(("devshell", "corpus", "build-tests", "build-release")):

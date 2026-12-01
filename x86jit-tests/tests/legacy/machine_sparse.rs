@@ -17,7 +17,7 @@ use x86jit_core::{
     Exit, MachineJitCounters, MachineJitMode, Prot, RegionKind, StepOptions, StepStop, Vcpu, Vm,
     VmConfig,
 };
-use x86jit_cranelift::JitBackend;
+use x86jit_cranelift::{JitBackend, TierUpHandle};
 
 fn sparse(setup: Setup) -> Setup {
     Setup {
@@ -258,8 +258,20 @@ fn hole_accesses_on_sparse_backing_equal_the_interpreter() {
 }
 
 /// Run both machines to the end of the program; the subject's last stop.
-fn drive(avm: &Vm, a: &mut Vcpu, bvm: &Vm, b: &mut Vcpu, what: &str) -> StepStop {
+/// `idle`, a background subject's worker, is drained after the first call:
+/// the blocks that call requested are published before the second.
+fn drive(
+    avm: &Vm,
+    a: &mut Vcpu,
+    bvm: &Vm,
+    b: &mut Vcpu,
+    idle: Option<&TierUpHandle>,
+    what: &str,
+) -> StepStop {
     for call in 0..2000 {
+        if let (1, Some(idle)) = (call, idle) {
+            idle.wait_idle();
+        }
         let ar = a.run_steps(avm, 4096, StepOptions::default()).unwrap();
         let br = b.run_steps(bvm, 4096, StepOptions::default()).unwrap();
         let at = format!("{what} call {call}");
@@ -312,7 +324,10 @@ fn a_region_unmapped_between_runs_is_never_touched_inline() {
                     setup,
                     9,
                 );
-                let (mut avm, mut a) = machine(JitBackend::new(), model, &code, subject, setup, 9);
+                let backend = JitBackend::new();
+                let handle = backend.tier_up_handle();
+                let idle = matches!(subject, Subject::Background(_)).then_some(&handle);
+                let (mut avm, mut a) = machine(backend, model, &code, subject, setup, 9);
                 if setup.paged {
                     // Identity for the region and the rest of its host page.
                     for vm in [&avm, &bvm] {
@@ -325,7 +340,7 @@ fn a_region_unmapped_between_runs_is_never_touched_inline() {
                     }
                 }
                 // HLT, or at CPL 3 its #GP(0) (SDM Vol 2A HLT).
-                let first = format!("{:?}", drive(&avm, &mut a, &bvm, &mut b, &what));
+                let first = format!("{:?}", drive(&avm, &mut a, &bvm, &mut b, idle, &what));
                 assert!(
                     first.contains("Hlt") || first.contains("vector: 13"),
                     "{what}: {first}"
@@ -340,7 +355,14 @@ fn a_region_unmapped_between_runs_is_never_touched_inline() {
                 }
                 restart(&mut a);
                 restart(&mut b);
-                let gone = drive(&avm, &mut a, &bvm, &mut b, &format!("{what} unmapped"));
+                let gone = drive(
+                    &avm,
+                    &mut a,
+                    &bvm,
+                    &mut b,
+                    idle,
+                    &format!("{what} unmapped"),
+                );
                 assert_ne!(format!("{gone:?}"), first, "{what}");
                 for vm in [&mut avm, &mut bvm] {
                     vm.map(SPARSE_EDGE, 0x1000, Prot::RW, RegionKind::Ram)
@@ -348,7 +370,14 @@ fn a_region_unmapped_between_runs_is_never_touched_inline() {
                 }
                 restart(&mut a);
                 restart(&mut b);
-                let back = drive(&avm, &mut a, &bvm, &mut b, &format!("{what} remapped"));
+                let back = drive(
+                    &avm,
+                    &mut a,
+                    &bvm,
+                    &mut b,
+                    idle,
+                    &format!("{what} remapped"),
+                );
                 assert_eq!(format!("{back:?}"), first, "{what}");
                 same_memory(&avm, &bvm, &SPANS, &what);
                 same_memory(&avm, &bvm, &[(SPARSE_EDGE, SPARSE_EDGE + 0x1000)], &what);

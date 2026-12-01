@@ -29,7 +29,7 @@ use x86jit_core::{
     MachineJitMode, Prot, RegionKind, SegmentCache, StepOptions, StepStop, SystemSegment,
     TableRegister, Vcpu, Vm, VmConfig,
 };
-use x86jit_cranelift::JitBackend;
+use x86jit_cranelift::{JitBackend, TierUpHandle};
 
 const MEMORY: u64 = 0x18_0000;
 const PD: u64 = 0x1000;
@@ -541,6 +541,7 @@ fn v86() -> Vec<u8> {
 
 fn build(subject: Subject) -> (Vm, Vcpu) {
     let jit = JitBackend::new().with_compile_workers(WORKERS.with(std::cell::Cell::get));
+    IDLE.with(|idle| idle.replace(Some(jit.tier_up_handle())));
     let mut vm = Vm::with_backend(VmConfig::flat(MEMORY), Box::new(jit));
     vm.map(0, MMIO as usize, Prot::RWX, RegionKind::Ram)
         .unwrap();
@@ -787,6 +788,8 @@ thread_local! {
     static DELIVERY_LOG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The compile workers of the backend [`build`] gives the VM (xj-to9.111).
     static WORKERS: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
+    /// The tier-up handle of the backend [`build`] made last.
+    static IDLE: std::cell::RefCell<Option<TierUpHandle>> = const { std::cell::RefCell::new(None) };
 }
 
 /// The in-process device: reads answer from the request's address and
@@ -1161,7 +1164,24 @@ fn an_operating_system_with_four_compile_workers_equals_the_interpreter() {
     const MIX: [u64; 5] = [10_000, 65_536, 9_973, 4_096, 12_345];
     for subject in [Subject::Background(50), Subject::Background(2)] {
         let what = format!("{subject:?} four workers long run");
-        let c = run(subject, &mut |i| MIX[i % MIX.len()], 1_500_000, 3001, &what);
+        // The workers are drained once, after the first call requested the
+        // kernel's blocks: later calls enter what they published.
+        let c = run_with(
+            subject,
+            &mut |i| MIX[i % MIX.len()],
+            1_500_000,
+            3001,
+            &what,
+            &mut |i| {
+                if i == 1 {
+                    IDLE.with(|idle| {
+                        if let Some(idle) = idle.borrow().as_ref() {
+                            idle.wait_idle();
+                        }
+                    });
+                }
+            },
+        );
         assert!(c.compiled_retired > 0, "{what}: {c:?}");
     }
     for action in [

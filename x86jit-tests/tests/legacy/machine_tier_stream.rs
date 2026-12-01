@@ -117,19 +117,38 @@ fn fresh_code_stream(workers: usize) {
     vm.set_tier_up_after(Some(50));
     vm.set_tier_up_background(true);
     let mut cpu = setup(&mut vm, &code);
-    // The first pass races the worker; the second runs after every request
-    // completed, so it enters the published units.
+    // Each pass but the first runs after every request completed, so it enters
+    // the published units. An optimized interpreter ends a pass while the
+    // queue is full: refused blocks count toward the threshold again, and a
+    // later pass requests them.
     assert_eq!(pass(&vm, &mut cpu), expected);
-    handle.wait_idle();
-    let before = cpu.machine_jit_counters_for_test().compiled_retired;
-    assert_eq!(pass(&vm, &mut cpu), expected);
-    let compiled = cpu.machine_jit_counters_for_test().compiled_retired - before;
+    let mut compiled = 0;
+    for _ in 0..8 {
+        handle.wait_idle();
+        let before = cpu.machine_jit_counters_for_test().compiled_retired;
+        assert_eq!(pass(&vm, &mut cpu), expected);
+        compiled = cpu.machine_jit_counters_for_test().compiled_retired - before;
+        if compiled * 10 > expected[0] * 9 {
+            break;
+        }
+    }
     assert!(
         compiled * 10 > expected[0] * 9,
-        "the second pass ran compiled: {compiled} of {}",
+        "the last pass ran compiled: {compiled} of {}",
         expected[0]
     );
-    let stats = vm.memory_stats();
+    // A compile that completes after a pass's last turn is published at the
+    // first turn of the next pass: pass again until none is left over.
+    handle.wait_idle();
+    let mut stats = vm.memory_stats();
+    for _ in 0..8 {
+        if stats.cache.tier_bg_published == stats.backend.compiled_units_total {
+            break;
+        }
+        assert_eq!(pass(&vm, &mut cpu), expected);
+        handle.wait_idle();
+        stats = vm.memory_stats();
+    }
     let units = stats.backend.compiled_units_total;
     // Each phase requests its lukewarm loop and its hot loop's blocks.
     assert!(units >= u64::from(PHASES) * 2, "{units} units");

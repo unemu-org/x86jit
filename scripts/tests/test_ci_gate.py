@@ -32,6 +32,7 @@ with open(os.environ['CALL_FILE'], 'a') as calls:
         'args': sys.argv[1:],
         'corpus_required': os.environ.get('SS286_REQUIRED'),
         'backtrace': os.environ.get('RUST_BACKTRACE'),
+        'machine_jit': os.environ.get('X86JIT_TEST_MACHINE_JIT'),
     }) + '\\n')
 print('gate stdout')
 print('gate stderr', file=sys.stderr)
@@ -172,6 +173,31 @@ class CiGateTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.call()["args"], [])
 
+    def test_optimized_legacy_modes_are_separate_and_bounded(self):
+        modes = ("not test(/^machine_/)"
+                 " | test(=machine_random::environment_compiles_machine_entries)")
+        os.environ["X86JIT_TEST_MACHINE_JIT"] = "off"  # the steps choose the mode
+        self.addCleanup(os.environ.pop, "X86JIT_TEST_MACHINE_JIT", None)
+        for step, mode, tests in (("legacy-release", None, "all()"),
+                                  ("legacy-forced", "forced", modes),
+                                  ("legacy-scripted", "scripted:1592639215", modes)):
+            with self.subTest(step=step):
+                result = self.run_gate(step)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                call = self.call()
+                self.assertEqual(call["machine_jit"], mode)
+                self.assertEqual(call["corpus_required"], "1")
+                self.assertEqual(call["args"], [
+                    "develop", "--no-update-lock-file", "--command", "timeout", "1200",
+                    "cargo", "nextest", "run", "--locked", "--release", "--profile", "ci",
+                    "-p", "x86jit-tests", "--test", "legacy", "--no-fail-fast",
+                    "--success-output", "final", "-E", tests,
+                ])
+
+    def test_the_machine_mode_witness_exists(self):
+        witness = ROOT / "x86jit-tests" / "tests" / "legacy" / "machine_random.rs"
+        self.assertIn("fn environment_compiles_machine_entries()", witness.read_text())
+
     def test_release_binaries_exist(self):
         tests = ROOT / "x86jit-tests" / "tests"
         for name in RELEASE_TESTS[1::2]:
@@ -309,6 +335,8 @@ class Workflow(unittest.TestCase):
                             self.text)}
         self.assertTrue(steps)
         for step in steps:
+            if step == '"$LEGACY_GATE"':
+                continue
             self.assertIn({"cross": "cross <target>", "tests": "tests [<k>-of-<n>]"}.get(step, step),
                           usage)
         self.assertNotIn("lane32", self.text)
@@ -401,11 +429,15 @@ class Workflow(unittest.TestCase):
                 for axis in ("arch", "part")}
         included = re.findall(r"(?m)^\s+- arch: (\S+)$", test)
         self.assertEqual(axes["arch"], included)
-        names = [f"test ({arch}, {part})" for arch in axes["arch"] for part in axes["part"]]
+        excluded = re.findall(r"\{arch: (\S+), part: (\S+)\}",
+                              re.search(r"(?m)^        exclude: \[(.*)\]$", test).group(1))
+        self.assertEqual(sorted(excluded), sorted(load_plan().EXCLUDED))
+        names = [f"test ({arch}, {part})" for arch in axes["arch"] for part in axes["part"]
+                 if (arch, part) not in excluded]
         self.assertEqual(sorted(["gate", *names]), sorted(load_plan().REQUIRED_JOBS))
 
     def test_the_shards_partition_the_full_tier(self):
-        parts = list(load_plan().PARTS)
+        parts = [p for p in load_plan().PARTS if not p.startswith("legacy-")]
         self.assertEqual(parts.pop(0), "checks")
         count = len(parts)
         self.assertEqual(parts, [f"{k}-of-{count}" for k in range(1, count + 1)])
@@ -418,6 +450,9 @@ class Workflow(unittest.TestCase):
                 continue
             condition = re.search(r"(?m)^        if: (.*)$", step).group(1)
             self.assertIn("!cancelled() && steps.devshell.outcome == 'success'", condition)
+            if match.group(1) == '"$LEGACY_GATE"':
+                self.assertIn("startsWith(matrix.part, 'legacy-')", condition)
+                continue
             shards = "matrix.part != 'checks'" in condition
             self.assertNotEqual(shards, "matrix.part == 'checks'" in condition)
             gates[match.group(1)] = shards
@@ -589,8 +624,10 @@ class CiPlan(unittest.TestCase):
                 {"name": name, "conclusion": conclusion} for name, conclusion in jobs.items()]}
         self.fixture.write_text(json.dumps(fixture))
 
-    TESTS = [f"test ({arch}, {part})" for arch in ("x86_64", "aarch64")
-             for part in ("checks", "1-of-3", "2-of-3", "3-of-3")]
+    TESTS = [f"test ({arch}, {part})" for arch, mode in (("x86_64", "scripted"),
+                                                         ("aarch64", "forced"))
+             for part in ("checks", "1-of-3", "2-of-3", "3-of-3", "legacy-release",
+                          f"legacy-{mode}")]
     PASSED = {"plan": "success", "gate": "success", **dict.fromkeys(TESTS, "success")}
     # A skipped matrix job is listed once, its name unexpanded.
     DOCS_ONLY = {"plan": "success", "gate": "success",

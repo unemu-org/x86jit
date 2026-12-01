@@ -104,8 +104,12 @@ jobs:
       fail-fast: false
       matrix:
         arch: [x86_64, aarch64]
-        part: [checks, 1-of-3, 2-of-3, 3-of-3]
-        # Keyed on arch: each entry extends that architecture's four parts.
+        part: [checks, 1-of-3, 2-of-3, 3-of-3, legacy-release, legacy-forced, legacy-scripted]
+        # The optimized legacy binary runs on both architectures; each Machine mode
+        # on one: forced where generated code matters most, and scripted, which
+        # generates none, on the other.
+        exclude: [{arch: x86_64, part: legacy-forced}, {arch: aarch64, part: legacy-scripted}]
+        # Keyed on arch: each entry extends that architecture's parts.
         include:
           # The aarch64 Linux host cannot load the aarch64 FreeBSD std (flake.nix),
           # so it uses the no-freebsd shell and the x86-64 lane runs both FreeBSD
@@ -201,15 +205,22 @@ jobs:
 
       # One shard of the full tier (backlog/docs/commands.md § Test tiers).
       - name: Tests (Unicorn, excluding fuzz_robustness)
-        if: ${{ !cancelled() && steps.devshell.outcome == 'success' && matrix.part != 'checks' }}
+        if: ${{ !cancelled() && steps.devshell.outcome == 'success' && matrix.part != 'checks' && !startsWith(matrix.part, 'legacy-') }}
         env:
           SHARD: ${{ matrix.part }}
         run: bash scripts/ci-gate.sh tests "$SHARD"
 
+      # The optimized legacy binary, as it is and in the Machine modes forced and scripted.
+      - name: Legacy (optimized Machine modes)
+        if: ${{ !cancelled() && steps.devshell.outcome == 'success' && startsWith(matrix.part, 'legacy-') }}
+        env:
+          LEGACY_GATE: ${{ matrix.part }}
+        run: bash scripts/ci-gate.sh "$LEGACY_GATE"
+
       # The shard's timings, which the ratchet job checks with the other shards'. The
       # tests' verdict is this job's; a slow test is not.
       - name: Upload test timings
-        if: ${{ !cancelled() && steps.devshell.outcome == 'success' && matrix.part != 'checks' }}
+        if: ${{ !cancelled() && steps.devshell.outcome == 'success' && matrix.part != 'checks' && !startsWith(matrix.part, 'legacy-') }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: junit-linux-${{ matrix.arch }}-${{ matrix.part }}

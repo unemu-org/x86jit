@@ -279,3 +279,5 @@ x86jit-tests::legacy machine_j5c_v86::paragraph_load_boundaries_observe_irq_nmi_
 x86jit-tests::legacy legacy_paged_insns::metadata_matches_scans_at_every_budget
 x86jit-tests::legacy machine_far_pairs::far_pairs_match_at_every_budget
 x86jit-tests::legacy machine_far_pairs::stack_descriptor_and_page_refusals_preserve_fault_order
+x86jit-tests::legacy machine_random::paged_and_v86
+x86jit-tests::legacy machine_random::real_and_big_real

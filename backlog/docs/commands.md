@@ -124,6 +124,23 @@ CI runs a narrower form (the second line plus the corpus, smc, mt and host-fault
 recovery binaries; see `scripts/ci-gate.sh` and `.github/workflows/ci.yml`); the full release run is a local
 check worth doing before a release or after touching the softfloat and codegen paths.
 
+## Randomized Machine lockstep
+
+`x86jit-tests/tests/legacy/machine_random.rs` runs generated guests (real and big real,
+protected, paged and V86) interpreted and compiled, with embedder steps between the calls,
+and compares the whole state after every call. The fast tier runs a few seeds per class; a
+long run is a release run with a seed count, one process per range. Run it also with
+`CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true` (and its own `CARGO_TARGET_DIR`): some
+defects fail only an assertion, the same in both runs.
+
+```sh
+X86JIT_MACHINE_RANDOM_START=0 X86JIT_MACHINE_RANDOM_SEEDS=250 \
+  cargo nextest run --release -p x86jit-tests --test legacy machine_random --success-output final
+# one seed again, reduced to the calls, edits and instructions that still fail
+X86JIT_MACHINE_RANDOM_START=54 X86JIT_MACHINE_RANDOM_SEEDS=1 X86JIT_MACHINE_RANDOM_MINIMIZE=1 \
+  cargo nextest run --release -p x86jit-tests --test legacy machine_random::protected_and_segmented
+```
+
 ## AVX/VEX differential fuzz (`cargo xfuzz`)
 
 ```sh
@@ -430,7 +447,7 @@ The overrides of the default profile (the code-memory group) apply to all three.
 | Tier | Profile | Contents | Runs where |
 | ---- | ------- | -------- | ---------- |
 | fast | `fast` | every test except `fuzz_robustness` and the slow list | locally: the worker before hand-back and the supervisor before a push (`scripts/test-scope.sh`, the Definition of Done) |
-| full | `ci` | every test except `fuzz_robustness`, with a JUnit report; plus the release subset | CI, on every push that runs the gate, both Linux lanes, in three shards each, before `main` |
+| full | `ci` | every test except `fuzz_robustness`, with a JUnit report; plus the release subset and the optimized legacy binary | CI, on every push that runs the gate, both Linux lanes, in three shards each, before `main` |
 | heavy | `heavy` | `fuzz_robustness` and the ignored soaks (`dense_reclamation_soak`, the 100,000-unit bound) | off the path to `main`: by hand today, a scheduled workflow later |
 
 ```sh
@@ -511,7 +528,7 @@ path is docs, legacy or shared, and the widest class present selects exactly one
 | ----- | ------------- | ---- |
 | docs-only | every path is docs: under `backlog/` (except `backlog/docs/compat/`), a `*.md` or `*.txt` outside the crate, `scripts`, `vendor` and dot-config directories, or the `oracles` submodule. An empty diff runs nothing. | `cargo fmt --check`, the guest-agnostic guard and pre-commit on the changed files; no build |
 | legacy-only | every path is legacy or docs | fmt, the guard, clippy with `-D warnings`, `test_legacy_scope.py`, in the fast profile every test binary that selects Real16 or a CPU model (all `legacy_*` and `real16_*`, `ss286`, `cf16`, `compat` and others), the shared checks `boundary`, `environment_boundary`, `run_steps`, `irq_shadow`, `retired_count`, `smc`, `cross_region_*` and `application_codegen`, the `x86jit-core`, `x86jit-cranelift` and `x86jit-tests` unit tests, and `cargo check --workspace --tests` for both Linux targets |
-| shared | any other path | the fast tier: every `scripts/ci-gate.sh` step that CI runs on either lane, except that `fast` replaces the full tier (`tests`, `ratchet`, `release`); both Linux cross-checks, the FreeBSD checks unless `XJ_DEVSHELL=no-freebsd`, and the gate-script tests |
+| shared | any other path | the fast tier: every `scripts/ci-gate.sh` step that CI runs on either lane, except that `fast` replaces the full tier (`tests`, `ratchet`, `release`, `legacy-*`); both Linux cross-checks, the FreeBSD checks unless `XJ_DEVSHELL=no-freebsd`, and the gate-script tests |
 
 The legacy paths are `interp/legacy.rs`, `interp/i8086.rs`, `lift/legacy.rs`,
 `lift/i8086.rs`, `vm/nec.rs`, `vm/i8086.rs` and `model.rs` under `x86jit-core/src/`, with
@@ -567,7 +584,7 @@ only on GitHub Actions, and the workflow publishes nothing.
     pull request, a missing base commit, an empty diff, a classifier error, or the
     plan script itself failing.
   - **test (x86_64, …)** on `ubuntu-24.04` and **test (aarch64, …)** on
-    `ubuntu-24.04-arm`, when the plan asks for the gate: four parallel parts per
+    `ubuntu-24.04-arm`, when the plan asks for the gate: six parallel parts per
     architecture. Every part installs pinned Nix, restores the Nix store and the Rust
     dependency cache, and uses the devShell from `flake.lock`.
     - **1-of-3, 2-of-3, 3-of-3** are the shards of the workspace nextest run with Unicorn
@@ -580,6 +597,11 @@ only on GitHub Actions, and the workflow publishes nothing.
       features, and a workspace/test type-check for the opposite Linux architecture; the
       x86-64 one adds separate FreeBSD compile-check steps for both architectures. The
       release subset builds only the binaries it runs (§ Test tiers).
+    - **legacy-release** runs the whole `legacy` test binary of `x86jit-tests` in the release
+      profile. **legacy-forced** (aarch64) and **legacy-scripted** (x86-64) run it once more
+      with `X86JIT_TEST_MACHINE_JIT` set, without the modules `machine_*`, which choose their
+      modes themselves; `environment_compiles_machine_entries` fails a lane whose mode enters
+      no compiled unit. Each part is bounded to 20 minutes, build included.
 
     The cross-check uses default features because the cross architecture's
     Unicorn library is unavailable; each native lane tests Unicorn. The x86-64 Linux
@@ -595,7 +617,7 @@ only on GitHub Actions, and the workflow publishes nothing.
     (about 2 min), while the build they would save takes 2 to 2.5 min. Three shards,
     because the longest tests take 3 min and the `checks` part about 9; more shards
     would not shorten the run by much and the organization's limit is 20 concurrent jobs
-    (the free plan's, for public repositories as well). A run uses eight at once.
+    (the free plan's, for public repositories as well). A run uses twelve at once.
   - **gate** is the one check that stands for the run: it passes when plan passed and
     every test part did, or when the plan skipped them (docs-only, or a commit that
     already passed). It always runs, so it is the job to name in a branch protection
@@ -639,7 +661,8 @@ only on GitHub Actions, and the workflow publishes nothing.
   Manuals remain necessary when deriving new hardware facts.
   Before the shards (2026-11) a run took 25 to 36 minutes, of which the Unicorn test step
   was 18 to 28; with them and warm caches the expected time is 11 to 13 minutes, for about
-  80 instead of 52 runner-minutes. A docs-only push finishes in under 3 minutes.
+  80 instead of 52 runner-minutes; the four optimized legacy jobs (2026-12) add about 30
+  runner-minutes in parallel. A docs-only push finishes in under 3 minutes.
   Each test job has a 90-minute timeout.
   Every push to `origin` starts a run. To rerun a ref without a new push, dispatch it
   with an authenticated GitHub CLI, `gh workflow run ci.yml --ref <ref>`; read the
@@ -670,6 +693,7 @@ bash scripts/ci-gate.sh corpus       # fetch the corpus before the full test gat
 bash scripts/ci-gate.sh tests         # all of it; CI runs tests 1-of-3, 2-of-3, 3-of-3
 bash scripts/ci-gate.sh ratchet      # checks that run's report
 bash scripts/ci-gate.sh release
+bash scripts/ci-gate.sh legacy-release   # also legacy-forced, legacy-scripted
 bash scripts/ci-gate.sh doctests
 bash scripts/ci-gate.sh cross aarch64-unknown-linux-gnu   # on x86-64
 bash scripts/ci-gate.sh cross x86_64-unknown-linux-gnu    # on aarch64

@@ -1361,12 +1361,28 @@ fn operand_size_overrides_on_paragraph_loads_keep_live_selectors() {
                             step(&mut ms, budget);
                         }
                         step(&mut ms, 4096);
-                        let counts = ms[0].1.machine_jit_counters_for_test();
-                        if v86 || a20 {
-                            assert!(counts.chained_loads > 0);
+                        let mut counts = ms[0].1.machine_jit_counters_for_test();
+                        // A background publication may lag the loop: wait for
+                        // a chained load or a load boundary rather than a fixed
+                        // delay.
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(20);
+                        while if v86 || a20 {
+                            counts.chained_loads == 0
                         } else {
+                            paragraph_load_boundaries(&counts) == 0
+                        } {
+                            assert!(
+                                matches!(subject, Subject::Background(_))
+                                    && std::time::Instant::now() < deadline,
+                                "{model:?} {subject:?} v86={v86} a20={a20}: {counts:?}"
+                            );
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                            step(&mut ms, 4096);
+                            counts = ms[0].1.machine_jit_counters_for_test();
+                        }
+                        if !(v86 || a20) {
                             assert_eq!(counts.chained_loads, 0);
-                            assert!(paragraph_load_boundaries(&counts) > 0);
                         }
                     }
                 }

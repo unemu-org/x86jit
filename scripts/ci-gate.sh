@@ -4,7 +4,7 @@
 set -euo pipefail
 
 usage() {
-    echo 'Usage: bash scripts/ci-gate.sh {devshell|corpus|fmt|guard|clippy|deny|tests [<k>-of-<n>]|ratchet|fast|heavy|release|build-tests|build-release|doctests|cross <target>}' >&2
+    echo 'Usage: bash scripts/ci-gate.sh {devshell|corpus|fmt|guard|clippy|deny|tests [<k>-of-<n>]|ratchet|fast|heavy|release|legacy-release|legacy-forced|legacy-scripted|build-tests|build-release|doctests|cross <target>}' >&2
     exit 2
 }
 
@@ -101,6 +101,24 @@ case "$step" in
         # release subset to its modules of the grouped binaries.
         gate_command+=(cargo nextest run --locked --release -p x86jit-tests
             --no-fail-fast --success-output final "${release_tests[@]}" -E "$release_filter")
+        ;;
+    legacy-release | legacy-forced | legacy-scripted)
+        # The optimized legacy binary, whole and in two Machine modes. The modules
+        # machine_* choose their modes themselves and so run in the release step
+        # alone; the environment witness among them fails a mode that enters no unit.
+        export SS286_REQUIRED=1
+        unset X86JIT_TEST_MACHINE_JIT
+        legacy_filter='not test(/^machine_/)'
+        legacy_filter+=' | test(=machine_random::environment_compiles_machine_entries)'
+        case "$step" in
+            legacy-release) legacy_filter='all()' ;;
+            legacy-forced) export X86JIT_TEST_MACHINE_JIT=forced ;;
+            legacy-scripted) export X86JIT_TEST_MACHINE_JIT=scripted:1592639215 ;;
+        esac
+        # The bound covers the build as well.
+        gate_command+=(timeout 1200 cargo nextest run --locked --release --profile ci
+            -p x86jit-tests --test legacy --no-fail-fast --success-output final
+            -E "$legacy_filter")
         ;;
     # Compile what tests and release build, with the same profile, packages and
     # features, without running anything: CI fills main's dependency cache with them.

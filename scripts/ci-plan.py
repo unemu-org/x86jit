@@ -39,8 +39,11 @@ MAIN = "refs/heads/main"
 # test_ci_gate.py keeps them in step. The gate alone does not show that tests ran:
 # it also passes on a docs-only run.
 ARCHES = ("x86_64", "aarch64")
-PARTS = ("checks", "1-of-3", "2-of-3", "3-of-3")
-REQUIRED_JOBS = ("gate", *(f"test ({arch}, {part})" for arch in ARCHES for part in PARTS))
+PARTS = ("checks", "1-of-3", "2-of-3", "3-of-3",
+         "legacy-release", "legacy-forced", "legacy-scripted")
+EXCLUDED = (("x86_64", "legacy-forced"), ("aarch64", "legacy-scripted"))
+REQUIRED_JOBS = ("gate", *(f"test ({arch}, {part})" for arch in ARCHES for part in PARTS
+                           if (arch, part) not in EXCLUDED))
 # Runs that tested the commit itself. A pull_request run tests a merge commit.
 TRUSTED_EVENTS = ("push", "workflow_dispatch")
 ZERO_SHA = "0" * 40

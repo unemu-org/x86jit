@@ -72,7 +72,19 @@ fn machine(
     setup: Program,
     seed: u64,
 ) -> (Vm, Vcpu) {
-    let mut vm = Vm::with_backend(VmConfig::flat(SIZE), Box::new(JitBackend::new()));
+    machine_backend(JitBackend::new(), model, code, subject, setup, seed)
+}
+
+/// [`machine`] on this backend.
+fn machine_backend(
+    backend: JitBackend,
+    model: CpuModel,
+    code: &[u8],
+    subject: Subject,
+    setup: Program,
+    seed: u64,
+) -> (Vm, Vcpu) {
+    let mut vm = Vm::with_backend(VmConfig::flat(SIZE), Box::new(backend));
     vm.map(0, MMIO as usize, Prot::RWX, RegionKind::Ram)
         .unwrap();
     vm.map(MMIO, 0x1000, Prot::RW, RegionKind::Trap).unwrap();
@@ -640,8 +652,34 @@ fn run(
     budgets: &mut dyn FnMut(usize) -> u64,
     what: &str,
 ) -> MachineJitCounters {
+    run_backend(
+        JitBackend::new(),
+        model,
+        name,
+        code,
+        subject,
+        setup,
+        seed,
+        budgets,
+        what,
+    )
+}
+
+/// [`run`] with the subject machine's backend given.
+#[allow(clippy::too_many_arguments)]
+fn run_backend(
+    backend: JitBackend,
+    model: CpuModel,
+    name: &str,
+    code: &[u8],
+    subject: Subject,
+    setup: Program,
+    seed: u64,
+    budgets: &mut dyn FnMut(usize) -> u64,
+    what: &str,
+) -> MachineJitCounters {
     let (bvm, mut b) = machine(model, code, Subject::Mode(MachineJitMode::Off), setup, seed);
-    let (avm, mut a) = machine(model, code, subject, setup, seed);
+    let (avm, mut a) = machine_backend(backend, model, code, subject, setup, seed);
     program_setup(name, &mut a);
     program_setup(name, &mut b);
     for call in 0..4000 {
@@ -970,14 +1008,30 @@ fn real_mode_loader_rewrite_expires_in_lockstep() {
                 }
                 let what =
                     format!("loader {model:?} {subject:?} chain_off={chain_off} every={every}");
-                let c = run(
+                // A background worker is drained every eighth call, so its
+                // requests are published within the program whatever the
+                // host's compile latency; between, they land when they do.
+                let backend = JitBackend::new();
+                let idle = backend.tier_up_handle();
+                let background = matches!(subject, Subject::Background(_));
+                let c = run_backend(
+                    backend,
                     model,
                     "loader",
                     &loader_with(3000, every),
                     subject,
                     Program { chain_off, ..PLAIN },
                     7,
-                    &mut |call| if call % 2 == 0 { 1000 } else { 997 },
+                    &mut |call| {
+                        if background && call % 8 == 1 {
+                            idle.wait_idle();
+                        }
+                        if call % 2 == 0 {
+                            1000
+                        } else {
+                            997
+                        }
+                    },
                     &what,
                 );
                 // Past the window, the loop's blocks compile again; a page
@@ -999,7 +1053,16 @@ fn real_mode_loader_rewrite_expires_in_lockstep() {
 #[test]
 fn real_mode_loader_mix_keeps_multi_instruction_turns() {
     for model in MODELS {
-        let (vm, mut cpu) = machine(model, &loader(6000), Subject::Background(50), PLAIN, 3);
+        let backend = JitBackend::new();
+        let idle = backend.tier_up_handle();
+        let (vm, mut cpu) = machine_backend(
+            backend,
+            model,
+            &loader(6000),
+            Subject::Background(50),
+            PLAIN,
+            3,
+        );
         // The rewrite, then a window: 1 << 16 retired.
         let warm = cpu.run_steps(&vm, 120_000, StepOptions::default()).unwrap();
         assert!(answer(&mut cpu, warm.stop()), "{model:?}: {warm:?}");
@@ -1007,6 +1070,9 @@ fn real_mode_loader_mix_keeps_multi_instruction_turns() {
         cpu.enable_segment_census_for_test();
         let mut calls = 0;
         loop {
+            // The worker is drained before each call: the share compiled
+            // below is the publications', not the host's compile latency.
+            idle.wait_idle();
             let run = cpu.run_steps(&vm, 20_000, StepOptions::default()).unwrap();
             if !answer(&mut cpu, run.stop()) {
                 assert!(

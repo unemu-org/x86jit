@@ -27,7 +27,7 @@ fn machine(
     }
     (vm, cpu)
 }
-use super::machine_j34_paged::{lockstep, PAGED_USER};
+use super::machine_j34_paged::{lockstep, lockstep_backend, PAGED_USER};
 use iced_x86::code_asm::*;
 use x86jit_core::{
     derive_legacy_context, ChurnCensus, CpuModel, Exit, MachineJitMode, SegmentClass, SegmentId,
@@ -498,6 +498,7 @@ fn rewritten_routines_equal_the_interpreter() {
         (Subject::Background(1), false, 1000),
         (Subject::Background(50), true, 997),
     ];
+    let mut background = 0;
     for bits in [Bits(32), Bits(16)] {
         for rewrite in [
             Rewrite::Identical,
@@ -509,7 +510,14 @@ fn rewritten_routines_equal_the_interpreter() {
         ] {
             for (subject, chain_off, budget) in SUBJECTS {
                 let what = format!("{rewrite:?} {bits:?} {subject:?} chain_off={chain_off}");
-                let (counters, stop) = lockstep(
+                // A background worker is drained after the first call, which
+                // requested the routine's blocks: a short program need not
+                // outlast the host's compile latency.
+                let backend = JitBackend::new();
+                let idle = backend.tier_up_handle();
+                let is_background = matches!(subject, Subject::Background(_));
+                let (counters, stop) = lockstep_backend(
+                    backend,
                     CpuModel::I80486Dx,
                     &program(rewrite, bits, 600, EVERY),
                     subject,
@@ -519,17 +527,28 @@ fn rewritten_routines_equal_the_interpreter() {
                     },
                     11,
                     &|vm, cpu| setup(vm, cpu, bits),
-                    &mut |_| budget,
+                    &mut |call| {
+                        if is_background && call == 1 {
+                            idle.wait_idle();
+                        }
+                        budget
+                    },
                     &what,
                 );
                 assert!(
                     matches!(stop, StepStop::Exit(Exit::Exception { vector: 13, .. })),
                     "{what}: {stop:?}"
                 );
-                assert!(counters.entries > 0, "{what}: nothing ran compiled");
+                // A rewrite can still cancel a background unit of a program.
+                if is_background {
+                    background += counters.entries;
+                } else {
+                    assert!(counters.entries > 0, "{what}: nothing ran compiled");
+                }
             }
         }
     }
+    assert!(background > 0, "no background unit ran");
 }
 
 /// The routine's bytes differ only while it does not run.
@@ -706,16 +725,25 @@ fn external_rewrites_and_middle_entries_equal_the_interpreter() {
                     let (avm, mut a) = external_pair(subject, model, state, real);
                     let (bvm, mut b) =
                         external_pair(Subject::Mode(MachineJitMode::Off), model, state, real);
-                    // Warm the reader before exercising writes. The polling is
-                    // bounded even if the worker never publishes.
-                    for _ in 0..256 {
+                    // Warm the reader before exercising writes: 256 calls, and
+                    // past them, while nothing ran compiled, until a background
+                    // publication lands, bounded by a deadline.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    for call in 0.. {
                         let ar = a.run_steps(&avm, 1024, StepOptions::default()).unwrap();
                         let br = b.run_steps(&bvm, 1024, StepOptions::default()).unwrap();
                         assert_eq!(format!("{ar:?}"), format!("{br:?}"));
                         same(&a, &b, "warm reader");
-                        if a.machine_jit_counters_for_test().entries > 8 {
+                        let entries = a.machine_jit_counters_for_test().entries;
+                        if entries > 8 || (call >= 255 && entries > 0) {
                             break;
                         }
+                        assert!(
+                            call < 255
+                                || matches!(subject, Subject::Background(_))
+                                    && std::time::Instant::now() < deadline,
+                            "{model:?} {subject:?} real={real}: nothing ran compiled"
+                        );
                         std::thread::yield_now();
                     }
                     assert!(
@@ -773,22 +801,21 @@ fn a_warm_background_routine_revalidates_without_requests() {
         for rewrite in [Rewrite::Identical, Rewrite::Transient] {
             const WARMUP: u32 = 4096;
             let code = program_with_warmup(rewrite, bits, WARMUP + 6000, EVERY * 2, WARMUP);
-            let spawn = |subject| {
-                let (vm, mut cpu) = machine(
-                    JitBackend::new(),
-                    CpuModel::I80486Dx,
-                    &code,
-                    subject,
-                    PAGED_USER,
-                    11,
-                );
+            let spawn = |backend, subject| {
+                let (vm, mut cpu) =
+                    machine(backend, CpuModel::I80486Dx, &code, subject, PAGED_USER, 11);
                 setup(&vm, &mut cpu, bits);
                 (vm, cpu)
             };
-            let (avm, mut a) = spawn(Subject::Background(50));
-            let (bvm, mut b) = spawn(Subject::Mode(MachineJitMode::Off));
+            let backend = JitBackend::new();
+            let idle = backend.tier_up_handle();
+            let (avm, mut a) = spawn(backend, Subject::Background(50));
+            let (bvm, mut b) = spawn(JitBackend::new(), Subject::Mode(MachineJitMode::Off));
             let mut warm = false;
             for _ in 0..4096 {
+                // The warmup publishes the routine whatever the host's
+                // compile latency: the worker is drained before each call.
+                idle.wait_idle();
                 let ar = a.run_steps(&avm, 256, StepOptions::default()).unwrap();
                 let br = b.run_steps(&bvm, 256, StepOptions::default()).unwrap();
                 assert_eq!(format!("{ar:?}"), format!("{br:?}"));
@@ -835,6 +862,7 @@ fn a_rewrite_during_an_inflight_compile_cancels_publication() {
     use std::time::Duration;
     for restored in [false, true] {
         let backend = JitBackend::new();
+        let idle = backend.tier_up_handle();
         let (arrived_tx, arrived_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let release_rx = Mutex::new(release_rx);
@@ -886,6 +914,8 @@ fn a_rewrite_during_an_inflight_compile_cancels_publication() {
         release_tx.send(()).unwrap();
         let mut cancelled = false;
         for _ in 0..2048 {
+            // The released completion reaches the VM at the next turn.
+            idle.wait_idle();
             compare(&mut a, &mut b, 31);
             let census = a.churn_census_for_test().unwrap();
             if census
@@ -1402,6 +1432,7 @@ fn two_vcpus_revalidate_and_retire_with_four_compile_workers() {
         11,
     );
     for _ in 0..10_000 {
+        handle.wait_idle();
         warm.run_steps(&vm, 2, StepOptions::default()).unwrap();
         if warm.machine_jit_counters_for_test().entries > 0 {
             break;

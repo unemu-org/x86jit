@@ -59,8 +59,10 @@ fn cause(name: &str) -> usize {
         .unwrap()
 }
 
-/// `machine` with `tweak` applied to the vCPU and VM of both machines.
+/// `machine` with `tweak` applied to the vCPU and VM of both machines;
+/// `backend` is the subject's.
 fn pair(
+    backend: JitBackend,
     model: CpuModel,
     code: &[u8],
     subject: Subject,
@@ -78,7 +80,7 @@ fn pair(
     );
     tweak(&bvm, &mut b);
     b.set_complete_paged_identity_for_test(true);
-    let (avm, mut a) = machine(JitBackend::new(), model, code, subject, setup, seed);
+    let (avm, mut a) = machine(backend, model, code, subject, setup, seed);
     tweak(&avm, &mut a);
     ((avm, a), (bvm, b))
 }
@@ -96,7 +98,33 @@ pub(crate) fn lockstep(
     budgets: &mut dyn FnMut(usize) -> u64,
     what: &str,
 ) -> (MachineJitCounters, StepStop) {
-    let ((avm, mut a), (bvm, mut b)) = pair(model, code, subject, setup, seed, tweak);
+    lockstep_backend(
+        JitBackend::new(),
+        model,
+        code,
+        subject,
+        setup,
+        seed,
+        tweak,
+        budgets,
+        what,
+    )
+}
+
+/// [`lockstep`] with the subject machine's backend given.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lockstep_backend(
+    backend: JitBackend,
+    model: CpuModel,
+    code: &[u8],
+    subject: Subject,
+    setup: Setup,
+    seed: u64,
+    tweak: &dyn Fn(&Vm, &mut Vcpu),
+    budgets: &mut dyn FnMut(usize) -> u64,
+    what: &str,
+) -> (MachineJitCounters, StepStop) {
+    let ((avm, mut a), (bvm, mut b)) = pair(backend, model, code, subject, setup, seed, tweak);
     let mut last = StepStop::Exit(Exit::BudgetExhausted);
     for call in 0..6000 {
         let budget = budgets(call);
@@ -272,14 +300,24 @@ fn paged_background_tier_up_equals_the_interpreter() {
             a.hlt().unwrap();
         });
         for setup in [PAGED, PAGED_USER] {
-            let (c, _) = lockstep(
+            // The first call requests the loop's blocks; the worker is
+            // drained before the second, which enters the publication.
+            let backend = JitBackend::new();
+            let idle = backend.tier_up_handle();
+            let (c, _) = lockstep_backend(
+                backend,
                 model,
                 &long,
                 Subject::Background(50),
                 setup,
                 3,
                 &plain,
-                &mut |_| 50_000,
+                &mut |call| {
+                    if call == 1 {
+                        idle.wait_idle();
+                    }
+                    50_000
+                },
                 "long background",
             );
             entries[usize::from(setup.user)] += c.paged_entries;
@@ -588,6 +626,7 @@ fn cr3_loads_reuse_shared_units() {
         // space, as its bytes differ (frame 40000h or 41000h).
         let compiled = |iterations: u32| {
             let ((vm, mut cpu), _) = pair(
+                JitBackend::new(),
                 model,
                 &cr3_program(iterations, 10),
                 Subject::Mode(MachineJitMode::Forced),
@@ -843,7 +882,7 @@ fn chains_run_under_the_delivery_log() {
                 for budget in [7u64, 64, 10_000] {
                     let what = format!("{kind} {model:?} {subject:?} budget={budget}");
                     let ((avm, mut a), (bvm, mut b)) =
-                        pair(model, &code, subject, setup, 1, &logged);
+                        pair(JitBackend::new(), model, &code, subject, setup, 1, &logged);
                     for call in 0.. {
                         assert!(call < 6000, "{what}: no end");
                         let ar = a.run_steps(&avm, budget, StepOptions::default()).unwrap();
@@ -1342,10 +1381,17 @@ fn an_alias_store_from_another_vcpu_reaches_running_paged_code() {
             let mut patcher = vm.new_vcpu();
             patcher.cpu = looping.cpu.clone();
             patcher.cpu.rip = 0x7000;
-            let started = std::sync::atomic::AtomicBool::new(false);
+            // Set once the looping vCPU has entered compiled paged code; the
+            // patch waits for it (a background publication lands when the
+            // worker's timing allows), and patches anyway at the deadline so
+            // the loop ends and the assertion below reports.
+            let entered = std::sync::atomic::AtomicBool::new(false);
             std::thread::scope(|scope| {
                 scope.spawn(|| {
-                    while !started.load(std::sync::atomic::Ordering::Acquire) {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    while !entered.load(std::sync::atomic::Ordering::Acquire)
+                        && std::time::Instant::now() < deadline
+                    {
                         std::thread::yield_now();
                     }
                     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1363,7 +1409,9 @@ fn an_alias_store_from_another_vcpu_reaches_running_paged_code() {
                     let run = looping
                         .run_steps(&vm, 100_000, StepOptions::default())
                         .unwrap();
-                    started.store(true, std::sync::atomic::Ordering::Release);
+                    if looping.machine_jit_counters_for_test().paged_entries > 0 {
+                        entered.store(true, std::sync::atomic::Ordering::Release);
+                    }
                     if !matches!(run.stop(), StepStop::Exit(Exit::BudgetExhausted)) {
                         stopped = true;
                         break;

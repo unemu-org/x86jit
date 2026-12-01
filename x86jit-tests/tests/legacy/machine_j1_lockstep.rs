@@ -1148,13 +1148,23 @@ fn background_tier_up_equals_the_interpreter() {
             a.jne(top).unwrap();
             a.hlt().unwrap();
         });
-        let c = lockstep_subject(
+        // The first call requests the loop's blocks; the worker is drained
+        // before the second, which enters the publication.
+        let backend = JitBackend::new();
+        let idle = backend.tier_up_handle();
+        let c = lockstep_backend(
+            backend,
             model,
             &long,
             Subject::Background(50),
             Setup::default(),
             3,
-            &mut |_| 50_000,
+            &mut |call| {
+                if call == 1 {
+                    idle.wait_idle();
+                }
+                50_000
+            },
             "long background",
         );
         entries += c.entries;
@@ -1190,14 +1200,23 @@ fn background_tier_up_with_four_compile_workers_equals_the_interpreter() {
                 entries += c.entries;
             }
         }
+        // The workers are drained after the first call, which requested the
+        // loop's blocks: the later calls enter the publications.
+        let backend = four();
+        let idle = backend.tier_up_handle();
         let c = lockstep_backend(
-            four(),
+            backend,
             model,
             &patch_called(100_000),
             Subject::Background(20),
             Setup::default(),
             6,
-            &mut |_| 20_000,
+            &mut |call| {
+                if call == 1 {
+                    idle.wait_idle();
+                }
+                20_000
+            },
             "four workers patch",
         );
         entries += c.entries;
@@ -1266,13 +1285,23 @@ fn background_compiled_stores_into_code_equal_the_interpreter() {
         // its timing is the host's, never the result's.
         let mut c = MachineJitCounters::default();
         for iterations in [100_000, 400_000, 1_600_000] {
-            c = lockstep_subject(
+            // The worker is drained after the first call, which requested
+            // the loop's blocks, so the later calls can run them compiled.
+            let backend = JitBackend::new();
+            let idle = backend.tier_up_handle();
+            c = lockstep_backend(
+                backend,
                 model,
                 &patch_called(iterations),
                 Subject::Background(20),
                 Setup::default(),
                 6,
-                &mut |_| 20_000,
+                &mut |call| {
+                    if call == 1 {
+                        idle.wait_idle();
+                    }
+                    20_000
+                },
                 "background patch",
             );
             if c.stops > 0 {
@@ -1394,10 +1423,17 @@ fn a_compiled_store_from_another_vcpu_reaches_running_compiled_code() {
         let mut patcher = vm.new_vcpu();
         patcher.cpu = looping.cpu.clone();
         patcher.cpu.rip = 0x7000;
-        let started = std::sync::atomic::AtomicBool::new(false);
+        // Set once the looping vCPU has entered compiled code; the patch
+        // waits for it (a background publication lands when the worker's
+        // timing allows), and patches anyway at the deadline so the loop
+        // ends and the assertion below reports.
+        let entered = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                while !started.load(std::sync::atomic::Ordering::Acquire) {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !entered.load(std::sync::atomic::Ordering::Acquire)
+                    && std::time::Instant::now() < deadline
+                {
                     std::thread::yield_now();
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1409,7 +1445,9 @@ fn a_compiled_store_from_another_vcpu_reaches_running_compiled_code() {
                 let run = looping
                     .run_steps(&vm, 100_000, StepOptions::default())
                     .unwrap();
-                started.store(true, std::sync::atomic::Ordering::Release);
+                if looping.machine_jit_counters_for_test().entries > 0 {
+                    entered.store(true, std::sync::atomic::Ordering::Release);
+                }
                 if matches!(run.stop(), StepStop::Exit(Exit::Hlt)) {
                     stopped = true;
                     break;
