@@ -95,7 +95,7 @@ struct Proof {
     permit: Option<crate::FetchPermit>,
     // Each code page's first fetched byte: its linear address and the bus
     // address its fetch translated it to (xj-to9.70).
-    pages: Box<[(u32, u64)]>,
+    pages: Arc<[(u32, u64)]>,
     // The TLB generation at which every page of `pages` last translated to
     // its bus address. While the generation holds, no entry a fetch used
     // has left the TLB, so the translations still hold.
@@ -141,8 +141,8 @@ pub(super) struct State {
     uses: u64,
     // `LegacyContextStamp::quick` of `stamp`.
     quick: u64,
-    // The selection serial (`Execution::selection`) and the segment class at
-    // which the per-turn resolve last compared `stamp` with the live state;
+    // The selection serial (`Execution::selection`) and segment class at
+    // which `stamp` last matched the live state;
     // `None` after any other comparison (xj-to9.59).
     synced: Option<(u64, crate::SegmentClass)>,
     // Resolves that found the serial unchanged and compared nothing.
@@ -267,6 +267,23 @@ impl State {
         self.last == Some((Arc::as_ptr(ir) as usize, self.blocks.version()))
     }
 
+    pub(super) fn link_pages(
+        &mut self,
+        cpu: &CpuState,
+        context: MachineContext,
+        owner_id: u64,
+        ir: &Arc<IrBlock>,
+    ) -> Option<Arc<[(u32, u64)]>> {
+        if !self.holds(ir) {
+            return None;
+        }
+        let linear = Self::linear_fetch(cpu, context).ok()?;
+        let physical = self.tlb.get_mut().fetch_hit(cpu, linear)?;
+        let bus = crate::legacy::physical_span(cpu, u32::MAX, u64::from(physical), 1).0;
+        let key = self.key(cpu, self.model?, context, owner_id, true, linear, bus);
+        self.blocks.get(&key).map(|proof| proof.pages.clone())
+    }
+
     /// A successor link that names a held block stood in for this turn's
     /// resolve (`Execution::follow_link`): the proof still holds it, as an
     /// unchanged version shows, so it is the block the resolve returned.
@@ -389,6 +406,35 @@ impl State {
         }
         self.tlb.get_mut().reconcile(cpu);
         self.reconcile_generation();
+    }
+
+    /// Links belong to one run: the memory mapping and model are fixed.
+    /// An unchanged selection names the same stamped inputs. An unchanged
+    /// source generation needs no reconciliation.
+    #[inline]
+    pub(super) fn reconcile_link(
+        &mut self,
+        vm: &Vm,
+        cpu: &CpuState,
+        class: crate::SegmentClass,
+        selection: (u64, Option<u64>),
+    ) -> u64 {
+        if self.synced == Some((selection.0, class)) {
+            self.blocks.reconcile(&vm.cache);
+        } else {
+            self.reconcile(
+                vm,
+                cpu,
+                vm.cpu_model.unwrap().legacy_model(),
+                class,
+                Some(selection),
+            );
+        }
+        #[cfg(any(test, debug_assertions))]
+        assert!(self.stamp.as_ref().is_some_and(|stamp| {
+            stamp.is_paged_identity(cpu, self.model.unwrap(), class, self.live(cpu, class))
+        }));
+        self.blocks.generation()
     }
 
     /// The TLB context alone, after a walk changed the CPU context: the
@@ -789,8 +835,7 @@ impl State {
         }
     }
 
-    #[cold]
-    #[inline(never)]
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn resolve(
         &mut self,
@@ -804,8 +849,6 @@ impl State {
         selection: Option<(u64, Option<u64>)>,
     ) -> Result<(Arc<IrBlock>, bool), Exit> {
         let walk_wrote = Cell::new(false);
-        #[cfg(feature = "test-hooks")]
-        let mut retry = None;
         loop {
             vm.handle_smc(exit_word);
             self.reconcile(vm, cpu, model, context.segment_class, selection);
@@ -825,6 +868,115 @@ impl State {
                 // look again (the entry now hits).
                 continue;
             }
+            // An untranslatable first byte has no proof: the lift faults.
+            let key = self.key(
+                cpu,
+                model,
+                context,
+                owner_id,
+                ordinary,
+                linear,
+                bus.unwrap_or(u64::MAX),
+            );
+            let generation = self.tlb.get_mut().generation;
+            let mut moved = false;
+            if let Some(proof) = bus
+                .and_then(|_| self.blocks.get(&key))
+                .filter(|p| p.permit.as_ref().is_none_or(|p| p.is_current()))
+            {
+                // A fetched entry left the TLB since this proof's code pages
+                // last translated: translate them again, as the fetch would.
+                let mut held = true;
+                if proof.validated.get() != generation {
+                    let wrote = Cell::new(false);
+                    held = pages_hold(vm, cpu, &proof.pages, &self.tlb, &wrote);
+                    walk_wrote.set(walk_wrote.get() | wrote.get());
+                    #[cfg(feature = "test-hooks")]
+                    vm.live_fields.diag.revalidated(held);
+                    if wrote.get() {
+                        // A walk's A update may have written code: drain it
+                        // and look again (the entries now hit).
+                        continue;
+                    }
+                    if held && self.tlb.get_mut().generation == generation {
+                        proof.validated.set(generation);
+                    }
+                }
+                if held {
+                    probe!(PROOFS);
+                    let version = self.blocks.version();
+                    self.last = Some((Arc::as_ptr(&proof.ir) as usize, version));
+                    remember_lanes(
+                        &mut self.lane_slots,
+                        version,
+                        &proof.ir,
+                        proof.lanes.as_ref(),
+                    );
+                    return Ok((proof.ir.clone(), proof.ordinary));
+                }
+                moved = true;
+            }
+            if moved {
+                self.blocks.remove(&key, why!(Translation));
+            }
+            return self.resolve_cold(
+                vm,
+                cpu,
+                model,
+                context,
+                owner_id,
+                exit_word,
+                ordinary,
+                selection,
+                Some((linear, bus)),
+                walk_wrote.get(),
+            );
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_cold(
+        &mut self,
+        vm: &Vm,
+        cpu: &mut CpuState,
+        model: LegacyCpuModel,
+        context: MachineContext,
+        owner_id: u64,
+        exit_word: &AtomicU64,
+        ordinary: bool,
+        selection: Option<(u64, Option<u64>)>,
+        mut prepared: Option<(u32, Option<u64>)>,
+        initial_wrote: bool,
+    ) -> Result<(Arc<IrBlock>, bool), Exit> {
+        let walk_wrote = Cell::new(initial_wrote);
+        #[cfg(feature = "test-hooks")]
+        let mut retry = None;
+        loop {
+            let (linear, bus) = if let Some(prepared) = prepared.take() {
+                prepared
+            } else {
+                vm.handle_smc(exit_word);
+                self.reconcile(vm, cpu, model, context.segment_class, selection);
+                // The dispatcher's context notes and the TLB's generation
+                // advances, which only this resolver reaches on paged paths.
+                #[cfg(feature = "test-hooks")]
+                {
+                    super::diag::drain_contexts(&vm.live_fields.diag);
+                    vm.live_fields.diag.tlb(&mut self.tlb.get_mut().advances);
+                }
+                let linear = Self::linear_fetch(cpu, context)?;
+                let wrote = Cell::new(false);
+                let bus = self.code_bus(vm, cpu, context, linear, &wrote);
+                walk_wrote.set(walk_wrote.get() | wrote.get());
+                if wrote.get() {
+                    // The walk's A update may have written code: drain it and
+                    // look again (the entry now hits).
+                    continue;
+                }
+                (linear, bus)
+            };
             // An untranslatable first byte has no proof: the lift faults.
             let key = self.key(
                 cpu,
@@ -1035,7 +1187,7 @@ impl State {
                     ordinary,
                     lanes: lanes.clone(),
                     permit,
-                    pages: pages.into_boxed_slice(),
+                    pages: pages.into(),
                     validated: Cell::new(validated),
                     _registration: registration.unwrap(),
                 },
@@ -1466,31 +1618,22 @@ impl Vcpu {
         }
     }
 
-    #[cold]
-    #[inline(never)]
+    #[inline]
     pub(super) fn resolve_paged(
         &mut self,
         vm: &Vm,
         context: MachineContext,
     ) -> Result<(Arc<IrBlock>, crate::interp::legacy::BlockWalk), Exit> {
-        let execution = self.legacy_execution.as_mut().unwrap();
-        // A bus handoff owns its decoded bytes and translated spans until the
-        // instruction finishes or entry abandons it (decision-16).
-        if let Some(retry) = &execution.instruction_retry {
-            if retry.stamp == LegacyContextStamp::new(&self.cpu, self.legacy_model.unwrap())
-                && retry.ip == self.cpu.rip
-                && retry.mxcsr_mode == self.cpu.mxcsr & crate::jit_abi::fp::MODE_MASK
-                && execution
-                    .paging
-                    .as_ref()
-                    .and_then(|s| s.transaction.as_ref())
-                    .is_none_or(|tx| tx.matches_inputs(&self.cpu))
-            {
-                return Ok((retry.ir.clone(), retry.walk));
-            }
-            self.cpu.clear_mmio_parts();
-            execution.instruction_retry = None;
+        if self
+            .legacy_execution
+            .as_ref()
+            .unwrap()
+            .instruction_retry
+            .is_some()
+        {
+            return self.resolve_paged_retry(vm, context);
         }
+        let execution = self.legacy_execution.as_mut().unwrap();
         let selection = execution.paging_selection();
         let state = paging_state(&mut execution.paging);
         state.transaction = None;
@@ -1518,6 +1661,34 @@ impl Vcpu {
                 )
             })
             .inspect_err(|exit| publish_cr2(&mut self.cpu, exit))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_paged_retry(
+        &mut self,
+        vm: &Vm,
+        context: MachineContext,
+    ) -> Result<(Arc<IrBlock>, crate::interp::legacy::BlockWalk), Exit> {
+        let execution = self.legacy_execution.as_mut().unwrap();
+        // A bus handoff owns its decoded bytes and translated spans until the
+        // instruction finishes or entry abandons it (decision-16).
+        if let Some(retry) = &execution.instruction_retry {
+            if retry.stamp == LegacyContextStamp::new(&self.cpu, self.legacy_model.unwrap())
+                && retry.ip == self.cpu.rip
+                && retry.mxcsr_mode == self.cpu.mxcsr & crate::jit_abi::fp::MODE_MASK
+                && execution
+                    .paging
+                    .as_ref()
+                    .and_then(|s| s.transaction.as_ref())
+                    .is_none_or(|tx| tx.matches_inputs(&self.cpu))
+            {
+                return Ok((retry.ir.clone(), retry.walk));
+            }
+            self.cpu.clear_mmio_parts();
+            execution.instruction_retry = None;
+        }
+        self.resolve_paged(vm, context)
     }
 
     #[cold]
@@ -2289,7 +2460,7 @@ mod tests {
             assert_eq!(cpu.cpu.legacy.cr0 & 8, 0);
             assert_eq!(cpu.cpu.rflags_system & 0x3000, 0);
             assert!(
-                paging_skips(&cpu) > 40 * 5,
+                paging_skips(&cpu) + cpu.legacy_execution.as_ref().unwrap().links.followed > 40 * 5,
                 "{model:?}: {}",
                 paging_skips(&cpu)
             );

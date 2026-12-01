@@ -1067,3 +1067,50 @@ fn an_interrupt_between_reload_turns_keeps_live_proofs() {
         }
     }
 }
+
+#[test]
+fn paged_defer_after_a_compiled_load_preserves_reselection() {
+    // SDM Vol 3A §§3.4.5, 5.10.4.1: B belongs to the loaded cache;
+    // INVLPG removes the data translation before the following ADD.
+    let mut a = CodeAssembler::new(32).unwrap();
+    let mut top = a.create_label();
+    let mut b = a.create_label();
+    let mut c = a.create_label();
+    a.mov(ecx, 32u32).unwrap();
+    a.mov(esi, 16u32).unwrap();
+    a.mov(edi, 24u32).unwrap();
+    a.set_label(&mut top).unwrap();
+    a.invlpg(byte_ptr(0x6000)).unwrap();
+    a.mov(eax, esi).unwrap();
+    a.jmp(b).unwrap();
+    a.set_label(&mut b).unwrap();
+    a.mov(ds, eax).unwrap();
+    a.add(ebx, dword_ptr(0x6000)).unwrap();
+    a.jmp(c).unwrap();
+    a.set_label(&mut c).unwrap();
+    a.xchg(esi, edi).unwrap();
+    a.dec(ecx).unwrap();
+    a.jne(top).unwrap();
+    a.hlt().unwrap();
+    let code = a.assemble(0x1000).unwrap();
+    for budget in [1, 7, 1000] {
+        let (counters, stop) = lockstep(
+            CpuModel::I80486Dx,
+            &code,
+            Subject::Mode(MachineJitMode::Forced),
+            PAGED,
+            1,
+            &|vm, _| {
+                fixture::descriptor(vm, 0x2018, 0, u32::MAX, 0x8093);
+                vm.write_bytes(0x6000, &7u32.to_le_bytes()).unwrap();
+            },
+            &mut |_| budget,
+            "paged load then deferred ADD",
+        );
+        assert!(matches!(stop, StepStop::Exit(Exit::Hlt)));
+        if budget == 1000 {
+            assert!(counters.compiled_retired > 32, "{counters:?}");
+            assert!(cause(&counters, "tlb miss") >= 31, "{counters:?}");
+        }
+    }
+}

@@ -756,3 +756,137 @@ fn setting_intr_to_its_level_keeps_the_block() {
     assert_eq!(c.helper_defers, 0, "{c:?}");
     assert_eq!(handler.requests.len(), 40 * 6, "one call per transfer");
 }
+
+#[test]
+fn budget_one_masked_intr_observes_paged_and_protected_boundaries() {
+    // SDM Vol 3A §§7.8.1, 7.8.3: STI's following instruction completes
+    // before INTR becomes ready. The device stop precedes the spent budget.
+    for paging in [false, true] {
+        PAGED.with(|p| p.set(paging));
+        for subject in [Subject::Interpreted, Subject::Forced] {
+            let (vm, mut cpu) = machine(&[0xfb, 0x43, 0x90, 0xf4], subject);
+            cpu.cpu.flags.if_ = false;
+            cpu.set_intr(true);
+            let mut handler = Recorder::default();
+            let first = cpu
+                .run_steps_with_devices(&vm, 1, StepOptions::default(), Some(&mut handler))
+                .unwrap();
+            assert_eq!(first.steps(), 1);
+            assert!(matches!(
+                first.stop(),
+                StepStop::Exit(Exit::BudgetExhausted)
+            ));
+            let before = cpu.retired_instructions();
+            let second = cpu
+                .run_steps_with_devices(&vm, 1, StepOptions::default(), Some(&mut handler))
+                .unwrap();
+            assert_eq!(second.steps(), 1);
+            assert_eq!(cpu.retired_instructions(), before + 1);
+            assert!(
+                matches!(
+                    second.stop(),
+                    StepStop::Exit(Exit::Device(DeviceStop::IntrReady))
+                ),
+                "paged={paging} {subject:?}: {second:?}"
+            );
+            assert_eq!(cpu.cpu.gpr[3], 1);
+        }
+    }
+    PAGED.with(|p| p.set(false));
+}
+
+#[test]
+fn real_mode_budget_one_keeps_its_existing_intr_stop_order() {
+    let (vm, mut cpu) = machine(&[0xfb, 0x43, 0x90, 0xf4], Subject::Interpreted);
+    cpu.cpu.legacy.cr0 = 0;
+    cpu.cpu.cs = 0;
+    cpu.cpu.ds = 0;
+    cpu.cpu.es = 0;
+    cpu.cpu.ss = 0;
+    for (i, cache) in cpu.cpu.legacy.segments.iter_mut().enumerate() {
+        cache.limit = 0xffff;
+        cache.attributes = if i == 0 { 0x9b } else { 0x93 };
+    }
+    cpu.cpu.flags.if_ = false;
+    cpu.set_intr(true);
+    let mut handler = Recorder::default();
+    for _ in 0..2 {
+        let result = cpu
+            .run_steps_with_devices(&vm, 1, StepOptions::default(), Some(&mut handler))
+            .unwrap();
+        assert_eq!(result.steps(), 1);
+        assert!(matches!(
+            result.stop(),
+            StepStop::Exit(Exit::BudgetExhausted)
+        ));
+    }
+    let result = cpu
+        .run_steps_with_devices(&vm, 1, StepOptions::default(), Some(&mut handler))
+        .unwrap();
+    assert_eq!(result.steps(), 0);
+    assert!(matches!(
+        result.stop(),
+        StepStop::Exit(Exit::Device(DeviceStop::IntrReady))
+    ));
+}
+
+struct BudgetBoundary {
+    deadline: bool,
+    calls: usize,
+}
+
+impl DeviceIo for BudgetBoundary {
+    fn access(&mut self, _: &DeviceRequest, context: &mut DeviceContext<'_>) -> DeviceResult {
+        self.calls += 1;
+        if self.deadline {
+            context
+                .set_deadline(x86jit_core::DeviceDeadline::Steps(1))
+                .unwrap();
+        } else {
+            context.set_intr(true);
+        }
+        DeviceResult::Handled(0x55)
+    }
+}
+
+fn budget_one_mmio_boundary(deadline: bool) {
+    paged(|| {
+        let mut code = CodeAssembler::new(32).unwrap();
+        code.mov(eax, dword_ptr(MMIO)).unwrap();
+        code.inc(ebx).unwrap();
+        code.hlt().unwrap();
+        let code = code.assemble(0x1000).unwrap();
+        for subject in [Subject::Interpreted, Subject::Forced] {
+            let (vm, mut cpu) = machine(&code, subject);
+            cpu.cpu.flags.if_ = true;
+            let before = cpu.retired_instructions();
+            let mut handler = BudgetBoundary { deadline, calls: 0 };
+            let result = cpu
+                .run_steps_with_devices(&vm, 1, StepOptions::default(), Some(&mut handler))
+                .unwrap();
+            assert_eq!(result.steps(), 1);
+            assert_eq!(cpu.retired_instructions(), before + 1);
+            assert_eq!(cpu.cpu.rip, 0x1005);
+            assert_eq!(cpu.cpu.gpr[0], 0x55);
+            assert_eq!(handler.calls, 1);
+            match result.stop() {
+                StepStop::Exit(Exit::Device(DeviceStop::Deadline { position })) if deadline => {
+                    assert_eq!(position.steps, 1);
+                    assert_eq!(position.retired_instructions, before + 1);
+                }
+                StepStop::Exit(Exit::Device(DeviceStop::IntrReady)) if !deadline => {}
+                other => panic!("{subject:?} deadline={deadline}: {other:?}"),
+            }
+        }
+    });
+}
+
+#[test]
+fn budget_one_paged_mmio_observes_a_device_stop() {
+    budget_one_mmio_boundary(false);
+}
+
+#[test]
+fn budget_one_paged_mmio_observes_a_handler_deadline() {
+    budget_one_mmio_boundary(true);
+}

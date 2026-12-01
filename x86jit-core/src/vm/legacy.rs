@@ -508,6 +508,7 @@ impl LegacyContextStamp {
     /// the `new_paged` stamp.
     /// `live` is whether the paging state takes the live-segment identity
     /// here (`paging::State::live`).
+    #[cfg(any(test, debug_assertions))]
     #[inline(always)]
     fn is_paged_identity(
         &self,
@@ -1536,8 +1537,8 @@ impl Execution {
     #[cold]
     #[inline(never)]
     fn invalidate_translations(&mut self) {
-        // Context identities restart: no link may name one.
-        self.links.clear();
+        // Paged links name the paging state's independent identity.
+        self.links.invalidate_unpaged();
         self.retry_slices.clear();
         // The paged proofs keep their own identities: a CR3 load flushed
         // the paged TLB where it executed (`execute_paged`), once; only the
@@ -1560,6 +1561,7 @@ impl Execution {
     #[inline(never)]
     pub(super) fn invalidate_paging(&mut self) {
         self.context_dirty();
+        self.links.drop_path(links::LinkPath::Paged);
         if let Some(paging) = &mut self.paging {
             paging.invalidate();
         }
@@ -1818,10 +1820,10 @@ impl Execution {
             // first as unused (xj-to9.56) instead of a walk over every
             // proof per eviction. Every creation also advances the
             // epoch, whose rollover flushes first, so the counter
-            // never reaches Direct's `u64::MAX`. The link flush is
-            // redundant, kept so no link outlives the identity it
-            // names; the Checked blocks have no other bound.
-            self.links.clear();
+            // never reaches Direct's `u64::MAX`. Paged links name the
+            // paging state's independent identity; evicting this complete
+            // stamp does not expire them. Checked blocks have no other bound.
+            self.links.invalidate_unpaged();
             self.blocks.retain(|key, _| key.context_id != evicted.id);
             #[cfg(feature = "test-hooks")]
             diag::note_context(diag::ContextNote::Evicted {
@@ -4292,7 +4294,7 @@ impl Vcpu {
                 || single_step
                 || self.sti_shadow
                 || self.ss_shadow & SS_HOLD != 0
-                || irq_pending
+                || (irq_pending && self.cpu.flags.if_)
                 || a20_pending
                 || options.stop_when_irq_ready,
             service: self.cpu.port_string_in.is_some()
@@ -4554,9 +4556,7 @@ impl Vcpu {
             None
         };
         // Successor links (`links.rs`), for Machine runs of more than one
-        // step. Set by an ordinary completed block whose last transfer is
-        // direct or a near RET (`IrBlock::link_exit`), and taken by the next
-        // turn: only that turn's lookup consults the links.
+        // step, after a completed block whose context did not change.
         let linking = KIND >= MACHINE_DISPATCH && !SINGLE && !links::off();
         if linking {
             self.legacy_execution
@@ -4955,27 +4955,22 @@ impl Vcpu {
                 // refuse every retained twenty-bit page (`links.rs`), this
                 // one included.
                 let retained20 = direct20 && retained && vm.mem.fetch_policy.is_none();
-                // A turn after a direct exit or a near RET consults the
-                // successor links (`links.rs`) before the resolver; a turn
-                // that drained a store into a code page does not. That test
-                // is a cost filter only: such a store advanced the proof
-                // generation, which every link names (`Link::generation`),
-                // unless a live instruction field absorbed it (`live.rs`).
+                // Paged links reconcile their source map before comparing
+                // its version. Other paths wait until a turn that drained
+                // no code writes before consulting their source generation.
                 let mut record = false;
                 let followed = if linked && !dirty {
-                    match execution.follow_link(
-                        vm,
-                        &self.cpu,
-                        links::Lookup {
-                            context,
-                            physical,
-                            twenty: direct20,
-                            direct,
-                            retained,
-                            retry: boundary.instruction_retry,
-                            paged: KIND == MACHINE_DISPATCH && context.paging_enabled,
-                        },
-                    ) {
+                    let lookup = links::Lookup {
+                        context,
+                        physical,
+                        twenty: direct20,
+                        direct,
+                        retained,
+                        retry: boundary.instruction_retry,
+                        paged: KIND == MACHINE_DISPATCH && context.paging_enabled,
+                    };
+                    let found = execution.follow_link(vm, &self.cpu, lookup);
+                    match found {
                         Ok(found) => Some(found),
                         Err(pending) => {
                             record = pending;
@@ -5077,7 +5072,8 @@ impl Vcpu {
                 let single_step = boundary.single_step;
                 let remaining = if boundary.one_step
                     || (KIND == MACHINE_DISPATCH
-                        && options.stop_when_irq_ready
+                        && boundary.service
+                        && (options.stop_when_irq_ready || boundary.irq_pending)
                         && self.stop_when_ready_capped(&ir, walk))
                 {
                     1
@@ -5171,7 +5167,8 @@ impl Vcpu {
                         self.sti_shadow = false;
                         self.ss_shadow = 0;
                         refresh_boundary = options.stop_when_irq_ready;
-                        link_from = linking && ir.link_exit && !stop;
+                        link_from =
+                            linking && (ir.link_exit || matches!(walk, BlockWalk::Paged)) && !stop;
                         #[cfg(test)]
                         self.note_link_exit(&ir);
                         continue;
@@ -5389,7 +5386,7 @@ impl Vcpu {
                         || self.sti_shadow
                         || self.ss_shadow & SS_HOLD != 0
                         || (direct20 && self.cpu.rflags_system & 0x100 != 0);
-                    link_from = linking && ir.link_exit;
+                    link_from = linking && (ir.link_exit || matches!(walk, BlockWalk::Paged));
                     #[cfg(test)]
                     self.note_link_exit(&ir);
                     if boundary.cold_epilogue {
@@ -5404,7 +5401,7 @@ impl Vcpu {
                             link_from = false;
                         }
                     }
-                    if SINGLE && steps != 0 {
+                    if SINGLE && steps != 0 && !(DEVICES && context.paging_enabled) {
                         // A spent one-step budget: the next turn's budget
                         // test returns this, before anything else runs.
                         return DispatchResult::Stepped(StepRun {
@@ -5473,7 +5470,8 @@ impl Vcpu {
                         // The protected walks report every completion here; an
                         // ordinary one links its successor as the fast arm does.
                         link_from = linking
-                            && ir.link_exit
+                            && (ir.link_exit
+                                || (KIND == MACHINE_DISPATCH && context.paging_enabled))
                             && outcome.exit.is_none()
                             && !outcome.context_changed
                             && !single_step

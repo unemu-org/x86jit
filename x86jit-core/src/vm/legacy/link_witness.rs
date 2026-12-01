@@ -887,3 +887,295 @@ fn device_transfers_between_linked_blocks_keep_their_order() {
 
 #[path = "return_witness.rs"]
 mod returns;
+
+#[test]
+fn paged_links_survive_equal_fetch_mappings_and_disjoint_stores() {
+    use crate::interp::legacy::paging::translate_fetch;
+    use std::cell::Cell;
+
+    let (vm, mut cpu) = machine(Setup::Paged(CpuModel::I80486Dx), &[0x43, 0xeb, 0xfd], &[]);
+    cpu.run_steps(&vm, 200, StepOptions::default()).unwrap();
+    let context = derive_legacy_context(CpuModel::I80486Dx.legacy_model(), &cpu.cpu).unwrap();
+    let execution = cpu.legacy_execution.as_mut().unwrap();
+    let made = execution.links.made;
+    let selection = execution.paging_selection();
+    for event in 0..5 {
+        let state = execution.paging.as_mut().unwrap();
+        match event {
+            0 => state.load_cr3(),
+            1 => {
+                // A second directory shares the same code table.
+                vm.write_bytes(0xb000, &0x9007u32.to_le_bytes()).unwrap();
+                cpu.cpu.legacy.cr3 = 0xb000;
+                state.load_cr3();
+            }
+            2 => state.tlb.get_mut().invalidate_page(CODE as u32),
+            3 => {
+                translate_fetch(
+                    &mut cpu.cpu,
+                    &vm.mem,
+                    0x2000,
+                    &Cell::new(false),
+                    Some(&state.tlb),
+                )
+                .unwrap();
+                state.tlb.get_mut().invalidate_page(0x2000);
+            }
+            4 => {
+                // Registered code is at 1000h; this write shares its page.
+                vm.write_bytes(CODE + 0x800, &[0x5a]).unwrap();
+                vm.handle_smc(&cpu.exit_request.word);
+            }
+            _ => unreachable!(),
+        }
+        // If a translation must walk, the resolver does that work. Once the
+        // same fetch mappings hit, the existing link may be followed again.
+        translate_fetch(
+            &mut cpu.cpu,
+            &vm.mem,
+            CODE as u32,
+            &Cell::new(false),
+            Some(&state.tlb),
+        )
+        .unwrap();
+        state.reconcile(
+            &vm,
+            &cpu.cpu,
+            CpuModel::I80486Dx.legacy_model(),
+            context.segment_class,
+            Some(selection),
+        );
+        let before = execution.links.followed;
+        let result = execution.follow_paged_link(
+            &vm,
+            &cpu.cpu,
+            links::Lookup {
+                context,
+                physical: CODE,
+                twenty: false,
+                direct: false,
+                retained: false,
+                retry: false,
+                paged: true,
+            },
+        );
+        assert!(result.is_ok(), "event {event}");
+        assert_eq!(execution.links.followed, before + 1, "event {event}");
+        assert_eq!(
+            execution.links.made, made,
+            "event {event} replaced the link"
+        );
+    }
+    assert_eq!(execution.links.survived_tlb, 4);
+    assert_eq!(execution.links.survived_store, 1);
+}
+
+#[test]
+fn masked_irq_blocks_match_every_single_step_boundary() {
+    // SDM Vol 3A §§7.8.1, 7.8.3: IF gates maskable interrupts, and STI
+    // and MOV SS inhibit delivery at their following boundary.
+    let handlers: &[(u64, &[u8])] = &[(0x84, &[0, 0x20, 0, 0]), (0x2000, &[0x46, 0xcf])];
+    for setup in REAL {
+        for prefix in 0..8 {
+            let target = (CODE + prefix as u64 + 4 + 12) as u16;
+            let [lo, hi] = target.to_le_bytes();
+            for enable in [
+                vec![0xfb],
+                vec![0x9c, 0x58, 0x80, 0xcc, 2, 0x50, 0x9d],
+                vec![
+                    0x9c, 0x58, 0x80, 0xcc, 2, 0x50, 0x0e, 0xb8, lo, hi, 0x50, 0xcf,
+                ],
+            ] {
+                let mut code = vec![0x90; prefix];
+                code.extend([0x8c, 0xd0, 0x8e, 0xd0]); // mov ax,ss; mov ss,ax
+                code.extend(enable);
+                code.extend([0x43, 0x90, 0xeb, 0xfe]);
+                let reference = run(
+                    setup,
+                    &code,
+                    handlers,
+                    50,
+                    Some(1),
+                    false,
+                    |c| c.inject_irq(0x21),
+                    |_| {},
+                );
+                for budget in 1..=code.len() as u64 + 2 {
+                    let candidate = run(
+                        setup,
+                        &code,
+                        handlers,
+                        50,
+                        Some(budget),
+                        true,
+                        |c| c.inject_irq(0x21),
+                        |_| {},
+                    );
+                    assert_eq!(
+                        candidate.state, reference.state,
+                        "{setup:?} prefix {prefix} budget {budget}"
+                    );
+                    assert_eq!(candidate.retired, reference.retired);
+                    assert_eq!(candidate.log, reference.log);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn paged_links_refuse_missing_remapped_and_rewritten_pages() {
+    use crate::interp::legacy::paging::translate_fetch;
+    use std::cell::Cell;
+
+    for event in 0..4 {
+        let (vm, mut cpu) = machine(Setup::Paged(CpuModel::I80486Dx), &[0x43, 0xeb, 0xfd], &[]);
+        cpu.run_steps(&vm, 200, StepOptions::default()).unwrap();
+        let context = derive_legacy_context(CpuModel::I80486Dx.legacy_model(), &cpu.cpu).unwrap();
+        let execution = cpu.legacy_execution.as_mut().unwrap();
+        let state = execution.paging.as_mut().unwrap();
+        match event {
+            0 => state.tlb.get_mut().invalidate_page(CODE as u32),
+            1 => {
+                vm.write_bytes(0x9004, &0x5007u32.to_le_bytes()).unwrap();
+                state.tlb.get_mut().invalidate_page(CODE as u32);
+                translate_fetch(
+                    &mut cpu.cpu,
+                    &vm.mem,
+                    CODE as u32,
+                    &Cell::new(false),
+                    Some(&state.tlb),
+                )
+                .unwrap();
+            }
+            2 => {
+                // A code alias reaches the same physical registration.
+                vm.write_bytes(CODE, &[0x40]).unwrap();
+                vm.handle_smc(&cpu.exit_request.word);
+            }
+            3 => {
+                cpu.cpu.legacy.cr0 ^= 1 << 16;
+                translate_fetch(
+                    &mut cpu.cpu,
+                    &vm.mem,
+                    CODE as u32,
+                    &Cell::new(false),
+                    Some(&state.tlb),
+                )
+                .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            execution
+                .follow_paged_link(
+                    &vm,
+                    &cpu.cpu,
+                    links::Lookup {
+                        context,
+                        physical: CODE,
+                        twenty: false,
+                        direct: false,
+                        retained: false,
+                        retry: false,
+                        paged: true,
+                    }
+                )
+                .is_err(),
+            "event {event}"
+        );
+    }
+}
+
+#[test]
+fn paged_address_space_switches_match_single_steps_at_every_budget() {
+    // SDM Vol 3A §5.10.4.1: a CR3 load and INVLPG invalidate translations.
+    // Both directories share code; invalidate the running, next or unrelated
+    // page before the direct transfer to the second code page.
+    for invalidated in [0x1000u32, 0x2000, 0x3000] {
+        let mut code = vec![
+            0xb9, 8, 0, 0, 0, 0xb8, 0, 0x80, 0, 0, 0x35, 0, 0x30, 0, 0, 0x0f, 0x22, 0xd8, 0x0f,
+            0x01, 0x3d,
+        ];
+        code.extend(invalidated.to_le_bytes());
+        code.extend([0xe9, 0xe2, 0x0f, 0, 0, 0xe2, 0xea, 0xeb, 0xfe]);
+        // INC EBX; JMP 101Eh (the LOOP after the transfer).
+        let target = [0x43, 0xe9, 0x18, 0xf0, 0xff, 0xff];
+        let directory = 0x9007u32.to_le_bytes();
+        let extra = [(0x2000, &target[..]), (0xb000, &directory[..])];
+        for budget in 1..=16 {
+            let (vm, mut cpu) = machine(Setup::Paged(CpuModel::I80486Dx), &code, &extra);
+            let (reference_vm, mut reference) =
+                machine(Setup::Paged(CpuModel::I80486Dx), &code, &extra);
+            let mut actual_ram = vec![0; 0x10_0000];
+            let mut expected_ram = actual_ram.clone();
+            let mut done = 0;
+            while done < 200 {
+                let units = budget.min(200 - done);
+                let result = cpu.run_steps(&vm, units, StepOptions::default()).unwrap();
+                assert_eq!(result.steps(), units);
+                assert!(matches!(
+                    result.stop(),
+                    StepStop::Exit(Exit::BudgetExhausted)
+                ));
+                for _ in 0..units {
+                    let result = reference
+                        .run_steps(&reference_vm, 1, StepOptions::default())
+                        .unwrap();
+                    assert_eq!(result.steps(), 1);
+                    assert!(matches!(
+                        result.stop(),
+                        StepStop::Exit(Exit::BudgetExhausted)
+                    ));
+                }
+                done += units;
+                assert_eq!(
+                    format!("{:?}", cpu.cpu),
+                    format!("{:?}", reference.cpu),
+                    "page {invalidated:x} budget {budget} step {done}"
+                );
+                assert_eq!(cpu.retired, reference.retired);
+                vm.read_bytes(0, &mut actual_ram).unwrap();
+                reference_vm.read_bytes(0, &mut expected_ram).unwrap();
+                assert_eq!(actual_ram, expected_ram, "A/D or store mismatch");
+            }
+        }
+    }
+}
+
+#[test]
+fn paged_links_reconcile_selections_when_their_ids_restart() {
+    for restart in [false, true] {
+        let model = CpuModel::I80486Dx.legacy_model();
+        let (vm, mut cpu) = machine(Setup::Paged(CpuModel::I80486Dx), &[0x43, 0xeb, 0xfd], &[]);
+        cpu.cpu.legacy.segments[0].attributes &= !0x4000;
+        cpu.run_steps(&vm, 200, StepOptions::default()).unwrap();
+        let context = derive_legacy_context(model, &cpu.cpu).unwrap();
+        assert_eq!(context.segment_class, crate::SegmentClass::Segmented);
+        let execution = cpu.legacy_execution.as_mut().unwrap();
+        let before = execution.paging_selection();
+        assert!(before.1.is_some());
+        if restart {
+            cpu.cpu.legacy.segments[0].base += 0x1000;
+            execution.invalidate_translations();
+        }
+        execution.sync_class(&cpu.cpu, model, true, context.segment_class);
+        let after = execution.paging_selection();
+        assert_ne!(before.0, after.0);
+        assert_eq!(before.1, after.1);
+        let followed = execution.follow_paged_link(
+            &vm,
+            &cpu.cpu,
+            links::Lookup {
+                context,
+                physical: CODE,
+                twenty: false,
+                direct: false,
+                retained: false,
+                retry: false,
+                paged: true,
+            },
+        );
+        assert_eq!(followed.is_ok(), !restart);
+    }
+}

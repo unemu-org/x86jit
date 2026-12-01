@@ -1145,7 +1145,11 @@ pub(crate) fn is_completed(progress: &Progress, count: u64) -> bool {
         && progress.retired == count
         && !progress.sti_shadow
         && progress.ss_shadow == 0
-        && matches!(&progress.outcome, Some(Ok(outcome)) if outcome.retired && plain_outcome(outcome))
+        && progress.outcome.as_ref().is_none_or(|outcome| {
+            outcome
+                .as_ref()
+                .is_ok_and(|outcome| outcome.retired && plain_outcome(outcome))
+        })
 }
 
 /// How a deferred suffix ended, for the exit-reason census.
@@ -1163,6 +1167,18 @@ pub(crate) fn suffix_kind(progress: &Progress) -> usize {
 mod tests {
     use super::*;
     use crate::ir::{FlagMask, MemOrder, MemoryAccess, Val};
+
+    #[test]
+    fn completion_accepts_a_plain_outcome_with_exact_counts() {
+        let mut progress = completed(3);
+        progress.outcome = None;
+        assert!(is_completed(&progress, 3));
+        assert!(!is_completed(&progress, 2));
+        progress.retired = 2;
+        assert!(!is_completed(&progress, 3));
+        progress = completed_at_boundary(3, false, true);
+        assert!(!is_completed(&progress, 3));
+    }
 
     fn store() -> IrOp {
         IrOp::Store {

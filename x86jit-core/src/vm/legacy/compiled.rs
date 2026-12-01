@@ -2661,8 +2661,14 @@ impl Vcpu {
                 // ends with an outcome (`BlockPass::commit`), as the suffix
                 // reports its own; a failing walk reports none.
                 if c != 0 && machine_jit::loads_before(ir, c) {
-                    if let Some(Ok(outcome)) = &mut progress.outcome {
-                        outcome.context_changed = true;
+                    match &mut progress.outcome {
+                        Some(Ok(outcome)) => outcome.context_changed = true,
+                        None => {
+                            progress.outcome =
+                                machine_jit::completed_at_boundary(progress.retired, false, true)
+                                    .outcome;
+                        }
+                        Some(Err(_)) => {}
                     }
                 }
                 Compiled::Walk(progress)

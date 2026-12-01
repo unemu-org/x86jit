@@ -93,8 +93,14 @@ REVIEWED_ENTRY_POINTS = {
     "x86jit-core/src/vm/device/tests.rs": {"model::CpuModel"},
     # Machine-only Exit/completion census across catalogue families.
     "x86jit-core/src/vm/legacy/exit_census.rs": {"model::CpuModel"},
+    # The cfg(test) paged-link lifetime witness creates a Machine vCPU.
+    "x86jit-core/src/vm/legacy/links.rs": {"model::CpuModel"},
     # Machine-only successor-link witnesses across catalogue families.
-    "x86jit-core/src/vm/legacy/link_witness.rs": {"model::CpuModel"},
+    "x86jit-core/src/vm/legacy/link_witness.rs": {
+        "model::CpuModel",
+        # Revalidation witnesses fill fetch translations in Machine state only.
+        "interp::legacy::paging",
+    },
     # Machine-only return-link witnesses (test-only, under vm/legacy): they
     # select catalogue models and lift single instructions for the classifier.
     "x86jit-core/src/vm/legacy/return_witness.rs": {

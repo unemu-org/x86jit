@@ -561,6 +561,11 @@ impl Tlb {
         }
     }
 
+    #[inline]
+    pub(crate) fn contains_page(&self, linear: u32) -> bool {
+        self.entries[Self::index(linear)].is_some_and(|entry| entry.page == linear >> 12)
+    }
+
     /// The physical address of an instruction fetch of `linear` that this
     /// TLB holds a permitted entry for, marking the entry fetched; `None`
     /// when a fetch would walk (`translate_linear`'s hit path, without its
@@ -5417,7 +5422,10 @@ fn execute_ordinary_from<const ROUTED: bool, const ORDER: u8, const V86: bool>(
         ss_shadow: 0,
         steps: pass.steps,
         retired: pass.retired,
-        outcome: Some(outcome),
+        outcome: match outcome {
+            Ok(outcome) if super::machine_jit::plain_outcome(&outcome) => None,
+            outcome => Some(outcome),
+        },
     }
 }
 
@@ -6317,6 +6325,51 @@ mod tests {
             translate(0x104000, AccessKind::Read);
             assert_eq!(tlb.borrow().generation, token);
         }
+    }
+
+    #[test]
+    fn a_data_collision_changes_the_next_fetch_after_an_unflushed_remap() {
+        // This pins the engine's existing replacement policy. SDM Vol 3A
+        // §5.10.2.2 permits cached translations to survive table edits;
+        // replacing that policy can change the bytes a later fetch observes.
+        assert_eq!(Tlb::index(0x6000), Tlb::index(0x104000));
+        let mut vm = crate::Vm::new(crate::VmConfig::flat(0x50000));
+        vm.set_cpu_model(crate::CpuModel::I80386);
+        vm.map(0, 0x50000, crate::Prot::RWX, crate::RegionKind::Ram)
+            .unwrap();
+        vm.write_bytes(0x1000, &0x2007u32.to_le_bytes()).unwrap();
+        vm.write_bytes(0x2018, &0x6007u32.to_le_bytes()).unwrap();
+        vm.write_bytes(0x2410, &0x47007u32.to_le_bytes()).unwrap();
+        let mut cpu = vm.new_vcpu().cpu;
+        cpu.legacy.cr0 = 0x80000001;
+        cpu.legacy.cr3 = 0x1000;
+        let tlb = std::cell::RefCell::new(Tlb::default());
+        let wrote = Cell::new(false);
+        assert_eq!(
+            translate_fetch(&mut cpu, &vm.mem, 0x6000, &wrote, Some(&tlb)).unwrap(),
+            0x6000
+        );
+        vm.write_bytes(0x2018, &0x7007u32.to_le_bytes()).unwrap();
+        assert_eq!(tlb.borrow_mut().fetch_hit(&cpu, 0x6000), Some(0x6000));
+        let generation = tlb.borrow().generation;
+        let mut mem = LegacyAccess::<false, 0, true>::new(&vm.mem, u32::MAX);
+        mem.paging.tlb = Some(&tlb);
+        translate_linear(
+            &mut cpu,
+            &mem,
+            0x104000,
+            1,
+            AccessKind::Read,
+            Privilege::Supervisor,
+            true,
+        )
+        .unwrap();
+        assert_ne!(tlb.borrow().generation, generation);
+        assert_eq!(tlb.borrow_mut().fetch_hit(&cpu, 0x6000), None);
+        assert_eq!(
+            translate_fetch(&mut cpu, &vm.mem, 0x6000, &wrote, Some(&tlb)).unwrap(),
+            0x7000
+        );
     }
 
     #[test]

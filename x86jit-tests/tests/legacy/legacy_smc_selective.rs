@@ -162,8 +162,11 @@ fn a_store_into_one_block_keeps_its_neighbours_proved() {
         vm.set_machine_jit_for_test(x86jit_core::MachineJitMode::Off);
         x86jit_core::Vcpu::take_machine_counters_for_test();
         run(&vm, &mut cpu, 1 << 40);
-        let [blocks, _, lifts, proofs, ..] = x86jit_core::Vcpu::take_machine_counters_for_test();
-        let what = format!("{path:?} {model:?}: {blocks} blocks, {lifts} lifts, {proofs} proofs");
+        let [blocks, _, lifts, proofs, _, links] =
+            x86jit_core::Vcpu::take_machine_counters_for_test();
+        let what = format!(
+            "{path:?} {model:?}: {blocks} blocks, {lifts} lifts, {proofs} proofs, {links} links"
+        );
         // Each store ends its block, so an iteration enters A and B at each
         // of its three starts, all four rewritten by the iteration's stores
         // (B's later starts reach its own patched immediate), and re-lifts
@@ -174,6 +177,6 @@ fn a_store_into_one_block_keeps_its_neighbours_proved() {
         // too (xj-to9.103).
         assert_eq!(blocks, 5 * N + 1, "{what}");
         assert!(lifts <= 4 * N + 2, "{what}");
-        assert!(proofs >= N - 1, "{what}");
+        assert!(proofs + links >= N - 1, "{what}");
     }
 }
