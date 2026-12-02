@@ -1,0 +1,65 @@
+name: bless unit digest
+
+# Regenerates the expectation files of the generated-unit digest
+# (x86jit-tests/tests/legacy/machine_unit_digest.rs) on each Linux host
+# architecture and uploads them as artifacts. Run it by hand after an intended
+# change of generated code, review the diff of named units, and commit the files.
+# It never pushes.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bless:
+    name: bless (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            devshell: default
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            devshell: no-freebsd
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: ""
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Install Nix
+        uses: nixbuild/nix-quick-install-action@2c9db80fb984ceb1bcaa77cdda3fdf8cfba92035 # v34
+        with:
+          nix_version: "2.29.2"
+          github_access_token: ""
+          enable_kvm: false
+
+      - name: Restore Nix store
+        uses: nix-community/cache-nix-action/restore@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-v1-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.devshell }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-v1-${{ runner.os }}-${{ matrix.arch }}-${{ matrix.devshell }}-
+
+      - name: Bless
+        env:
+          X86JIT_BLESS_DIGEST: "1"
+        run: >-
+          nix develop .#${{ matrix.devshell }} --no-update-lock-file --command
+          cargo nextest run -p x86jit-tests --test legacy -E 'test(machine_unit_digest)'
+
+      - name: Upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unit-digest-${{ matrix.arch }}
+          path: x86jit-tests/tests/legacy/machine_unit_digest/${{ matrix.arch }}.txt
+          if-no-files-found: error

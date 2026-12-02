@@ -1079,6 +1079,13 @@ pub(crate) fn optimization_enabled(mask: u8) -> bool {
     }
 }
 
+/// Set the disabled paged optimizations of this thread; the previous mask
+/// (the reference mode's scope, `vm::legacy::reference`).
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) fn replace_disabled_optimizations(mask: u8) -> u8 {
+    DISABLED_OPTIMIZATIONS.with(|disabled| disabled.replace(mask))
+}
+
 /// Disable selected paged optimizations on this thread: metadata (1), stack
 /// walk (2), single-pass faults (4), rollback groups (8), far transfers (16)
 /// and string runs (32). Nested scopes restore their predecessor. Lift

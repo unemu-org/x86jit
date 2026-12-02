@@ -70,7 +70,7 @@ fn pair(
     seed: u64,
     tweak: &dyn Fn(&Vm, &mut Vcpu),
 ) -> ((Vm, Vcpu), (Vm, Vcpu)) {
-    let (bvm, mut b) = machine(
+    let (mut bvm, mut b) = machine(
         JitBackend::new(),
         model,
         code,
@@ -78,6 +78,9 @@ fn pair(
         setup,
         seed,
     );
+    // The reference interprets with every cache off (the complete paged
+    // identity among them), the subject with all on.
+    bvm.set_reference_mode_for_test(true);
     tweak(&bvm, &mut b);
     b.set_complete_paged_identity_for_test(true);
     let (avm, mut a) = machine(backend, model, code, subject, setup, seed);

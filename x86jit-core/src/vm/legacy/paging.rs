@@ -427,7 +427,7 @@ impl State {
         // A write drops the proofs whose bus sources it overlaps.
         self.blocks.reconcile(&vm.cache);
         let serial = selection.map(|(serial, _)| (serial, class));
-        if serial.is_none() || self.synced != serial || self.stamp.is_none() {
+        if serial.is_none() || self.synced != serial || self.stamp.is_none() || reference_on() {
             let complete = selection.and_then(|(_, id)| id);
             self.reconcile_identity(cpu, model, class, complete);
             self.synced = serial;
@@ -924,10 +924,14 @@ impl State {
             );
             let generation = self.tlb.get_mut().generation;
             let mut moved = false;
-            if let Some(proof) = bus
+            let found = bus
                 .and_then(|_| self.blocks.get(&key))
-                .filter(|p| p.permit.as_ref().is_none_or(|p| p.is_current()))
-            {
+                .filter(|p| p.permit.as_ref().is_none_or(|p| p.is_current()));
+            if found.is_some() && reference_on() {
+                // A reference run lifts again: the proof is dropped as one
+                // whose pages moved is.
+                moved = true;
+            } else if let Some(proof) = found {
                 // A fetched entry left the TLB since this proof's code pages
                 // last translated: translate them again, as the fetch would.
                 let mut held = true;
@@ -1041,10 +1045,14 @@ impl State {
             );
             let generation = self.tlb.get_mut().generation;
             let mut moved = false;
-            if let Some(proof) = bus
+            let found = bus
                 .and_then(|_| self.blocks.get(&key))
-                .filter(|p| p.permit.as_ref().is_none_or(|p| p.is_current()))
-            {
+                .filter(|p| p.permit.as_ref().is_none_or(|p| p.is_current()));
+            if found.is_some() && reference_on() {
+                // A reference run lifts again: the proof is dropped as one
+                // whose pages moved is.
+                moved = true;
+            } else if let Some(proof) = found {
                 // A fetched entry left the TLB since this proof's code pages
                 // last translated: translate them again, as the fetch would.
                 let mut held = true;

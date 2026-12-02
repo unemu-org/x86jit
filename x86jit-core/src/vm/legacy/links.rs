@@ -225,16 +225,17 @@ impl Links {
 }
 
 // A test-only switch: the same dispatcher with every link refused, the
-// reference the link witnesses compare against.
-#[cfg(test)]
+// reference the link witnesses compare against, and part of the reference
+// mode (`Vm::set_reference_mode_for_test`).
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     pub(super) static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 #[inline(always)]
 pub(super) fn off() -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     return OFF.with(std::cell::Cell::get);
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-hooks")))]
     false
 }
 

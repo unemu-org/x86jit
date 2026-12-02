@@ -104,6 +104,9 @@ REVIEWED_ENTRY_POINTS = {
         "lift::legacy::instruction_for_profile",
         "model::profile_for_generation",
     },
+    # The reference mode of a Machine lockstep pair (test-hooks) turns the
+    # paged instruction-table slots off for the Machine dispatcher's run.
+    "x86jit-core/src/vm/legacy/reference.rs": {"interp::legacy::paging"},
     # Device callback witnesses explicitly select Machine catalogue entries.
     "x86jit-core/src/vm/device/tests.rs": {"model::CpuModel"},
     # Machine-only Exit/completion census across catalogue families.

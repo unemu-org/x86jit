@@ -1,0 +1,37 @@
+# Budget of scripts/copy-census.py: the interpreter walk's monomorphized copies
+# and their text bytes in the release rlib of x86jit-core (default features),
+# per target triple. Each value is a measurement plus 10 %, rounded up.
+#
+# Update after an intended growth, on the target you build for:
+#     python3 -B scripts/copy-census.py --update [--target <triple>]
+# and commit this file with the change that grew the copies.
+
+aarch64-apple-darwin.block_copies 159
+aarch64-apple-darwin.block_bytes 7950136
+aarch64-apple-darwin.instruction_copies 53
+aarch64-apple-darwin.instruction_bytes 2111191
+aarch64-apple-darwin.child_copies 4
+aarch64-apple-darwin.child_bytes 212344
+aarch64-apple-darwin.run_dispatch_copies 71
+aarch64-apple-darwin.run_dispatch_bytes 1037362
+aarch64-apple-darwin.largest_object_text_bytes 2082674
+
+aarch64-unknown-linux-gnu.block_copies 159
+aarch64-unknown-linux-gnu.block_bytes 7973834
+aarch64-unknown-linux-gnu.instruction_copies 53
+aarch64-unknown-linux-gnu.instruction_bytes 2181978
+aarch64-unknown-linux-gnu.child_copies 4
+aarch64-unknown-linux-gnu.child_bytes 205062
+aarch64-unknown-linux-gnu.run_dispatch_copies 71
+aarch64-unknown-linux-gnu.run_dispatch_bytes 1036548
+aarch64-unknown-linux-gnu.largest_object_text_bytes 2095056
+
+x86_64-unknown-linux-gnu.block_copies 80
+x86_64-unknown-linux-gnu.block_bytes 5034403
+x86_64-unknown-linux-gnu.instruction_copies 53
+x86_64-unknown-linux-gnu.instruction_bytes 2904652
+x86_64-unknown-linux-gnu.child_copies 2
+x86_64-unknown-linux-gnu.child_bytes 92139
+x86_64-unknown-linux-gnu.run_dispatch_copies 71
+x86_64-unknown-linux-gnu.run_dispatch_bytes 1401961
+x86_64-unknown-linux-gnu.largest_object_text_bytes 1961942

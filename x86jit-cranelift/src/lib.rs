@@ -50,9 +50,11 @@ mod reclamation;
 #[cfg(test)]
 #[path = "../tests/support/stress.rs"]
 mod stress;
+mod unit_digest;
 mod unwind;
 
 pub use reclamation::{CodeLifecycleEvent, CodeLifecycleKind};
+pub use unit_digest::UnitDigest;
 
 pub use code_memory::{CodeMemoryFailure, CodeMemoryFailureOp, CodeMemoryPolicy};
 
@@ -3311,6 +3313,8 @@ struct Shared {
     icount: AtomicBool,
     flag_elision: AtomicBool,
     observer: Mutex<Option<CodeObserver>>,
+    /// The generated-unit digest's observer (`set_unit_digest_observer`).
+    digest_observer: Mutex<Option<unit_digest::DigestObserver>>,
     // The existing publication observer promises backend-lifetime code ranges.
     // Keep that contract until an embedder opts into a lifecycle observer API.
     retain_observed_code: AtomicBool,
@@ -3907,6 +3911,17 @@ impl JitBackend {
         drop_observer_value(previous);
     }
 
+    /// Test support for the generated-unit digest: observe every unit this
+    /// backend generates from now on, normalized so that it does not depend on
+    /// host addresses or host CPU features ([`UnitDigest`]). Each unit is
+    /// compiled a second time for the observer, on the compiling thread and
+    /// under the compiler locks: the callback must not re-enter the backend.
+    /// The published code is unchanged.
+    #[doc(hidden)]
+    pub fn set_unit_digest_observer(&self, observer: impl Fn(UnitDigest) + Send + Sync + 'static) {
+        *self.shared.digest_observer.lock().unwrap() = Some(Arc::new(observer));
+    }
+
     /// Read legacy diagnostic environment variables explicitly. Requires the
     /// `environment` feature; constructors never read them. Configures flag
     /// elision and, when requested, installs a perf-map observer. Call before
@@ -4010,6 +4025,7 @@ impl JitBackend {
                 icount: AtomicBool::new(false),
                 flag_elision: AtomicBool::new(true),
                 observer: Mutex::new(None),
+                digest_observer: Mutex::new(None),
                 retain_observed_code: AtomicBool::new(false),
                 failure_observer: Mutex::new(None),
                 helper_counters: (0..MAX_HELPERS)
@@ -4938,6 +4954,8 @@ impl Shared {
         let bmi_sig = params(5, false); // bmi(a, b, op, size, out) -> () — result + CF via `out`
 
         let fp_signatures = (mxcsr_mode != 0).then(|| (params(1, false), params(8, false)));
+        let digest = self.digest_observer.lock().unwrap().clone();
+        let mut known = digest.as_ref().map(|_| unit_digest::Known::default());
         let mut slots = Vec::new();
         let guest_rips = {
             let frontend_config = isa.frontend_config();
@@ -4983,6 +5001,9 @@ impl Shared {
                     }
                     assert!(hidx < MAX_HELPERS, "raise MAX_HELPERS");
                     let counter = &self.helper_counters[hidx] as *const AtomicU64 as u64;
+                    if let Some(known) = known.as_mut() {
+                        known.helper(hidx, $f as *const u8 as u64, counter);
+                    }
                     hnames[hidx] = stringify!($f);
                     #[allow(unused_assignments)] // the last expansion's bump is never read
                     {
@@ -5196,6 +5217,15 @@ impl Shared {
             codegen::preserve_float_environment(&mut ctx.func);
         }
         let trap_metadata = prepare_guest_traps(&mut ctx.func, &guest_rips)?;
+        if let (Some(observer), Some(mut known)) = (digest, known) {
+            known.function(0, x86jit_core::jit_abi::fp::set_control as *const u8 as u64);
+            known.function(
+                1,
+                x86jit_core::jit_abi::fp::set_control_changed as *const u8 as u64,
+            );
+            known.slots(slots.iter().map(|slot| Arc::as_ptr(slot) as u64));
+            observer(unit_digest::digest(&ctx.func, &known, isa, guest));
+        }
         #[cfg(test)]
         self.codegen_rendezvous();
         let compiled = ctx

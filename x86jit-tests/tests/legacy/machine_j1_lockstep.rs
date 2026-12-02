@@ -382,7 +382,7 @@ pub(crate) fn lockstep_backend(
     budgets: &mut dyn FnMut(usize) -> u64,
     what: &str,
 ) -> MachineJitCounters {
-    let (bvm, mut b) = machine(
+    let (mut bvm, mut b) = machine(
         JitBackend::new(),
         model,
         code,
@@ -390,6 +390,8 @@ pub(crate) fn lockstep_backend(
         setup,
         seed,
     );
+    // The reference interprets with every cache off, the subject with all on.
+    bvm.set_reference_mode_for_test(true);
     let (avm, mut a) = machine(backend, model, code, subject, setup, seed);
     for call in 0..4000 {
         let budget = budgets(call);
@@ -1479,5 +1481,57 @@ fn a_compiled_store_from_another_vcpu_reaches_running_compiled_code() {
             looping.machine_jit_counters_for_test().entries > 0,
             "{subject:?}"
         );
+    }
+}
+
+/// The reference mode (`Vm::set_reference_mode_for_test`) turns the
+/// interpreter's caches off: an interpreted loop that stores beside its own
+/// code, paged and not, follows no successor link, hits no proof, probes no
+/// operand view and filters no code-page store, where the same machine
+/// without it does all four.
+#[test]
+fn the_reference_mode_turns_the_interpreter_caches_off() {
+    // mov ebp, 40; L: add dword [1F00h], 1 (the code page); add eax, [6000h];
+    // dec ebp; jnz L; hlt
+    let code = asm(|a| {
+        let mut top = a.create_label();
+        a.mov(ebp, 40u32).unwrap();
+        a.set_label(&mut top).unwrap();
+        a.add(dword_ptr(0x1f00), 1).unwrap();
+        a.add(eax, dword_ptr(0x6000)).unwrap();
+        a.dec(ebp).unwrap();
+        a.jne(top).unwrap();
+        a.hlt().unwrap();
+    });
+    for paged in [false, true] {
+        let setup = Setup {
+            paged,
+            ..Setup::default()
+        };
+        let measure = |reference: bool| {
+            let off = Subject::Mode(MachineJitMode::Off);
+            let (mut vm, mut cpu) =
+                machine(JitBackend::new(), CpuModel::I80386, &code, off, setup, 1);
+            vm.set_reference_mode_for_test(reference);
+            Vcpu::take_machine_counters_for_test();
+            let views = x86jit_core::jit_abi::machine::operand_view_hits_for_test();
+            for _ in 0..1000 {
+                let run = cpu.run_steps(&vm, 10_000, StepOptions::default()).unwrap();
+                if !answer(&mut cpu, run.stop()) {
+                    break;
+                }
+            }
+            assert_eq!(cpu.cpu.rip, 0x1000 + code.len() as u64, "paged={paged}");
+            let [_, _, _, proofs, _, links] = Vcpu::take_machine_counters_for_test();
+            let views = x86jit_core::jit_abi::machine::operand_view_hits_for_test() - views;
+            let filtered = vm.mem.filtered_code_stores_for_test();
+            (proofs, links, views, filtered)
+        };
+        let cached = measure(false);
+        assert!(
+            cached.0 > 0 && cached.1 > 0 && cached.2 > 0 && cached.3 > 0,
+            "paged={paged}: proofs, links, view hits, filtered stores {cached:?}"
+        );
+        assert_eq!(measure(true), (0, 0, 0, 0), "paged={paged}");
     }
 }

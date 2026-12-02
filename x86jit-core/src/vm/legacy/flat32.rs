@@ -197,6 +197,10 @@ impl State {
             }
             // A write drops the proofs whose physical sources it overlaps.
             let generation = self.blocks.reconcile(&vm.cache);
+            if reference_on() && self.blocks.contains_key(&key) {
+                // A reference run lifts again.
+                self.blocks.remove(&key, why!(Translation));
+            }
             if let Some(proof) = self
                 .blocks
                 .get(&key)

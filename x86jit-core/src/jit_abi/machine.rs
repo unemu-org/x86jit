@@ -1008,6 +1008,12 @@ pub fn without_operand_view_for_test<R>(run: impl FnOnce() -> R) -> R {
     let _restore = Restore(VIEW_OFF.with(|off| off.replace(true)));
     run()
 }
+/// Set whether view probes are disabled on the calling thread; the previous
+/// setting (the reference mode's scope, `vm::legacy::reference`).
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) fn replace_operand_view_off(off: bool) -> bool {
+    VIEW_OFF.with(|cell| cell.replace(off))
+}
 /// Successful interpreter view probes on the calling thread.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn operand_view_hits_for_test() -> u64 {

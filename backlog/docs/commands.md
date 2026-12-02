@@ -124,11 +124,62 @@ CI runs a narrower form (the second line plus the corpus, smc, mt and host-fault
 recovery binaries; see `scripts/ci-gate.sh` and `.github/workflows/ci.yml`); the full release run is a local
 check worth doing before a release or after touching the softfloat and codegen paths.
 
+## Copy census
+
+The interpreter walk is compiled once per const-parameter combination of its
+dispatchers (`x86jit-core/src/interp/walk_copies.rs`), so one new parameter can
+double the copies without a test failing. `scripts/copy-census.py` builds the
+release rlib of x86jit-core (default features), counts the `walk_copies::mN::block`,
+`instruction` and `child` copies and the `run_dispatch` copies with their text
+bytes, and the text of the largest codegen unit, and compares them with
+`scripts/copy-census-budget.txt` (measurement + 10 %, per target triple; the
+script's docstring says why per target and which symbols are counted).
+
+```sh
+python3 -B scripts/copy-census.py                                    # host target
+python3 -B scripts/copy-census.py --target x86_64-unknown-linux-gnu  # a cross build, no linker needed
+python3 -B scripts/copy-census.py --update [--target <triple>]       # after an intended growth
+```
+
+Exit 1 names each metric over its budget; a target without a budget only warns.
+The unit tests are in `scripts/tests/test_copy_census.py`.
+
+## Generated-unit digest
+
+`x86jit-tests/tests/legacy/machine_unit_digest.rs` runs a fixed corpus of Machine
+programs (the J1 lockstep programs and seeded `machine_random` guests: Flat32,
+Segmented, Direct, Checked and V86, paged and not, CPL 0 and 3, 80386 and Intel486)
+under Forced mode and hashes every generated unit: its CLIF and its machine code,
+normalized by `JitBackend::set_unit_digest_observer` (placeholder host addresses, a
+fixed target of the host architecture). It compares one line per unit with
+`x86jit-tests/tests/legacy/machine_unit_digest/<arch>.txt`. A refactor that must not
+change generated code passes as is; an intended change fails naming the units, and
+is blessed on each architecture that has a file:
+
+```sh
+X86JIT_BLESS_DIGEST=1 cargo nextest run -p x86jit-tests --test legacy machine_unit_digest
+X86JIT_DIGEST_DUMP=/tmp/units cargo nextest run -p x86jit-tests --test legacy machine_unit_digest  # each unit's CLIF, to diff two trees
+```
+
+An architecture without a file skips the comparison with a message. The workflow
+`bless unit digest` (`.github/workflows/bless-digest.yml`, run by hand) blesses on the
+x86-64 and aarch64 Linux runners and uploads each file as an artifact:
+
+```sh
+gh workflow run bless-digest.yml -R unemu-org/x86jit --ref <branch>
+gh run download <run> -R unemu-org/x86jit -D /tmp/digest   # unit-digest-x86_64/, unit-digest-aarch64/
+```
+
+Review the diff of named units, then commit the files.
+
 ## Randomized Machine lockstep
 
 `x86jit-tests/tests/legacy/machine_random.rs` runs generated guests (real and big real,
 protected, paged and V86) interpreted and compiled, with embedder steps between the calls,
-and compares the whole state after every call. The fast tier runs a few seeds per class; a
+and compares the whole state after every call. The interpreted side is a reference run
+(`Vm::set_reference_mode_for_test`, as in `machine_j1_lockstep.rs`): every interpreter
+cache that memoizes across instructions is off (`x86jit-core/src/vm/legacy/reference.rs`
+lists them), so a stale entry in one cannot agree with itself on both sides. The fast tier runs a few seeds per class; a
 long run is a release run with a seed count, one process per range. Run it also with
 `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true` (and its own `CARGO_TARGET_DIR`): some
 defects fail only an assertion, the same in both runs.

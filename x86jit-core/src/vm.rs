@@ -767,6 +767,10 @@ pub struct Vm {
     /// reference).
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) checked_single: bool,
+    /// Test-only: Machine runs of this VM are reference runs, with every
+    /// interpreter cache off (`vm::legacy::reference`).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) reference_mode: bool,
     /// Background tier-up: when true — and `tier_up_after` is `Some` with an
     /// async-capable backend — a hot block is compiled on the backend's worker thread
     /// and swapped in when ready, instead of compiling inline on the vcpu's critical
@@ -1254,6 +1258,22 @@ impl Vm {
         self.checked_single = !on;
     }
 
+    /// Test-only: make every Machine run of this VM a reference run, the
+    /// interpreter with each cache that memoizes across instructions or
+    /// blocks turned off and falling back to its miss path: the operand
+    /// view, the code-store filter, successor links, the paged instruction
+    /// tables, the paged selection reuse and live-segment identity, the paged
+    /// selection serial and the paged and unpaged proof maps
+    /// (`vm::legacy::reference` lists them, and what stays). The reference
+    /// side of a lockstep pair whose subject runs with everything on. Set it
+    /// before the first run; the VM must not compile Machine units.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_reference_mode_for_test(&mut self, on: bool) {
+        self.reference_mode = on;
+        self.mem.set_code_filter_off_for_test(on);
+    }
+
     /// Enable hotness-gated tier-up: interpret each block until it has run `n`
     /// times, then JIT-compile it. `None` restores eager compilation. Returns
     /// `self` for builder-style setup.
@@ -1547,6 +1567,8 @@ impl Vm {
             machine_page_chain_off: self.machine_page_chain_off,
             #[cfg(any(test, feature = "test-hooks"))]
             checked_single: self.checked_single,
+            #[cfg(feature = "test-hooks")]
+            reference_mode: false,
             tier_up_background: self.tier_up_background,
             tier_up_region_after: self.tier_up_region_after,
             features: self.features,
@@ -1625,6 +1647,8 @@ impl Vm {
             machine_page_chain_off: false,
             #[cfg(any(test, feature = "test-hooks"))]
             checked_single: false,
+            #[cfg(feature = "test-hooks")]
+            reference_mode: false,
             tier_up_background: false,
             tier_up_region_after: None,
             features: crate::features::GuestCpuFeatures::default(),
@@ -3852,6 +3876,9 @@ impl Vcpu {
             // A reference run on this thread must not feed another vCPU's census.
             crate::churn::set_on(false);
         }
+        #[cfg(feature = "test-hooks")]
+        let _reference =
+            (KIND >= MACHINE_DISPATCH && vm.reference_mode).then(|| self.enter_reference_run());
         if KIND == ALIAS_DISPATCH && STEPPED && budget == Some(0) {
             self.time_run
                 .enter(&self.time_record, vm.time_enabled, &mut self.time_outside);

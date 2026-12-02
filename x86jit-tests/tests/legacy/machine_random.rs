@@ -1,5 +1,6 @@
 //! Seeded Machine interpreter/JIT lockstep at every embedder boundary: one
-//! generated guest runs with no compiled unit and, with the same embedder steps,
+//! generated guest runs with no compiled unit and every interpreter cache off
+//! (`Vm::set_reference_mode_for_test`) and, with the same embedder steps,
 //! Forced, Delayed, on the background tier and (where the mode has units: class 1)
 //! Scripted. After every call the exit, the steps, both CPU
 //! states, the RAM, the retired counts and the device accesses with their
@@ -24,6 +25,9 @@ const DEFAULT_SEEDS: [(u64, u64); 3] = [(0, 4), (6, 5), (6, 6)];
 /// with chains off; the assertions fail only with debug assertions on. Remove an
 /// entry when its defect is fixed.
 const KNOWN: &[(u8, u64)] = &[
+    // An 8086 fetch subtracts its fault address below the IP in debug builds
+    // (xj-to9.152).
+    (0, 248),
     // A chained CMPS deferral stops at its second operand's device access: the
     // retry ledger holds address 0 for the first operand.
     (0, 1306),
@@ -316,6 +320,8 @@ impl Coverage {
 
 fn pair(seed: u64, class: u8, mode: Subject, calls: &[Call], drop: u32, chains: bool) -> Coverage {
     let mut a = make(seed, class, Subject::Mode(MachineJitMode::Off), drop);
+    // The reference interprets with every cache off, the subject with all on.
+    a.vm.set_reference_mode_for_test(true);
     let mut b = make(seed, class, mode, drop);
     if !chains {
         b.vm.set_machine_chains_for_test(false);

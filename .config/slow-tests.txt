@@ -291,3 +291,6 @@ x86jit-tests::legacy machine_rep_strings::paged_segment_checks_and_operand_hando
 x86jit-tests::legacy machine_far_pairs::paged_strings_before_far_transfers_keep_their_counts_and_context
 x86jit-tests::legacy machine_rep_strings::a_segmented_string_that_writes_code_ends_at_that_element
 x86jit-tests::legacy machine_store_filter::the_j1_programs_with_the_filter_on_and_off
+x86jit-tests::legacy machine_far_pairs::descriptor_refusals_match_the_interpreter
+x86jit-tests::legacy machine_j5_segmented::two_code_descriptors_key_their_own_units
+x86jit-tests::legacy machine_random::protected_and_segmented

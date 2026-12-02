@@ -23,6 +23,18 @@ mod flat32;
 pub(super) mod links;
 pub(super) mod live;
 mod proof_map;
+#[cfg(feature = "test-hooks")]
+mod reference;
+
+/// Whether this thread runs a reference run (`Vm::set_reference_mode_for_test`):
+/// the proof maps and the paged selection serial are not trusted.
+#[inline(always)]
+fn reference_on() -> bool {
+    #[cfg(feature = "test-hooks")]
+    return reference::on();
+    #[cfg(not(feature = "test-hooks"))]
+    false
+}
 
 /// VM-issued paging proof identity (decision-27). A process-wide issuer keeps
 /// domains distinct even when a vCPU moves between VMs; zero is never issued.

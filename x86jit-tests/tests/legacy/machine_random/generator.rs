@@ -474,6 +474,23 @@ impl Guest {
 
 /// Instructions whose bit is set in `drop` become NOPs; the layout stays.
 pub(super) fn make(seed: u64, class: u8, subject: Subject, drop: u32) -> Guest {
+    make_with_backend(
+        seed,
+        class,
+        subject,
+        drop,
+        x86jit_cranelift::JitBackend::new(),
+    )
+}
+
+/// [`make`] on the given backend.
+pub(super) fn make_with_backend(
+    seed: u64,
+    class: u8,
+    subject: Subject,
+    drop: u32,
+    jit: x86jit_cranelift::JitBackend,
+) -> Guest {
     let mut r = R(seed ^ 0x1234);
     // Independent of the seed's own bits: each option occurs with each class.
     let mut o = R(seed ^ 0x4321);
@@ -485,7 +502,6 @@ pub(super) fn make(seed: u64, class: u8, subject: Subject, drop: u32) -> Guest {
     } else {
         r.pick(&[CpuModel::I80386, CpuModel::I80486Dx])
     };
-    let jit = x86jit_cranelift::JitBackend::new();
     let handle = jit.tier_up_handle();
     let mut vm = Vm::with_backend(VmConfig::flat(0x120000), Box::new(jit));
     for (a, n) in SPANS {
