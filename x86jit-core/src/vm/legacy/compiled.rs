@@ -965,6 +965,9 @@ pub(super) struct State {
 /// The state only a run that compiles uses.
 pub(super) struct Compiling {
     pub(super) images_enabled: bool,
+    /// The run stops at the first boundary where an IRQ is deliverable
+    /// (`StepOptions::with_stop_when_irq_ready`), for `Vcpu::deferred_alone`.
+    stop_when_ready: bool,
     // A requested Direct memo can outlive its shared proof after a flush.
     // These strong pairs retain that IR's image until the next run or reset;
     // lookup still requires a current registered proof.
@@ -1023,6 +1026,7 @@ impl Default for Compiling {
     fn default() -> Self {
         Self {
             images_enabled: false,
+            stop_when_ready: false,
             direct_images: Vec::new(),
             counters: MachineJitCounters::default(),
             memo: (0..MEMO).map(|_| None).collect(),
@@ -1756,7 +1760,7 @@ impl Vcpu {
     /// this run does not compile.
     #[cold]
     #[inline(never)]
-    pub(super) fn begin_machine_compile(&mut self, vm: &Vm) -> u64 {
+    pub(super) fn begin_machine_compile(&mut self, vm: &Vm, stop_when_ready: bool) -> u64 {
         if !compiles(vm) {
             return 0;
         }
@@ -1779,6 +1783,7 @@ impl Vcpu {
             self.enable_machine_images(vm);
         }
         let state = &mut self.legacy_execution.as_mut().unwrap().machine_jit;
+        state.compiling.as_deref_mut().unwrap().stop_when_ready = stop_when_ready;
         #[cfg(feature = "test-hooks")]
         crate::churn::set_on(
             state
@@ -3096,6 +3101,13 @@ impl Vcpu {
         let direct = ir
             .legacy_context
             .is_some_and(|c| c.segment_class == crate::SegmentClass::Direct);
+        // Only a Direct block completes instructions before one that sets IF
+        // (an STI); its other classes end blocks there.
+        let remaining = if direct && !self.cpu.flags.if_ {
+            self.deferred_alone(ir, c, remaining)
+        } else {
+            remaining
+        };
         if direct && machine_jit::shared_walk(ir) {
             return self.deferred_direct::<ROUTED, ORDER>(vm, ir, c, remaining, exit_word);
         }
@@ -3194,6 +3206,34 @@ impl Vcpu {
             steps: c + suffix.steps,
             retired: c + suffix.retired,
             ..suffix
+        }
+    }
+
+    /// The budget of a deferred rest with IF = 0: its deferred instruction
+    /// alone while an interrupt input waits for IF (a pending IRQ, INTR or a
+    /// stop-when-ready run) and the block can set IF before its last
+    /// instruction. The dispatcher runs such a block one unit at a time
+    /// (`stop_when_ready_capped`, `device::Run::cap`), so a turn's first
+    /// block that can is never compiled in it; but a chain enters one without
+    /// the dispatcher, and compiled code never sets IF inside a block, so the
+    /// chained block reaches the instruction that does by a DEFER. The
+    /// interrupt is recognized at the boundary after that instruction, or the
+    /// one after the STI shadow's (SDM Vol 2B STI p. 4-672; Vol 3A §7.8.1
+    /// p. 7-8), which the next turns find (xj-to9.145).
+    #[cold]
+    #[inline(never)]
+    fn deferred_alone(&self, ir: &IrBlock, c: u64, remaining: u64) -> u64 {
+        let stop_when_ready = self
+            .legacy_execution
+            .as_ref()
+            .and_then(|execution| execution.machine_jit.compiling.as_deref())
+            .is_some_and(|state| state.stop_when_ready);
+        if (self.pending_irq.is_some() || self.device_cpu().intr || stop_when_ready)
+            && crate::vm::device::sets_if_before_last(ir)
+        {
+            remaining.min(c + 1)
+        } else {
+            remaining
         }
     }
 

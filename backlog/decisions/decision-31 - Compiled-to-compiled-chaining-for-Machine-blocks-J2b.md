@@ -201,6 +201,17 @@ the rest. IRQs: a pending IRQ, `stop_when_irq_ready`, TF and the STI/SS shadows 
 `&mut Vcpu`, TF and IF change only through deferred instructions (single-step traps follow the
 instruction after the one that sets TF, SDM Vol 3B §20.3.1.4 p. 20-11, and POPF defers).
 
+*Amended 2026-12-02 (xj-to9.145), accepted by the maintainer:* "TF and IF
+change only through deferred instructions" holds, but a chained DEFER walks the rest of its block
+in the same turn, so an STI or POPF that sets IF inside a chained block is followed by more
+instructions before the next edge's test. While IF = 0 and an interrupt input can become
+deliverable (a pending IRQ, INTR asserted, or a `stop_when_irq_ready` run), a chained DEFER of a
+Direct block that can set IF before its last instruction runs the deferred instruction alone and
+ends the turn there; the next turns see the STI shadow and the interrupt at the boundary the SDM
+names (Vol 2B STI; Vol 3A §7.8.1). The cap the first block of a turn already has
+(`stop_when_ready_capped`, `device::Run::cap`) thereby holds for chained blocks too. Since J5d
+(7e571aed) a chain can enter a real-mode Direct block, which made the late interrupt observable.
+
 **4.4 Devices.** The in-block hook (`device.rs:1046`) is armed for the chain's first block. At
 each edge with a hook armed the loop re-arms it with `t.ir`, `retired + chained` and
 `steps + chained`, so a handled MMIO access in the k-th chained block reports the position the

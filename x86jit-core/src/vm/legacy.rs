@@ -4554,7 +4554,7 @@ impl Vcpu {
             // a test-only mode. A VM configured for neither tests one byte
             // per run; the rest is out of line (xj-to9.66).
             if vm.machine_compile_requested {
-                ctx.ret_stack = self.begin_machine_compile(vm);
+                ctx.ret_stack = self.begin_machine_compile(vm, options.stop_when_irq_ready);
             }
         }
         if KIND == MACHINE_DISPATCH {
