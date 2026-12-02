@@ -2423,18 +2423,21 @@ impl Vcpu {
             .map_or((0, 0, 0), |s| (s.generation, s.blocks.len(), s.lifts))
     }
 
-    /// Deliver `event` to the converted invalidation owners alone (today the
-    /// paging TLB, `vm::invalidation`), not to the state around them: for a
-    /// witness that cannot produce the event's real source.
+    /// Deliver `event` to the converted invalidation owners alone (the
+    /// paging TLB and the code lifetime of this vCPU's compiled runs,
+    /// `vm::invalidation`), not to the state around them: for a witness that
+    /// cannot produce the event's real source.
     #[doc(hidden)]
     #[cfg(feature = "test-hooks")]
     pub fn deliver_event_for_test(&mut self, event: Event) {
-        if let Some(state) = self
-            .legacy_execution
-            .as_mut()
-            .and_then(|e| e.paging.as_mut())
-        {
+        let Some(execution) = self.legacy_execution.as_mut() else {
+            return;
+        };
+        if let Some(state) = execution.paging.as_mut() {
             state.tlb.get_mut().on(event);
+        }
+        if let Some(lifetime) = execution.machine_jit.lifetime_for_test() {
+            lifetime.on(event);
         }
     }
 

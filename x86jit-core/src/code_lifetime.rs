@@ -4,6 +4,7 @@
 //! Retirement does not remove code-map ranges or authorize storage reuse.
 
 use crate::cache::{CachedBlock, CompiledPtr};
+use crate::vm::invalidation::{Assumes, Clock, ClockSet, Event};
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -280,6 +281,8 @@ impl SlotIndex {
             {
                 self.visits += 1;
             }
+            #[cfg(any(test, feature = "test-hooks"))]
+            crate::vm::invalidation::refused(crate::vm::invalidation::Dependent::ChainSlots, 1);
             let node = &mut self.nodes[at as usize];
             debug_assert_eq!(node.target, target);
             let next = node.next;
@@ -300,6 +303,10 @@ impl SlotIndex {
         self.heads.clear();
         for at in 0..self.nodes.len() {
             let node = &mut self.nodes[at];
+            #[cfg(any(test, feature = "test-hooks"))]
+            if node.target != 0 {
+                crate::vm::invalidation::refused(crate::vm::invalidation::Dependent::ChainSlots, 1);
+            }
             node.target = 0;
             node.prev = NO_SLOT;
             node.next = NO_SLOT;
@@ -338,6 +345,14 @@ pub struct MachineTarget {
     /// CS cache and FP mode of the complete compiled key.
     pub code_segment: (u32, u32, u16),
     pub mxcsr_mode: u32,
+}
+
+// A filled slot and its descriptor name a unit that was live and not
+// suspended at the fill: they hold while the lifetime epoch holds, which
+// every suspension and retirement advances after clearing the unit's slots
+// (xj-zw2.5). The descriptor's IR is the unit's record's.
+impl Assumes for MachineTarget {
+    const ASSUMES: ClockSet = ClockSet::of(&[Clock::Lifetime]);
 }
 
 /// The parts of a [`MachineTarget`] the filling turn gives: its edge's key
@@ -409,8 +424,65 @@ impl<'a> MachineDropBatch<'a> {
             .get_or_insert_with(|| domain.state.lock().unwrap())
     }
 
+    /// The lifetime's invalidation entry point (xj-zw2.5,
+    /// `vm::invalidation`): what `event` does to the whole domain, under this
+    /// batch's lock, beyond the units the cache names. Every event has an
+    /// arm; only the arms of events whose clocks include `Clock::Lifetime`
+    /// clear slots or advance the epoch, which debug builds check. The units
+    /// an event names the cache hands over itself, before the event's first
+    /// change: [`Self::revoke_units`] and [`Self::suspend`] (a suspension),
+    /// [`Self::remove_publications`] (a retirement) and [`Self::advance`]
+    /// (blocks without units). With a constant event `on` folds to the one
+    /// call of its arm.
+    #[inline(always)]
+    pub(crate) fn on(&mut self, event: Event) {
+        #[cfg(debug_assertions)]
+        let before = (self.epoch, self.all);
+        match event {
+            // A code write, a live field's absorbed store, a mapping change,
+            // a suspension or a retirement, where a prediction may name a
+            // unit or fetch the event changed that the cache cannot name:
+            // every slot is emptied and the epoch advances. That refuses
+            // every link and chain descriptor, memo entry, ring frame and
+            // pending fill made before it (decision-31 §5).
+            Event::CodeStore
+            | Event::HostWrite
+            | Event::LivePatch
+            | Event::Map
+            | Event::Unmap
+            | Event::UnitSuspend
+            | Event::UnitRetire => self.revoke(),
+            // A publication and a revival change no unit a slot names: a
+            // fill checks the target live and unsuspended under the lock.
+            Event::UnitPublish | Event::UnitRevive => {}
+            // A promotion advances the source clock alone
+            // (`TranslationCache::advance_for_promotion`) and drops no unit;
+            // a demotion advances nothing (xj-to9.139); a proof eviction
+            // drops a proof, not a unit.
+            Event::Promotion | Event::Demotion | Event::ProofEviction => {}
+            // Translation and selection inputs: an entry compares its key and
+            // a chain edge the successor's flags and page
+            // (`MachineTarget::edge`) at use; a run keeps the epoch.
+            Event::Cr3Load
+            | Event::Invlpg { .. }
+            | Event::PagingControl
+            | Event::Selection
+            | Event::A20
+            | Event::RunBoundary => {}
+            // A reset's or restore's written bytes arrive as host writes
+            // (`Memory::note_write`).
+            Event::Restore => {}
+        }
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            crate::vm::invalidation::clocks(event).has(Clock::Lifetime)
+                || (self.epoch, self.all) == before,
+            "{event:?} advanced the lifetime clock its table entry omits"
+        );
+    }
+
     /// Clear every slot: what the mutation invalidates is not a set of units.
-    pub(crate) fn revoke(&mut self) {
+    fn revoke(&mut self) {
         if !self.all {
             self.all = true;
             let domain = self.domain;
@@ -598,10 +670,12 @@ impl CodeLifetime {
             .expect("execution epochs exhausted")
     }
 
-    pub(crate) fn flush_predictions(&self) {
-        let mut state = self.state.lock().unwrap();
-        self.clear_slots(&mut state);
-        self.advance();
+    /// [`MachineDropBatch::on`] in a batch of its own, for an event outside
+    /// a cache mutation: it takes the registry lock only for an arm that
+    /// clears.
+    #[inline(always)]
+    pub(crate) fn on(&self, event: Event) {
+        self.machine_drop_batch().on(event);
     }
 
     /// Called after finalization and code-map registration, before exposing the
@@ -1465,7 +1539,7 @@ mod tests {
         let slot = Arc::new(AtomicU64::new(0));
         domain.register_slot(&slot);
         assert!(ibtc(&domain, entry, &slot));
-        domain.flush_predictions();
+        domain.on(Event::HostWrite);
         rx.recv_timeout(Duration::from_secs(2)).unwrap();
         // A descriptor-only retirement must wake maintenance as well as a unit.
         domain.discard(&block);
@@ -1509,7 +1583,7 @@ mod tests {
         };
         for _ in 0..64 {
             assert!(ibtc(&domain, entry, &slot));
-            domain.flush_predictions();
+            domain.on(Event::HostWrite);
             domain.collect_ibtc_descriptors();
             assert_eq!(domain.ibtc_descriptor_count(), 0);
             assert_eq!(
@@ -1881,9 +1955,9 @@ mod tests {
                 d.machine_drop_batch().revoke_units(std::iter::once(b))
             }),
             ("retire", |d, b| d.discard(b)),
-            ("flush", |d, _| d.flush_predictions()),
+            ("flush", |d, _| d.on(Event::UnitRetire)),
             ("all", |d, _| {
-                d.machine_drop_batch().revoke();
+                d.machine_drop_batch().on(Event::CodeStore);
             }),
         ];
         for (name, revoke) in revocations {
@@ -2065,7 +2139,7 @@ mod tests {
                                     assert!(!holds(), "retired");
                                     *unit = block(i);
                                 }
-                                1 => domain.flush_predictions(),
+                                1 => domain.on(Event::UnitSuspend),
                                 _ => {
                                     let epoch = domain.epoch();
                                     assert!(domain.machine_drop_batch().suspend(entry));

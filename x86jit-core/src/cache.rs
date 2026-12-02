@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crate::ir::IrBlock;
 use crate::lift::CpuMode;
+use crate::vm::invalidation::Event;
 
 /// Translation-cache key (§17.4): the same guest bytes decode and lift differently per
 /// decode mode (mode × CS.D), and numerical operations depend on MXCSR.RC/FTZ/DAZ.
@@ -3255,7 +3256,7 @@ impl TranslationCache {
         self.coverage_bytes
             .store(spans.coverage_bytes(), Ordering::Relaxed);
         if self.invalidate_pending_fetches {
-            batch.revoke();
+            batch.on(Event::LivePatch);
         }
         drop(batch);
         self.absorbed.fetch_add(1, Ordering::Release);
@@ -3265,7 +3266,7 @@ impl TranslationCache {
     fn finish_absorption(&self) -> bool {
         self.absorbed.fetch_add(1, Ordering::Release);
         if self.invalidate_pending_fetches {
-            self.code_lifetime().flush_predictions();
+            self.code_lifetime().on(Event::LivePatch);
         }
         true
     }
@@ -3396,8 +3397,21 @@ impl TranslationCache {
         hi: u64,
         on_clear_page: impl FnOnce(),
     ) -> Vec<BlockKey> {
+        self.invalidate_for(Event::HostWrite, lo, hi, on_clear_page)
+    }
+
+    /// [`Self::invalidate_overlapping`] for `event`: a host write, a map or
+    /// an unmap (`vm::invalidation`).
+    pub(crate) fn invalidate_for(
+        &self,
+        event: Event,
+        lo: u64,
+        hi: u64,
+        on_clear_page: impl FnOnce(),
+    ) -> Vec<BlockKey> {
         let mut victims = Vec::new();
         self.invalidate_range::<false, false, false>(
+            event,
             lo,
             hi,
             |empty| {
@@ -3420,6 +3434,7 @@ impl TranslationCache {
         let _tag = advance_kind::Tag::new(advance_kind::CHILD);
         let mut victims = Vec::new();
         self.invalidate_range::<true, false, false>(
+            Event::CodeStore,
             lo,
             hi,
             |empty| {
@@ -3437,7 +3452,7 @@ impl TranslationCache {
     pub(crate) fn invalidate_written(&self, lo: u64, hi: u64, on_write: impl FnOnce(bool)) -> bool {
         #[cfg(feature = "test-hooks")]
         let _tag = advance_kind::Tag::new(advance_kind::UNRECORDED_DRAIN);
-        self.invalidate_range::<false, false, true>(lo, hi, on_write, None)
+        self.invalidate_range::<false, false, true>(Event::CodeStore, lo, hi, on_write, None)
     }
 
     /// [`Self::invalidate_written`], recording the written bytes for private
@@ -3450,12 +3465,13 @@ impl TranslationCache {
         hi: u64,
         on_write: impl FnOnce(bool),
     ) -> bool {
-        self.invalidate_range::<false, true, true>(lo, hi, on_write, None)
+        self.invalidate_range::<false, true, true>(Event::CodeStore, lo, hi, on_write, None)
     }
 
     // Returns whether a cached unit dropped; `keep` receives the dropped keys.
     fn invalidate_range<const CHILD: bool, const RECORD: bool, const STORE: bool>(
         &self,
+        event: Event,
         lo: u64,
         hi: u64,
         on_write: impl FnOnce(bool),
@@ -3519,7 +3535,7 @@ impl TranslationCache {
                 on_write(!on_page && !pending_on_page);
                 self.advance_publication::<RECORD>(lo, hi);
                 if CHILD || self.invalidate_pending_fetches {
-                    self.code_lifetime().flush_predictions();
+                    self.code_lifetime().on(event);
                 }
                 return false;
             }
@@ -3584,7 +3600,7 @@ impl TranslationCache {
         self.coverage_bytes
             .store(spans.coverage_bytes(), Ordering::Relaxed);
         if CHILD || self.invalidate_pending_fetches {
-            batch.revoke();
+            batch.on(event);
         } else if !victims.is_empty() || machine_victims {
             // The victims' slots are clear; a block without a unit has none.
             batch.advance();

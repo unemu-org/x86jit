@@ -306,6 +306,14 @@ impl RetStack {
     }
 }
 
+// A frame's continuation slot names a unit live in the epoch it was pushed
+// in; the CS it was pushed under is a key compared at use
+// (`Compiling::ring_base`), not a clock (xj-zw2.5).
+impl crate::vm::invalidation::Assumes for RetStack {
+    const ASSUMES: crate::vm::invalidation::ClockSet =
+        crate::vm::invalidation::ClockSet::of(&[crate::vm::invalidation::Clock::Lifetime]);
+}
+
 impl Default for RetStack {
     fn default() -> Self {
         Self::new()

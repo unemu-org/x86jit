@@ -17,6 +17,7 @@ pub(super) use paging::PROOF_PAGES_ASSUMES;
 
 mod compiled;
 pub(crate) use compiled::compiled_string_state;
+pub(super) use compiled::MEMO_ENTRY_ASSUMES;
 
 #[cfg(feature = "test-hooks")]
 pub(crate) mod diag;

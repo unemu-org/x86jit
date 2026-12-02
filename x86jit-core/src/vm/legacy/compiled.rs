@@ -787,7 +787,10 @@ fn active_edge_hook(
             exit_word.fetch_or(crate::vm::NMI_EDGE, Ordering::Release);
         }
         ChainEdgeAction::CodeWrite(address) => vm.mem.note_write(address, 1),
-        ChainEdgeAction::Retire => vm.cache.code_lifetime().flush_predictions(),
+        ChainEdgeAction::Retire => vm
+            .cache
+            .code_lifetime()
+            .on(crate::vm::invalidation::Event::UnitRetire),
         ChainEdgeAction::CodeSpaceExhausted => {
             exit_word.fetch_or(crate::vm::CODE_SPACE_EXHAUSTED, Ordering::Release);
         }
@@ -874,6 +877,15 @@ pub(super) struct Slot {
     /// awaiting, interpreter only or generation moved (xj-to9.109).
     held: u8,
 }
+
+// The entry is admitted in an epoch and called only in it: a later epoch
+// asks the lifetime again (`ExecutionGuard::admits`) (xj-zw2.5).
+impl crate::vm::invalidation::Assumes for Slot {
+    const ASSUMES: crate::vm::invalidation::ClockSet =
+        crate::vm::invalidation::ClockSet::of(&[crate::vm::invalidation::Clock::Lifetime]);
+}
+pub(in crate::vm) const MEMO_ENTRY_ASSUMES: crate::vm::invalidation::ClockSet =
+    <Slot as crate::vm::invalidation::Assumes>::ASSUMES;
 
 /// A block's identity in the cold census: its bus address (`u64::MAX` if the
 /// TLB holds none), its EIP and its key flags (`MachineBlockKey`'s parts that
@@ -1297,6 +1309,12 @@ impl Default for Compiling {
 }
 
 impl State {
+    /// Test-only: the code lifetime this vCPU's compiled runs announce in.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn lifetime_for_test(&self) -> Option<&Arc<crate::code_lifetime::CodeLifetime>> {
+        self.lifetime.as_ref()
+    }
+
     #[inline(always)]
     fn admitted_ir(&self, ir: &Arc<IrBlock>, admission: Admission) -> bool {
         let Some(slot) = self
@@ -2817,6 +2835,15 @@ impl Vcpu {
             .enter();
         let epoch = guard.epoch();
         let slot = memo[index].as_mut().unwrap();
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some((_, at)) = slot.entry {
+            use crate::vm::invalidation::{kept, refused, Dependent};
+            if at == epoch {
+                kept(Dependent::MemoEntry);
+            } else {
+                refused(Dependent::MemoEntry, 1);
+            }
+        }
         let entry = match slot.entry {
             Some((entry, at)) if at == epoch => Some(entry),
             Some((entry, _)) => {
@@ -2884,6 +2911,18 @@ impl Vcpu {
         }
         // Continuation slots pushed in an earlier epoch may name retired
         // units (decision-31 §5).
+        #[cfg(any(test, feature = "test-hooks"))]
+        if tlb.ring.sp != 0 {
+            use crate::vm::invalidation::{kept, refused, Dependent};
+            if *ring_epoch == epoch {
+                kept(Dependent::Ring);
+            } else {
+                refused(
+                    Dependent::Ring,
+                    tlb.ring.sp.min(crate::jit_abi::RET_STACK_LEN as u64),
+                );
+            }
+        }
         if *ring_epoch != epoch {
             tlb.ring.sp = 0;
             *ring_epoch = epoch;
@@ -3900,6 +3939,8 @@ impl Vcpu {
             }
             counters.chained += 1;
             self.chained += 1;
+            #[cfg(any(test, feature = "test-hooks"))]
+            crate::vm::invalidation::kept(crate::vm::invalidation::Dependent::ChainSlots);
             prefix += n;
             cur = next;
             if let Some(hook) = hook {
@@ -4117,6 +4158,7 @@ fn run_machine_chain<'g>(
             counters.compiled_retired += completed;
             counters.entries += 1;
             counters.chained += 1;
+            crate::vm::invalidation::kept(crate::vm::invalidation::Dependent::ChainSlots);
             counters.chained_loads +=
                 machine_jit::continuing_loads(cur.map_or(ir, |t| &**t.ir()), completed);
         }
@@ -4209,6 +4251,7 @@ fn run_machine_chain_segment<'g>(
             counters.compiled_retired += completed;
             counters.entries += 1;
             counters.chained += 1;
+            crate::vm::invalidation::kept(crate::vm::invalidation::Dependent::ChainSlots);
             counters.chained_loads +=
                 machine_jit::continuing_loads(cur.map_or(ir, |t| &**t.ir()), completed);
         }
@@ -4456,6 +4499,7 @@ fn run_string_units<'g>(
         {
             counters.entries += 1;
             counters.chained += 1;
+            crate::vm::invalidation::kept(crate::vm::invalidation::Dependent::ChainSlots);
         }
         *chained += 1;
         if target.edge & STRING_EDGE != 0 {

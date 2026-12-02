@@ -1616,7 +1616,10 @@ impl Vm {
         }
         self.cache
             .invalidate_overlapping(0, u64::MAX, || self.mem.clear_all_code_pages());
-        self.cache.code_lifetime().flush_predictions();
+        // Every code byte is written anew: a host write of all of them.
+        self.cache
+            .code_lifetime()
+            .on(invalidation::Event::HostWrite);
         self.backend.invalidate_links();
         self.sparse_backing.0.store(current, Ordering::Release);
     }
@@ -1758,9 +1761,10 @@ impl Vm {
         if kind == RegionKind::Trap {
             #[cfg(feature = "test-hooks")]
             let _scope = crate::churn::Scope::enter("map");
-            self.cache.invalidate_overlapping(0, u64::MAX, || {
-                self.mem.clear_all_code_pages();
-            });
+            self.cache
+                .invalidate_for(invalidation::Event::Map, 0, u64::MAX, || {
+                    self.mem.clear_all_code_pages();
+                });
             self.backend.invalidate_links();
         }
         Ok(())
@@ -1819,7 +1823,7 @@ impl Vm {
         let (lo, hi) = (lo & !mask, (hi.saturating_sub(1) | mask).saturating_add(1));
         let dropped = !self
             .cache
-            .invalidate_overlapping(lo, hi, || {
+            .invalidate_for(invalidation::Event::Unmap, lo, hi, || {
                 let last = hi.saturating_sub(1);
                 for page in
                     (lo >> crate::memory::CODE_PAGE_BITS)..=(last >> crate::memory::CODE_PAGE_BITS)

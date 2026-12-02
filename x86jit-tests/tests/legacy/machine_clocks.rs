@@ -1,28 +1,32 @@
-//! xj-zw2.5: the invalidation matrix of the paging TLB's dependents, one
-//! test per (event, dependent) of `x86jit_core::vm::invalidation`.
+//! xj-zw2.5: the invalidation matrix of the paging TLB's and the code
+//! lifetime's dependents, one test per (event, dependent) of
+//! `x86jit_core::vm::invalidation`.
 //!
 //! Each cell runs a paged Intel486 program twice over its loop on two
 //! machines: the subject with every cache on (compiled with
-//! `MachineJitMode::Forced` for the compiled view, interpreted otherwise),
-//! the reference with every interpreter cache off
-//! (`Vm::set_reference_mode_for_test`). The first pass fills the dependent:
-//! the paged proof of a block that crosses into page 10000h, the view entry
-//! of the data page 60000h. At the pass boundary (a port read) both
-//! machines' page tables map those two pages to other frames, which only a
-//! translation made after the change reads, and the cell fires its event:
-//! from the guest (the instructions after the port read), from the embedder,
-//! or, where this witness has no real source for it, at the converted owners
+//! `MachineJitMode::Forced` for the compiled view and the lifetime's
+//! dependents, interpreted otherwise), the reference with every interpreter
+//! cache off (`Vm::set_reference_mode_for_test`). The first pass fills the
+//! dependent: the paged proof of a block that crosses into page 10000h, the
+//! view entry of the data page 60000h, the chain slots and memo entries of
+//! the loop's units, and the return ring's frame of the call the pass runs
+//! in. At the pass boundary (a port read inside that call) both machines'
+//! page tables map those two pages to other frames, which only a translation
+//! made after the change reads, and the cell fires its event: from the guest
+//! (the instructions after the port read), from the embedder, or, where this
+//! witness has no real source for it, at the converted owners
 //! (`Vcpu::deliver_event_for_test`). The second pass reads both pages again.
 //!
 //! The machines must agree on registers, retired count, TLB and memory at
 //! both boundaries. Where the event's clocks meet the dependent's `ASSUMES`
 //! (`invalidation::clocks`, `Dependent::assumes`), the subject must have
-//! refused at least one entry of the dependent during the second pass;
-//! elsewhere it must have refused none and used at least one as kept.
+//! refused at least one entry of the dependent during the second pass, or,
+//! where the event refuses the entries' key first (`key_first`), at least one
+//! key; elsewhere it must have refused none and used at least one as kept.
 use super::machine_j1_lockstep::{asm, machine, same, same_memory, Subject, PAGE_TABLE, ROM};
 use super::machine_j34_paged::PAGED;
 use iced_x86::code_asm::*;
-use x86jit_core::vm::invalidation::{clocks, reached_for_test, Dependent, Event, EVENTS};
+use x86jit_core::vm::invalidation::{clocks, reached_for_test, Clock, Dependent, Event, EVENTS};
 use x86jit_core::{
     CpuModel, Exit, MachineJitMode, Prot, RegionKind, StepOptions, StepStop, Vcpu, Vm,
 };
@@ -41,21 +45,36 @@ const CODE_MOVED: u64 = 0x1_3000;
 const STORE_TARGET: u64 = 0xc000;
 const RESULT: u32 = 0x6000;
 /// Unmapped at setup, mapped by `Event::Map`; mapped at setup, unmapped by
-/// `Event::Unmap`. Above them nothing is mapped.
+/// `Event::Unmap`. Above them nothing is mapped. `SPARE` holds a RET the
+/// passes before the boundary call, twice so that the call's link slot is
+/// filled: the unit and the slot an unmap drops.
 const SPARE: u64 = 0x11e000;
 const GAP: u64 = 0x11f000;
 const MARKER: u8 = 0xe0;
 const SPANS: [(u64, u64); 2] = [(0, 0x9000), (ROM + 0x1000, SPARE)];
 
-/// Two passes of six iterations of `body`, with the port read and `stub`
-/// between them.
+/// Three calls of a pass of six iterations of `body`; the second ends with
+/// the port read and `stub` before it returns. The first warms the return
+/// ring: its first `call CALLEE` runs interpreted and pushes no frame, so the
+/// compiled return pops the frame of the call around it.
 fn program(stub: &dyn Fn(&mut CodeAssembler)) -> Vec<u8> {
     asm(|a| {
         let mut again = a.create_label();
+        let mut pass = a.create_label();
         let mut body = a.create_label();
-        let mut done = a.create_label();
-        a.mov(edi, 2u32).unwrap();
+        let mut last = a.create_label();
+        let mut warm = a.create_label();
+        a.mov(edi, 3u32).unwrap();
         a.set_label(&mut again).unwrap();
+        a.call(pass).unwrap();
+        a.dec(edi).unwrap();
+        a.jne(again).unwrap();
+        a.hlt().unwrap();
+        a.set_label(&mut pass).unwrap();
+        a.cmp(edi, 1).unwrap();
+        a.je(warm).unwrap();
+        a.call(SPARE).unwrap();
+        a.set_label(&mut warm).unwrap();
         a.mov(ecx, 6u32).unwrap();
         a.set_label(&mut body).unwrap();
         a.mov(eax, dword_ptr(DATA)).unwrap();
@@ -64,14 +83,27 @@ fn program(stub: &dyn Fn(&mut CodeAssembler)) -> Vec<u8> {
         a.call(STORE_TARGET).unwrap();
         a.dec(ecx).unwrap();
         a.jne(body).unwrap();
-        a.dec(edi).unwrap();
-        a.je(done).unwrap();
+        a.cmp(edi, 2).unwrap();
+        a.jne(last).unwrap();
         a.in_(al, i32::from(MARKER)).unwrap();
         stub(a);
-        a.jmp(again).unwrap();
-        a.set_label(&mut done).unwrap();
-        a.hlt().unwrap();
+        a.set_label(&mut last).unwrap();
+        a.ret().unwrap();
     })
+}
+
+/// Whether `dependent` assumes the lifetime clock: compiled, and a Trap map
+/// (which drops every unit) stands for `Event::Map`.
+fn lifetime(dependent: Dependent) -> bool {
+    dependent.assumes().has(Clock::Lifetime)
+}
+
+/// Whether `event` refuses the key of `dependent`'s entries before any entry
+/// is reached: a memo slot is keyed by its block, a paged proof, and a
+/// mapping change drops every proof (`State::reconcile`), so the slots go
+/// unreached with their entries. The cell then counts the proofs refused.
+fn key_first(event: Event, dependent: Dependent) -> bool {
+    dependent == Dependent::MemoEntry && matches!(event, Event::Map | Event::Unmap)
 }
 
 /// The guest instructions of `event`, run right after the pass boundary.
@@ -111,10 +143,17 @@ fn stub(event: Event, dependent: Dependent) -> Box<dyn Fn(&mut CodeAssembler)> {
 }
 
 /// The embedder's part of `event` at the pass boundary.
-fn fire(event: Event, vm: &mut Vm, cpu: &mut Vcpu) {
+fn fire(event: Event, dependent: Dependent, vm: &mut Vm, cpu: &mut Vcpu) {
     match event {
         Event::HostWrite => vm.write_bytes(STORE_TARGET, &[0xc3]).unwrap(),
-        Event::Map => vm.map(GAP, 0x1000, Prot::RW, RegionKind::Ram).unwrap(),
+        Event::Map => {
+            let kind = if lifetime(dependent) {
+                RegionKind::Trap
+            } else {
+                RegionKind::Ram
+            };
+            vm.map(GAP, 0x1000, Prot::RW, kind).unwrap();
+        }
         Event::Unmap => vm.unmap(SPARE, 0x1000).unwrap(),
         // Off for one step, which observes it, and on again: as CR0.CD
         // above, the proofs' identity names the line.
@@ -166,7 +205,8 @@ fn build(code: &[u8], mode: MachineJitMode) -> (Vm, Vcpu) {
     vm.unmap(ram, (0x120000 - ram) as usize).unwrap();
     vm.map(ram, (SPARE - ram) as usize, Prot::RWX, RegionKind::Ram)
         .unwrap();
-    vm.map(SPARE, 0x1000, Prot::RW, RegionKind::Ram).unwrap();
+    vm.map(SPARE, 0x1000, Prot::RWX, RegionKind::Ram).unwrap();
+    vm.write_bytes(SPARE, &[0xc3]).unwrap();
     let mut callee = vec![0x43; 8]; // inc ebx
     callee.push(0xc3);
     vm.write_bytes(CALLEE, &callee).unwrap();
@@ -200,7 +240,7 @@ fn run(vm: &Vm, cpu: &mut Vcpu, what: &str) -> bool {
 fn cell(event: Event, dependent: Dependent) {
     let what = format!("{event:?} x {dependent:?}");
     let code = program(&*stub(event, dependent));
-    let mode = if dependent == Dependent::CompiledView {
+    let mode = if dependent == Dependent::CompiledView || lifetime(dependent) {
         MachineJitMode::Forced
     } else {
         MachineJitMode::Off
@@ -226,20 +266,24 @@ fn cell(event: Event, dependent: Dependent) {
             .unwrap();
     }
     let before = reached_for_test(dependent);
+    let proofs = reached_for_test(Dependent::ProofPages).refused;
     let entries = a.machine_jit_counters_for_test().paged_entries;
-    fire(event, &mut avm, &mut a);
+    fire(event, dependent, &mut avm, &mut a);
     assert!(!run(&avm, &mut a, &what));
     let after = reached_for_test(dependent);
-    if dependent == Dependent::CompiledView {
+    let proofs = reached_for_test(Dependent::ProofPages).refused - proofs;
+    if mode == MachineJitMode::Forced {
         let entries = a.machine_jit_counters_for_test().paged_entries - entries;
         assert!(entries > 0, "{what}: no compiled paged entry");
     }
-    fire(event, &mut bvm, &mut b);
+    fire(event, dependent, &mut bvm, &mut b);
     assert!(!run(&bvm, &mut b, &what));
     same(&a, &b, &what);
     same_memory(&avm, &bvm, &SPANS, &what);
     let (refused, kept) = (after.refused - before.refused, after.kept - before.kept);
-    if clocks(event).intersects(dependent.assumes()) {
+    if key_first(event, dependent) {
+        assert!(proofs > 0, "{what}: no key refused");
+    } else if clocks(event).intersects(dependent.assumes()) {
         assert!(refused > 0, "{what}: no stale entry refused");
     } else {
         assert_eq!(refused, 0, "{what}: an entry refused");
@@ -312,6 +356,21 @@ mod operand_view {
     for_each_event!(cells!(Dependent::OperandView));
 }
 
+mod chain_slots {
+    use x86jit_core::vm::invalidation::{Dependent, Event};
+    for_each_event!(cells!(Dependent::ChainSlots));
+}
+
+mod ring {
+    use x86jit_core::vm::invalidation::{Dependent, Event};
+    for_each_event!(cells!(Dependent::Ring));
+}
+
+mod memo_entry {
+    use x86jit_core::vm::invalidation::{Dependent, Event};
+    for_each_event!(cells!(Dependent::MemoEntry));
+}
+
 #[test]
 fn every_dependent_has_a_column() {
     assert_eq!(
@@ -319,7 +378,10 @@ fn every_dependent_has_a_column() {
         [
             Dependent::ProofPages,
             Dependent::CompiledView,
-            Dependent::OperandView
+            Dependent::OperandView,
+            Dependent::ChainSlots,
+            Dependent::Ring,
+            Dependent::MemoEntry,
         ]
     );
 }

@@ -23,8 +23,10 @@
 //! compares; nothing on a hit path reads these tables.
 //!
 //! Converted owners: the paging TLB (`interp::legacy::paging::Tlb::on`),
-//! whose clock is [`Clock::Tlb`]. The other clocks are named here so the
-//! event table is complete; their owners still advance them by direct calls.
+//! whose clock is [`Clock::Tlb`], and the code lifetime
+//! (`code_lifetime::MachineDropBatch::on`), whose clock is
+//! [`Clock::Lifetime`]. The other clocks are named here so the event table is
+//! complete; their owners still advance them by direct calls.
 //!
 //! The clock set of an event is the set it *may* advance: a store that
 //! retires no unit advances no lifetime epoch, but the store event lists it.
@@ -159,8 +161,9 @@ pub const fn clocks(event: Event) -> ClockSet {
         Event::Promotion => ClockSet::of(&[S]),
         Event::Demotion => ClockSet::EMPTY,
         // A mapping change also drops the paging state, TLB included
-        // (`vm/legacy/paging.rs`, `State::reconcile`).
-        Event::Map => ClockSet::of(&[M, S, T]),
+        // (`vm/legacy/paging.rs`, `State::reconcile`); a Trap map drops
+        // every unit (`Vm::map`).
+        Event::Map => ClockSet::of(&[M, S, U, T]),
         Event::Unmap => ClockSet::of(&[M, S, U, T]),
         Event::Cr3Load => ClockSet::of(&[T, X]),
         Event::Invlpg { .. } => ClockSet::of(&[T]),
@@ -256,16 +259,47 @@ pub enum Dependent {
     /// The interpreter's operand view (`jit_abi::machine::OperandView`). It
     /// shares the compiled view's storage once a compiled run attaches it.
     OperandView,
+    /// A filled link slot and the chain descriptor it holds
+    /// (`code_lifetime::MachineTarget`), cleared by the lifetime's owner.
+    ChainSlots,
+    /// The shadow return ring's frames (`jit_abi::RetStack`), stamped with
+    /// the epoch they were pushed in (`Compiling::ring_epoch`).
+    Ring,
+    /// A memo slot's compiled entry, stamped with the epoch it was admitted
+    /// in (`vm/legacy/compiled.rs`, `Slot::entry`).
+    MemoEntry,
 }
 
 impl Dependent {
-    pub const ALL: [Self; 3] = [Self::ProofPages, Self::CompiledView, Self::OperandView];
+    pub const ALL: [Self; 6] = [
+        Self::ProofPages,
+        Self::CompiledView,
+        Self::OperandView,
+        Self::ChainSlots,
+        Self::Ring,
+        Self::MemoEntry,
+    ];
 
     pub const fn assumes(self) -> ClockSet {
         match self {
             Self::ProofPages => super::legacy::PROOF_PAGES_ASSUMES,
             Self::CompiledView => <crate::jit_abi::machine::MachineTlb as Assumes>::ASSUMES,
             Self::OperandView => <crate::jit_abi::machine::OperandView as Assumes>::ASSUMES,
+            Self::ChainSlots => <crate::code_lifetime::MachineTarget as Assumes>::ASSUMES,
+            Self::Ring => <crate::jit_abi::RetStack as Assumes>::ASSUMES,
+            Self::MemoEntry => super::legacy::MEMO_ENTRY_ASSUMES,
+        }
+    }
+
+    /// The row of the test-only counts: the two views share one.
+    #[cfg(any(test, feature = "test-hooks"))]
+    const fn row(self) -> usize {
+        match self {
+            Self::ProofPages => 0,
+            Self::CompiledView | Self::OperandView => 1,
+            Self::ChainSlots => 2,
+            Self::Ring => 3,
+            Self::MemoEntry => 4,
         }
     }
 }
@@ -286,15 +320,14 @@ const _: () = {
 // count: they share their storage (`OperandView::attach`).
 #[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
-    static REACHED: std::cell::Cell<[[u64; 2]; 2]> = const { std::cell::Cell::new([[0; 2]; 2]) };
+    static REACHED: std::cell::Cell<[[u64; 2]; 5]> = const { std::cell::Cell::new([[0; 2]; 5]) };
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
 fn count(dependent: Dependent, kept: bool, n: u64) {
-    let row = usize::from(dependent != Dependent::ProofPages);
     REACHED.with(|cell| {
         let mut counts = cell.get();
-        counts[row][usize::from(kept)] += n;
+        counts[dependent.row()][usize::from(kept)] += n;
         cell.set(counts);
     });
 }
@@ -323,8 +356,7 @@ pub struct Reached {
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn reached_for_test(dependent: Dependent) -> Reached {
-    let [refused, kept] =
-        REACHED.with(std::cell::Cell::get)[usize::from(dependent != Dependent::ProofPages)];
+    let [refused, kept] = REACHED.with(std::cell::Cell::get)[dependent.row()];
     Reached { refused, kept }
 }
 
