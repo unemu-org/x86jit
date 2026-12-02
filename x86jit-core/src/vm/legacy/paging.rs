@@ -5,6 +5,7 @@ use super::*;
 use crate::interp::legacy::paging::execute_for_test;
 use crate::interp::legacy::paging::{optimization_enabled, Insn, METADATA, STRING_RUN};
 use crate::interp::legacy::paging::{publish_cr2, translate_fetch};
+use crate::vm::invalidation::{Assumes, Clock, ClockSet, Event};
 use std::cell::Cell;
 
 // Bytes bind before this defensive count limit, even for singleton proofs.
@@ -96,6 +97,13 @@ struct Proof {
     // Ordered post-A20 bus spans, never a linear length applied to one frame.
     _registration: crate::memory::CodeRegistration,
 }
+
+// `pages` hold while the TLB generation holds (`validated`); the proof's
+// bytes and identity are the proof map's (xj-zw2.5).
+impl Assumes for Proof {
+    const ASSUMES: ClockSet = ClockSet::of(&[Clock::Tlb]);
+}
+pub(in crate::vm) const PROOF_PAGES_ASSUMES: ClockSet = Proof::ASSUMES;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -298,7 +306,7 @@ impl State {
     }
 
     pub(super) fn reset(&mut self) {
-        self.invalidate();
+        self.invalidate(Event::Restore);
         self.transaction = None;
         self.event_transaction = None;
         self.port_input = None;
@@ -397,11 +405,18 @@ impl State {
         self.transaction.is_none() && self.event_transaction.is_none() && self.port_input.is_none()
     }
 
-    pub(super) fn invalidate(&mut self) {
+    /// Drop every proof and identity, and flush the TLB for `event`: a
+    /// mapping change or a restore (`Tlb::on`).
+    pub(super) fn invalidate(&mut self, event: Event) {
+        #[cfg(feature = "test-hooks")]
+        crate::vm::invalidation::refused(
+            crate::vm::invalidation::Dependent::ProofPages,
+            self.blocks.len() as u64,
+        );
         self.blocks.clear(why!(Paging));
         // Every slot names an older version now; drop the tables they keep.
         self.lane_slots.clear();
-        self.tlb.get_mut().invalidate();
+        self.tlb.get_mut().on(event);
         self.generation = self.tlb.get_mut().generation;
         self.stamp = None;
         self.synced = None;
@@ -437,9 +452,16 @@ impl State {
                 .as_ref()
                 .is_none_or(|m| !vm.mem.is_mapping_identity(m))
         {
+            #[cfg(feature = "test-hooks")]
+            crate::vm::invalidation::refused(
+                crate::vm::invalidation::Dependent::ProofPages,
+                self.blocks.len() as u64,
+            );
             self.blocks
                 .reset(vm.cache.proof_generation(), why!(Mapping));
-            self.invalidate();
+            // The first resolve, another memory, or a mapping change: the
+            // TLB handles a map and an unmap alike.
+            self.invalidate(Event::Map);
             self.model = Some(model);
             self.memory = memory;
             self.mapping = Some(vm.mem.mapping_identity());
@@ -780,7 +802,7 @@ impl State {
     /// proofs, which revalidate (xj-to9.70). A load of another value also
     /// changes the context identity, which names CR3.
     pub(super) fn load_cr3(&mut self) {
-        self.tlb.get_mut().load_cr3();
+        self.tlb.get_mut().on(Event::Cr3Load);
         self.generation = self.tlb.get_mut().generation;
         self.synced = None;
     }
@@ -955,6 +977,15 @@ impl State {
                 // A fetched entry left the TLB since this proof's code pages
                 // last translated: translate them again, as the fetch would.
                 let mut held = true;
+                #[cfg(feature = "test-hooks")]
+                if proof.validated.get() == generation {
+                    crate::vm::invalidation::kept(crate::vm::invalidation::Dependent::ProofPages);
+                } else {
+                    crate::vm::invalidation::refused(
+                        crate::vm::invalidation::Dependent::ProofPages,
+                        1,
+                    );
+                }
                 if proof.validated.get() != generation {
                     let wrote = Cell::new(false);
                     // The key lookup already translated the first byte. A
@@ -1076,6 +1107,15 @@ impl State {
                 // A fetched entry left the TLB since this proof's code pages
                 // last translated: translate them again, as the fetch would.
                 let mut held = true;
+                #[cfg(feature = "test-hooks")]
+                if proof.validated.get() == generation {
+                    crate::vm::invalidation::kept(crate::vm::invalidation::Dependent::ProofPages);
+                } else {
+                    crate::vm::invalidation::refused(
+                        crate::vm::invalidation::Dependent::ProofPages,
+                        1,
+                    );
+                }
                 if proof.validated.get() != generation {
                     let wrote = Cell::new(false);
                     held = pages_hold(vm, cpu, &proof.pages, &self.tlb, &wrote);
@@ -2381,6 +2421,21 @@ impl Vcpu {
             .as_ref()
             .and_then(|e| e.paging.as_ref())
             .map_or((0, 0, 0), |s| (s.generation, s.blocks.len(), s.lifts))
+    }
+
+    /// Deliver `event` to the converted invalidation owners alone (today the
+    /// paging TLB, `vm::invalidation`), not to the state around them: for a
+    /// witness that cannot produce the event's real source.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn deliver_event_for_test(&mut self, event: Event) {
+        if let Some(state) = self
+            .legacy_execution
+            .as_mut()
+            .and_then(|e| e.paging.as_mut())
+        {
+            state.tlb.get_mut().on(event);
+        }
     }
 
     /// Internal TLB contents: slot, page, frame, PTE, rights, fetched.

@@ -3,6 +3,7 @@
 //! in the same state, retired count and delivery log, and the linked run
 //! follows links.
 use super::*;
+use crate::vm::invalidation::Event;
 use crate::{CpuModel, Prot, Reg, RegionKind, VmConfig};
 
 const CODE: u64 = 0x1000;
@@ -909,7 +910,9 @@ fn paged_links_survive_equal_fetch_mappings_and_disjoint_stores() {
                 cpu.cpu.legacy.cr3 = 0xb000;
                 state.load_cr3();
             }
-            2 => state.tlb.get_mut().invalidate_page(CODE as u32),
+            2 => state.tlb.get_mut().on(Event::Invlpg {
+                linear: CODE as u32,
+            }),
             3 => {
                 translate_fetch(
                     &mut cpu.cpu,
@@ -919,7 +922,7 @@ fn paged_links_survive_equal_fetch_mappings_and_disjoint_stores() {
                     Some(&state.tlb),
                 )
                 .unwrap();
-                state.tlb.get_mut().invalidate_page(0x2000);
+                state.tlb.get_mut().on(Event::Invlpg { linear: 0x2000 });
             }
             4 => {
                 // Registered code is at 1000h; this write shares its page,
@@ -1037,10 +1040,14 @@ fn paged_links_refuse_missing_remapped_and_rewritten_pages() {
         let execution = cpu.legacy_execution.as_mut().unwrap();
         let state = execution.paging.as_mut().unwrap();
         match event {
-            0 => state.tlb.get_mut().invalidate_page(CODE as u32),
+            0 => state.tlb.get_mut().on(Event::Invlpg {
+                linear: CODE as u32,
+            }),
             1 => {
                 vm.write_bytes(0x9004, &0x5007u32.to_le_bytes()).unwrap();
-                state.tlb.get_mut().invalidate_page(CODE as u32);
+                state.tlb.get_mut().on(Event::Invlpg {
+                    linear: CODE as u32,
+                });
                 translate_fetch(
                     &mut cpu.cpu,
                     &vm.mem,

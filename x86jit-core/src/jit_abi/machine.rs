@@ -215,6 +215,24 @@ impl Default for MachineTlb {
 
 type PagedTlb = std::cell::RefCell<crate::interp::legacy::paging::Tlb>;
 
+// The view's entries are a subset of the TLB's, cleared with its view log,
+// and hold host addresses of one memory mapping (xj-zw2.5).
+impl crate::vm::invalidation::Assumes for MachineTlb {
+    const ASSUMES: crate::vm::invalidation::ClockSet = crate::vm::invalidation::ClockSet::of(&[
+        crate::vm::invalidation::Clock::Tlb,
+        crate::vm::invalidation::Clock::Mapping,
+    ]);
+}
+
+/// Test-only: the slots of `entries` that hold an entry.
+#[cfg(any(test, feature = "test-hooks"))]
+fn populated<'a>(entries: impl IntoIterator<Item = &'a FastEntry>) -> u64 {
+    entries
+        .into_iter()
+        .filter(|e| e.checked_tag | e.read_tag | e.user_read_tag | e.bus_read_tag != 0)
+        .count() as u64
+}
+
 impl MachineTlb {
     /// Empty the view unless it was filled under this A20 line, mask and
     /// paging state: a PG change in either direction empties it.
@@ -234,6 +252,11 @@ impl MachineTlb {
 
     #[cold]
     pub(crate) fn flush(&mut self) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        crate::vm::invalidation::refused(
+            crate::vm::invalidation::Dependent::CompiledView,
+            populated(&self.entries),
+        );
         self.entries = [FastEntry::default(); TLB_SLOTS];
     }
 
@@ -256,6 +279,8 @@ impl MachineTlb {
                 .as_ref()
                 .is_some_and(|s| !s.load(Ordering::Relaxed))
         {
+            #[cfg(any(test, feature = "test-hooks"))]
+            crate::vm::invalidation::kept(crate::vm::invalidation::Dependent::CompiledView);
             return;
         }
         if self.source != source {
@@ -281,6 +306,11 @@ impl MachineTlb {
             None => self.flush(),
             Some(pages) => {
                 for page in pages {
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    crate::vm::invalidation::refused(
+                        crate::vm::invalidation::Dependent::CompiledView,
+                        populated([&self.entries[page as usize % TLB_SLOTS]]),
+                    );
                     self.entries[page as usize % TLB_SLOTS] = FastEntry::default();
                 }
             }
@@ -518,6 +548,13 @@ impl Drop for OperandScope {
 pub(crate) struct OperandView {
     inner: std::cell::UnsafeCell<OperandStorage>,
     mapping: Option<std::sync::Arc<()>>,
+}
+
+// As `MachineTlb`'s, whose storage it is: `begin_memory` compares the
+// mapping, `entry` reconciles and syncs with the TLB.
+impl crate::vm::invalidation::Assumes for OperandView {
+    const ASSUMES: crate::vm::invalidation::ClockSet =
+        <MachineTlb as crate::vm::invalidation::Assumes>::ASSUMES;
 }
 
 #[derive(Default)]
@@ -989,6 +1026,8 @@ fn view_off() -> bool {
 fn count_view_hit() {
     #[cfg(any(test, feature = "test-hooks"))]
     VIEW_HITS.with(|n| n.set(n.get() + 1));
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::vm::invalidation::kept(crate::vm::invalidation::Dependent::OperandView);
 }
 /// Interpreter view allocations on this thread, for unused-view witnesses.
 #[cfg(any(test, feature = "test-hooks"))]

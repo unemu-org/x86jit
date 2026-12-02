@@ -7,6 +7,8 @@ use crate::fault::{
     RegisterProgress,
 };
 
+use crate::vm::invalidation::Event;
+
 const PRESENT: u32 = 1;
 const WRITE: u32 = 2;
 const USER: u32 = 4;
@@ -717,15 +719,49 @@ impl Tlb {
         }
     }
 
-    /// Flush every entry: a reset or an explicit invalidation.
-    pub(crate) fn invalidate(&mut self) {
-        self.flush(Advance::ExplicitFlush);
-    }
-
-    /// Flush every entry for a guest CR3 load, equal values included
-    /// (80386 PRM §5.2.5 p. 5-11; Intel486 PRM §5.3.5 p. 5-22).
-    pub(crate) fn load_cr3(&mut self) {
-        self.flush(Advance::Cr3Load);
+    /// The TLB's invalidation entry point (xj-zw2.5, `vm::invalidation`):
+    /// every event has an arm, and only the arms of events whose clocks
+    /// include `Clock::Tlb` advance the generation or the view log, which
+    /// debug builds check. With a constant event it folds to the one call of
+    /// its arm.
+    #[inline(always)]
+    pub(crate) fn on(&mut self, event: Event) {
+        #[cfg(debug_assertions)]
+        let before = (self.generation, self.view.len);
+        match event {
+            // 80386 PRM §5.2.5 p. 5-11; Intel486 PRM §5.3.5 p. 5-22: a CR3
+            // load flushes, equal values included.
+            Event::Cr3Load => self.flush(Advance::Cr3Load),
+            Event::Invlpg { linear } => self.invalidate_page(linear),
+            // A mapping change, a reset, a restore or the embedder's
+            // invalidation: every entry goes, with the paged proofs.
+            Event::Map | Event::Unmap | Event::Restore => self.flush(Advance::ExplicitFlush),
+            // Walk inputs: `translation_context` names them, and `reconcile`,
+            // which every walk and view sync runs first, flushes at the next
+            // use (paging design §3.2).
+            Event::PagingControl | Event::A20 => {}
+            // Entries hold translations, not bytes: a page-table store
+            // reaches them only through one of the arms above (paging
+            // design §3.2), and a code store through none.
+            Event::CodeStore
+            | Event::HostWrite
+            | Event::LivePatch
+            | Event::Promotion
+            | Event::Demotion => {}
+            // Not walk inputs (paging design §3.2).
+            Event::Selection | Event::RunBoundary => {}
+            Event::UnitPublish
+            | Event::UnitSuspend
+            | Event::UnitRevive
+            | Event::UnitRetire
+            | Event::ProofEviction => {}
+        }
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            crate::vm::invalidation::clocks(event).has(crate::vm::invalidation::Clock::Tlb)
+                || (self.generation, self.view.len) == before,
+            "{event:?} advanced the TLB clock its table entry omits"
+        );
     }
 
     fn flush(&mut self, why: Advance) {
@@ -741,7 +777,7 @@ impl Tlb {
     /// retained proof translates its code pages again before it runs; INVLPG
     /// is a singleton block, so no block runs on past it. A data or stack
     /// entry backs no proof.
-    pub(crate) fn invalidate_page(&mut self, linear: u32) {
+    fn invalidate_page(&mut self, linear: u32) {
         let slot = &mut self.entries[Self::index(linear)];
         if slot.is_some_and(|e| e.page == linear >> 12) {
             self.remove(linear, Advance::InvalidatePage);
@@ -4094,7 +4130,7 @@ pub(super) fn task_cr3_loaded<const ROUTED: bool, const ORDER: u8>(
     mem: &impl LegacyMemory<ROUTED, ORDER>,
 ) {
     if let Some(tlb) = mem.tlb() {
-        tlb.borrow_mut().load_cr3();
+        tlb.borrow_mut().on(Event::Cr3Load);
     }
     // Even an equal CR3 load starts fresh translations. Outgoing TSS saves
     // can alias the page tables used by incoming descriptor loads (§3.7).
@@ -6640,7 +6676,7 @@ mod tests {
                                 .is_none());
                             }
                         }
-                        tlb.borrow_mut().invalidate();
+                        tlb.borrow_mut().on(Event::Restore);
                         assert!(fast_operand(
                             &cpu,
                             &vm.mem,
@@ -6716,7 +6752,7 @@ mod tests {
         }
         put(0x6000, PRESENT | WRITE | USER, true);
         assert_eq!(load(&cpu), Some(0x55667788));
-        cell.borrow_mut().invalidate_page(0x8000);
+        cell.borrow_mut().on(Event::Invlpg { linear: 0x8000 });
         assert_eq!(load(&cpu), None);
         put(0x5000, PRESENT | WRITE, true);
         assert_eq!(load(&cpu), Some(0x11223344));
@@ -6788,7 +6824,7 @@ mod tests {
         );
         put(0x5000, PRESENT | WRITE | USER, true);
         assert!(load(&cpu).is_some());
-        cell.borrow_mut().load_cr3();
+        cell.borrow_mut().on(Event::Cr3Load);
         assert_eq!(load(&cpu), None, "equal CR3 loads flush too");
         put(0x5000, PRESENT | WRITE | USER, true);
         assert!(load(&cpu).is_some());
@@ -6871,7 +6907,7 @@ mod tests {
         assert_eq!(read(), Some(31));
         put(0x6000);
         assert_eq!(read(), None);
-        cell.borrow_mut().load_cr3();
+        cell.borrow_mut().on(Event::Cr3Load);
         assert_eq!(read(), None);
         assert!(view.refused(0x8000));
         put(0x5000);

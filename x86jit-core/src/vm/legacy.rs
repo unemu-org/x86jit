@@ -13,6 +13,7 @@ use std::hash::{Hash, Hasher};
 // this module's hot dispatcher code keeps its code-generation unit.
 mod nmi;
 mod paging;
+pub(super) use paging::PROOF_PAGES_ASSUMES;
 
 mod compiled;
 pub(crate) use compiled::compiled_string_state;
@@ -1652,7 +1653,7 @@ impl Execution {
         self.context_dirty();
         self.links.drop_path(links::LinkPath::Paged);
         if let Some(paging) = &mut self.paging {
-            paging.invalidate();
+            paging.invalidate(crate::vm::invalidation::Event::Restore);
         }
     }
     /// An ordinary turn under an unpaged Checked identity (xj-to9.103): its

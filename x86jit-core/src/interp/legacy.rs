@@ -5812,7 +5812,9 @@ where
                         // the block and revalidates retained proofs. Without
                         // a TLB (a reference entry), flush everything.
                         match mem.tlb() {
-                            Some(tlb) => tlb.borrow_mut().invalidate_page(linear),
+                            Some(tlb) => tlb
+                                .borrow_mut()
+                                .on(crate::vm::invalidation::Event::Invlpg { linear }),
                             None => outcome.translations_invalidated = true,
                         }
                     }

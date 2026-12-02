@@ -17,6 +17,8 @@ use crate::jit_abi::{
 };
 pub(crate) mod device;
 mod i8086;
+#[doc(hidden)]
+pub mod invalidation;
 mod legacy;
 #[cfg(feature = "test-hooks")]
 pub(crate) mod port_census;

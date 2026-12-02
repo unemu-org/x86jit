@@ -1,0 +1,345 @@
+//! Invalidation clocks (xj-zw2.5).
+//!
+//! Derived state (translations, proofs, views, links, compiled units) is
+//! reconciled lazily against a few clocks rather than dropped where an input
+//! changes. Two small tables say what must be refused when:
+//!
+//! - an [`Event`] advances a fixed set of [`Clock`]s, written once, in
+//!   [`clocks`];
+//! - a dependent declares the clocks it assumes unchanged, `ASSUMES`
+//!   ([`Assumes`]), beside its type, and is listed in [`Dependent`].
+//!
+//! A dependent whose clock set meets an event's must refuse its entries made
+//! before that event; every other dependent keeps them. A compile-time
+//! assertion below rejects a dependent that assumes a clock no event advances,
+//! since nothing would ever refuse its entries.
+//!
+//! A converted owner (the state an event changes, which advances the clock)
+//! takes events through one `#[inline(always)] fn on(&mut self, Event)` whose
+//! `match` names every event, with no wildcard arm: a new event does not
+//! compile until each owner has decided what it does. Called with a constant
+//! event, `on` folds to the direct call it replaces. Use-time checks (a
+//! generation or context compare where an entry is read) keep their inlined
+//! compares; nothing on a hit path reads these tables.
+//!
+//! Converted owners: the paging TLB (`interp::legacy::paging::Tlb::on`),
+//! whose clock is [`Clock::Tlb`]. The other clocks are named here so the
+//! event table is complete; their owners still advance them by direct calls.
+//!
+//! The clock set of an event is the set it *may* advance: a store that
+//! retires no unit advances no lifetime epoch, but the store event lists it.
+
+/// One clock that derived state is reconciled against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Clock {
+    /// S: the source generation and its written-range log
+    /// (`TranslationCache::proof_generation`).
+    Source,
+    /// U: the code-lifetime epoch and its slot clearing (`code_lifetime.rs`).
+    Lifetime,
+    /// T: the paging TLB's generation and its view log
+    /// (`interp::legacy::paging::Tlb`).
+    Tlb,
+    /// X: the dispatcher's selection serial and context epoch
+    /// (`Execution::context_dirty`).
+    Selection,
+    /// V: a proof map's version (`proof_map.rs`).
+    ProofMap,
+    /// M: the memory mapping identity (`Memory::mapping_identity`).
+    Mapping,
+    /// R: the run serial (`links.rs`).
+    Run,
+}
+
+impl Clock {
+    pub const ALL: [Self; 7] = [
+        Self::Source,
+        Self::Lifetime,
+        Self::Tlb,
+        Self::Selection,
+        Self::ProofMap,
+        Self::Mapping,
+        Self::Run,
+    ];
+}
+
+/// A set of [`Clock`]s, one bit each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClockSet(u8);
+
+impl ClockSet {
+    pub const EMPTY: Self = Self(0);
+
+    pub const fn of(clocks: &[Clock]) -> Self {
+        let mut bits = 0;
+        let mut i = 0;
+        while i < clocks.len() {
+            bits |= 1 << clocks[i] as u8;
+            i += 1;
+        }
+        Self(bits)
+    }
+
+    pub const fn has(self, clock: Clock) -> bool {
+        self.0 & (1 << clock as u8) != 0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    /// Whether every clock of `other` is in this set.
+    pub const fn contains(self, other: Self) -> bool {
+        other.0 & !self.0 == 0
+    }
+}
+
+/// Something that changes an input of derived state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// A guest store into a code page (`Memory::note_write` from a store,
+    /// drained by `Vm::handle_smc`).
+    CodeStore,
+    /// An embedder or device write into a code page (`Memory::note_write`).
+    HostWrite,
+    /// A store absorbed by a live field (`vm/legacy/live.rs`): it advances
+    /// no source generation.
+    LivePatch,
+    /// A field becomes live: a recorded advance over its instruction's bytes.
+    Promotion,
+    /// A live field returns to normal. It advances no clock: the hole behind
+    /// xj-to9.139, where a unit revived over a demoted field's bytes.
+    Demotion,
+    /// A region is mapped (`Vm::map`).
+    Map,
+    /// A region is unmapped (`Vm::unmap`).
+    Unmap,
+    /// A guest CR3 load, equal values included, or a task switch's.
+    Cr3Load,
+    /// INVLPG of the page of `linear`.
+    Invlpg { linear: u32 },
+    /// A change of a CR0 walk input: PG, WP, PE, CD or NW
+    /// (`interp::legacy::paging::translation_context`).
+    PagingControl,
+    /// A change of a stamped input that is no walk input: CPL, a segment,
+    /// V86, another CR0 bit (`Execution::context_dirty`).
+    Selection,
+    /// The A20 line changes (`Vcpu::set_a20_enabled`).
+    A20,
+    /// A compiled unit is published. It advances only the publication count.
+    UnitPublish,
+    /// A unit's sources were written: it is suspended.
+    UnitSuspend,
+    /// A suspended unit's sources compare equal again and it runs again.
+    UnitRevive,
+    /// A unit is released.
+    UnitRetire,
+    /// A proof map drops a proof to stay within its bound.
+    ProofEviction,
+    /// A run of the dispatcher starts.
+    RunBoundary,
+    /// The embedder resets the vCPU, restores it, or discards its paging
+    /// state (`Vcpu::reset_execution_state`, `Vcpu::invalidate_paging`).
+    /// Written bytes reach the source clock separately (`note_write`).
+    Restore,
+}
+
+/// The clocks `event` may advance: the one place this table is written.
+pub const fn clocks(event: Event) -> ClockSet {
+    use Clock::{Lifetime as U, Mapping as M, ProofMap as V, Run as R, Selection as X};
+    use Clock::{Source as S, Tlb as T};
+    match event {
+        Event::CodeStore | Event::HostWrite => ClockSet::of(&[S, U]),
+        Event::LivePatch => ClockSet::of(&[U]),
+        Event::Promotion => ClockSet::of(&[S]),
+        Event::Demotion => ClockSet::EMPTY,
+        // A mapping change also drops the paging state, TLB included
+        // (`vm/legacy/paging.rs`, `State::reconcile`).
+        Event::Map => ClockSet::of(&[M, S, T]),
+        Event::Unmap => ClockSet::of(&[M, S, U, T]),
+        Event::Cr3Load => ClockSet::of(&[T, X]),
+        Event::Invlpg { .. } => ClockSet::of(&[T]),
+        Event::PagingControl | Event::A20 => ClockSet::of(&[T, X]),
+        Event::Selection => ClockSet::of(&[X]),
+        Event::UnitPublish | Event::UnitRevive => ClockSet::EMPTY,
+        Event::UnitSuspend | Event::UnitRetire => ClockSet::of(&[U]),
+        Event::ProofEviction => ClockSet::of(&[V]),
+        Event::RunBoundary => ClockSet::of(&[R]),
+        Event::Restore => ClockSet::of(&[T, X]),
+    }
+}
+
+/// Every event, one of each kind (payloads zero), for the witnesses.
+pub const EVENTS: [Event; 19] = [
+    Event::CodeStore,
+    Event::HostWrite,
+    Event::LivePatch,
+    Event::Promotion,
+    Event::Demotion,
+    Event::Map,
+    Event::Unmap,
+    Event::Cr3Load,
+    Event::Invlpg { linear: 0 },
+    Event::PagingControl,
+    Event::Selection,
+    Event::A20,
+    Event::UnitPublish,
+    Event::UnitSuspend,
+    Event::UnitRevive,
+    Event::UnitRetire,
+    Event::ProofEviction,
+    Event::RunBoundary,
+    Event::Restore,
+];
+
+/// The position of `event` in [`EVENTS`]. Exhaustive, so a new event needs
+/// a position; the assertion below then needs it listed.
+const fn position(event: Event) -> usize {
+    match event {
+        Event::CodeStore => 0,
+        Event::HostWrite => 1,
+        Event::LivePatch => 2,
+        Event::Promotion => 3,
+        Event::Demotion => 4,
+        Event::Map => 5,
+        Event::Unmap => 6,
+        Event::Cr3Load => 7,
+        Event::Invlpg { .. } => 8,
+        Event::PagingControl => 9,
+        Event::Selection => 10,
+        Event::A20 => 11,
+        Event::UnitPublish => 12,
+        Event::UnitSuspend => 13,
+        Event::UnitRevive => 14,
+        Event::UnitRetire => 15,
+        Event::ProofEviction => 16,
+        Event::RunBoundary => 17,
+        Event::Restore => 18,
+    }
+}
+
+/// The clocks some event advances.
+const ADVANCED: ClockSet = {
+    let mut set = ClockSet::EMPTY;
+    let mut i = 0;
+    while i < EVENTS.len() {
+        assert!(
+            position(EVENTS[i]) == i,
+            "EVENTS lists each event once, in order"
+        );
+        set = set.union(clocks(EVENTS[i]));
+        i += 1;
+    }
+    set
+};
+
+/// A dependent's clocks: the derived state it holds stays valid while none
+/// of them advances.
+pub trait Assumes {
+    const ASSUMES: ClockSet;
+}
+
+/// The dependents declared so far: those of the converted owners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dependent {
+    /// A paged proof's code pages, translated at a TLB generation
+    /// (`vm/legacy/paging.rs`, `Proof::validated`).
+    ProofPages,
+    /// The compiled TLB view (`jit_abi::machine::MachineTlb`) a compiled
+    /// paged entry reads.
+    CompiledView,
+    /// The interpreter's operand view (`jit_abi::machine::OperandView`). It
+    /// shares the compiled view's storage once a compiled run attaches it.
+    OperandView,
+}
+
+impl Dependent {
+    pub const ALL: [Self; 3] = [Self::ProofPages, Self::CompiledView, Self::OperandView];
+
+    pub const fn assumes(self) -> ClockSet {
+        match self {
+            Self::ProofPages => super::legacy::PROOF_PAGES_ASSUMES,
+            Self::CompiledView => <crate::jit_abi::machine::MachineTlb as Assumes>::ASSUMES,
+            Self::OperandView => <crate::jit_abi::machine::OperandView as Assumes>::ASSUMES,
+        }
+    }
+}
+
+const _: () = {
+    let mut i = 0;
+    while i < Dependent::ALL.len() {
+        assert!(
+            ADVANCED.contains(Dependent::ALL[i].assumes()),
+            "a dependent assumes a clock that no event advances"
+        );
+        i += 1;
+    }
+};
+
+// Test-only: per dependent, entries refused (dropped, cleared, or found
+// stale and checked again) and entries used as kept. The two views share one
+// count: they share their storage (`OperandView::attach`).
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static REACHED: std::cell::Cell<[[u64; 2]; 2]> = const { std::cell::Cell::new([[0; 2]; 2]) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+fn count(dependent: Dependent, kept: bool, n: u64) {
+    let row = usize::from(dependent != Dependent::ProofPages);
+    REACHED.with(|cell| {
+        let mut counts = cell.get();
+        counts[row][usize::from(kept)] += n;
+        cell.set(counts);
+    });
+}
+
+/// Test-only: `n` entries of `dependent` were refused.
+#[cfg(any(test, feature = "test-hooks"))]
+#[inline(always)]
+pub(crate) fn refused(dependent: Dependent, n: u64) {
+    count(dependent, false, n);
+}
+
+/// Test-only: an entry of `dependent` was used as kept.
+#[cfg(any(test, feature = "test-hooks"))]
+#[inline(always)]
+pub(crate) fn kept(dependent: Dependent) {
+    count(dependent, true, 1);
+}
+
+/// Entries of `dependent` refused and kept on this thread so far.
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reached {
+    pub refused: u64,
+    pub kept: u64,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn reached_for_test(dependent: Dependent) -> Reached {
+    let [refused, kept] =
+        REACHED.with(std::cell::Cell::get)[usize::from(dependent != Dependent::ProofPages)];
+    Reached { refused, kept }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_clock_has_an_event_and_demotion_advances_none() {
+        for clock in Clock::ALL {
+            assert!(ADVANCED.has(clock), "{clock:?}");
+        }
+        assert_eq!(clocks(Event::Demotion), ClockSet::EMPTY);
+        for (i, event) in EVENTS.into_iter().enumerate() {
+            assert_eq!(position(event), i);
+        }
+    }
+}
