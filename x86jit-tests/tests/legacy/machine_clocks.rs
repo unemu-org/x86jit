@@ -1,6 +1,6 @@
-//! xj-zw2.5: the invalidation matrix of the paging TLB's and the code
-//! lifetime's dependents, one test per (event, dependent) of
-//! `x86jit_core::vm::invalidation`.
+//! xj-zw2.5: the invalidation matrix of the paging TLB's, the code
+//! lifetime's and the source clock's dependents, one test per (event,
+//! dependent) of `x86jit_core::vm::invalidation`.
 //!
 //! Each cell runs a paged Intel486 program twice over its loop on two
 //! machines: the subject with every cache on (compiled with
@@ -9,13 +9,15 @@
 //! cache off (`Vm::set_reference_mode_for_test`). The first pass fills the
 //! dependent: the paged proof of a block that crosses into page 10000h, the
 //! view entry of the data page 60000h, the chain slots and memo entries of
-//! the loop's units, and the return ring's frame of the call the pass runs
-//! in. At the pass boundary (a port read inside that call) both machines'
+//! the loop's units, the return ring's frame of the call the pass runs in,
+//! and the paged proofs' bytes, the code-store target's among them. At the
+//! pass boundary (a port read inside that call) both machines'
 //! page tables map those two pages to other frames, which only a translation
 //! made after the change reads, and the cell fires its event: from the guest
 //! (the instructions after the port read), from the embedder, or, where this
 //! witness has no real source for it, at the converted owners
-//! (`Vcpu::deliver_event_for_test`). The second pass reads both pages again.
+//! (`Vcpu::deliver_event_for_test`, and `Vm::deliver_event_for_test` with
+//! the code-store target's byte as the bytes it wrote). The second pass reads both pages again.
 //!
 //! The machines must agree on registers, retired count, TLB and memory at
 //! both boundaries. Where the event's clocks meet the dependent's `ASSUMES`
@@ -101,9 +103,12 @@ fn lifetime(dependent: Dependent) -> bool {
 /// Whether `event` refuses the key of `dependent`'s entries before any entry
 /// is reached: a memo slot is keyed by its block, a paged proof, and a
 /// mapping change drops every proof (`State::reconcile`), so the slots go
-/// unreached with their entries. The cell then counts the proofs refused.
+/// unreached with their entries; the proofs' bytes go with the mapping
+/// before their generation is compared. The cell then counts the proofs
+/// refused.
 fn key_first(event: Event, dependent: Dependent) -> bool {
-    dependent == Dependent::MemoEntry && matches!(event, Event::Map | Event::Unmap)
+    matches!(dependent, Dependent::MemoEntry | Dependent::ProofBytes)
+        && matches!(event, Event::Map | Event::Unmap)
 }
 
 /// The guest instructions of `event`, run right after the pass boundary.
@@ -171,7 +176,10 @@ fn fire(event: Event, dependent: Dependent, vm: &mut Vm, cpu: &mut Vcpu) {
         | Event::UnitSuspend
         | Event::UnitRevive
         | Event::UnitRetire
-        | Event::ProofEviction => cpu.deliver_event_for_test(event),
+        | Event::ProofEviction => {
+            vm.deliver_event_for_test(event, STORE_TARGET, STORE_TARGET + 1);
+            cpu.deliver_event_for_test(event);
+        }
         // The guest's (`stub`), or the pass boundary's own run boundary.
         Event::CodeStore
         | Event::Cr3Load
@@ -371,6 +379,11 @@ mod memo_entry {
     for_each_event!(cells!(Dependent::MemoEntry));
 }
 
+mod proof_bytes {
+    use x86jit_core::vm::invalidation::{Dependent, Event};
+    for_each_event!(cells!(Dependent::ProofBytes));
+}
+
 #[test]
 fn every_dependent_has_a_column() {
     assert_eq!(
@@ -382,6 +395,7 @@ fn every_dependent_has_a_column() {
             Dependent::ChainSlots,
             Dependent::Ring,
             Dependent::MemoEntry,
+            Dependent::ProofBytes,
         ]
     );
 }

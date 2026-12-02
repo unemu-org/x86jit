@@ -18,6 +18,7 @@ pub(super) use paging::PROOF_PAGES_ASSUMES;
 mod compiled;
 pub(crate) use compiled::compiled_string_state;
 pub(super) use compiled::MEMO_ENTRY_ASSUMES;
+pub(super) use proof_map::PROOF_BYTES_ASSUMES;
 
 #[cfg(feature = "test-hooks")]
 pub(crate) mod diag;

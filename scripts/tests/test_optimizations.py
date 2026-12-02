@@ -59,11 +59,11 @@ def resolve_clocks(expr, text, depth=0):
         return set(re.findall(r"Clock::(\w+)", expr))
     if "ClockSet::EMPTY" in expr:
         return set()
-    impl = re.match(r"<\s*(?:[\w:]+::)?(\w+)\s+as\s+[\w:]*Assumes\s*>::ASSUMES$", expr) or \
+    impl = re.match(r"<\s*(?:[\w:]+::)?(\w+)(?:<[^>]*>)?\s+as\s+[\w:]*Assumes\s*>::ASSUMES$", expr) or \
         re.match(r"(?:[\w:]+::)?(\w+)::ASSUMES$", expr)
     if impl:
         found = re.search(
-            r"impl[^{;]*\bAssumes for %s\s*\{\s*const ASSUMES:[^=]*=(.*?);" % impl.group(1),
+            r"impl[^{;]*\bAssumes for %s(?:<[^>]*>)?\s*\{\s*const ASSUMES:[^=]*=(.*?);" % impl.group(1),
             text, re.S)
         if not found:
             raise ValueError(f"no Assumes impl for {impl.group(1)}")

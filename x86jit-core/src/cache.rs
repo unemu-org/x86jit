@@ -1771,10 +1771,11 @@ impl TranslationCache {
         self.coverage_bytes.store(0, Ordering::Relaxed);
         self.hotness.write().unwrap().clear();
         self.region_decision.write().unwrap().clear();
-        // Every source is dropped: no record covers this advance.
+        // Every source is dropped, as by a host write of every byte: no
+        // record covers this advance.
         #[cfg(feature = "test-hooks")]
         let _tag = advance_kind::Tag::new(advance_kind::RESET);
-        self.advance_publication::<false>(0, 0);
+        self.on::<false>(Event::HostWrite, 0, 0);
         // Closed domains can still own deferred teardown workers. Keep them
         // reachable so VM shutdown joins every replaced backend's workers.
         self.previous_lifetimes
@@ -1831,6 +1832,69 @@ impl TranslationCache {
         self.publication_generation
             .load(Ordering::Acquire)
             .wrapping_add(absorbed)
+    }
+
+    /// The source clock's invalidation entry point (xj-zw2.5,
+    /// `vm::invalidation`): what `event` does to the source generation and
+    /// its written log, with `[lo, hi)` the bytes it wrote, recorded for
+    /// the private proof maps with `RECORD` and a gap there otherwise
+    /// (`advance_publication`). Every event has an arm; only the arms of
+    /// events whose clocks include `Clock::Source` advance it, which debug
+    /// builds check. The units and pending sources the range overlaps the
+    /// callers drop themselves, under the spans lock, before this advance
+    /// (`invalidate_range`). With a constant event `on` folds to the one call
+    /// of its arm.
+    #[inline(always)]
+    fn on<const RECORD: bool>(&self, event: Event, lo: u64, hi: u64) {
+        let advanced = match event {
+            // A code write, a mapping change and a promotion change the bytes
+            // a proof may bake: every proof over `[lo, hi)` drops, or every
+            // proof for a gap (`ProofMap::reconcile`).
+            Event::CodeStore | Event::HostWrite | Event::Map | Event::Unmap | Event::Promotion => {
+                self.advance_publication::<RECORD>(lo, hi);
+                true
+            }
+            // A store a live field absorbs moves the publication generation
+            // alone, cancelling in-flight shared lifts: every private proof
+            // over it reads the field when it runs (`absorb_written`).
+            Event::LivePatch => {
+                self.absorbed.fetch_add(1, Ordering::Release);
+                false
+            }
+            // A demotion advances nothing (xj-to9.139).
+            Event::Demotion => false,
+            // Translation and selection inputs: a proof's key or its pages
+            // name them, and a run keeps its bytes.
+            Event::Cr3Load
+            | Event::Invlpg { .. }
+            | Event::PagingControl
+            | Event::Selection
+            | Event::A20
+            | Event::RunBoundary => false,
+            // A unit's state and a proof map's own eviction change no byte.
+            Event::UnitPublish
+            | Event::UnitSuspend
+            | Event::UnitRevive
+            | Event::UnitRetire
+            | Event::ProofEviction => false,
+            // A reset's or restore's written bytes arrive as host writes
+            // (`Memory::note_write`).
+            Event::Restore => false,
+        };
+        debug_assert!(
+            !advanced
+                || crate::vm::invalidation::clocks(event)
+                    .has(crate::vm::invalidation::Clock::Source),
+            "{event:?} advanced the source clock its table entry omits"
+        );
+    }
+
+    /// Test-only: [`Self::on`] of a recorded write, under the spans lock
+    /// as every advance.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn on_for_test(&self, event: Event, lo: u64, hi: u64) {
+        let _spans = self.spans.read().unwrap();
+        self.on::<true>(event, lo, hi);
     }
 
     // Advance the source generation for a write of `[lo, hi)`. `RECORD`
@@ -3225,7 +3289,7 @@ impl TranslationCache {
             drop(spans);
             return self.absorb_suspect_written(lo, hi);
         }
-        self.finish_absorption()
+        self.finish_absorption(lo, hi)
     }
 
     fn absorption_blocked(spans: &SpanIndex, lo: u64, hi: u64) -> bool {
@@ -3265,12 +3329,12 @@ impl TranslationCache {
             batch.on(Event::LivePatch);
         }
         drop(batch);
-        self.absorbed.fetch_add(1, Ordering::Release);
+        self.on::<false>(Event::LivePatch, lo, hi);
         true
     }
 
-    fn finish_absorption(&self) -> bool {
-        self.absorbed.fetch_add(1, Ordering::Release);
+    fn finish_absorption(&self, lo: u64, hi: u64) -> bool {
+        self.on::<false>(Event::LivePatch, lo, hi);
         if self.invalidate_pending_fetches {
             self.code_lifetime().on(Event::LivePatch);
         }
@@ -3287,7 +3351,7 @@ impl TranslationCache {
         let _spans = self.spans.read().unwrap();
         #[cfg(feature = "test-hooks")]
         let _tag = advance_kind::Tag::new(advance_kind::PROMOTION);
-        self.advance_publication::<true>(lo, hi);
+        self.on::<true>(Event::Promotion, lo, hi);
     }
 
     pub(crate) fn insert_checked(
@@ -3539,7 +3603,7 @@ impl TranslationCache {
                 // After registration, coverage overlap cancels the request instead.
                 // Page-tag clears also remain under the lock.
                 on_write(!on_page && !pending_on_page);
-                self.advance_publication::<RECORD>(lo, hi);
+                self.on::<RECORD>(event, lo, hi);
                 if CHILD || self.invalidate_pending_fetches {
                     self.code_lifetime().on(event);
                 }
@@ -3622,7 +3686,7 @@ impl TranslationCache {
         );
         // A source span may have been read but not cached yet. Reject its
         // publication even when all currently cached spans survive this write.
-        self.advance_publication::<RECORD>(lo, hi);
+        self.on::<RECORD>(event, lo, hi);
         let dropped = !victims.is_empty();
         if let Some(keep) = keep {
             keep.extend_from_slice(&victims);

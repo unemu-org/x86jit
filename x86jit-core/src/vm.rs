@@ -1281,6 +1281,16 @@ impl Vm {
         self.mem.set_code_filter_off_for_test(on);
     }
 
+    /// Deliver `event`, over the bytes `[lo, hi)` it wrote (recorded for the
+    /// private proof maps), to the translation cache's source clock alone
+    /// (`TranslationCache::on`, `vm::invalidation`), not to the state around
+    /// it: for a witness that cannot produce the event's real source.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn deliver_event_for_test(&self, event: invalidation::Event, lo: u64, hi: u64) {
+        self.cache.on_for_test(event, lo, hi);
+    }
+
     /// Enable hotness-gated tier-up: interpret each block until it has run `n`
     /// times, then JIT-compile it. `None` restores eager compilation. Returns
     /// `self` for builder-style setup.

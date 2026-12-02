@@ -56,6 +56,17 @@ pub(super) struct ProofMap<K, V> {
     census: Option<Box<super::proof_census::MapCensus>>,
 }
 
+// A proof holds the bytes its sources registered, and the image it owns
+// (`insert_image`), while no source-generation advance since the map's
+// generation overlaps them: `reconcile` drops the proofs a recorded write
+// overlapped, and every proof at a gap (xj-zw2.5). Its key names the rest.
+impl<K, V> crate::vm::invalidation::Assumes for ProofMap<K, V> {
+    const ASSUMES: crate::vm::invalidation::ClockSet =
+        crate::vm::invalidation::ClockSet::of(&[crate::vm::invalidation::Clock::Source]);
+}
+pub(in crate::vm) const PROOF_BYTES_ASSUMES: crate::vm::invalidation::ClockSet =
+    <ProofMap<(), ()> as crate::vm::invalidation::Assumes>::ASSUMES;
+
 // No node: a chain's end, an empty free list.
 const NONE: u32 = u32::MAX;
 
@@ -354,6 +365,8 @@ impl<K: ProofKey, V> ProofMap<K, V> {
     #[inline(always)]
     pub(super) fn get(&self, key: &K) -> Option<&V> {
         self.proofs.get(key).map(|entry| {
+            #[cfg(any(test, feature = "test-hooks"))]
+            crate::vm::invalidation::kept(crate::vm::invalidation::Dependent::ProofBytes);
             entry.used.set(true);
             &entry.proof
         })
@@ -852,6 +865,11 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         #[cfg(feature = "test-hooks")]
         let kinds = cache.advances_for_diag(since, generation);
         if !complete {
+            #[cfg(any(test, feature = "test-hooks"))]
+            crate::vm::invalidation::refused(
+                crate::vm::invalidation::Dependent::ProofBytes,
+                self.proofs.len() as u64,
+            );
             #[cfg(feature = "test-hooks")]
             let why = {
                 use super::diag::GapKind;
@@ -875,6 +893,11 @@ impl<K: ProofKey, V> ProofMap<K, V> {
             // (`Memory::note_code_write_range`, or a whole page).
             let mut victims = std::mem::take(&mut self.index.victims);
             self.index.overlapping(&written, &mut victims);
+            #[cfg(any(test, feature = "test-hooks"))]
+            crate::vm::invalidation::refused(
+                crate::vm::invalidation::Dependent::ProofBytes,
+                victims.len() as u64,
+            );
             for (key, _write) in &victims {
                 #[cfg(feature = "test-hooks")]
                 let why = if kinds.iter().any(|&(l, h, kind)| {

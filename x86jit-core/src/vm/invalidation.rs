@@ -23,10 +23,12 @@
 //! compares; nothing on a hit path reads these tables.
 //!
 //! Converted owners: the paging TLB (`interp::legacy::paging::Tlb::on`),
-//! whose clock is [`Clock::Tlb`], and the code lifetime
+//! whose clock is [`Clock::Tlb`], the code lifetime
 //! (`code_lifetime::MachineDropBatch::on`), whose clock is
-//! [`Clock::Lifetime`]. The other clocks are named here so the event table is
-//! complete; their owners still advance them by direct calls.
+//! [`Clock::Lifetime`], and the translation cache
+//! (`cache::TranslationCache::on`), whose clock is [`Clock::Source`]. The
+//! other clocks are named here so the event table is complete; their owners
+//! still advance them by direct calls.
 //!
 //! The clock set of an event is the set it *may* advance: a store that
 //! retires no unit advances no lifetime epoch, but the store event lists it.
@@ -268,16 +270,20 @@ pub enum Dependent {
     /// A memo slot's compiled entry, stamped with the epoch it was admitted
     /// in (`vm/legacy/compiled.rs`, `Slot::entry`).
     MemoEntry,
+    /// A proof's registered source bytes and the image it owns, paged or
+    /// unpaged (`vm/legacy/proof_map.rs`, `ProofMap::reconcile`).
+    ProofBytes,
 }
 
 impl Dependent {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::ProofPages,
         Self::CompiledView,
         Self::OperandView,
         Self::ChainSlots,
         Self::Ring,
         Self::MemoEntry,
+        Self::ProofBytes,
     ];
 
     pub const fn assumes(self) -> ClockSet {
@@ -288,6 +294,7 @@ impl Dependent {
             Self::ChainSlots => <crate::code_lifetime::MachineTarget as Assumes>::ASSUMES,
             Self::Ring => <crate::jit_abi::RetStack as Assumes>::ASSUMES,
             Self::MemoEntry => super::legacy::MEMO_ENTRY_ASSUMES,
+            Self::ProofBytes => super::legacy::PROOF_BYTES_ASSUMES,
         }
     }
 
@@ -300,6 +307,7 @@ impl Dependent {
             Self::ChainSlots => 2,
             Self::Ring => 3,
             Self::MemoEntry => 4,
+            Self::ProofBytes => 5,
         }
     }
 }
@@ -320,7 +328,7 @@ const _: () = {
 // count: they share their storage (`OperandView::attach`).
 #[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
-    static REACHED: std::cell::Cell<[[u64; 2]; 5]> = const { std::cell::Cell::new([[0; 2]; 5]) };
+    static REACHED: std::cell::Cell<[[u64; 2]; 6]> = const { std::cell::Cell::new([[0; 2]; 6]) };
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
