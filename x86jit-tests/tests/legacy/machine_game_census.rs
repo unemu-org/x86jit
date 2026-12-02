@@ -641,7 +641,16 @@ fn a_wide_working_set_reaches_the_threshold() {
         "{reached} keys reached T1"
     );
     // A Busy answer from the background queue makes a block count T1 again
-    // (xj-to9.82), so a loaded host can add a recount or two; restarted
-    // counts left keys cold for thousands of turns.
-    assert!(most < 5 * 50, "a key stayed cold for {most} turns");
+    // (xj-to9.82): each recount adds up to T1 = 50 cold turns to a key, and
+    // a loaded host recounts more often (CI saw 451 turns). Restarted counts
+    // left keys cold for thousands of turns, which this bound still catches.
+    let busy = x86jit_core::MachineJitCounters::NO_UNIT_NAMES
+        .iter()
+        .position(|name| *name == "busy recount")
+        .unwrap();
+    let recounts = c.no_unit[busy];
+    assert!(
+        most < 5 * 50 + 50 * recounts.min(15),
+        "a key stayed cold for {most} turns ({recounts} busy recounts)"
+    );
 }
