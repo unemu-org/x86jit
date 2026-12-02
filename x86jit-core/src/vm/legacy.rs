@@ -46,10 +46,12 @@ fn reference_on() -> bool {
 
 /// VM-issued paging proof identity (decision-27). A process-wide issuer keeps
 /// domains distinct even when a vCPU moves between VMs; zero is never issued.
-pub(crate) fn paging_generation() -> u64 {
+pub(crate) fn paging_generation() -> crate::vm::invalidation::TlbGeneration {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .expect("paging proof identifiers exhausted")
+    crate::vm::invalidation::TlbGeneration::new(
+        NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("paging proof identifiers exhausted"),
+    )
 }
 
 pub use compiled::{ChainEdgeAction, MachineJitCounters, MachineJitMode};
@@ -360,21 +362,7 @@ impl LegacyContextStamp {
         model: LegacyCpuModel,
         class: crate::SegmentClass,
     ) -> bool {
-        let (s, l) = (&self.state, &cpu.legacy);
-        self.model == model
-            && s.cr2 == 1 + class as u32
-            && s.cr0 == l.cr0 & REDUCED_IDENTITY_CR0
-            && s.cpl == l.cpl
-            && s.a20_enabled == l.a20_enabled
-            && s.reset_fetch == l.reset_fetch
-            && s.reserved == l.reserved
-            && s.segments[0] == l.segments[0]
-            && if class == crate::SegmentClass::Segmented {
-                s.segments[3] == l.segments[3]
-            } else {
-                s.segments[3].attributes == l.segments[3].attributes & 0x4000
-            }
-            && self.system_flags == cpu.rflags_system & CHECKED_IDENTITY_FLAGS
+        self.is_reduced_projection(cpu, model, class, true)
     }
 
     /// The identity of a `reduced` class.
@@ -447,9 +435,33 @@ impl LegacyContextStamp {
         model: LegacyCpuModel,
         class: crate::SegmentClass,
     ) -> bool {
+        self.is_reduced_projection(cpu, model, class, false)
+    }
+
+    /// `is_reduced_identity`, or with `live` `is_live_identity`: the
+    /// Checked identity's fields under `class`'s tag, with the whole SS
+    /// cache for Segmented (`live_identity`). The projection test
+    /// (`identity_comparisons_name_exactly_their_projection`) pins each.
+    #[inline(always)]
+    fn is_reduced_projection(
+        &self,
+        cpu: &CpuState,
+        model: LegacyCpuModel,
+        class: crate::SegmentClass,
+        live: bool,
+    ) -> bool {
         // The class tag (CR2) marks a reduced identity, whose other fields
         // `reduced_identity` leaves zero.
         let (s, l) = (&self.state, &cpu.legacy);
+        let checked = |whole_ss: bool| {
+            s.segments[0] == l.segments[0]
+                && if whole_ss {
+                    s.segments[3] == l.segments[3]
+                } else {
+                    s.segments[3].attributes == l.segments[3].attributes & 0x4000
+                }
+                && self.system_flags == cpu.rflags_system & CHECKED_IDENTITY_FLAGS
+        };
         self.model == model
             && s.cr2 == 1 + class as u32
             && s.cr0 == l.cr0 & REDUCED_IDENTITY_CR0
@@ -458,12 +470,9 @@ impl LegacyContextStamp {
             && s.reset_fetch == l.reset_fetch
             && s.reserved == l.reserved
             && match class {
+                _ if live => checked(class == crate::SegmentClass::Segmented),
                 crate::SegmentClass::Segmented => s.segments == l.segments,
-                crate::SegmentClass::Checked => {
-                    s.segments[0] == l.segments[0]
-                        && s.segments[3].attributes == l.segments[3].attributes & 0x4000
-                        && self.system_flags == cpu.rflags_system & CHECKED_IDENTITY_FLAGS
-                }
+                crate::SegmentClass::Checked => checked(false),
                 _ => s.segments[..4]
                     .iter()
                     .zip(&l.segments)
@@ -727,12 +736,12 @@ struct Recent {
     // such writes (`Outcome::context_changed`), which the dispatcher follows
     // with `sync_class`. While it holds still, the live stamp holds still,
     // so `paging::State` need not compare its stamp again.
-    selection: u64,
+    selection: crate::vm::invalidation::SelectionSerial,
     // The selection serial right after the last selection and its identity
     // id, when that identity determines the paged proof identity: a complete
     // stamp or a live-segment selection whose class was rederived.
     // `paging::State` maps that id to its identity while the serial holds still.
-    complete: Option<(u64, u64)>,
+    complete: Option<(crate::vm::invalidation::SelectionSerial, u64)>,
 }
 
 // The identity a selection made holds while the selection serial does
@@ -1015,7 +1024,7 @@ impl ProofImages<'_> {
         cpu: &CpuState,
         context: MachineContext,
         ir: &Arc<IrBlock>,
-        generation: u64,
+        generation: crate::vm::invalidation::SourceGeneration,
     ) -> Option<MachineSource> {
         let owned = if context.paging_enabled {
             self.paging.is_some_and(|state| state.holds(ir))
@@ -1841,11 +1850,13 @@ impl Execution {
     /// the next paged resolve compares the paging identity again (xj-to9.59).
     #[inline(always)]
     pub(super) fn context_dirty(&mut self) {
-        self.recent.selection = self.recent.selection.wrapping_add(1);
+        self.recent.selection = self.recent.selection.next();
     }
     /// The selection serial and an id that determines the paged proof
     /// identity while that serial holds still, if one is selected.
-    pub(super) fn paging_selection(&self) -> (u64, Option<u64>) {
+    pub(super) fn paging_selection(
+        &self,
+    ) -> (crate::vm::invalidation::SelectionSerial, Option<u64>) {
         (
             self.recent.selection,
             self.recent
@@ -2814,7 +2825,7 @@ fn resolve_direct_uncached<const CAPTURE: bool>(
         let proof_generation = if CAPTURE {
             vm.cache.proof_generation()
         } else {
-            0
+            crate::vm::invalidation::SourceGeneration::ZERO
         };
         let mut snapshot = Vec::new();
         let permit = vm.mem.fetch_permit();
@@ -7576,6 +7587,120 @@ mod tests {
             let mut changed = cpu.clone();
             edit(&mut changed);
             assert!(!stamp.matches(&changed, model));
+        }
+    }
+
+    /// The projection test of the recent-entry comparisons: each identity's
+    /// read-without-building comparison agrees with its constructor, a field
+    /// the identity names changes both, and a field it omits changes
+    /// neither. The complete and paged identities' `quick` words agree too.
+    #[test]
+    fn identity_comparisons_name_exactly_their_projection() {
+        use crate::SegmentClass::{Checked, Flat32, Segmented};
+        type Edit = fn(&mut CpuState);
+        // Each edit flips one input; the letters name the projections that
+        // read it: c complete, p paged, f Flat32, s Segmented, k Checked,
+        // S live Segmented, K live Checked (`LegacyContextStamp::live_identity`).
+        let edits: [(&str, &str, Edit); 26] = [
+            ("cr0.pe", "cpfskSK", |c| c.legacy.cr0 ^= 1),
+            ("cr0.mp", "c", |c| c.legacy.cr0 ^= 2),
+            ("cr0.wp", "cp", |c| c.legacy.cr0 ^= 1 << 16),
+            ("cr0.am", "cpfskSK", |c| c.legacy.cr0 ^= 1 << 18),
+            ("cr0.pg", "cpfskSK", |c| c.legacy.cr0 ^= 1 << 31),
+            ("cr2", "", |c| c.legacy.cr2 ^= 1),
+            ("cr3", "cp", |c| c.legacy.cr3 ^= 0x1000),
+            ("gdtr", "cp", |c| c.legacy.gdtr.base ^= 8),
+            ("idtr", "cp", |c| c.legacy.idtr.limit ^= 8),
+            ("ldtr", "cp", |c| c.legacy.ldtr.selector ^= 8),
+            ("tr", "cp", |c| c.legacy.tr.cache.base ^= 8),
+            ("cpl", "cpfskSK", |c| c.legacy.cpl ^= 3),
+            ("a20", "cpfskSK", |c| c.legacy.a20_enabled ^= 1),
+            ("reset_fetch", "cpfskSK", |c| c.legacy.reset_fetch ^= 1),
+            ("reserved", "cpfskSK", |c| c.legacy.reserved ^= 1),
+            ("cs.base", "cpskSK", |c| c.legacy.segments[0].base ^= 16),
+            ("cs.d", "cpfskSK", |c| {
+                c.legacy.segments[0].attributes ^= 0x4000
+            }),
+            ("ds.limit", "cps", |c| c.legacy.segments[1].limit ^= 1),
+            ("ds.b", "cpfs", |c| {
+                c.legacy.segments[1].attributes ^= 0x4000
+            }),
+            ("ss.base", "cpsS", |c| c.legacy.segments[3].base ^= 16),
+            ("ss.b", "cpfskSK", |c| {
+                c.legacy.segments[3].attributes ^= 0x4000
+            }),
+            ("fs.base", "cps", |c| c.legacy.segments[4].base ^= 16),
+            ("ds", "cp", |c| c.ds ^= 8),
+            ("eflags.iopl", "cp", |c| c.rflags_system ^= 0x3000),
+            ("eflags.vm", "cpkSK", |c| c.rflags_system ^= 1 << 17),
+            ("eflags.if", "", |c| c.rflags_system ^= 1 << 9),
+        ];
+        let model = LegacyCpuModel {
+            generation: CpuGeneration::I386,
+            model_semantics_id: 17,
+        };
+        let mut cpu = CpuState::legacy_real_entry([0x10, 0x18, 0x18, 0x20, 0, 0]);
+        cpu.legacy.cr0 = 1 | (1 << 31);
+        cpu.legacy.cr3 = 0x8000;
+        type Build = fn(&CpuState, LegacyCpuModel) -> LegacyContextStamp;
+        type Compare = fn(&LegacyContextStamp, &CpuState, LegacyCpuModel) -> bool;
+        let projections: [(char, Build, Compare); 7] = [
+            ('c', LegacyContextStamp::new, |s, c, m| {
+                s.is_identity_of(c, m)
+            }),
+            ('p', LegacyContextStamp::new_paged, |s, c, m| {
+                s.matches_paged(c, m)
+            }),
+            (
+                'f',
+                |c, m| LegacyContextStamp::reduced_identity(c, m, Flat32),
+                |s, c, m| s.is_reduced_identity(c, m, Flat32),
+            ),
+            (
+                's',
+                |c, m| LegacyContextStamp::reduced_identity(c, m, Segmented),
+                |s, c, m| s.is_reduced_identity(c, m, Segmented),
+            ),
+            (
+                'k',
+                |c, m| LegacyContextStamp::reduced_identity(c, m, Checked),
+                |s, c, m| s.is_reduced_identity(c, m, Checked),
+            ),
+            (
+                'S',
+                |c, m| LegacyContextStamp::live_identity(c, m, Segmented),
+                |s, c, m| s.is_live_identity(c, m, Segmented),
+            ),
+            (
+                'K',
+                |c, m| LegacyContextStamp::live_identity(c, m, Checked),
+                |s, c, m| s.is_live_identity(c, m, Checked),
+            ),
+        ];
+        for (letter, build, compare) in projections {
+            let stamp = build(&cpu, model);
+            assert!(compare(&stamp, &cpu, model), "{letter}");
+            let other = LegacyCpuModel {
+                model_semantics_id: 18,
+                ..model
+            };
+            assert!(!compare(&stamp, &cpu, other), "{letter} model");
+            for (name, readers, edit) in edits {
+                let mut changed = cpu.clone();
+                edit(&mut changed);
+                let names = readers.contains(letter);
+                let rebuilt = build(&changed, model);
+                assert_eq!(rebuilt != stamp, names, "{letter} {name}: constructor");
+                assert_eq!(!compare(&stamp, &changed, model), names, "{letter} {name}");
+                let quick = match letter {
+                    'c' => Some(LegacyContextStamp::quick as fn(&CpuState) -> u64),
+                    'p' => Some(LegacyContextStamp::quick_paged as fn(&CpuState) -> u64),
+                    _ => None,
+                };
+                if let (Some(quick), false) = (quick, names) {
+                    assert_eq!(quick(&changed), quick(&cpu), "{letter} {name}: quick");
+                }
+            }
         }
     }
 

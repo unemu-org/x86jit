@@ -19,6 +19,8 @@
 //! Misses wait for reuse before paying for a link.
 //! A conflicting fill spares a recently used link once. These are cost filters.
 use super::*;
+use crate::vm::invalidation::{ProofMapVersion, RunSerial, SelectionSerial};
+use crate::vm::invalidation::{SourceGeneration, TlbGeneration};
 
 const SLOTS: usize = 32;
 const PAGED_SLOTS: usize = 1024;
@@ -29,6 +31,57 @@ pub(super) enum LinkPath {
     Direct,
     Flat,
     Paged,
+}
+
+/// The resolver state a link names besides its address, per path
+/// (`Execution::link_identity`); its variant is the link's path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LinkIdentity {
+    Twenty,
+    Direct {
+        a20: bool,
+    },
+    /// The dispatcher's identity id and the Flat32 proof map's version.
+    Flat {
+        context: u64,
+        version: ProofMapVersion,
+    },
+    Paged(PagedIdentity),
+}
+
+/// A paged link's identity: the paging identity id, the paged proof map's
+/// version, the TLB generation and CR0 as the paged identity names it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct PagedIdentity {
+    context: u64,
+    version: ProofMapVersion,
+    tlb: TlbGeneration,
+    cr0: u32,
+}
+
+impl LinkIdentity {
+    fn path(&self) -> LinkPath {
+        match self {
+            Self::Twenty => LinkPath::Twenty,
+            Self::Direct { .. } => LinkPath::Direct,
+            Self::Flat { .. } => LinkPath::Flat,
+            Self::Paged(_) => LinkPath::Paged,
+        }
+    }
+
+    /// The identity folded with `run`, for the slot's last miss (`seen`): a
+    /// cost filter, the fold of the words the identity was once packed into.
+    fn seen_tag(&self, run: RunSerial) -> u64 {
+        let words = match *self {
+            Self::Twenty => [0; 4],
+            Self::Direct { a20 } => [u64::from(a20), 0, 0, 0],
+            Self::Flat { context, version } => [context, version.get(), 0, 0],
+            Self::Paged(p) => [p.context, p.version.get(), p.tlb.get(), u64::from(p.cr0)],
+        };
+        words
+            .iter()
+            .fold(run.get(), |tag, word| tag.rotate_left(16) ^ word)
+    }
 }
 
 /// A turn's lookup inputs that choose the resolver.
@@ -47,7 +100,7 @@ pub(super) struct Lookup {
 #[derive(Clone, Copy)]
 struct Miss {
     path: LinkPath,
-    generation: u64,
+    generation: SourceGeneration,
     context: MachineContext,
     physical: u64,
 }
@@ -55,15 +108,14 @@ struct Miss {
 struct Link {
     rip: u64,
     physical: u64,
-    run: u64,
-    generation: u64,
+    run: RunSerial,
+    generation: SourceGeneration,
     // Paged cost shortcut: unchanged stamped inputs since this hit/fill.
-    selection: u64,
-    // Path-specific identity (`Execution::link_identity`).
-    identity: [u64; 4],
+    selection: SelectionSerial,
+    // Path and path-specific identity (`Execution::link_identity`).
+    identity: LinkIdentity,
     context: MachineContext,
     mxcsr: u32,
-    path: LinkPath,
     walk: BlockWalk,
     // Made or followed since it was last spared: a conflicting fill spares
     // it once instead of replacing it.
@@ -90,11 +142,11 @@ pub(super) struct Links {
     slots: [Option<Link>; SLOTS],
     paged: Vec<Option<Link>>,
     paged_live: Vec<usize>,
-    paged_seen: Vec<(u64, u64, u64)>,
+    paged_seen: Vec<(u64, ProofMapVersion, u64)>,
     // Per slot, the IP, generation, and run and identity (folded) of the
     // last miss that made no link.
-    seen: [(u64, u64, u64); SLOTS],
-    run: u64,
+    seen: [(u64, SourceGeneration, u64); SLOTS],
+    run: RunSerial,
     // Whether the protected proof maps may be linked: no fetch policy. Set
     // at each run's entry, before `on(Event::RunBoundary)`.
     pub(super) protected: bool,
@@ -120,10 +172,14 @@ pub(super) struct Links {
 
 impl Links {
     #[cold]
-    pub(super) fn flat_proves(&self, ir: &Arc<IrBlock>, version: u64, generation: u64) -> bool {
+    pub(super) fn flat_proves(
+        &self,
+        ir: &Arc<IrBlock>,
+        version: ProofMapVersion,
+        generation: SourceGeneration,
+    ) -> bool {
         self.slots.iter().flatten().any(|link| {
-            link.path == LinkPath::Flat
-                && link.identity[1] == version
+            matches!(link.identity, LinkIdentity::Flat { version: held, .. } if held == version)
                 && link.generation == generation
                 && Arc::ptr_eq(&link.ir, ir)
         })
@@ -155,7 +211,7 @@ impl Links {
                 if !self.paged_live.is_empty() {
                     self.release_paged();
                 }
-                self.run += 1;
+                self.run = self.run.next();
             }
             Event::Restore => self.clear(),
             // Compared where a link is followed: the source generation, the
@@ -210,15 +266,21 @@ impl Links {
     /// A compiled data reload retained its class and identity. The next
     /// target's segment assumptions still hold; normal entry checks retain
     /// the run, source, translation, proof-version and MXCSR guards.
-    pub(super) fn retained_paged_load(&mut self, cpu: &CpuState, identity: u64, after: u64) {
+    pub(super) fn retained_paged_load(
+        &mut self,
+        cpu: &CpuState,
+        identity: u64,
+        after: SelectionSerial,
+    ) {
         if let Some(link) = self
             .paged
             .get_mut(paged_slot(cpu.rip))
             .and_then(Option::as_mut)
         {
             if link.rip == cpu.rip
-                && link.identity[0] == identity
-                && link.identity[3] == u64::from(cpu.legacy.cr0 & super::PAGED_IDENTITY_CR0)
+                && matches!(link.identity, LinkIdentity::Paged(held)
+                    if held.context == identity
+                        && held.cr0 == cpu.legacy.cr0 & super::PAGED_IDENTITY_CR0)
             {
                 link.selection = after;
             }
@@ -243,7 +305,10 @@ impl Links {
     #[inline(never)]
     pub(super) fn drop_path(&mut self, path: LinkPath) {
         for slot in self.slots.iter_mut().chain(self.paged.iter_mut()) {
-            if slot.as_ref().is_some_and(|link| link.path == path) {
+            if slot
+                .as_ref()
+                .is_some_and(|link| link.identity.path() == path)
+            {
                 #[cfg(any(test, feature = "test-hooks"))]
                 crate::vm::invalidation::refused(
                     crate::vm::invalidation::Dependent::SuccessorLinks,
@@ -260,16 +325,29 @@ impl Links {
     #[cfg(test)]
     pub(super) fn plant(&mut self, path: LinkPath, ir: &Arc<IrBlock>, context: MachineContext) {
         let slot = self.slots.iter_mut().find(|s| s.is_none()).unwrap();
+        let identity = match path {
+            LinkPath::Twenty => LinkIdentity::Twenty,
+            LinkPath::Direct => LinkIdentity::Direct { a20: false },
+            LinkPath::Flat => LinkIdentity::Flat {
+                context: 0,
+                version: ProofMapVersion::ZERO,
+            },
+            LinkPath::Paged => LinkIdentity::Paged(PagedIdentity {
+                context: 0,
+                version: ProofMapVersion::ZERO,
+                tlb: TlbGeneration::ZERO,
+                cr0: 0,
+            }),
+        };
         *slot = Some(Link {
             rip: ir.guest_start,
             physical: ir.guest_start,
             run: self.run,
-            generation: 0,
-            selection: 0,
-            identity: [0; 4],
+            generation: SourceGeneration::ZERO,
+            selection: SelectionSerial::ZERO,
+            identity,
             context,
             mxcsr: 0,
-            path,
             walk: BlockWalk::for_flat32(ir),
             used: true,
             ir: Arc::clone(ir),
@@ -283,7 +361,7 @@ impl Links {
             .iter()
             .chain(self.paged.iter())
             .flatten()
-            .filter(|l| l.path == path)
+            .filter(|l| l.identity.path() == path)
             .count()
     }
     #[cold]
@@ -299,7 +377,7 @@ impl Links {
             .iter_mut()
             .chain(self.paged.iter_mut())
             .for_each(|slot| *slot = None);
-        self.run += 1;
+        self.run = self.run.next();
         #[cfg(test)]
         {
             self.cleared += 1;
@@ -434,20 +512,27 @@ impl Execution {
     }
 
     /// The resolver state a link names besides its address.
-    fn link_identity(&mut self, path: LinkPath, cpu: &CpuState) -> [u64; 4] {
+    fn link_identity(&mut self, path: LinkPath, cpu: &CpuState) -> LinkIdentity {
         match path {
-            LinkPath::Twenty => [0; 4],
-            LinkPath::Direct => [u64::from(cpu.legacy.a20_enabled != 0), 0, 0, 0],
-            LinkPath::Flat => [self.context_id, self.flat32.version(), 0, 0],
-            LinkPath::Paged => {
-                let state = self.paging.as_deref_mut().unwrap();
-                [
-                    state.context_id,
-                    state.version(),
-                    state.tlb.get_mut().generation,
-                    u64::from(cpu.legacy.cr0 & super::PAGED_IDENTITY_CR0),
-                ]
-            }
+            LinkPath::Twenty => LinkIdentity::Twenty,
+            LinkPath::Direct => LinkIdentity::Direct {
+                a20: cpu.legacy.a20_enabled != 0,
+            },
+            LinkPath::Flat => LinkIdentity::Flat {
+                context: self.context_id,
+                version: self.flat32.version(),
+            },
+            LinkPath::Paged => LinkIdentity::Paged(self.paged_identity(cpu)),
+        }
+    }
+
+    fn paged_identity(&mut self, cpu: &CpuState) -> PagedIdentity {
+        let state = self.paging.as_deref_mut().unwrap();
+        PagedIdentity {
+            context: state.context_id,
+            version: state.version(),
+            tlb: state.tlb.get_mut().generation,
+            cr0: cpu.legacy.cr0 & super::PAGED_IDENTITY_CR0,
         }
     }
 
@@ -478,7 +563,7 @@ impl Execution {
         #[cfg(any(test, feature = "test-hooks"))]
         if let Some(link) = &self.links.slots[index] {
             if link.rip == cpu.rip
-                && link.path == path
+                && link.identity.path() == path
                 && (link.run != run || link.generation != generation || link.identity != identity)
             {
                 crate::vm::invalidation::refused(
@@ -493,7 +578,6 @@ impl Execution {
                 && link.run == run
                 && link.generation == generation
                 && link.mxcsr == cpu.mxcsr
-                && link.path == path
                 && link.identity == identity
                 // Redundant today: a real-mode Direct context follows from the
                 // model (cpl 0, 16-bit caches), the twenty-bit context is a
@@ -510,9 +594,7 @@ impl Execution {
             // share a slot and miss in turn, such as a RET's changing
             // targets and a direct successor, keep each other from linking.
             // That costs a full lookup per visit, never a wrong block.
-            let tag = identity
-                .iter()
-                .fold(run, |tag, word| tag.rotate_left(16) ^ word);
+            let tag = identity.seen_tag(run);
             let seen = (cpu.rip, generation, tag);
             if self.links.seen[index] != seen {
                 self.links.seen[index] = seen;
@@ -556,12 +638,15 @@ impl Execution {
         let mut stale = false;
         if let Some(link) = self.links.paged.get_mut(index).and_then(Option::as_mut) {
             let state = self.paging.as_mut().unwrap();
+            let LinkIdentity::Paged(held) = link.identity else {
+                unreachable!("a paged slot holds a paged link")
+            };
             #[cfg(any(test, feature = "test-hooks"))]
             if link.rip == cpu.rip
                 && (link.run != self.links.run
                     || link.selection != self.recent.selection
                     || link.generation != vm.cache.proof_generation()
-                    || link.identity[1] != state.version())
+                    || held.version != state.version())
             {
                 stale = true;
                 crate::vm::invalidation::refused(
@@ -572,20 +657,17 @@ impl Execution {
             // A selection serial covers every stamped input. Neither the
             // source map nor a fetched translation moved: reconciliation
             // would leave this identity and proof unchanged.
-            if link.identity[2] == state.tlb.get_mut().generation
+            if held.tlb == state.tlb.get_mut().generation
                 && link.selection == self.recent.selection
                 && link.rip == cpu.rip
                 && link.run == self.links.run
                 && link.generation == vm.cache.proof_generation()
-                && link.identity[1] == state.version()
+                && held.version == state.version()
                 && link.mxcsr == cpu.mxcsr
             {
                 debug_assert!(same_context(link.context, lookup.context));
-                debug_assert_eq!(link.identity[0], state.context_id);
-                debug_assert_eq!(
-                    link.identity[3],
-                    u64::from(cpu.legacy.cr0 & PAGED_IDENTITY_CR0)
-                );
+                debug_assert_eq!(held.context, state.context_id);
+                debug_assert_eq!(held.cr0, cpu.legacy.cr0 & PAGED_IDENTITY_CR0);
                 link.used = true;
                 let found = (Arc::clone(&link.ir), link.walk);
                 state.transaction = None;
@@ -603,7 +685,7 @@ impl Execution {
             let tlb = state.tlb.get_mut();
             // A missing entry needs the resolver's walk. Keep the link
             // instead of refilling it after every data eviction.
-            if link.identity[2] != tlb.generation
+            if held.tlb != tlb.generation
                 && link.rip == cpu.rip
                 && link.run == self.links.run
                 && link.pages.as_ref().is_some_and(|pages| {
@@ -620,21 +702,25 @@ impl Execution {
             lookup.context.segment_class,
             selection,
         );
-        let identity = self.link_identity(path, cpu);
+        let identity = self.paged_identity(cpu);
         let run = self.links.run;
         if self.links.paged.is_empty() {
             self.links.paged.resize_with(PAGED_SLOTS, || None);
-            self.links.paged_seen.resize(PAGED_SLOTS, (0, 0, 0));
+            self.links
+                .paged_seen
+                .resize(PAGED_SLOTS, (0, ProofMapVersion::ZERO, 0));
         }
         let Some(link) = self.links.paged[index].as_mut().filter(|link| {
+            let LinkIdentity::Paged(held) = link.identity else {
+                unreachable!("a paged slot holds a paged link")
+            };
             link.rip == cpu.rip
                 && link.run == run
                 && link.mxcsr == cpu.mxcsr
-                && (link.identity == identity
-                    || (path == LinkPath::Paged
-                        && link.identity[0] == identity[0]
-                        && link.identity[1] == identity[1]
-                        && link.identity[3] == identity[3]
+                && (held == identity
+                    || (held.context == identity.context
+                        && held.version == identity.version
+                        && held.cr0 == identity.cr0
                         && link.pages.as_ref().is_some_and(|pages| {
                             let tlb = self.paging.as_mut().unwrap().tlb.get_mut();
                             pages.iter().all(|&(linear, bus)| {
@@ -650,8 +736,10 @@ impl Execution {
                             })
                         })))
         }) else {
-            let tag = identity[0] ^ identity[3].rotate_left(16) ^ run.rotate_left(32);
-            let seen = (cpu.rip, identity[1], tag);
+            let tag = identity.context
+                ^ u64::from(identity.cr0).rotate_left(16)
+                ^ run.get().rotate_left(32);
+            let seen = (cpu.rip, identity.version, tag);
             if self.links.paged_seen[index] != seen {
                 self.links.paged_seen[index] = seen;
                 return Err(false);
@@ -666,8 +754,9 @@ impl Execution {
         };
         #[cfg(test)]
         {
-            self.links.survived_tlb +=
-                u64::from(path == LinkPath::Paged && link.identity[2] != identity[2]);
+            self.links.survived_tlb += u64::from(
+                matches!(link.identity, LinkIdentity::Paged(held) if held.tlb != identity.tlb),
+            );
             self.links.survived_store +=
                 u64::from(path == LinkPath::Paged && link.generation != generation);
         }
@@ -675,7 +764,8 @@ impl Execution {
         link.selection = self.recent.selection;
         // The paging identity derives every MachineContext field.
         debug_assert!(same_context(link.context, lookup.context));
-        link.identity[2] = identity[2];
+        // The filter found every other field equal.
+        link.identity = LinkIdentity::Paged(identity);
         link.used = true;
         let found = (Arc::clone(&link.ir), link.walk);
         if path == LinkPath::Paged {
@@ -783,7 +873,6 @@ impl Execution {
             identity,
             context,
             mxcsr: cpu.mxcsr,
-            path,
             walk,
             used: true,
             ir: Arc::clone(ir),
@@ -795,6 +884,87 @@ impl Execution {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each named field of a link identity takes part in its equality and
+    /// its miss tag; the variant is the path.
+    #[test]
+    fn link_identity_names_each_field() {
+        let paged = PagedIdentity {
+            context: 1,
+            version: ProofMapVersion::new(2),
+            tlb: TlbGeneration::new(3),
+            cr0: 4,
+        };
+        let flat = LinkIdentity::Flat {
+            context: 1,
+            version: ProofMapVersion::new(2),
+        };
+        let all = [
+            LinkIdentity::Twenty,
+            LinkIdentity::Direct { a20: true },
+            flat,
+            LinkIdentity::Paged(paged),
+        ];
+        let paths = [
+            LinkPath::Twenty,
+            LinkPath::Direct,
+            LinkPath::Flat,
+            LinkPath::Paged,
+        ];
+        for (i, a) in all.iter().enumerate() {
+            assert_eq!(a.path(), paths[i]);
+            for (j, b) in all.iter().enumerate() {
+                assert_eq!(a == b, i == j);
+            }
+        }
+        let run = RunSerial::new(9);
+        for (base, changed) in [
+            (all[1], LinkIdentity::Direct { a20: false }),
+            (
+                flat,
+                LinkIdentity::Flat {
+                    context: 5,
+                    version: ProofMapVersion::new(2),
+                },
+            ),
+            (
+                flat,
+                LinkIdentity::Flat {
+                    context: 1,
+                    version: ProofMapVersion::new(5),
+                },
+            ),
+            (
+                all[3],
+                LinkIdentity::Paged(PagedIdentity {
+                    context: 5,
+                    ..paged
+                }),
+            ),
+            (
+                all[3],
+                LinkIdentity::Paged(PagedIdentity {
+                    version: ProofMapVersion::new(5),
+                    ..paged
+                }),
+            ),
+            (
+                all[3],
+                LinkIdentity::Paged(PagedIdentity {
+                    tlb: TlbGeneration::new(5),
+                    ..paged
+                }),
+            ),
+            (
+                all[3],
+                LinkIdentity::Paged(PagedIdentity { cr0: 5, ..paged }),
+            ),
+        ] {
+            assert_ne!(base, changed);
+            assert_ne!(base.seen_tag(run), changed.seen_tag(run), "{changed:?}");
+            assert_ne!(base.seen_tag(run), base.seen_tag(run.next()));
+        }
+    }
 
     #[test]
     fn earlier_run_links_release_ir_before_proof_eviction() {

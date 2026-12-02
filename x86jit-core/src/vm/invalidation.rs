@@ -72,6 +72,107 @@ impl Clock {
     ];
 }
 
+/// The marker types of [`Stamp`], one per clock the dispatcher compares.
+/// Two clocks have none: the mapping identity is an `Arc` compared by
+/// address (`Memory::mapping_identity`), a type of its own, and the
+/// lifetime epoch is a `u64` of the embedder and backend API
+/// (`TranslationCache::epoch`) that generated code compares in the return
+/// ring and the participants' announcements (`code_lifetime.rs`).
+pub mod clock {
+    /// [`super::Clock::Source`]: the proof generation
+    /// (`TranslationCache::proof_generation`).
+    pub enum Source {}
+    /// [`super::Clock::Tlb`].
+    pub enum Tlb {}
+    /// [`super::Clock::Selection`]: the selection serial.
+    pub enum Selection {}
+    /// [`super::Clock::ProofMap`].
+    pub enum ProofMap {}
+    /// [`super::Clock::Run`].
+    pub enum Run {}
+}
+
+/// A value of the clock `C`: the same integer, a type per clock, so a TLB
+/// generation compared with a source generation does not compile.
+#[repr(transparent)]
+pub struct Stamp<C>(u64, std::marker::PhantomData<fn() -> C>);
+
+pub type SourceGeneration = Stamp<clock::Source>;
+pub type TlbGeneration = Stamp<clock::Tlb>;
+pub type SelectionSerial = Stamp<clock::Selection>;
+pub type ProofMapVersion = Stamp<clock::ProofMap>;
+pub type RunSerial = Stamp<clock::Run>;
+
+impl<C> Stamp<C> {
+    pub const ZERO: Self = Self::new(0);
+
+    #[inline(always)]
+    pub const fn new(value: u64) -> Self {
+        Self(value, std::marker::PhantomData)
+    }
+
+    #[inline(always)]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// The next value, wrapping.
+    #[inline(always)]
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self::new(self.0.wrapping_add(1))
+    }
+}
+
+impl<C> Clone for Stamp<C> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<C> Copy for Stamp<C> {}
+impl<C> Default for Stamp<C> {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+impl<C> PartialEq for Stamp<C> {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+impl<C> Eq for Stamp<C> {}
+impl<C> PartialOrd for Stamp<C> {
+    #[inline(always)]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl<C> Ord for Stamp<C> {
+    #[inline(always)]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp(&other.0)
+    }
+}
+impl<C> std::hash::Hash for Stamp<C> {
+    #[inline(always)]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+impl<C> std::fmt::Debug for Stamp<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+// The integer's layout: a stamp stands where the integer stood.
+const _: () = assert!(
+    std::mem::size_of::<Stamp<clock::Tlb>>() == 8 && std::mem::align_of::<Stamp<clock::Tlb>>() == 8
+);
+
 /// A set of [`Clock`]s, one bit each.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClockSet(u8);

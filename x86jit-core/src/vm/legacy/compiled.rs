@@ -4669,7 +4669,7 @@ fn acquire_machine_entry<const ROUTED: bool, const ORDER: u8>(
     cpu: &CpuState,
     context: MachineContext,
     model: MachineModelId,
-    generation: u64,
+    generation: crate::vm::invalidation::SourceGeneration,
     physical: Option<u64>,
     proofs: super::ProofImages<'_>,
     slot: &mut Slot,
@@ -4833,7 +4833,7 @@ pub(super) fn capture_lift(
     model: MachineModelId,
     ir: &Arc<IrBlock>,
     physical: u64,
-    generation: u64,
+    generation: crate::vm::invalidation::SourceGeneration,
     bytes: Vec<u8>,
 ) -> Option<Arc<crate::cache::MachineLiftImage>> {
     if !capture_admitted(cpu, context, ir) {
@@ -4890,7 +4890,7 @@ fn demoted_unit_available(
     context: MachineContext,
     cpu: &CpuState,
     model: MachineModelId,
-    generation: u64,
+    generation: crate::vm::invalidation::SourceGeneration,
     proofs: super::ProofImages<'_>,
     participant: &mut crate::code_lifetime::ExecutionParticipant,
 ) -> bool {
@@ -4927,7 +4927,7 @@ fn fresh_lookup(
     context: MachineContext,
     cpu: &CpuState,
     model: MachineModelId,
-    generation: u64,
+    generation: crate::vm::invalidation::SourceGeneration,
     source: Option<&super::MachineSource>,
 ) -> Option<crate::CompiledPtr> {
     let source = source?;
@@ -4952,7 +4952,7 @@ fn tier_up(
     ir: &Arc<IrBlock>,
     key: crate::cache::MachineBlockKey,
     physical: u64,
-    generation: u64,
+    generation: crate::vm::invalidation::SourceGeneration,
     config: u64,
     source: Option<&super::MachineSource>,
     slot: &mut Slot,

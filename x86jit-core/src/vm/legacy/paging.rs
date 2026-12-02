@@ -6,6 +6,7 @@ use crate::interp::legacy::paging::execute_for_test;
 use crate::interp::legacy::paging::{optimization_enabled, Insn, METADATA, STRING_RUN};
 use crate::interp::legacy::paging::{publish_cr2, translate_fetch};
 use crate::vm::invalidation::{Assumes, Clock, ClockSet, Event};
+use crate::vm::invalidation::{ProofMapVersion, SelectionSerial, SourceGeneration, TlbGeneration};
 use std::cell::Cell;
 
 // Bytes bind before this defensive count limit, even for singleton proofs.
@@ -94,7 +95,7 @@ struct Proof {
     // The TLB generation at which every page of `pages` last translated to
     // its bus address. While the generation holds, no entry a fetch used
     // has left the TLB, so the translations still hold.
-    validated: Cell<u64>,
+    validated: Cell<TlbGeneration>,
     // Ordered post-A20 bus spans, never a linear length applied to one frame.
     _registration: crate::memory::CodeRegistration,
 }
@@ -109,7 +110,7 @@ pub(in crate::vm) const PROOF_PAGES_ASSUMES: ClockSet = Proof::ASSUMES;
 #[derive(Default)]
 pub(super) struct State {
     // The TLB generation last reconciled.
-    generation: u64,
+    generation: TlbGeneration,
     pub(super) tlb: std::cell::RefCell<crate::interp::legacy::paging::Tlb>,
     mapping: Option<Arc<()>>,
     stamp: Option<LegacyContextStamp>,
@@ -132,7 +133,7 @@ pub(super) struct State {
     blocks: super::proof_map::ProofMap<Key, Proof>,
     // The block `resolve` last returned a proof for and the map's version
     // then (`holds`).
-    last: Option<(usize, u64)>,
+    last: Option<(usize, ProofMapVersion)>,
     pub(super) lifts: u64,
     before_publication: Option<fn(&Vm)>,
     port_input: Option<crate::interp::legacy::paging::PortPlan>,
@@ -148,7 +149,7 @@ pub(super) struct State {
     // which `stamp` last matched the live state;
     // `None` after any other comparison (xj-to9.59).
     // Optimization row: paged selection skip.
-    synced: Option<(u64, crate::SegmentClass)>,
+    synced: Option<(SelectionSerial, crate::SegmentClass)>,
     // Resolves that found the serial unchanged and compared nothing.
     #[cfg(test)]
     skips: u64,
@@ -197,7 +198,7 @@ impl State {
 
 struct LaneSlot {
     ir: usize,
-    version: u64,
+    version: ProofMapVersion,
     insns: Arc<[Insn]>,
     plan: Plan,
 }
@@ -255,7 +256,7 @@ fn lanes_slot(ir: *const IrBlock) -> usize {
 #[inline(always)]
 fn remember_lanes(
     slots: &mut Vec<Option<LaneSlot>>,
-    version: u64,
+    version: ProofMapVersion,
     ir: &Arc<IrBlock>,
     lanes: Option<&Arc<[Insn]>>,
     plan: Plan,
@@ -320,7 +321,7 @@ impl State {
     /// Advances whenever `blocks` may drop or replace a proof, and with it
     /// its registration, or `contexts` may give an identity to another
     /// stamp (it clears `blocks` then); successor links (`links.rs`) name it.
-    pub(super) fn version(&self) -> u64 {
+    pub(super) fn version(&self) -> ProofMapVersion {
         self.blocks.version()
     }
 
@@ -427,7 +428,7 @@ impl State {
     }
 
     /// The proof generation the paged proofs were last reconciled to.
-    pub(super) fn proof_generation(&self) -> u64 {
+    pub(super) fn proof_generation(&self) -> SourceGeneration {
         self.blocks.generation()
     }
 
@@ -489,7 +490,7 @@ impl State {
         cpu: &CpuState,
         model: LegacyCpuModel,
         class: crate::SegmentClass,
-        selection: Option<(u64, Option<u64>)>,
+        selection: Option<(SelectionSerial, Option<u64>)>,
     ) {
         let memory = &vm.mem as *const Memory as usize;
         if self.model != Some(model)
@@ -563,8 +564,8 @@ impl State {
         vm: &Vm,
         cpu: &CpuState,
         class: crate::SegmentClass,
-        selection: (u64, Option<u64>),
-    ) -> u64 {
+        selection: (SelectionSerial, Option<u64>),
+    ) -> SourceGeneration {
         if self.synced == Some((selection.0, class)) {
             #[cfg(any(test, feature = "test-hooks"))]
             crate::vm::invalidation::kept(crate::vm::invalidation::Dependent::SelectionStamps);
@@ -1002,7 +1003,7 @@ impl State {
         owner_id: u64,
         exit_word: &AtomicU64,
         ordinary: bool,
-        selection: Option<(u64, Option<u64>)>,
+        selection: Option<(SelectionSerial, Option<u64>)>,
     ) -> Result<(Arc<IrBlock>, bool), Exit> {
         let walk_wrote = Cell::new(false);
         loop {
@@ -1123,7 +1124,7 @@ impl State {
         owner_id: u64,
         exit_word: &AtomicU64,
         ordinary: bool,
-        selection: Option<(u64, Option<u64>)>,
+        selection: Option<(SelectionSerial, Option<u64>)>,
         mut prepared: Option<(u32, Option<u64>)>,
         initial_wrote: bool,
     ) -> Result<(Arc<IrBlock>, bool), Exit> {
@@ -2490,7 +2491,7 @@ impl Vcpu {
         self.legacy_execution
             .as_ref()
             .and_then(|e| e.paging.as_ref())
-            .map_or((0, 0, 0), |s| (s.generation, s.blocks.len(), s.lifts))
+            .map_or((0, 0, 0), |s| (s.generation.get(), s.blocks.len(), s.lifts))
     }
 
     /// Deliver `event` to the converted invalidation owners alone (the
@@ -3378,7 +3379,7 @@ mod tests {
             .paging
             .as_ref()
             .unwrap();
-        (state.generation, state.lifts)
+        (state.generation.get(), state.lifts)
     }
 
     #[test]

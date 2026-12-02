@@ -3441,7 +3441,11 @@ pub(super) struct BlockPass<
     limit: u64,
     /// The paged walk's TLB, its generation at block entry and the block's
     /// instruction table (`paging::lanes_into`).
-    tlb: Option<(&'a std::cell::RefCell<paging::Tlb>, u64, &'a [paging::Insn])>,
+    tlb: Option<(
+        &'a std::cell::RefCell<paging::Tlb>,
+        crate::vm::invalidation::TlbGeneration,
+        &'a [paging::Insn],
+    )>,
     /// No transaction is retained; read where each walk segment starts, as
     /// only a yielded instruction changes it.
     retry_none: bool,

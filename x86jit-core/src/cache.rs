@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crate::ir::IrBlock;
 use crate::lift::CpuMode;
-use crate::vm::invalidation::Event;
+use crate::vm::invalidation::{Event, SourceGeneration};
 
 /// Translation-cache key (§17.4): the same guest bytes decode and lift differently per
 /// decode mode (mode × CS.D), and numerical operations depend on MXCSR.RC/FTZ/DAZ.
@@ -496,7 +496,7 @@ impl<K, S: Default> Default for SourceIndex<K, S> {
 // Optimization row: lift images.
 pub(crate) struct MachineLiftImage {
     pub(crate) key: MachineBlockKey,
-    pub(crate) generation: u64,
+    pub(crate) generation: SourceGeneration,
     // Only the owning proof may advance this, after its normal source
     // reconciliation. Reading the cache's generation alone grants no validity.
     validated: AtomicU64,
@@ -505,14 +505,17 @@ pub(crate) struct MachineLiftImage {
     live: Option<Arc<AtomicU64>>,
 }
 impl MachineLiftImage {
-    fn valid_for(&self, key: &MachineBlockKey, generation: u64) -> bool {
-        self.key == *key
-            && self.generation <= generation
-            && self.validated.load(Ordering::Relaxed) == generation
+    fn valid_for(&self, key: &MachineBlockKey, generation: SourceGeneration) -> bool {
+        self.key == *key && self.generation <= generation && self.validated() == generation
     }
 
-    pub(crate) fn reconcile(&self, generation: u64) {
-        self.validated.fetch_max(generation, Ordering::Relaxed);
+    fn validated(&self) -> SourceGeneration {
+        SourceGeneration::new(self.validated.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn reconcile(&self, generation: SourceGeneration) {
+        self.validated
+            .fetch_max(generation.get(), Ordering::Relaxed);
     }
     pub(crate) fn weight(&self) -> usize {
         std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>() + self.bytes.capacity()
@@ -1817,8 +1820,10 @@ impl TranslationCache {
     /// write log (`written_since`), the private proof maps and the links
     /// (`vm/legacy/links.rs`) name it.
     #[inline(always)]
-    pub(crate) fn proof_generation(&self) -> u64 {
-        self.publication_generation.load(Ordering::Acquire)
+    pub(crate) fn proof_generation(&self) -> crate::vm::invalidation::SourceGeneration {
+        crate::vm::invalidation::SourceGeneration::new(
+            self.publication_generation.load(Ordering::Acquire),
+        )
     }
 
     /// Source-publication generation. Snapshot before fetching source bytes or
@@ -1968,7 +1973,12 @@ impl TranslationCache {
     /// (`advance_kind`), for the relift diagnostics. Older advances than
     /// the diagnostics retain are missing.
     #[cfg(feature = "test-hooks")]
-    pub(crate) fn advances_for_diag(&self, since: u64, until: u64) -> Vec<(u64, u64, u8)> {
+    pub(crate) fn advances_for_diag(
+        &self,
+        since: SourceGeneration,
+        until: SourceGeneration,
+    ) -> Vec<(u64, u64, u8)> {
+        let (since, until) = (since.get(), until.get());
         let log = self.written_log.lock().unwrap();
         log.kinds
             .iter()
@@ -1994,11 +2004,16 @@ impl TranslationCache {
     /// or more advances than it retains): the caller drops every proof made
     /// before that generation. A private proof map uses this to keep the
     /// proofs whose registered sources no write overlapped (xj-to9.45).
-    pub(crate) fn written_since(&self, since: u64, out: &mut Vec<(u64, u64)>) -> (u64, bool) {
+    pub(crate) fn written_since(
+        &self,
+        since: SourceGeneration,
+        out: &mut Vec<(u64, u64)>,
+    ) -> (SourceGeneration, bool) {
         let log = self.written_log.lock().unwrap();
         // Recorded advances hold this lock; an unrecorded one makes a gap.
         let now = self.proof_generation();
-        let Some(wanted) = now.checked_sub(since) else {
+        let (since, wanted) = (since.get(), now.get().checked_sub(since.get()));
+        let Some(wanted) = wanted else {
             return (now, false);
         };
         let first = log
@@ -2127,7 +2142,7 @@ impl TranslationCache {
     pub(crate) fn machine_unit(
         &self,
         key: &MachineBlockKey,
-        generation: u64,
+        generation: SourceGeneration,
         image: &MachineLiftImage,
     ) -> Option<CompiledPtr> {
         let spans = self.spans.read().unwrap();
@@ -2146,7 +2161,7 @@ impl TranslationCache {
     pub(crate) fn machine_unit_from_proof(
         &self,
         key: &MachineBlockKey,
-        generation: u64,
+        generation: SourceGeneration,
         image: Option<&MachineLiftImage>,
     ) -> Option<CompiledPtr> {
         let spans = self.spans.read().unwrap();
@@ -2198,7 +2213,7 @@ impl TranslationCache {
     pub(crate) fn machine_lift_image(
         &self,
         key: MachineBlockKey,
-        generation: u64,
+        generation: SourceGeneration,
         bytes: Vec<u8>,
     ) -> Option<Arc<MachineLiftImage>> {
         if bytes.len() != key.guest_len as usize || bytes.len() > 4096 {
@@ -2217,7 +2232,7 @@ impl TranslationCache {
             key,
             generation,
             bytes,
-            validated: AtomicU64::new(generation),
+            validated: AtomicU64::new(generation.get()),
             #[cfg(feature = "test-hooks")]
             live,
         }))
@@ -2235,7 +2250,7 @@ impl TranslationCache {
         &self,
         key: BlockKey,
         ir: &Arc<IrBlock>,
-        generation: u64,
+        generation: SourceGeneration,
     ) -> bool {
         let _spans = self.spans.read().unwrap();
         generation == self.proof_generation()
@@ -2258,7 +2273,7 @@ impl TranslationCache {
     pub(crate) fn revalidate_machine_unit(
         &self,
         key: &MachineBlockKey,
-        generation: u64,
+        generation: SourceGeneration,
         ir: &IrBlock,
         image: Option<&Arc<MachineLiftImage>>,
         on_mark: impl FnOnce(&[(u64, u32)]),
@@ -2285,7 +2300,7 @@ impl TranslationCache {
         let machine = spans.machine.as_deref_mut()?;
         let mut map = self.machine.get()?.map.write().unwrap();
         if generation != self.proof_generation()
-            || image.is_some_and(|image| image.validated.load(Ordering::Relaxed) != generation)
+            || image.is_some_and(|image| image.validated() != generation)
         {
             #[cfg(feature = "test-hooks")]
             crate::churn::diagnostic("reactivate", "lookup-generation");
@@ -2482,7 +2497,7 @@ impl TranslationCache {
         machine: &MachineSpans,
         unit: &MachineUnit,
         key: &MachineBlockKey,
-        generation: u64,
+        generation: SourceGeneration,
         ir: &IrBlock,
         image: Option<&Arc<MachineLiftImage>>,
     ) {
@@ -2494,7 +2509,7 @@ impl TranslationCache {
             diagnostic("reactivate", "capture-missing");
             return;
         };
-        if fresh.validated.load(Ordering::Relaxed) != generation {
+        if fresh.validated() != generation {
             diagnostic("reactivate", "capture-generation");
         }
         if fresh.key != *key {
@@ -2583,7 +2598,7 @@ impl TranslationCache {
     pub(crate) fn begin_machine_tier_up(
         &self,
         key: MachineBlockKey,
-        generation: u64,
+        generation: SourceGeneration,
         source_spans: Vec<(u64, u32)>,
         image: Option<&Arc<MachineLiftImage>>,
         live_ir: Option<&Arc<IrBlock>>,
@@ -2601,7 +2616,7 @@ impl TranslationCache {
             return Err(Unclaimed::InFlight);
         }
         if self.proof_generation() != generation
-            || image.is_some_and(|image| image.validated.load(Ordering::Relaxed) != generation)
+            || image.is_some_and(|image| image.validated() != generation)
         {
             return Err(Unclaimed::Generation);
         }
@@ -2621,7 +2636,7 @@ impl TranslationCache {
                         .then(crate::time_stats::MonotonicTime::now),
                     id,
                     cancelled: false,
-                    generation,
+                    generation: generation.get(),
                 },
                 image: exact.cloned(),
             },
@@ -3255,7 +3270,11 @@ impl TranslationCache {
     /// ([`Self::proof_generation`]) rather than shared dispatch keys.
     /// Serialize physical source tagging with SMC drains; any later
     /// invalidation rejects the entire private proof generation.
-    pub(crate) fn register_private_sources(&self, generation: u64, on_mark: impl FnOnce()) -> bool {
+    pub(crate) fn register_private_sources(
+        &self,
+        generation: SourceGeneration,
+        on_mark: impl FnOnce(),
+    ) -> bool {
         let _spans = self.spans.write().unwrap();
         if self.proof_generation() != generation {
             return false;

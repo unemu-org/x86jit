@@ -2,6 +2,7 @@
 //! (xj-to9.45, xj-to9.85; spec.md §17.10), shared by the Flat32/Segmented
 //! and paged maps.
 use super::*;
+use crate::vm::invalidation::{ProofMapVersion, SourceGeneration};
 use std::cell::Cell;
 
 /// A proof map's key. `group` names the keys [`ProofMap::remove_group`]
@@ -43,10 +44,10 @@ struct Entry<V> {
 // Optimization row: proof map.
 pub(super) struct ProofMap<K, V> {
     proofs: EngineMap<K, Entry<V>>,
-    generation: u64,
+    generation: SourceGeneration,
     // Advances whenever a proof, and with it its registration, may be
     // dropped or replaced; successor links (`links.rs`) name it.
-    version: u64,
+    version: ProofMapVersion,
     // The sum of the proofs' weights (`insert`).
     weight: usize,
     // Off the proof hit path, out of line.
@@ -194,8 +195,8 @@ impl<K, V> Default for ProofMap<K, V> {
     fn default() -> Self {
         Self {
             proofs: EngineMap::default(),
-            generation: 0,
-            version: 0,
+            generation: SourceGeneration::ZERO,
+            version: ProofMapVersion::ZERO,
             weight: 0,
             index: Box::new(SourceIndex {
                 images: None,
@@ -454,11 +455,11 @@ impl<K: ProofKey, V> ProofMap<K, V> {
 
     /// The proof generation the map last reconciled to: its proofs hold
     /// every byte as of it (decision-27 §2.4).
-    pub(super) fn generation(&self) -> u64 {
+    pub(super) fn generation(&self) -> SourceGeneration {
         self.generation
     }
 
-    pub(super) fn version(&self) -> u64 {
+    pub(super) fn version(&self) -> ProofMapVersion {
         self.version
     }
 
@@ -476,7 +477,7 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         let before = self.version;
         match event {
             // One proof leaves to keep the map within its bound (`evict`).
-            Event::ProofEviction => self.version = self.version.wrapping_add(1),
+            Event::ProofEviction => self.version = self.version.next(),
             // Bytes: `reconcile` drops the proofs the writes overlap, each
             // advancing the version.
             Event::CodeStore
@@ -528,7 +529,7 @@ impl<K: ProofKey, V> ProofMap<K, V> {
     }
 
     pub(super) fn clear(&mut self, _why: Why) {
-        self.version = self.version.wrapping_add(1);
+        self.version = self.version.next();
         #[cfg(feature = "test-hooks")]
         for (key, entry) in self.proofs.drain() {
             if let Some(census) = &mut self.census {
@@ -543,7 +544,7 @@ impl<K: ProofKey, V> ProofMap<K, V> {
     }
 
     /// Drop every proof; later advances are compared from `generation`.
-    pub(super) fn reset(&mut self, generation: u64, why: Why) {
+    pub(super) fn reset(&mut self, generation: SourceGeneration, why: Why) {
         self.clear(why);
         self.generation = generation;
     }
@@ -597,7 +598,7 @@ impl<K: ProofKey, V> ProofMap<K, V> {
     }
 
     fn remove_because(&mut self, key: &K, _why: Why, _write: Option<(u64, u64)>) {
-        self.version = self.version.wrapping_add(1);
+        self.version = self.version.next();
         let Some(entry) = self.proofs.remove(key) else {
             return;
         };
@@ -806,7 +807,7 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         let mut proofs = std::mem::take(&mut self.proofs);
         // The existing version counter changes on eviction; mixing it gives
         // each sweep a new seed without widening the cache's cold storage.
-        let mut random = crate::cache::cache_hash::dispatch_hash(self.version);
+        let mut random = crate::cache::cache_hash::dispatch_hash(self.version.get());
         let mut cold = 0;
         let mut cold_weight = 0;
         // A compiler can release its IR while the sweep runs. Snapshot hotness
@@ -887,7 +888,7 @@ impl<K: ProofKey, V> ProofMap<K, V> {
     /// Drop the proofs that source writes since the map's generation
     /// overlapped, and return the current source generation.
     #[inline(always)]
-    pub(super) fn reconcile(&mut self, cache: &crate::cache::TranslationCache) -> u64 {
+    pub(super) fn reconcile(&mut self, cache: &crate::cache::TranslationCache) -> SourceGeneration {
         let generation = cache.proof_generation();
         if generation == self.generation {
             return generation;
@@ -897,7 +898,7 @@ impl<K: ProofKey, V> ProofMap<K, V> {
 
     #[cold]
     #[inline(never)]
-    fn drop_written(&mut self, cache: &crate::cache::TranslationCache) -> u64 {
+    fn drop_written(&mut self, cache: &crate::cache::TranslationCache) -> SourceGeneration {
         let mut written = std::mem::take(&mut self.index.written);
         #[cfg(feature = "test-hooks")]
         let since = self.generation;
@@ -1139,7 +1140,7 @@ mod tests {
             for key in 0..4 {
                 assert!(map.get(&key).is_some());
             }
-            map.version = seed;
+            map.version = ProofMapVersion::new(seed);
             let budget = map.weight() + 1;
             assert!(map.make_room_paged(64, budget, 1, why!(Bound), |hot| *hot));
             assert!(

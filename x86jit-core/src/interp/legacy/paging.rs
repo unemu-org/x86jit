@@ -43,7 +43,7 @@ struct LaneWindows {
     /// transaction path meets the TLB, stale entries included, that it would
     /// have met (SDM Vol 3A §5.10.2: a stale entry may still be used).
     saved: [Option<(usize, Option<Entry>)>; 8],
-    generation: u64,
+    generation: crate::vm::invalidation::TlbGeneration,
 }
 
 /// One translated page of a `tlb_lane`, with the rights it was proved for.
@@ -609,7 +609,7 @@ impl SegmentClasses {
 pub(crate) struct Tlb {
     pub(crate) segments: SegmentClasses,
     entries: [Option<Entry>; TLB_ENTRIES],
-    pub(crate) generation: u64,
+    pub(crate) generation: crate::vm::invalidation::TlbGeneration,
     context: Option<(u32, u32, u8, u32)>,
     /// The pages of the running `tlb_lane`, reset when one starts.
     lane: LaneWindows,
@@ -626,7 +626,7 @@ impl Default for Tlb {
         Self {
             segments: SegmentClasses::default(),
             entries: [None; TLB_ENTRIES],
-            generation: 0,
+            generation: crate::vm::invalidation::TlbGeneration::ZERO,
             context: None,
             lane: LaneWindows::default(),
             #[cfg(feature = "test-hooks")]

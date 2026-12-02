@@ -116,7 +116,7 @@ pub(super) struct State {
     blocks: super::proof_map::ProofMap<LegacyBlockKey, Proof>,
     // The block `resolve` last returned a proof for and the map's version
     // then (`holds`).
-    last: Option<(usize, u64)>,
+    last: Option<(usize, crate::vm::invalidation::ProofMapVersion)>,
     #[cfg(test)]
     pub(super) lifts: u64,
 }
@@ -148,11 +148,11 @@ impl State {
     /// Advances whenever the map may drop or replace a proof, and with it
     /// its registration; successor links (`links.rs`) name it.
     /// The proof generation the proofs were last reconciled to.
-    pub(super) fn generation(&self) -> u64 {
+    pub(super) fn generation(&self) -> crate::vm::invalidation::SourceGeneration {
         self.blocks.generation()
     }
 
-    pub(super) fn version(&self) -> u64 {
+    pub(super) fn version(&self) -> crate::vm::invalidation::ProofMapVersion {
         self.blocks.version()
     }
 
