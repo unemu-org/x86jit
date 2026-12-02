@@ -85,13 +85,24 @@ REVIEWED_ENTRY_POINTS = {
     "x86jit-core/src/vm/legacy/compiled.rs": {
         "interp::legacy::Progress", "interp::legacy::execute_instructions",
         "interp::legacy::machine_jit", "interp::legacy::paging",
-        # Decision-34 (J5d): a compiled real-mode Direct unit's deferred
-        # rest takes the Shared walk of its Machine block.
-        "interp::legacy::execute_shared",
-        # The cfg(test) paged-selection witness constructs a Machine model.
-        # The cfg(test) fetch-entry witnesses construct Machine model state.
-        "model::CpuModel",
     },
+    # The stages of compiled.rs (moved out of it), on the same path.
+    # Decision-32: a paged block's bus address and entry from the TLB entry
+    # its fetch used.
+    "x86jit-core/src/vm/legacy/compiled/admit.rs": {"interp::legacy::paging"},
+    # Decision-32: a paged chain edge's target from the fetch TLB. Decision-34
+    # (J5d): a compiled real-mode Direct unit's deferred rest takes the Shared
+    # walk of its Machine block.
+    "x86jit-core/src/vm/legacy/compiled/chain.rs": {
+        "interp::legacy::execute_shared", "interp::legacy::paging",
+    },
+    # The unit tests of compiled.rs (moved out of its inline modules): the
+    # cfg(test) fetch-entry witnesses construct Machine model state, and the
+    # paged-selection witness a Machine model.
+    "x86jit-core/src/vm/legacy/compiled/page_chain_tests.rs": {
+        "interp::legacy::paging", "model::CpuModel",
+    },
+    "x86jit-core/src/vm/legacy/compiled/selection_tests.rs": {"model::CpuModel"},
     # Decision-34: far-chain page validation runs only after a compiled
     # Machine far-transfer helper completes in a segmented unit.
     "x86jit-core/src/vm/legacy/compiled/far.rs": {
