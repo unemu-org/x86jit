@@ -126,6 +126,18 @@ routing, and can configure compiler threads with `JitBackend::set_worker_spawner
 Diagnostic tier-up handles become inert after destruction. Executable arenas and
 signal-safe code-map records retain their existing process lifetime.
 
+**Build profile.** Build `x86jit-core` with one codegen unit in the profile you ship:
+
+```toml
+[profile.release.package.x86jit-core]
+codegen-units = 1
+```
+
+The interpreter's specialised copies live in separate modules so the crate rebuilds
+quickly, and with several codegen units the small helpers they call are no longer
+inlined into them. One codegen unit gives the code the performance gate measures (the
+`perf` profile of this workspace).
+
 ## Documentation
 
 - [`spec.md`][spec]: the authoritative design (contract, IR, backends, semantics traps).

@@ -706,7 +706,86 @@ fn interp_mxcsr<const DEFAULT: bool>(cpu: &CpuState) -> u32 {
     }
 }
 
+/// The block walk at these parameters, through the `walk_copies` submodule
+/// that holds its instantiation. The choice reads only const parameters, so it
+/// is made at compile time.
+#[inline(always)]
 fn interpret_block_inner<
+    const RETRY: bool,
+    const ROUTED: bool,
+    const DEFAULT: bool,
+    const ORDER: u8,
+    const STEPPED: bool,
+    const STOP_WHEN_IRQ_READY: bool,
+    const MACHINE: bool,
+    const STR_MMIO: bool,
+    const DIRECT20: bool,
+    const DEVICE: bool,
+>(
+    ir: &IrBlock,
+    cpu: &mut CpuState,
+    mem: &Access<ROUTED, ORDER>,
+    scratch: &mut impl ScratchBuffer,
+    info: &mut RetireInfo,
+    steps: &mut StepContext,
+) -> BlockResult {
+    macro_rules! copy {
+        ($copies:ident) => {
+            walk_copies::$copies::block::<
+                RETRY,
+                ROUTED,
+                DEFAULT,
+                ORDER,
+                STEPPED,
+                STOP_WHEN_IRQ_READY,
+                MACHINE,
+                STR_MMIO,
+                DIRECT20,
+                DEVICE,
+            >(ir, cpu, mem, scratch, info, steps)
+        };
+    }
+    // Nested `if`s on single const parameters: rustc instantiates only the
+    // branch they select.
+    if MACHINE {
+        if ROUTED {
+            if DIRECT20 {
+                copy!(m0)
+            } else {
+                copy!(m1)
+            }
+        } else if DIRECT20 {
+            copy!(m2)
+        } else {
+            copy!(m3)
+        }
+    } else if STEPPED {
+        if ROUTED {
+            if DEFAULT {
+                copy!(m4)
+            } else {
+                copy!(m5)
+            }
+        } else if DEFAULT {
+            copy!(m6)
+        } else {
+            copy!(m7)
+        }
+    } else if ROUTED {
+        if DEFAULT {
+            copy!(m8)
+        } else {
+            copy!(m9)
+        }
+    } else if DEFAULT {
+        copy!(m10)
+    } else {
+        copy!(m11)
+    }
+}
+
+#[inline(always)]
+fn interpret_block_body<
     const RETRY: bool,
     const ROUTED: bool,
     const DEFAULT: bool,
@@ -1532,7 +1611,59 @@ impl<'ir, E: InstructionExecutor<'ir>> InstructionExecutor<'ir> for InstructionS
     }
 }
 
+/// One Machine instruction's walk, through the `walk_copies` submodule that
+/// holds its instantiation (chosen at compile time, as in
+/// `interpret_block_inner`).
+#[inline(always)]
 fn walk_instruction<'ir, const ROUTED: bool, const ORDER: u8>(
+    ir: &'ir IrBlock,
+    ops: &'ir [IrOp],
+    ip: u64,
+    cpu: &mut CpuState,
+    mem: &Access<ROUTED, ORDER>,
+    temps: &mut [u64],
+    instruction: impl InstructionExecutor<'ir>,
+) -> Result<(), Exit> {
+    macro_rules! copy {
+        ($copies:ident) => {
+            walk_copies::$copies::instruction::<ROUTED, ORDER>(
+                ir,
+                ops,
+                ip,
+                cpu,
+                mem,
+                temps,
+                instruction,
+            )
+        };
+    }
+    match ORDER {
+        0 => {
+            if ROUTED {
+                copy!(m8)
+            } else {
+                copy!(m9)
+            }
+        }
+        1 => {
+            if ROUTED {
+                copy!(m10)
+            } else {
+                copy!(m11)
+            }
+        }
+        _ => {
+            if ROUTED {
+                copy!(m6)
+            } else {
+                copy!(m7)
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn walk_instruction_body<'ir, const ROUTED: bool, const ORDER: u8>(
     ir: &'ir IrBlock,
     ops: &'ir [IrOp],
     ip: u64,
@@ -6481,7 +6612,20 @@ fn walk_ops<
     WalkResult::Continue
 }
 
+/// The child walk, through the `walk_copies` submodule that holds its
+/// instantiations.
+#[inline(always)]
 pub(crate) fn walk_child<const ORDER: u8>(
+    ir: &IrBlock,
+    cpu: &mut CpuState,
+    mem: &impl InterpreterMemory,
+    scratch: &mut Vec<u64>,
+) -> StepResult {
+    walk_copies::m3::child::<ORDER>(ir, cpu, mem, scratch)
+}
+
+#[inline(always)]
+fn walk_child_body<const ORDER: u8>(
     ir: &IrBlock,
     cpu: &mut CpuState,
     mem: &impl InterpreterMemory,
@@ -6537,6 +6681,7 @@ pub(crate) fn walk_child<const ORDER: u8>(
 mod control;
 mod integer;
 mod vector;
+mod walk_copies;
 
 pub(crate) use control::*;
 pub(crate) use integer::*;
