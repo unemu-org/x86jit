@@ -368,6 +368,8 @@ struct Region {
     dirty: Vec<Range<usize>>,
     // Page-aligned holes whose backing was successfully discarded.
     decommitted: Vec<Range<usize>>,
+    // A decommit failed; the next release retries every hole, not only its own.
+    decommit_retry: bool,
     live: usize,
     // Retained for shared-object hole punching behind both views.
     backing: Option<std::os::fd::OwnedFd>,
@@ -409,27 +411,64 @@ fn insert_range(ranges: &mut Vec<Range<usize>>, mut range: Range<usize>) {
     ranges.splice(first..last, [range]);
 }
 
+// Binary search to the overlapping run, then one splice: O(log n + k) lookups.
 fn subtract_range(ranges: &mut Vec<Range<usize>>, range: Range<usize>) {
-    let mut i = 0;
-    while i < ranges.len() {
-        let old = ranges[i].clone();
-        if old.start >= range.end {
-            break;
-        }
-        if old.end <= range.start {
-            i += 1;
-            continue;
-        }
-        ranges.remove(i);
-        if old.start < range.start {
-            ranges.insert(i, old.start..range.start);
-            i += 1;
-        }
-        if old.end > range.end {
-            ranges.insert(i, range.end..old.end);
-            break;
-        }
+    if range.is_empty() {
+        return;
     }
+    // Disjoint and sorted, so both starts and ends ascend.
+    let first = ranges.partition_point(|r| r.end <= range.start);
+    let last = first + ranges[first..].partition_point(|r| r.start < range.end);
+    count_visited(last - first);
+    if first == last {
+        return;
+    }
+    let head = (ranges[first].start < range.start).then(|| ranges[first].start..range.start);
+    let tail = (ranges[last - 1].end > range.end).then(|| range.end..ranges[last - 1].end);
+    ranges.splice(first..last, head.into_iter().chain(tail));
+}
+
+// The parts of `span` not covered by the sorted disjoint `ranges`, ascending.
+// Only the ranges overlapping `span` are walked.
+fn uncovered(ranges: &[Range<usize>], span: Range<usize>) -> Vec<Range<usize>> {
+    let mut pending = Vec::new();
+    let mut cursor = span.start;
+    let first = ranges.partition_point(|r| r.end <= span.start);
+    for r in ranges[first..].iter().take_while(|r| r.start < span.end) {
+        count_visited(1);
+        if r.start > cursor {
+            pending.push(cursor..r.start);
+        }
+        cursor = cursor.max(r.end);
+    }
+    if cursor < span.end {
+        pending.push(cursor..span.end);
+    }
+    pending
+}
+
+// Pages of a hole wholly free of live bytes. The hole ending at the bump
+// watermark also owns the unwritten tail of the last touched page.
+fn hole_pages(hole: &Range<usize>, used: usize, page: usize) -> Range<usize> {
+    let start = hole.start.div_ceil(page) * page;
+    let end = if hole.end == used {
+        hole.end.div_ceil(page) * page
+    } else {
+        hole.end / page * page
+    };
+    start..end
+}
+
+#[cfg(test)]
+thread_local! {
+    // Interval entries walked by the range helpers: a release-cost witness.
+    static RANGES_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline(always)]
+fn count_visited(_n: usize) {
+    #[cfg(test)]
+    RANGES_VISITED.with(|c| c.set(c.get() + _n));
 }
 
 fn range_bytes(ranges: &[Range<usize>]) -> usize {
@@ -492,6 +531,7 @@ impl CodeMemory {
             free: Vec::new(),
             dirty: Vec::new(),
             decommitted: Vec::new(),
+            decommit_retry: false,
             live: 0,
             backing,
             sealed: 0,
@@ -781,26 +821,34 @@ impl JITMemoryProvider for CodeMemory {
             r.free.clear();
             r.dirty.clear();
             r.decommitted.clear();
+            r.decommit_retry = false;
         } else if r.reusable() {
             // Only pages wholly inside coalesced free extents may be discarded.
             // Include the unwritten tail of the last touched page. No protection
             // change, backing operation or write touches a live unit's page.
+            //
+            // After a pass without failures, every hole's whole pages are
+            // decommitted. Allocation only shrinks holes and raises `used`, which
+            // shrinks page spans; a release leaves `used` unchanged and alters only
+            // the coalesced hole now containing the released extent. Only that
+            // hole can hold newly free pages, unless a failed decommit awaits retry.
             let page = region::page::size();
-            for hole in &r.free {
-                let start = hole.start.div_ceil(page) * page;
-                let end = if hole.end == r.used {
-                    hole.end.div_ceil(page) * page
-                } else {
-                    hole.end / page * page
-                };
-                if start >= end {
+            let released = allocation.start..allocation.offset + allocation.len;
+            let holes = if r.decommit_retry {
+                0..r.free.len()
+            } else {
+                let i = r.free.partition_point(|hole| hole.end < released.end);
+                debug_assert!(r.free[i].start <= released.start && released.end <= r.free[i].end);
+                i..i + 1
+            };
+            r.decommit_retry = false;
+            for index in holes {
+                count_visited(1);
+                let pages = hole_pages(&r.free[index], r.used, page);
+                if pages.start >= pages.end {
                     continue;
                 }
-                let mut pending = std::iter::once(start..end).collect::<Vec<_>>();
-                for old in &r.decommitted {
-                    subtract_range(&mut pending, old.clone());
-                }
-                for pages in pending {
+                for pages in uncovered(&r.decommitted, pages) {
                     match operation(
                         &self.diagnostics,
                         CodeMemoryFailureOp::DecommitPages,
@@ -811,6 +859,7 @@ impl JITMemoryProvider for CodeMemory {
                             // Failed decommit retains commitment. The extent is
                             // still safe to reuse after the caller's grace periods.
                             self.counters.failures.fetch_add(1, Ordering::Relaxed);
+                            r.decommit_retry = true;
                         }
                     }
                 }
@@ -4026,6 +4075,227 @@ mod tests {
             unsafe {
                 m.free_memory();
             }
+        }
+    }
+
+    // The release decommit pass before xj-to9.150: every hole against every
+    // decommitted range, assuming each decommit succeeds. Test-only reference.
+    fn reference_release_decommit(
+        free: &[Range<usize>],
+        used: usize,
+        decommitted: &[Range<usize>],
+        page: usize,
+    ) -> Vec<Range<usize>> {
+        fn reference_subtract(ranges: &mut Vec<Range<usize>>, range: Range<usize>) {
+            let mut i = 0;
+            while i < ranges.len() {
+                let old = ranges[i].clone();
+                if old.start >= range.end {
+                    break;
+                }
+                if old.end <= range.start {
+                    i += 1;
+                    continue;
+                }
+                ranges.remove(i);
+                if old.start < range.start {
+                    ranges.insert(i, old.start..range.start);
+                    i += 1;
+                }
+                if old.end > range.end {
+                    ranges.insert(i, range.end..old.end);
+                    break;
+                }
+            }
+        }
+        let mut result = decommitted.to_vec();
+        for hole in free {
+            let start = hole.start.div_ceil(page) * page;
+            let end = if hole.end == used {
+                hole.end.div_ceil(page) * page
+            } else {
+                hole.end / page * page
+            };
+            if start >= end {
+                continue;
+            }
+            let mut pending = std::iter::once(start..end).collect::<Vec<_>>();
+            for old in &result {
+                reference_subtract(&mut pending, old.clone());
+            }
+            for pages in pending {
+                insert_range(&mut result, pages);
+            }
+        }
+        result
+    }
+
+    struct Churn(u64);
+
+    impl Churn {
+        fn next(&mut self) -> u64 {
+            // xorshift64: a fixed, reproducible test sequence.
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    // Allocate or release mixed-size units at random; `check` runs after each
+    // release with the released unit's region and its decommitted set before.
+    fn churn_reusable_region(
+        steps: usize,
+        mut check: impl FnMut(&Region, &[Range<usize>], usize),
+    ) -> bool {
+        #[cfg(target_os = "macos")]
+        if !os::jit_write_protection_supported() {
+            return false;
+        }
+        let page = region::page::size();
+        let sizes = [48, 300, page - 100, page + 500, 3 * page + 17, 9 * page];
+        let mut memory = CodeMemory::new(Arc::new(CodeCounters::default()));
+        let mut rng = Churn(0x9e37_79b9_7f4a_7c15);
+        let mut live = Vec::new();
+        for _ in 0..steps {
+            let draw = rng.next();
+            if live.is_empty() || draw % 5 < 3 {
+                let size = sizes[(draw >> 8) as usize % sizes.len()];
+                let align = [1, 16, 64][(draw >> 16) as usize % 3];
+                live.push(
+                    memory
+                        .allocate(size, align, JITMemoryKind::Executable)
+                        .unwrap(),
+                );
+            } else {
+                let unit = live.swap_remove((draw >> 8) as usize % live.len());
+                let index = memory
+                    .regions
+                    .iter()
+                    .position(|r| (r.rw..r.rw + r.len).contains(&(unit as usize)))
+                    .unwrap();
+                let r = &memory.regions[index];
+                assert!(r.reusable());
+                // A region whose last unit goes is released whole instead.
+                let whole = r.live == 1;
+                let before = r.decommitted.clone();
+                RANGES_VISITED.with(|c| c.set(0));
+                release(&mut memory, unit);
+                let visited = RANGES_VISITED.with(|c| c.get());
+                if !whole {
+                    check(&memory.regions[index], &before, visited);
+                }
+            }
+        }
+        // SAFETY: raw allocations have never escaped.
+        unsafe { memory.free_memory() };
+        true
+    }
+
+    #[test]
+    fn release_decommits_what_the_all_holes_scan_would() {
+        let page = region::page::size();
+        let mut releases = 0;
+        let ran = churn_reusable_region(3_000, |r, before, _| {
+            let expected = reference_release_decommit(&r.free, r.used, before, page);
+            assert_eq!(r.decommitted, expected, "release {releases}");
+            assert!(!r.decommit_retry);
+            // Never a page holding live bytes: decommitted pages lie in holes,
+            // the unwritten tail beyond `used` included.
+            for pages in &r.decommitted {
+                assert!(r
+                    .free
+                    .iter()
+                    .any(|hole| hole_pages(hole, r.used, page).start <= pages.start
+                        && pages.end <= hole_pages(hole, r.used, page).end));
+            }
+            releases += 1;
+        });
+        assert!(!ran || releases > 500, "{releases} releases checked");
+    }
+
+    #[test]
+    fn release_work_stays_bounded_as_holes_accumulate() {
+        let mut worst = 0;
+        let mut holes = 0;
+        let ran = churn_reusable_region(20_000, |r, _, visited| {
+            worst = worst.max(visited);
+            holes = holes.max(r.free.len());
+        });
+        if ran {
+            // The all-holes scan visited holes x decommitted ranges per release.
+            assert!(holes > 1_000, "only {holes} holes; the witness is too weak");
+            assert!(
+                worst <= 16,
+                "a release walked {worst} ranges at {holes} holes"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_decommit_is_retried_by_a_release_elsewhere() {
+        #[cfg(target_os = "macos")]
+        if !os::jit_write_protection_supported() {
+            return;
+        }
+        let page = region::page::size();
+        let mut memory = CodeMemory::new(Arc::new(CodeCounters::default()));
+        let units = (0..4)
+            .map(|_| {
+                memory
+                    .allocate(2 * page, 16, JITMemoryKind::Executable)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        inject(CodeMemoryFailureOp::DecommitPages, libc::EIO);
+        release(&mut memory, units[0]);
+        assert!(memory.regions[0].decommitted.is_empty());
+        assert!(memory.regions[0].decommit_retry);
+        // A release of a non-adjacent unit retries the first hole too.
+        release(&mut memory, units[2]);
+        assert_eq!(
+            memory.regions[0].decommitted,
+            [0..2 * page, 4 * page..6 * page]
+        );
+        assert!(!memory.regions[0].decommit_retry);
+        // SAFETY: raw allocations have never escaped.
+        unsafe { memory.free_memory() };
+    }
+
+    // Release-path cost against fragmentation (xj-to9.150). Each released unit
+    // leaves a hole holding whole pages, so holes and decommitted ranges grow
+    // together. Run: cargo test -p x86jit-cranelift --release --lib --
+    // --ignored release_cost_against_fragmentation --nocapture
+    #[test]
+    #[ignore]
+    fn release_cost_against_fragmentation() {
+        #[cfg(target_os = "macos")]
+        if !os::jit_write_protection_supported() {
+            return;
+        }
+        let page = region::page::size();
+        for n in [1000usize, 2000, 4000, 8000] {
+            let mut memory = CodeMemory::new(Arc::new(CodeCounters::default()));
+            let units = (0..n)
+                .map(|i| {
+                    memory
+                        .allocate(2 * page + 64 * (i % 7) + 1, 16, JITMemoryKind::Executable)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            let begin = std::time::Instant::now();
+            for unit in units.iter().step_by(2) {
+                release(&mut memory, *unit);
+            }
+            let elapsed = begin.elapsed();
+            eprintln!(
+                "n={n} holes={} decommitted={} release={:.2} us/unit",
+                memory.regions[0].free.len(),
+                memory.regions[0].decommitted.len(),
+                elapsed.as_secs_f64() * 1e6 / (n / 2) as f64
+            );
+            // SAFETY: raw allocations have never escaped.
+            unsafe { memory.free_memory() };
         }
     }
 }
