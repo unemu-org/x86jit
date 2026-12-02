@@ -116,6 +116,9 @@ pub const RET_MACHINE_STRING: u64 = 20;
 /// final return code in bits 32..36 and its original ordinal/helper-defer bit.
 /// Generated units use tagged RET_LINK; the cold dispatcher creates this code.
 pub const RET_MACHINE_FAR_RESULT: u64 = 21;
+/// Rust Machine chain only: the cold string dispatcher retained its full walk
+/// result. The ordinary dispatcher consumes it with the chain's final IR.
+pub const RET_MACHINE_STRING_CHAIN: u64 = 22;
 
 /// Maximum distinct guest-access descriptors in one compiled block or region.
 /// Cranelift user trap codes below 250 are reserved for these descriptors.
@@ -1307,6 +1310,7 @@ mod frozen_application_abi {
         assert_eq!(RET_MACHINE_STOP, 18);
         assert_eq!(RET_MACHINE_BOUNDARY, 19);
         assert_eq!(RET_MACHINE_STRING, 20);
+        assert_eq!(RET_MACHINE_STRING_CHAIN, 22);
         assert_eq!(MAX_GUEST_ACCESS_DESCRIPTORS, 249);
         assert_eq!(RET_STACK_LEN, 64);
         assert_eq!(MEMCTX_BASE, 0);

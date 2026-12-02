@@ -18,6 +18,8 @@ use crate::jit_abi::{
 pub(crate) mod device;
 mod i8086;
 mod legacy;
+pub(crate) use legacy::compiled_string_state;
+
 #[cfg(feature = "test-hooks")]
 pub(crate) use legacy::diag::TLB_ADVANCES;
 #[cfg(feature = "test-hooks")]

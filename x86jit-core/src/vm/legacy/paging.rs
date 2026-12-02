@@ -1877,7 +1877,7 @@ impl Vcpu {
         let comparing = plan.comparing;
         if comparing {
             let continuing = execution.rep_flags.as_ref().is_some_and(|saved| {
-                Arc::ptr_eq(&saved.ir, ir)
+                saved.same_instruction(ir)
                     && saved.matches(&self.cpu, self.legacy_model.unwrap(), self.retired)
             });
             if !continuing {
@@ -2168,7 +2168,7 @@ impl Vcpu {
         });
         if comparing {
             let continuing = execution.rep_flags.as_ref().is_some_and(|saved| {
-                Arc::ptr_eq(&saved.ir, &ir)
+                saved.same_instruction(&ir)
                     && saved.matches(&self.cpu, model.legacy_model(), self.retired)
             });
             if !continuing {

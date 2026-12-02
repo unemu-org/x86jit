@@ -17,9 +17,7 @@
 use super::*;
 use x86jit_core::jit_abi::machine as abi;
 use x86jit_core::jit_abi::MEMCTX_GUEST_BASE;
-use x86jit_core::jit_abi::{
-    MemCtx, RET_MACHINE_BOUNDARY, RET_MACHINE_DEFER, RET_MACHINE_STOP, RET_MACHINE_STRING,
-};
+use x86jit_core::jit_abi::{MemCtx, RET_MACHINE_BOUNDARY, RET_MACHINE_DEFER, RET_MACHINE_STOP};
 use x86jit_core::legacy::LegacyOp;
 
 const RBP: usize = 5;
@@ -183,6 +181,10 @@ impl Translator<'_, '_> {
                 || machine.v86 && machine.single && abi::lowered_instruction(&body[..end])
         } else if machine.segmented {
             abi::lowered_segmented_instruction(&body[..end])
+                || body[..end]
+                    .last()
+                    .is_some_and(|op| abi::string_meta(op).is_some())
+                    && abi::lowered_instruction(&body[..end])
         } else {
             abi::lowered_instruction(&body[..end])
         };
@@ -850,8 +852,9 @@ impl Translator<'_, '_> {
             // instruction (SDM Vol 2B REP: an interrupted string resumes at
             // the instruction with its registers updated).
             op @ IrOp::Legacy(LegacyOp::String { .. }) => {
-                let meta =
+                let mut meta =
                     x86jit_core::jit_abi::machine::string_meta(op).expect("a lowered string op");
+                meta |= u64::from(self.machine.as_ref().unwrap().segmented) << 22;
                 self.sync_guest_fault_state();
                 let ip = self.iconst(self.cur_addr);
                 self.store_mem(std::mem::offset_of!(MemCtx, machine_value) as i32, ip);
@@ -868,7 +871,10 @@ impl Translator<'_, '_> {
                 let start = self.iconst(self.cur_addr);
                 let rip = self.builder.ins().select(retired, end, start);
                 self.store_cpu(self.offsets.rip, rip);
-                self.ret(RET_MACHINE_STRING);
+                let slot = (self.alloc_slot)();
+                let slot = self.iconst(slot);
+                self.store_mem(std::mem::offset_of!(MemCtx, link_slot) as i32, slot);
+                self.ret(x86jit_core::jit_abi::RET_MACHINE_STRING);
                 Some(true)
             }
             _ => None,

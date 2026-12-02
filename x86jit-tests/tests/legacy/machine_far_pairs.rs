@@ -518,6 +518,68 @@ fn far_callee_device_requests_keep_the_live_cs_and_position() {
 }
 
 #[test]
+fn paged_strings_before_far_transfers_keep_their_counts_and_context() {
+    use iced_x86::code_asm::*;
+
+    for model in MODELS {
+        for (_, setup) in setups(true) {
+            for code32 in [false, true] {
+                let env = Env { code32, ..ENV };
+                let mut a = CodeAssembler::new(if code32 { 32 } else { 16 }).unwrap();
+                let mut top = a.create_label();
+                a.mov(ebp, 24u32).unwrap();
+                a.set_label(&mut top).unwrap();
+                a.mov(esi, 0x100u32).unwrap();
+                a.mov(edi, 0x200u32).unwrap();
+                a.mov(ecx, 8u32).unwrap();
+                a.rep().movsb().unwrap();
+                a.mov(ecx, 8u32).unwrap();
+                let mut second = a.create_label();
+                a.jmp(second).unwrap();
+                a.set_label(&mut second).unwrap();
+                a.rep().movsb().unwrap();
+                a.inc(eax).unwrap();
+                let mut call = vec![0x9a];
+                if code32 {
+                    call.extend(0x100u32.to_le_bytes());
+                } else {
+                    call.extend(0x100u16.to_le_bytes());
+                }
+                call.extend((CS2 | if setup.user { 3 } else { 0 }).to_le_bytes());
+                a.db(&call).unwrap();
+                a.dec(ebp).unwrap();
+                a.jne(top).unwrap();
+                a.hlt().unwrap();
+                let code = a.assemble(0x100).unwrap();
+                for subject in [
+                    Subject::Mode(MachineJitMode::Forced),
+                    Subject::Mode(MachineJitMode::Delayed(1)),
+                ] {
+                    for budget in (1..=16).chain([10_000]) {
+                        let (c, _) = run(
+                            model,
+                            &code,
+                            env,
+                            setup,
+                            subject,
+                            &mut |_| budget,
+                            &|vm, cpu| target(vm, cpu, env, false, false, 0x9a, 0xffff),
+                            "paged strings before far transfers",
+                        );
+                        if subject == Subject::Mode(MachineJitMode::Forced) && budget == 10_000 {
+                            assert!(c.string_entries > 0 && c.string_chains > 0, "{c:?}");
+                            assert!(
+                                c.compiled_far_calls > 0 && c.compiled_far_returns > 0,
+                                "{c:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+#[test]
 fn a_far_target_whose_chain_ends_at_an_unequal_edge() {
     // The far target is a near JMP to a block on another linear page, so
     // its chain segment ends at an unequal paged edge (decision-32 §4).

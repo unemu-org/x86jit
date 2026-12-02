@@ -79,7 +79,7 @@ fn far_chain_target(
         || target.flags != key_flags(context, cpu)
         || target.code_segment != (cs.base, cs.limit, cs.attributes)
         || target.mxcsr_mode != cpu.mxcsr & crate::jit_abi::fp::MODE_MASK
-        || target.edge == STRING_EDGE
+        || target.edge & STRING_EDGE != 0
     {
         return false;
     }
@@ -293,7 +293,7 @@ fn run_far_chain<'g>(
         if !matched || !fits {
             let reason = if matched {
                 CHAIN_END_BUDGET
-            } else if t.edge == STRING_EDGE {
+            } else if t.edge & STRING_EDGE != 0 {
                 CHAIN_END_STRING
             } else if t.flags != chain_flags {
                 CHAIN_END_FLAGS

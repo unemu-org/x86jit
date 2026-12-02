@@ -15,6 +15,8 @@ mod nmi;
 mod paging;
 
 mod compiled;
+pub(crate) use compiled::compiled_string_state;
+
 #[cfg(feature = "test-hooks")]
 pub(crate) mod diag;
 mod flat32;
@@ -1067,6 +1069,27 @@ impl RepFlags {
     fn cursor(cpu: &CpuState) -> [u64; 4] {
         [cpu.gpr[1], cpu.gpr[6], cpu.gpr[7], cpu.gpr[0]]
     }
+    /// Whether `ir` holds the repeated instruction this record follows.
+    ///
+    /// SDM Vol 2B §4.3 REP/REPE/REPNE: an interrupted repeat resumes by
+    /// executing the instruction at the same CS:EIP again, with the count and
+    /// indices its completed iterations committed. A host step slice is no
+    /// architectural event, so the instruction in progress is the one decoded
+    /// at that address, not one lift of it: each vCPU, the dispatcher and a
+    /// chain descriptor may hold their own block for the same bytes. Its
+    /// identity is the decoded instruction (address, length, string op with
+    /// its prefixes, decode context), not the block's allocation. As for the
+    /// 8086 restart pair (`rep_restart20`), a rewrite that decodes to another
+    /// instruction starts a new operation; one of the same bytes keeps it.
+    /// The rest of the test is the caller's: no instruction retired since the
+    /// record (`retired`), CS:EIP, the cursor and flags its last iteration
+    /// left, and the whole context stamp (segments, CR0, CR3, CPL, A20). So an
+    /// interrupt, another instruction, or a completed repeat that runs again
+    /// from its start always opens a new record.
+    fn same_instruction(&self, ir: &IrBlock) -> bool {
+        std::ptr::eq(Arc::as_ptr(&self.ir), ir)
+            || rep_instruction(&self.ir).is_some_and(|a| rep_instruction(ir) == Some(a))
+    }
     fn matches(&self, cpu: &CpuState, model: LegacyCpuModel, retired: u64) -> bool {
         self.retired == retired
             && self.ir.guest_start == cpu.rip
@@ -1075,6 +1098,68 @@ impl RepFlags {
             && self.system_flags == cpu.rflags_system
             && self.stamp.matches(cpu, model)
     }
+}
+
+/// The decoded identity of a block's first instruction where it is a string
+/// op (`RepFlags::same_instruction`): its address and length, the decode
+/// context, and the string op with its kind, repeat, element size, address
+/// size and source segment.
+type RepInstruction = (
+    u64,
+    u64,
+    Option<crate::legacy::MachineContext>,
+    std::mem::Discriminant<crate::ir::StrOp>,
+    std::mem::Discriminant<crate::ir::RepKind>,
+    u8,
+    u8,
+    crate::legacy::SegmentId,
+);
+
+fn rep_instruction(ir: &IrBlock) -> Option<RepInstruction> {
+    // The first instruction's ops: up to the next instruction start, whether
+    // or not the block opens with one.
+    let leading = usize::from(matches!(ir.ops.first(), Some(IrOp::InsnStart { .. })));
+    let mut starts = 0;
+    let mut end = ir.guest_start.wrapping_add(u64::from(ir.guest_len));
+    let mut string = None;
+    for op in &ir.ops {
+        match op {
+            IrOp::InsnStart { guest_addr } => {
+                starts += 1;
+                if starts > leading {
+                    end = *guest_addr;
+                    break;
+                }
+            }
+            IrOp::Legacy(crate::legacy::LegacyOp::String {
+                kind,
+                elem,
+                rep,
+                address_bits,
+                source,
+            }) if string.is_none() => {
+                string = Some((
+                    std::mem::discriminant(kind),
+                    std::mem::discriminant(rep),
+                    *elem,
+                    *address_bits,
+                    *source,
+                ));
+            }
+            _ => {}
+        }
+    }
+    let (kind, rep, elem, address_bits, source) = string?;
+    Some((
+        ir.guest_start,
+        end.wrapping_sub(ir.guest_start),
+        ir.legacy_context,
+        kind,
+        rep,
+        elem,
+        address_bits,
+        source,
+    ))
 }
 
 // 8086 Family UM §2.7 p. 2-42 (NEC V20/V30 UM §6 p. 6-4 for three prefixes):
@@ -2101,7 +2186,7 @@ impl Execution {
         });
         if comparing {
             let continuing = self.rep_flags.as_ref().is_some_and(|saved| {
-                Arc::ptr_eq(&saved.ir, ir) && saved.matches(cpu, model, retired)
+                saved.same_instruction(ir) && saved.matches(cpu, model, retired)
             });
             if !continuing {
                 self.rep_flags = Some(Box::new(RepFlags {

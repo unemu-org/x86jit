@@ -125,6 +125,26 @@ pub(crate) fn with_model_identity<R>(identity: u64, run: impl FnOnce() -> R) -> 
     run()
 }
 
+thread_local! {
+    static DELIVERY: std::cell::Cell<ExceptionDelivery> =
+        const { std::cell::Cell::new(ExceptionDelivery::Outward) };
+}
+
+/// Run `run` with `machine` selecting `delivery` for the VMs it creates.
+pub(crate) fn with_exception_delivery<R>(
+    delivery: ExceptionDelivery,
+    run: impl FnOnce() -> R,
+) -> R {
+    struct Restore(ExceptionDelivery);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DELIVERY.with(|slot| slot.set(self.0));
+        }
+    }
+    let _restore = Restore(DELIVERY.with(|slot| slot.replace(delivery)));
+    run()
+}
+
 pub(crate) fn machine(
     backend: JitBackend,
     model: CpuModel,
@@ -165,7 +185,7 @@ pub(crate) fn machine(
     } else {
         vm.set_cpu_model(model);
     }
-    vm.set_exception_delivery(ExceptionDelivery::Outward);
+    vm.set_exception_delivery(DELIVERY.with(std::cell::Cell::get));
     match subject {
         Subject::Mode(mode) => vm.set_machine_jit_for_test(mode),
         Subject::Background(t1) => {

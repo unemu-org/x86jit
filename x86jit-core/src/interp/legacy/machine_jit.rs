@@ -442,6 +442,9 @@ pub(crate) fn segmented_block(ir: &IrBlock) -> bool {
         && c.generation == crate::CpuGeneration::I386
         && (c.cpl == 0 || c.cpl == 3)
         && {
+            if string_singleton(ir) {
+                return true;
+            }
             let ops = match ir.ops.first() {
                 Some(IrOp::InsnStart { .. }) => &ir.ops[1..],
                 _ => &ir.ops[..],
@@ -543,28 +546,25 @@ pub(crate) fn system_entry(
     }
 }
 
-/// A string op a compiled Machine block runs as the one instruction of a
-/// singleton block (xj-to9.76): MOVS, STOS or LODS of 1, 2 or 4 bytes, with
-/// or without REP, with 32-bit addresses. The source segment is any of CS,
-/// DS, ES and SS, which Flat32 proves flat (`legacy::flat32_cache`); FS and
-/// GS keep their live segment check, so those stay interpreted.
+/// A string op completed by the singleton helper. Segment checks and
+/// operand accesses remain ordered as in the interpreted element.
 pub(crate) fn string_op(op: &IrOp) -> bool {
     use crate::ir::{RepKind, StrOp};
     matches!(
         op,
         IrOp::Legacy(L::String {
-            kind: StrOp::Movs | StrOp::Stos | StrOp::Lods,
+            kind: StrOp::Movs | StrOp::Stos | StrOp::Lods | StrOp::Cmps | StrOp::Scas,
             elem: 1 | 2 | 4,
-            rep: RepKind::None | RepKind::Rep,
-            address_bits: 32,
-            source,
-        }) if !matches!(source, crate::legacy::SegmentId::Fs | crate::legacy::SegmentId::Gs)
+            rep: RepKind::None | RepKind::Rep | RepKind::Repe | RepKind::Repne,
+            address_bits: 16 | 32,
+            ..
+        })
     )
 }
 
 /// Whether a block outside the ordinary walk is one string instruction a
-/// compiled Machine block runs (xj-to9.76, `string_op`), in Flat32
-/// protected-mode code, paged or not, at any CPL the dispatcher admits.
+/// compiled Machine block runs: Flat32, or paged Segmented protected code,
+/// at a CPL the dispatcher admits.
 /// The lifter ends a string's block with its op, so every other block is
 /// refused at its last op, before any scan.
 #[inline]
@@ -576,7 +576,8 @@ pub(crate) fn string_singleton(ir: &IrBlock) -> bool {
         return false;
     };
     if ir.icount != 1
-        || context.segment_class != crate::SegmentClass::Flat32
+        || !(context.segment_class == crate::SegmentClass::Flat32
+            || context.paging_enabled && context.segment_class == crate::SegmentClass::Segmented)
         || context.regime != crate::MachineRegime::Protected
     {
         return false;
@@ -589,15 +590,19 @@ pub(crate) fn string_singleton(ir: &IrBlock) -> bool {
 }
 
 /// The string shape a compiled block passes the string helper
-/// (`jit_abi::machine::machine_string`): the kind in bits 0-1 (MOVS 0, STOS
-/// 1, LODS 2), the element size in bits 8-15 and REP in bit 16.
+/// (`jit_abi::machine::machine_string`). Existing fields retain their bit
+/// positions; comparisons, address width and source segment use new bits.
 pub(crate) fn string_meta(op: &IrOp) -> Option<u64> {
     use crate::ir::{RepKind, StrOp};
     if !string_op(op) {
         return None;
     }
     let IrOp::Legacy(L::String {
-        kind, elem, rep, ..
+        kind,
+        elem,
+        rep,
+        address_bits,
+        source,
     }) = op
     else {
         return None;
@@ -605,9 +610,65 @@ pub(crate) fn string_meta(op: &IrOp) -> Option<u64> {
     let kind = match kind {
         StrOp::Movs => 0,
         StrOp::Stos => 1,
-        _ => 2,
+        StrOp::Lods => 2,
+        StrOp::Cmps => 3,
+        StrOp::Scas => 4,
+        _ => unreachable!(),
     };
-    Some(kind | (u64::from(*elem) << 8) | (u64::from(matches!(rep, RepKind::Rep)) << 16))
+    let repeat = match rep {
+        RepKind::None => 0,
+        RepKind::Rep => 1,
+        RepKind::Repe => 2,
+        RepKind::Repne => 3,
+    };
+    Some(
+        kind | (u64::from(*elem) << 8)
+            | (repeat << 16)
+            | (u64::from(*address_bits == 16) << 18)
+            | ((*source as u64) << 19),
+    )
+}
+
+/// Share the interpreted element's segment checks and arithmetic flags.
+pub(crate) fn string_address(
+    cpu: &CpuState,
+    segmented: bool,
+    segment: crate::legacy::SegmentId,
+    offset: u64,
+    elem: u8,
+    write: bool,
+) -> Option<u64> {
+    let access = if write {
+        crate::AccessKind::Write
+    } else {
+        crate::AccessKind::Read
+    };
+    if segmented
+        || matches!(
+            segment,
+            crate::legacy::SegmentId::Fs | crate::legacy::SegmentId::Gs
+        )
+    {
+        legacy::access(
+            cpu,
+            crate::CpuGeneration::I386,
+            segment,
+            offset,
+            elem,
+            access,
+        )
+        .ok()
+    } else {
+        super::flat32_address(cpu, segment, offset, elem, access).ok()
+    }
+}
+
+pub(crate) fn string_compare(cpu: &mut CpuState, lhs: u64, rhs: u64, elem: u8) {
+    super::apply(
+        &mut cpu.flags,
+        crate::ir::FlagMask::ALL,
+        &super::alu_sub(lhs, rhs, 0, elem),
+    );
 }
 
 /// Whether a block takes the ordinary Flat32 walk (`flat32_ordinary`).

@@ -562,3 +562,11 @@ frame. Writes, demotion and retirement still terminate through the word and epoc
 checks before the target enters. Require the entry to have served a fetch already;
 a data-only entry returns to the dispatcher. Even a failed edge or exhausted budget
 then changes no fetched marker. A test-only switch retains item 5 for lockstep comparison.
+## Amended (2026-12-01, accepted by the maintainer, xj-to9.128): string deferral scope
+
+This replaces the sentence beginning “Still deferred:
+strings and REP” with: “Still deferred: string port I/O, x87, PUSHA/POPA, ENTER,
+LOCK forms, XCHG with memory, and the remaining instructions listed here; MOVS,
+STOS, LODS, CMPS and SCAS use the string singleton helper in paged Flat32 and
+Segmented units, with element-level fallback.” The precise entry,
+chaining and step-budget contract is in decision-34's amendment of the same date.

@@ -165,15 +165,33 @@ pub struct MachineTlb {
     /// with, for the miss helper; zero otherwise. An address, so the view
     /// stays `Send` with its vCPU.
     source: usize,
-    /// The steps the turn's first unit may take (xj-to9.76): the turn's
-    /// remaining budget, set by the dispatcher before the turn's compiled
-    /// call. Only the string helper reads it ([`machine_string`]), since a
-    /// string singleton is the one unit whose steps are not its instruction
-    /// count; no chain enters one (`compiled::fill_slot`).
+    /// The remaining steps at the current string entry. The dispatcher
+    /// sets this before its first call and before each chained string.
+    /// A string's element steps differ from its retired instruction count.
     pub(crate) budget: u64,
     sync_context: Option<(u32, u32, u8, u32)>,
     // A pending mutation log is visible without borrowing its TLB.
     sync_signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// String-only state. Ordinary entry and chain code never reads these fields.
+#[derive(Default)]
+pub(crate) struct StringRun {
+    pub lifetime: Option<std::sync::Arc<crate::code_lifetime::CodeLifetime>>,
+    pub ctx: usize,
+    pub active: bool,
+    pub before: crate::state::Flags,
+    pub cursor: [u64; 4],
+    pub result: Option<StringChainResult>,
+}
+
+pub(crate) struct StringChainResult {
+    pub code: u64,
+    pub ordinal: u64,
+    pub prefix_steps: u64,
+    pub prefix_retired: u64,
+    pub epoch: u64,
+    pub link_slot: u64,
 }
 
 /// Byte offset of [`MachineTlb::ring`], for generated code.
@@ -1331,6 +1349,57 @@ fn checked_access(
     )
 }
 
+/// String operands use plain RAM only; all other accesses belong to the walk.
+/// Keep this screening out of the ordinary load and store helper.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn string_access(
+    ctx: &MemCtx,
+    cpu: &mut CpuState,
+    memory: &crate::Memory,
+    mask: u32,
+    routed: bool,
+    order: u8,
+    addr: u64,
+    size: u64,
+    store: Option<u64>,
+    ip: u64,
+) -> crate::interp::legacy::machine_jit::Access {
+    let physical = if cpu.legacy.cr0 & PAGING == 0 {
+        Some(crate::legacy::physical_span(cpu, mask, addr, size as u8))
+    } else if ctx.ret_stack == 0 {
+        None
+    } else {
+        // SAFETY: this compiled run retains the vCPU's view and paging TLB.
+        let source = unsafe { (*(ctx.ret_stack as *const MachineTlb)).source };
+        if source == 0 {
+            None
+        } else {
+            // SAFETY: sync retained this TLB for the compiled call.
+            let tlb = unsafe { &*(source as *const PagedTlb) };
+            crate::interp::legacy::paging::compiled_translation(
+                cpu,
+                &tlb.borrow(),
+                addr,
+                size as u8,
+                store.is_some(),
+            )
+            .map(|physical| {
+                crate::legacy::physical_span(cpu, u32::MAX, u64::from(physical), size as u8)
+            })
+        }
+    };
+    if let Some((physical, part)) = physical {
+        if part != size as u8 || memory.region_kind(physical, part) != Ok(crate::RegionKind::Ram) {
+            crate::interp::legacy::machine_jit::note_device_defer();
+            return crate::interp::legacy::machine_jit::Access::Defer;
+        }
+    }
+    checked_access(
+        ctx, cpu, memory, mask, routed, order, addr, size, store, ip, false,
+    )
+}
+
 /// CR0.PG (SDM Vol 3A §2.5).
 const PAGING: u32 = 1 << 31;
 
@@ -1434,7 +1503,8 @@ pub const SEGMENT_FLAT: u64 = 1 << 8;
 /// read only through the TLB the view was synced with at this entry.
 ///
 /// # Safety
-/// As [`machine_load`]; `MemCtx::ret_stack` names the vCPU's view.
+/// As [`machine_load`]; `MemCtx::ret_stack` names the vCPU's compiled view,
+/// retained by its compiled state allocation for the whole call.
 #[inline(always)]
 pub unsafe extern "C" fn machine_segment(
     cpu: *mut u8,
@@ -1587,10 +1657,10 @@ pub unsafe extern "C" fn machine_popf(
     crate::interp::legacy::machine_jit::popf(cpu, image as u32, size as u8)
 }
 
-/// Machine string helper (xj-to9.76): the MOVS, STOS or LODS of a string
+/// Machine string helper: the MOVS, STOS, LODS, CMPS or SCAS of a string
 /// singleton (`machine_jit::string_meta` gives `meta`), element by element as
 /// the interpreter runs it (`interp::legacy`, `L::String`; SDM Vol 2B §4.3
-/// MOVS/STOS and REP pp. 4-563-564, Vol 2A LODS): a REP is interruptible between
+/// MOVS/STOS/SCAS/REP, Vol 2A §3.3 CMPS/LODS): a REP is interruptible between
 /// iterations with ESI, EDI and ECX updated per iteration, so the helper may
 /// stop at any element boundary, and the interpreter's walk counts one step
 /// per element and retires the instruction at its last.
@@ -1609,7 +1679,8 @@ pub unsafe extern "C" fn machine_popf(
 /// returns 1 when the instruction completed, else 0.
 ///
 /// # Safety
-/// As [`machine_load`]; `MemCtx::ret_stack` names the vCPU's view.
+/// As [`machine_load`]; `MemCtx::ret_stack` names the vCPU's compiled view,
+/// retained by its compiled state allocation for the whole call.
 pub unsafe extern "C" fn machine_string(
     cpu: *mut u8,
     mem: *mut u8,
@@ -1621,6 +1692,11 @@ pub unsafe extern "C" fn machine_string(
     let (cpu, ctx) = unsafe { (&mut *(cpu as *mut CpuState), &mut *(mem as *mut MemCtx)) };
     // SAFETY: `for_memory` retains the Memory for the whole compiled call.
     let memory = unsafe { &*(ctx.mem_self as *const crate::Memory) };
+    // SAFETY: the Machine call retains this vCPU's view for the whole run.
+    let run = unsafe { &mut *crate::vm::compiled_string_state(ctx.ret_stack as *mut MachineTlb) };
+    run.ctx = ctx as *mut MemCtx as usize;
+    run.before = cpu.flags;
+    run.cursor = [cpu.gpr[1], cpu.gpr[6], cpu.gpr[7], cpu.gpr[0]];
     let ordinal = string(ctx, cpu, memory, meta, config);
     ctx.machine_ordinal = ordinal;
     u64::from(ordinal & STRING_RETIRED != 0)
@@ -1638,6 +1714,131 @@ enum Element {
 
 #[inline(never)]
 fn string(ctx: &MemCtx, cpu: &mut CpuState, memory: &crate::Memory, meta: u64, config: u64) -> u64 {
+    use crate::interp::legacy::machine_jit::{string_address, string_compare, Access};
+    use crate::legacy::SegmentId;
+    let kind = meta & 7;
+    let elem = (meta >> 8) as u8;
+    let rep = (meta >> 16) & 3;
+    let width = if meta & (1 << 18) != 0 { 2 } else { 4 };
+    let source = match (meta >> 19) & 7 {
+        0 => SegmentId::Cs,
+        1 => SegmentId::Ds,
+        2 => SegmentId::Es,
+        3 => SegmentId::Ss,
+        4 => SegmentId::Fs,
+        _ => SegmentId::Gs,
+    };
+    let segmented = meta & (1 << 22) != 0;
+    if kind < 3 && width == 4 && !segmented && !matches!(source, SegmentId::Fs | SegmentId::Gs) {
+        return flat_string(ctx, cpu, memory, meta, config);
+    }
+    let (mask, routed, order) = split(config);
+    // SAFETY: the run retains the per-vCPU view and dispatch word.
+    let (budget, word) = unsafe {
+        (
+            (*(ctx.ret_stack as *const MachineTlb)).budget,
+            &*(ctx.dispatch_word_ptr as *const AtomicU64),
+        )
+    };
+    let index_mask = if width == 2 { 0xffff } else { 0xffff_ffff };
+    let reads_source = matches!(kind, 0 | 2 | 3);
+    let has_target = kind != STRING_LODS;
+    let writes = matches!(kind, 0 | 1);
+    let mut steps = 0;
+    loop {
+        let count = cpu.gpr[1] & index_mask;
+        if rep != 0 && count == 0 {
+            return 1 | STRING_RETIRED;
+        }
+        if steps == budget || (steps != 0 && word.load(Ordering::Relaxed) != 0) {
+            return steps;
+        }
+        let si = cpu.gpr[6] & index_mask;
+        let di = cpu.gpr[7] & index_mask;
+        // SDM Vol 2B §4.3 MOVS/SCAS/REP, Vol 2A §3.3 CMPS: source before destination;
+        // commit the indices, count and comparison only after both accesses.
+        let lhs = if reads_source {
+            let Some(addr) = string_address(cpu, segmented, source, si, elem, false) else {
+                return steps | STRING_DEFER;
+            };
+            match string_access(
+                ctx,
+                cpu,
+                memory,
+                mask,
+                routed,
+                order,
+                addr,
+                u64::from(elem),
+                None,
+                ctx.machine_value,
+            ) {
+                Access::Done(value) => {
+                    fill(ctx, cpu, memory, mask, routed, addr, u64::from(elem));
+                    value
+                }
+                _ => return steps | STRING_DEFER,
+            }
+        } else {
+            cpu.gpr[0]
+        };
+        if has_target {
+            let Some(addr) = string_address(cpu, segmented, SegmentId::Es, di, elem, writes) else {
+                return steps | STRING_DEFER;
+            };
+            match string_access(
+                ctx,
+                cpu,
+                memory,
+                mask,
+                routed,
+                order,
+                addr,
+                u64::from(elem),
+                writes.then_some(lhs),
+                ctx.machine_value,
+            ) {
+                Access::Done(rhs) => {
+                    fill(ctx, cpu, memory, mask, routed, addr, u64::from(elem));
+                    if !writes {
+                        string_compare(cpu, lhs, rhs, elem);
+                    }
+                }
+                _ => return steps | STRING_DEFER,
+            }
+        } else {
+            cpu.write_gpr(0, lhs, elem);
+        }
+        let delta = if cpu.flags.df {
+            0u64.wrapping_sub(u64::from(elem))
+        } else {
+            u64::from(elem)
+        };
+        if reads_source {
+            cpu.write_gpr(6, si.wrapping_add(delta), width);
+        }
+        if has_target {
+            cpu.write_gpr(7, di.wrapping_add(delta), width);
+        }
+        steps += 1;
+        if rep == 0 {
+            return steps | STRING_RETIRED;
+        }
+        cpu.write_gpr(1, count - 1, width);
+        if count == 1 || (rep == 2 && !cpu.flags.zf) || (rep == 3 && cpu.flags.zf) {
+            return steps | STRING_RETIRED;
+        }
+    }
+}
+
+#[inline(never)]
+fn flat_string(
+    ctx: &MemCtx,
+    cpu: &mut CpuState,
+    memory: &crate::Memory,
+    meta: u64,
+    config: u64,
+) -> u64 {
     let (mask, routed, order) = split(config);
     let kind = meta & 3;
     let elem = (meta >> 8) as u8;
@@ -1647,9 +1848,7 @@ fn string(ctx: &MemCtx, cpu: &mut CpuState, memory: &crate::Memory, meta: u64, c
     // SAFETY: a compiling Machine run points `ret_stack` at its vCPU's view;
     // a copy of the field, no reference kept across the accesses below.
     let budget = unsafe { (*(ctx.ret_stack as *const MachineTlb)).budget };
-    // The dispatcher stores it before the turn's first compiled call, and no
-    // chain enters a string unit (`compiled::fill_slot`); were it missing,
-    // the element is the interpreter's.
+    // Both initial and chained string entries receive their remaining steps.
     debug_assert!(budget != 0, "a string unit entered without a budget");
     if budget == 0 {
         return STRING_DEFER;
@@ -1742,9 +1941,7 @@ fn element(
     let value = if kind == STRING_STOS {
         cpu.gpr[0]
     } else {
-        match checked_access(
-            ctx, cpu, memory, mask, routed, order, si, size, None, ip, false,
-        ) {
+        match string_access(ctx, cpu, memory, mask, routed, order, si, size, None, ip) {
             Access::Done(value) => {
                 fill(ctx, cpu, memory, mask, routed, si, size);
                 value
@@ -1757,7 +1954,7 @@ fn element(
         cpu.write_gpr(0, value, elem);
         return Element::Done;
     }
-    match checked_access(
+    match string_access(
         ctx,
         cpu,
         memory,
@@ -1768,7 +1965,6 @@ fn element(
         size,
         Some(value),
         ip,
-        false,
     ) {
         Access::Done(_) => {
             fill(ctx, cpu, memory, mask, routed, di, size);
@@ -1848,6 +2044,9 @@ fn run(
     let source = if kind != STRING_STOS {
         let e = entry(si);
         if u64::from(tag(&e, read_tag)) != (si >> 12) + 1 {
+            return 0;
+        }
+        if memory.region_kind(u64::from(e.frame) << 12, 1) != Ok(crate::RegionKind::Ram) {
             return 0;
         }
         n = n.min(in_page(si));

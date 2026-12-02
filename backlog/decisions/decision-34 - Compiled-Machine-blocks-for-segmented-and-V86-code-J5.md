@@ -1067,3 +1067,54 @@ access, preserving the interpreter's complete device request.
 loads per pass, CALL to another LDT code segment, and RETF. Witnesses compare
 state, stops, counts, RAM and paging translations at each budget boundary;
 independent image checks pin the frame and accessed byte.
+## Amended (2026-12-01, accepted by the maintainer, xj-to9.128): paged string singletons and chaining
+
+Extend the existing Flat32 string singleton helper to
+paged Segmented units at CPL 0 and 3, for MOVS, STOS, LODS, CMPS and SCAS, with
+16/32-bit operand and address sizes and their repetition forms. The helper shares
+the interpreter's segment checks and arithmetic flags. Each element commits only
+after its operands complete; translation misses, rights, first dirty writes, page
+crossings and device operands defer that element to the existing paged walk.
+Comparison restart flags retain the interpreter's record across budget slices and
+faults (SDM Vol 2B §4.3 REPE/REPNE).
+
+Keep the ordinary chain's complete 64-bit edge comparison and its word, epoch
+and budget checks. An unequal `STRING_EDGE` target enters an out-of-line cold
+dispatcher; it validates the complete page/context identity, sets
+`MachineTlb::budget` from remaining **steps**, and accounts steps separately from
+retired instructions. A completed string may link to its successor. At the next
+ordinary unit the cold dispatcher calls the unchanged plain loop; it retains all
+string accounting outside that loop. Ordinary first entries and generated units
+need no string bookkeeping beyond the earlier singleton budget store.
+
+A partial string or deferred element returns to dispatch. The cold dispatcher
+returns the final unit descriptor through the ordinary chain result; its walk
+carries both counts.
+Its interpreted
+suffix owns every slow access, fault, retry and pending device result, as on
+the ordinary chain; stale segment proofs still end the turn. Device hook
+positions advance by both counts; the cold
+edge recovers the published hook there, keeping its pointer out of the plain
+loop's live registers. SMC and external requests retain the element/chain
+boundary checks. This is a proposed amendment to the earlier `STRING_EDGE`
+exclusion, not an accepted decision change.
+
+String admission is the fallback after the ordinary walk test fails. The
+ordinary result decoder and dispatcher keep their earlier representation and
+code. A first-entry string ends its turn through the existing
+`RET_MACHINE_STRING` arm and fills its outgoing link. An ordinary chain that
+reaches a string uses the cold dispatcher, which continues after it and returns
+`RET_MACHINE_STRING_CHAIN` with ordinary progress and the final descriptor.
+A private stop drops resolver links before the next guarded lookup.
+A per-vCPU flag is read only in the cold string-edge handler: a plain tail
+that reaches another string returns that edge to its dispatcher. A separate
+ordinary-tail result decoder keeps result construction out of a recursive call
+graph. The plain loop retains its original interface and accounting registers.
+String state occupies the tail of the owning compiled-state allocation, after
+the unchanged ordinary state. The compiled TLB keeps its original size and
+layout; the additional witness counters exist only with tests or `test-hooks`.
+RAM-only screening stays in a string-only wrapper; the ordinary access helper
+keeps its earlier code.
+The cold edge uses the compiled helpers' non-unwinding native-call boundary.
+The ordinary loop retains its existing unwind behavior; string dispatch's
+cleanup and accounting remain behind that boundary.

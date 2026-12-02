@@ -644,3 +644,87 @@ fn a_supervisor_fetch_in_an_irq_handler_cannot_authorize_a_user_chain() {
         );
     }
 }
+
+#[test]
+fn paged_strings_cross_code_pages_at_every_budget() {
+    for user in [false, true] {
+        let code = at(0x1000, |a| {
+            a.mov(esi, 0x6000u32).unwrap();
+            a.mov(edi, 0x7000u32).unwrap();
+            a.mov(ecx, 8u32).unwrap();
+            a.jmp(0xc000u64).unwrap();
+        });
+        let target = at(0xc000, |a| {
+            a.rep().movsb().unwrap();
+            a.inc(eax).unwrap();
+            a.jmp(0x1000u64).unwrap();
+        });
+        let mut ms = machines(&code, &target, user);
+        step(&mut ms, 1024);
+        for budget in 1..=64 {
+            step(&mut ms, budget);
+        }
+        let c = ms[0].1.machine_jit_counters_for_test();
+        assert!(c.cross_page_follows > 0 && c.string_chains > 0, "{c:?}");
+        assert_eq!(
+            ms[1].1.machine_jit_counters_for_test().cross_page_follows,
+            0
+        );
+        assert_eq!(ms[2].1.machine_jit_counters_for_test().chained, 0);
+    }
+}
+
+/// A chain's link to a string singleton on another code page is filled while
+/// the target's linear page maps one frame; the guest then remaps it to a
+/// frame with another string (SDM Vol 3A §§5.10.2, 5.10.4: INVLPG and a CR3
+/// load invalidate the translation, a PTE edit alone may retain it). The cold
+/// string edge enters the linked unit only after the complete identity check
+/// the ordinary edge makes, so every run equals the interpreter's.
+#[test]
+fn a_remapped_string_target_fails_its_cold_edge_identity() {
+    for mode in 0..3 {
+        let code = at(0x1000, |a| {
+            let mut body = a.create_label();
+            a.xor(dword_ptr(0x4030), 0x1000).unwrap();
+            match mode {
+                1 => {
+                    a.invlpg(byte_ptr(0xc000)).unwrap();
+                }
+                2 => {
+                    a.mov(edx, cr3).unwrap();
+                    a.mov(cr3, edx).unwrap();
+                }
+                _ => {}
+            }
+            // A compiled unit of its own reaches the string through its link.
+            a.jmp(body).unwrap();
+            a.set_label(&mut body).unwrap();
+            a.mov(edi, 0x7000u32).unwrap();
+            a.mov(ecx, 8u32).unwrap();
+            a.inc(eax).unwrap();
+            a.jmp(0xc000u64).unwrap();
+        });
+        let target = at(0xc000, |a| {
+            a.rep().stosb().unwrap();
+            a.jmp(0x1000u64).unwrap();
+        });
+        let alternate = at(0xc000, |a| {
+            a.rep().stosd().unwrap();
+            a.jmp(0x1000u64).unwrap();
+        });
+        assert_eq!(target.len(), alternate.len());
+        // INVLPG and MOV CR3 are CPL 0 instructions.
+        for user in [false, true].into_iter().filter(|&user| mode == 0 || !user) {
+            let mut ms = machines(&code, &target, user);
+            for (vm, _) in &ms {
+                vm.write_bytes(0xd000, &alternate).unwrap();
+            }
+            step(&mut ms, 256);
+            for budget in 1..=40 {
+                step(&mut ms, budget);
+            }
+            let c = ms[0].1.machine_jit_counters_for_test();
+            assert!(c.string_entries > 0, "mode {mode}: {c:?}");
+        }
+    }
+}

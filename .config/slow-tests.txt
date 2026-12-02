@@ -281,3 +281,12 @@ x86jit-tests::legacy machine_far_pairs::far_pairs_match_at_every_budget
 x86jit-tests::legacy machine_far_pairs::stack_descriptor_and_page_refusals_preserve_fault_order
 x86jit-tests::legacy machine_random::paged_and_v86
 x86jit-tests::legacy machine_random::real_and_big_real
+
+x86jit-tests::legacy machine_rep_strings::paged_segmented_strings_sizes_386_16
+x86jit-tests::legacy machine_rep_strings::paged_segmented_strings_sizes_386_32
+x86jit-tests::legacy machine_rep_strings::paged_segmented_strings_sizes_486_16
+x86jit-tests::legacy machine_rep_strings::paged_segmented_strings_sizes_486_32
+x86jit-tests::legacy machine_rep_strings::paged_segment_checks_and_operand_handoffs_keep_their_order
+
+x86jit-tests::legacy machine_far_pairs::paged_strings_before_far_transfers_keep_their_counts_and_context
+x86jit-tests::legacy machine_rep_strings::a_segmented_string_that_writes_code_ends_at_that_element

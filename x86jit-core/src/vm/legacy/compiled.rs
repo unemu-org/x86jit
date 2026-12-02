@@ -10,7 +10,8 @@ mod far;
 
 use crate::jit_abi::{
     MemCtx, RET_CHAIN, RET_CONTINUE, RET_LINK, RET_MACHINE_BOUNDARY, RET_MACHINE_DEFER,
-    RET_MACHINE_FAR_RESULT, RET_MACHINE_STOP, RET_MACHINE_STRING, RET_RETURN_MISS,
+    RET_MACHINE_FAR_RESULT, RET_MACHINE_STOP, RET_MACHINE_STRING, RET_MACHINE_STRING_CHAIN,
+    RET_RETURN_MISS,
 };
 
 use crate::jit_abi::machine::HELPER_DEFER;
@@ -150,6 +151,12 @@ pub struct MachineJitCounters {
     pub compiled_far_returns: u64,
     #[cfg(any(test, feature = "test-hooks"))]
     pub far_chains: u64,
+    /// Compiled entries into a string singleton.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub string_entries: u64,
+    /// Transfers from a completed compiled string to a compiled successor.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub string_chains: u64,
 }
 
 /// Entry refusals (`MachineJitCounters::refusals`): E2's class tests, then
@@ -372,12 +379,9 @@ const CHAIN_END_PAGE: usize = 9;
 /// xj-to9.79: a CLI/STI or POPF whose outcome the next boundary must see
 /// (`RET_MACHINE_BOUNDARY`).
 const CHAIN_END_BOUNDARY: usize = 10;
-/// xj-to9.76: a string singleton, which returns `RET_MACHINE_STRING`, or
-/// the chain's next block was one (`STRING_EDGE`).
+/// A string stopped at an element boundary.
 const CHAIN_END_STRING: usize = 11;
-/// The edge of a string singleton's link descriptor (`fill_slot`), which no
-/// chain's edge equals (`edge_key` sets no bit above 53).
-const STRING_EDGE: u64 = u64::MAX;
+const STRING_EDGE: u64 = 1 << 63;
 /// Private segment result for an unequal edge, never a compiled-block code.
 const UNEQUAL_EDGE: u64 = u64::MAX;
 /// An invalid native return that must not be mistaken for `UNEQUAL_EDGE`.
@@ -545,6 +549,184 @@ thread_local! {
         const { std::cell::Cell::new((0, None, None)) };
 }
 
+macro_rules! machine_result_decoder {
+    ($(#[$attr:meta])* $name:ident, $tail:literal) => {
+        $(#[$attr])*
+    /// A compiled block's return, for `ir`, the block that returned it, with
+    /// `remaining` its budget (decision-29 §3; decision-31 Q4: `RET_CHAIN`
+    /// that ends a chain, `RET_LINK` and `RET_RETURN_MISS` are completions).
+    #[allow(clippy::too_many_arguments)]
+    fn $name<const ROUTED: bool, const ORDER: u8>(
+        &mut self,
+        vm: &Vm,
+        ir: &Arc<IrBlock>,
+        context: MachineContext,
+        code: u64,
+        ordinal: u64,
+        remaining: u64,
+        exit_word: &AtomicU64,
+    ) -> Compiled {
+        let n = u64::from(ir.icount);
+        #[cfg(debug_assertions)]
+        if code != RET_MACHINE_STRING_CHAIN {
+            // The cold string result decodes its final code and ordinal below.
+            machine_jit::assert_canonical_loads(
+            &self.cpu,
+            ir,
+            if matches!(code, RET_MACHINE_STOP | RET_MACHINE_DEFER) {
+                ordinal & !HELPER_DEFER
+            } else {
+                n
+            },
+            );
+        }
+        let counters = self
+            .legacy_execution
+            .as_mut()
+            .unwrap()
+            .machine_jit
+            .counters();
+        match code {
+            RET_CONTINUE | RET_CHAIN | RET_LINK | RET_RETURN_MISS => {
+                debug_assert!(
+                    static_successor(ir, self.cpu.rip),
+                    "a completed block left RIP at {:#x}, no successor of {:#x}",
+                    self.cpu.rip,
+                    ir.guest_start
+                );
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    counters.continues += 1;
+                    counters.compiled_retired += n;
+                }
+                match code {
+                    RET_CONTINUE => census(counters, CHAIN_END_UNCHAINED),
+                    RET_LINK => census(counters, CHAIN_END_EMPTY_SLOT),
+                    RET_RETURN_MISS => census(counters, CHAIN_END_RETURN_MISS),
+                    // Counted at the edge that ended the chain, or as
+                    // unchained where no chain started (`machine_progress`).
+                    _ => {}
+                }
+                Compiled::Done {
+                    count: n,
+                    stop: false,
+                }
+            }
+            RET_MACHINE_STOP => {
+                debug_assert_eq!(
+                    self.cpu.rip,
+                    instruction_addr(ir, ordinal),
+                    "a STOP leaves RIP at its ordinal's instruction"
+                );
+                counters.stops += 1;
+                counters.compiled_retired += ordinal;
+                census(counters, CHAIN_END_STOP);
+                debug_assert!(ordinal != 0 && ordinal < n, "a STOP inside its block");
+                // Decision-34 §5 (J5b): the interpreted walk that stops here
+                // reports the context change of the loads it completed
+                // (`BlockPass::commit`); the dispatcher derives the context
+                // again before the next turn.
+                if machine_jit::loads_before(ir, ordinal) {
+                    return Compiled::Walk(machine_jit::completed_at_boundary(
+                        ordinal, false, true,
+                    ));
+                }
+                Compiled::Done {
+                    count: ordinal,
+                    stop: true,
+                }
+            }
+            RET_MACHINE_DEFER => {
+                let c = ordinal & !HELPER_DEFER;
+                if ordinal & HELPER_DEFER != 0 {
+                    counters.helper_defers += 1;
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    {
+                        let cause = machine_jit::take_defer_cause(ir, c, &self.cpu);
+                        counters.defer_causes[usize::from(cause)] += 1;
+                    }
+                } else {
+                    counters.unconditional_defers += 1;
+                }
+                census(counters, CHAIN_END_DEFER);
+                let mut progress =
+                    self.deferred::<ROUTED, ORDER>(vm, ir, context, c, remaining, exit_word);
+                // J5b: the walk of the whole block reports the context
+                // change of a load the compiled prefix completed where it
+                // ends with an outcome (`BlockPass::commit`), as the suffix
+                // reports its own; a failing walk reports none.
+                if c != 0 && machine_jit::loads_before(ir, c) {
+                    match &mut progress.outcome {
+                        Some(Ok(outcome)) => outcome.context_changed = true,
+                        None => {
+                            progress.outcome =
+                                machine_jit::completed_at_boundary(progress.retired, false, true)
+                                    .outcome;
+                        }
+                        Some(Err(_)) => {}
+                    }
+                }
+                Compiled::Walk(progress)
+            }
+            // xj-to9.79: a CLI/STI or POPF singleton completed with an
+            // outcome the next boundary must see. The walk result is the
+            // interpreted walk's for that instruction (`execute_checked`).
+            RET_MACHINE_BOUNDARY => {
+                use crate::jit_abi::machine::{
+                    BOUNDARY_ARM_STI, BOUNDARY_CONTEXT, BOUNDARY_SEGMENT_LOAD,
+                };
+                debug_assert!(
+                    static_successor(ir, self.cpu.rip),
+                    "a boundary left RIP at {:#x}, no successor of {:#x}",
+                    self.cpu.rip,
+                    ir.guest_start
+                );
+                #[cfg(any(test, feature = "test-hooks"))]
+                {
+                    counters.continues += 1;
+                    counters.compiled_retired += n;
+                }
+                census(counters, CHAIN_END_BOUNDARY);
+                if ordinal == BOUNDARY_CONTEXT | BOUNDARY_SEGMENT_LOAD
+                    && if context.paging_enabled {
+                        self.unchanged_paged_load_context(context)
+                    } else {
+                        self.unchanged_load_context(context)
+                    }
+                {
+                    return Compiled::Done {
+                        count: n,
+                        stop: false,
+                    };
+                }
+                Compiled::Walk(machine_jit::completed_at_boundary(
+                    n,
+                    ordinal & BOUNDARY_ARM_STI != 0,
+                    ordinal & BOUNDARY_CONTEXT != 0,
+                ))
+            }
+            RET_MACHINE_STRING => {
+                if $tail { unreachable!("a string in an ordinary chain tail"); }
+                self.string_result::<ROUTED, ORDER>(vm, ir, context, ordinal, remaining, exit_word)
+            }
+            RET_MACHINE_FAR_RESULT => self.far_result::<ROUTED, ORDER>(
+                vm,
+                ir,
+                context,
+                (ordinal >> 32) & 0x1f,
+                ordinal & (HELPER_DEFER | u64::from(u32::MAX)),
+                remaining,
+                exit_word,
+            ),
+            other => {
+                if $tail { unreachable!("unexpected ordinary chain tail {other}"); }
+                self.cold_machine_result::<ROUTED, ORDER>(vm, ir, context, other, remaining, exit_word)
+            }
+        }
+    }
+    };
+}
+
 impl Vcpu {
     /// Test-only (decision-31 §8): raise `action` on this thread at the
     /// `edge`-th chain edge from now (0: the next one), once.
@@ -627,6 +809,9 @@ pub(super) enum Compiled {
     /// interpreter's own result for a scripted prefix.
     Walk(Progress),
 }
+
+// Preserve the base ordinary return allocation.
+const _: () = assert!(std::mem::size_of::<Compiled>() == std::mem::size_of::<Progress>());
 
 /// The walk result of `count` completed compiled instructions.
 pub(super) fn completed(count: u64) -> Progress {
@@ -957,9 +1142,48 @@ pub(super) struct State {
     pub(super) view: crate::jit_abi::machine::OperandView,
     /// Allocated by the first run that compiles (`begin_run`): a vCPU that
     /// compiles no Machine code allocates nothing for it.
-    pub(super) compiling: Option<Box<Compiling>>,
+    pub(super) compiling: Option<Box<CompilingAllocation>>,
     lifetime: Option<Arc<crate::code_lifetime::CodeLifetime>>,
     participant: Option<crate::code_lifetime::ExecutionParticipant>,
+}
+
+/// Keep the ordinary compiled state at offset zero, with its original layout.
+/// Only string helpers reach the tail; ordinary entries retain the base offsets.
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct CompilingAllocation {
+    plain: Compiling,
+    string: std::cell::UnsafeCell<crate::jit_abi::machine::StringRun>,
+}
+
+impl std::ops::Deref for CompilingAllocation {
+    type Target = Compiling;
+    fn deref(&self) -> &Compiling {
+        &self.plain
+    }
+}
+
+impl std::ops::DerefMut for CompilingAllocation {
+    fn deref_mut(&mut self) -> &mut Compiling {
+        &mut self.plain
+    }
+}
+
+/// # Safety
+/// `view` must name the compiled cell of a live per-vCPU allocation. String
+/// execution and its result consumer exclusively access that allocation's tail.
+#[inline]
+pub(crate) unsafe fn compiled_string_state(
+    view: *mut crate::jit_abi::machine::MachineTlb,
+) -> *mut crate::jit_abi::machine::StringRun {
+    // SAFETY: the cell belongs to the allocation's offset-zero ordinary state.
+    let allocation = unsafe {
+        view.cast::<u8>()
+            .sub(std::mem::offset_of!(Compiling, tlb))
+            .cast::<CompilingAllocation>()
+    };
+    // SAFETY: the retained allocation contains this initialized tail cell.
+    unsafe { std::cell::UnsafeCell::raw_get(std::ptr::addr_of!((*allocation).string)) }
 }
 
 /// The state only a run that compiles uses.
@@ -1268,6 +1492,10 @@ impl State {
         {
             return;
         }
+        // SAFETY: run setup and compiled execution never overlap.
+        unsafe {
+            (*compiled_string_state(compiling.tlb.get())).lifetime = Some(lifetime.clone());
+        }
         compiling.memo.iter_mut().for_each(|slot| *slot = None);
         compiling.victims = None;
         // Epoch numbers belong to a domain.
@@ -1400,10 +1628,11 @@ fn segmented_admitted(
     ir: &Arc<IrBlock>,
     walk: BlockWalk,
     paged: bool,
+    singleton: bool,
     state: &State,
 ) -> bool {
     let walked = if paged {
-        matches!(walk, BlockWalk::Paged)
+        matches!(walk, BlockWalk::Paged) || singleton
     } else {
         matches!(walk, BlockWalk::Direct) && checked_page(cpu, ir)
     };
@@ -1546,7 +1775,7 @@ fn paged_chain_target(
     }
     const FLAGS: u64 = (1 << 14) - 1;
     const PAGE: u64 = 0xf_ffff << 14;
-    if target_edge == STRING_EDGE
+    if target_edge & STRING_EDGE != 0
         || target_edge & FLAGS != chain_edge & FLAGS
         || chain_edge & (1 << 11) == 0
         || target_edge & PAGE == chain_edge & PAGE
@@ -1598,15 +1827,12 @@ fn fill_slot(
             fill.code_segment.attributes,
         ),
         mxcsr_mode: 0,
-        // xj-to9.76: no chain enters a string singleton, whose steps are
-        // bounded by the budget the turn hands it (`MachineTlb::budget`);
-        // its edge matches no chain's, so a chain ends before it and the
-        // next turn enters it.
-        edge: if machine_jit::string_singleton(ir) {
-            STRING_EDGE
-        } else {
-            edge_key(fill.flags, linear, key.physical_pc)
-        },
+        edge: edge_key(fill.flags, linear, key.physical_pc)
+            | if machine_jit::string_singleton(ir) {
+                STRING_EDGE
+            } else {
+                0
+            },
     };
     // SAFETY: the slot is live whenever `fill.epoch` is current. Its unit ran
     // under a guard of that epoch, and releasing the unit needs its retirement,
@@ -2037,6 +2263,7 @@ impl Vcpu {
         else {
             return;
         };
+        let state = &mut state.plain;
         #[cfg(feature = "test-hooks")]
         if let Some(churn) = state.churn.as_deref_mut() {
             let reason = match state.row.map(usize::from) {
@@ -2149,7 +2376,11 @@ impl Vcpu {
                 vm,
                 ir,
                 hook,
-                execution.machine_jit.compiling.as_deref_mut(),
+                execution
+                    .machine_jit
+                    .compiling
+                    .as_deref_mut()
+                    .map(|state| &mut state.plain),
             );
         // Decision-34 §2 (J5d): a real-mode Direct block on the 80386 or the
         // Intel486, its ordinary walk the Shared one (`direct_block`). Real
@@ -2176,7 +2407,14 @@ impl Vcpu {
         // ordinary one, paged the paged one. Its bytes lie in one linear
         // page (`checked_page`; with paging on, `paged_entry`).
         let segmented = context.segment_class == crate::SegmentClass::Segmented
-            && segmented_admitted(&self.cpu, ir, walk, paged, &execution.machine_jit);
+            && segmented_admitted(
+                &self.cpu,
+                ir,
+                walk,
+                paged,
+                singleton,
+                &execution.machine_jit,
+            );
         if !(direct
             || checked
             || segmented
@@ -2282,7 +2520,7 @@ impl Vcpu {
                 // `paged_entry` found the paging state.
                 tlb.sync(&self.cpu, &execution.paging.as_deref().unwrap().tlb);
             }
-            let state = execution.machine_jit.compiling.as_deref_mut().unwrap();
+            let state: &mut Compiling = execution.machine_jit.compiling.as_deref_mut().unwrap();
             if !state.memo[index]
                 .as_ref()
                 .is_some_and(|slot| std::ptr::eq(slot.ir.as_ptr(), Arc::as_ptr(ir)))
@@ -2387,7 +2625,7 @@ impl Vcpu {
             lifetime,
             ..
         } = &mut *execution.machine_jit;
-        let state = compiling.as_deref_mut().unwrap();
+        let state: &mut Compiling = compiling.as_deref_mut().unwrap();
         let cold = state.memo[index]
             .as_ref()
             .is_some_and(|slot| slot.entry.is_none() && slot.request == Request::None)
@@ -2667,9 +2905,8 @@ impl Vcpu {
             let execution = self.legacy_execution.as_mut().unwrap();
             execution.machine_jit.counters().chained_defers[0] += 1;
         }
-        // xj-to9.76: no chain enters a string singleton (`STRING_EDGE` equals
-        // no chain's edge), whose deferred element would walk the slot's IR
-        // (`string_result`) as a stale chained DEFER would.
+        // A string edge's cold dispatcher owns its element accounting and
+        // returns RET_MACHINE_STRING_CHAIN, never a raw string result.
         assert!(
             code != RET_MACHINE_STRING,
             "a chain entered a string singleton"
@@ -2819,171 +3056,12 @@ impl Vcpu {
         let _ = (paged, cpl, before);
     }
 
-    /// A compiled block's return, for `ir`, the block that returned it, with
-    /// `remaining` its budget (decision-29 §3; decision-31 Q4: `RET_CHAIN`
-    /// that ends a chain, `RET_LINK` and `RET_RETURN_MISS` are completions).
-    #[allow(clippy::too_many_arguments)]
-    fn machine_result<const ROUTED: bool, const ORDER: u8>(
-        &mut self,
-        vm: &Vm,
-        ir: &Arc<IrBlock>,
-        context: MachineContext,
-        code: u64,
-        ordinal: u64,
-        remaining: u64,
-        exit_word: &AtomicU64,
-    ) -> Compiled {
-        let n = u64::from(ir.icount);
-        #[cfg(debug_assertions)]
-        machine_jit::assert_canonical_loads(
-            &self.cpu,
-            ir,
-            if matches!(code, RET_MACHINE_STOP | RET_MACHINE_DEFER) {
-                ordinal & !HELPER_DEFER
-            } else {
-                n
-            },
-        );
-        let counters = self
-            .legacy_execution
-            .as_mut()
-            .unwrap()
-            .machine_jit
-            .counters();
-        match code {
-            RET_CONTINUE | RET_CHAIN | RET_LINK | RET_RETURN_MISS => {
-                debug_assert!(
-                    static_successor(ir, self.cpu.rip),
-                    "a completed block left RIP at {:#x}, no successor of {:#x}",
-                    self.cpu.rip,
-                    ir.guest_start
-                );
-                #[cfg(any(test, feature = "test-hooks"))]
-                {
-                    counters.continues += 1;
-                    counters.compiled_retired += n;
-                }
-                match code {
-                    RET_CONTINUE => census(counters, CHAIN_END_UNCHAINED),
-                    RET_LINK => census(counters, CHAIN_END_EMPTY_SLOT),
-                    RET_RETURN_MISS => census(counters, CHAIN_END_RETURN_MISS),
-                    // Counted at the edge that ended the chain, or as
-                    // unchained where no chain started (`machine_progress`).
-                    _ => {}
-                }
-                Compiled::Done {
-                    count: n,
-                    stop: false,
-                }
-            }
-            RET_MACHINE_STOP => {
-                debug_assert_eq!(
-                    self.cpu.rip,
-                    instruction_addr(ir, ordinal),
-                    "a STOP leaves RIP at its ordinal's instruction"
-                );
-                counters.stops += 1;
-                counters.compiled_retired += ordinal;
-                census(counters, CHAIN_END_STOP);
-                debug_assert!(ordinal != 0 && ordinal < n, "a STOP inside its block");
-                // Decision-34 §5 (J5b): the interpreted walk that stops here
-                // reports the context change of the loads it completed
-                // (`BlockPass::commit`); the dispatcher derives the context
-                // again before the next turn.
-                if machine_jit::loads_before(ir, ordinal) {
-                    return Compiled::Walk(machine_jit::completed_at_boundary(
-                        ordinal, false, true,
-                    ));
-                }
-                Compiled::Done {
-                    count: ordinal,
-                    stop: true,
-                }
-            }
-            RET_MACHINE_DEFER => {
-                let c = ordinal & !HELPER_DEFER;
-                if ordinal & HELPER_DEFER != 0 {
-                    counters.helper_defers += 1;
-                    #[cfg(any(test, feature = "test-hooks"))]
-                    {
-                        let cause = machine_jit::take_defer_cause(ir, c, &self.cpu);
-                        counters.defer_causes[usize::from(cause)] += 1;
-                    }
-                } else {
-                    counters.unconditional_defers += 1;
-                }
-                census(counters, CHAIN_END_DEFER);
-                let mut progress =
-                    self.deferred::<ROUTED, ORDER>(vm, ir, context, c, remaining, exit_word);
-                // J5b: the walk of the whole block reports the context
-                // change of a load the compiled prefix completed where it
-                // ends with an outcome (`BlockPass::commit`), as the suffix
-                // reports its own; a failing walk reports none.
-                if c != 0 && machine_jit::loads_before(ir, c) {
-                    match &mut progress.outcome {
-                        Some(Ok(outcome)) => outcome.context_changed = true,
-                        None => {
-                            progress.outcome =
-                                machine_jit::completed_at_boundary(progress.retired, false, true)
-                                    .outcome;
-                        }
-                        Some(Err(_)) => {}
-                    }
-                }
-                Compiled::Walk(progress)
-            }
-            // xj-to9.79: a CLI/STI or POPF singleton completed with an
-            // outcome the next boundary must see. The walk result is the
-            // interpreted walk's for that instruction (`execute_checked`).
-            RET_MACHINE_BOUNDARY => {
-                use crate::jit_abi::machine::{
-                    BOUNDARY_ARM_STI, BOUNDARY_CONTEXT, BOUNDARY_SEGMENT_LOAD,
-                };
-                debug_assert!(
-                    static_successor(ir, self.cpu.rip),
-                    "a boundary left RIP at {:#x}, no successor of {:#x}",
-                    self.cpu.rip,
-                    ir.guest_start
-                );
-                #[cfg(any(test, feature = "test-hooks"))]
-                {
-                    counters.continues += 1;
-                    counters.compiled_retired += n;
-                }
-                census(counters, CHAIN_END_BOUNDARY);
-                if ordinal == BOUNDARY_CONTEXT | BOUNDARY_SEGMENT_LOAD
-                    && if context.paging_enabled {
-                        self.unchanged_paged_load_context(context)
-                    } else {
-                        self.unchanged_load_context(context)
-                    }
-                {
-                    return Compiled::Done {
-                        count: n,
-                        stop: false,
-                    };
-                }
-                Compiled::Walk(machine_jit::completed_at_boundary(
-                    n,
-                    ordinal & BOUNDARY_ARM_STI != 0,
-                    ordinal & BOUNDARY_CONTEXT != 0,
-                ))
-            }
-            RET_MACHINE_STRING => {
-                self.string_result::<ROUTED, ORDER>(vm, ir, context, ordinal, remaining, exit_word)
-            }
-            RET_MACHINE_FAR_RESULT => self.far_result::<ROUTED, ORDER>(
-                vm,
-                ir,
-                context,
-                (ordinal >> 32) & 0x1f,
-                ordinal & (HELPER_DEFER | u64::from(u32::MAX)),
-                remaining,
-                exit_word,
-            ),
-            other => panic!("compiled Machine block returned invalid ABI code {other}"),
-        }
-    }
+    machine_result_decoder!(machine_result, false);
+    machine_result_decoder!(
+        #[cold]
+        machine_tail_result,
+        true
+    );
 
     /// Decision-34 §5: equality with the selected identity proves that a
     /// completed reload left the context and every baked proof unchanged.
@@ -3007,12 +3085,73 @@ impl Vcpu {
             })
     }
 
-    /// `RET_MACHINE_STRING` (xj-to9.76): a string singleton took
-    /// `ordinal`'s steps. The walk result is the interpreted walk's of as
-    /// many turns, one element each (`execute_checked`): none retired but
-    /// the last, at the instruction's completion, with RIP held at it until
-    /// then. Out of line, so the block results of other units keep their
-    /// code.
+    #[cold]
+    #[inline(never)]
+    fn prepare_string_result(&mut self, ir: &Arc<IrBlock>, prefix: u64) {
+        let comparing = ir.ops.last().is_some_and(|op| {
+            matches!(
+                op,
+                IrOp::Legacy(crate::legacy::LegacyOp::String {
+                    kind: crate::ir::StrOp::Cmps | crate::ir::StrOp::Scas,
+                    rep: crate::ir::RepKind::Repe | crate::ir::RepKind::Repne,
+                    ..
+                })
+            )
+        });
+        let model = self.legacy_model.unwrap();
+        let execution = self.legacy_execution.as_mut().unwrap();
+        if !comparing {
+            execution.rep_flags = None;
+            return;
+        }
+        // SAFETY: the helper has returned and this view belongs to the vCPU.
+        let run = unsafe {
+            &(*compiled_string_state(execution.machine_jit.compiling.as_ref().unwrap().tlb.get()))
+        };
+        let continuing = execution.rep_flags.as_ref().is_some_and(|s| {
+            s.same_instruction(ir)
+                && s.retired == self.retired + prefix
+                && s.cursor == run.cursor
+                && s.flags == run.before
+                && s.system_flags == self.cpu.rflags_system
+                && s.stamp.matches(&self.cpu, model)
+        });
+        if !continuing {
+            execution.rep_flags = Some(Box::new(RepFlags {
+                ir: ir.clone(),
+                stamp: LegacyContextStamp::new(&self.cpu, model),
+                cursor: RepFlags::cursor(&self.cpu),
+                flags: self.cpu.flags,
+                system_flags: self.cpu.rflags_system,
+                origin: run.before,
+                retired: self.retired,
+            }));
+        } else {
+            execution.rep_flags.as_mut().unwrap().retired = self.retired;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn cold_machine_result<const ROUTED: bool, const ORDER: u8>(
+        &mut self,
+        vm: &Vm,
+        ir: &Arc<IrBlock>,
+        context: MachineContext,
+        code: u64,
+        remaining: u64,
+        exit_word: &AtomicU64,
+    ) -> Compiled {
+        assert_eq!(
+            code, RET_MACHINE_STRING_CHAIN,
+            "compiled Machine block returned invalid ABI code {code}"
+        );
+        self.string_chain_result::<ROUTED, ORDER>(vm, ir, context, remaining, exit_word)
+    }
+
+    // Keep this existing arm's call weights in the ordinary result decoder.
+    // Only string returns reach it; its continuation remains out of line.
     #[inline(never)]
     fn string_result<const ROUTED: bool, const ORDER: u8>(
         &mut self,
@@ -3023,10 +3162,188 @@ impl Vcpu {
         remaining: u64,
         exit_word: &AtomicU64,
     ) -> Compiled {
+        use crate::jit_abi::machine::STRING_RETIRED;
+        // Snapshot before a suffix can call devices or run another vCPU.
+        // SAFETY: this vCPU's helper has returned and its view remains live.
+        let ctx_ptr = unsafe {
+            std::mem::take(
+                &mut (*compiled_string_state(
+                    self.legacy_execution
+                        .as_ref()
+                        .unwrap()
+                        .machine_jit
+                        .compiling
+                        .as_ref()
+                        .unwrap()
+                        .tlb
+                        .get(),
+                ))
+                .ctx,
+            )
+        };
+        let result =
+            self.finish_string::<ROUTED, ORDER>(vm, ir, context, ordinal, remaining, exit_word, 0);
+        if ordinal & STRING_RETIRED == 0 {
+            return result;
+        }
+        // These protected-mode strings cannot change the compiled epilogue's
+        // terms (`machine_boundary`): queued A20 or blocked NMI. Query them
+        // here so ordinary singleton admission keeps its original arguments.
+        if ctx_ptr == 0
+            || !chains(vm)
+            || self.pending_a20_enabled().is_some()
+            || self.nmi_state != 0
+            || exit_word.load(Ordering::Relaxed) != 0
+        {
+            return result;
+        }
+        let execution = self.legacy_execution.as_mut().unwrap();
+        let state = &mut execution.machine_jit;
+        let compiling = state.compiling.as_mut().unwrap();
+        let Some((entry, epoch)) = compiling.memo[memo_index(ir)]
+            .as_ref()
+            .filter(|s| std::ptr::eq(s.ir.as_ptr(), Arc::as_ptr(ir)))
+            .and_then(|s| s.entry)
+        else {
+            return result;
+        };
+        let mut participant = state.participant.as_mut().unwrap().for_dispatch();
+        let guard = participant.enter();
+        // The original guard was dropped before result handling. Revalidate
+        // the unit before reading its link slot; an epoch change ends the turn.
+        if guard.epoch() != epoch || !guard.admits(entry) {
+            return result;
+        }
+        // SAFETY: machine_string recorded this live run's MemCtx; its caller
+        // does not access it again until this cold result handler returns.
+        let ctx = unsafe { &mut *(ctx_ptr as *mut MemCtx) };
+        // SAFETY: the revalidated unit owns this slot, pinned by guard.
+        let next = unsafe { (*(ctx.link_slot as *const AtomicU64)).load(Ordering::Acquire) };
+        if next == 0 {
+            state.compiling.as_mut().unwrap().fill = Some(Fill {
+                slot: ctx.link_slot,
+                target: self.cpu.rip,
+                flags: key_flags(context, &self.cpu),
+                epoch,
+                retired: self.retired + 1,
+                code_segment: self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize],
+            });
+            return result;
+        }
+        // A first-entry string ends this turn. A chain that reaches its
+        // STRING_EDGE handles the successor and both counts entirely cold.
+        result
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn string_chain_result<const ROUTED: bool, const ORDER: u8>(
+        &mut self,
+        vm: &Vm,
+        ir: &Arc<IrBlock>,
+        context: MachineContext,
+        remaining: u64,
+        exit_word: &AtomicU64,
+    ) -> Compiled {
+        let state = &mut self.legacy_execution.as_mut().unwrap().machine_jit;
+        // SAFETY: compiled execution and its cold chain have ended.
+        let result = unsafe {
+            (*compiled_string_state(state.compiling.as_ref().unwrap().tlb.get()))
+                .result
+                .take()
+        }
+        .expect("a cold string chain result");
+        if result.link_slot != 0 {
+            let n = if result.code == RET_MACHINE_STRING {
+                1
+            } else {
+                u64::from(ir.icount)
+            };
+            state.compiling.as_mut().unwrap().fill = Some(Fill {
+                slot: result.link_slot,
+                target: self.cpu.rip,
+                flags: key_flags(context, &self.cpu),
+                epoch: result.epoch,
+                retired: self.retired + result.prefix_retired + n,
+                code_segment: self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize],
+            });
+        }
+        let last = if result.code == RET_MACHINE_STRING {
+            self.finish_string::<ROUTED, ORDER>(
+                vm,
+                ir,
+                context,
+                result.ordinal,
+                remaining - result.prefix_steps,
+                exit_word,
+                result.prefix_retired,
+            )
+        } else {
+            self.legacy_execution.as_mut().unwrap().rep_flags = None;
+            if result.code == RET_MACHINE_DEFER
+                && context.segment_class == crate::SegmentClass::Segmented
+                && stale_proofs(&self.cpu, ir, result.ordinal & !HELPER_DEFER)
+            {
+                self.chained_defer(ir, result.ordinal)
+            } else {
+                #[cfg(any(test, feature = "test-hooks"))]
+                if result.code == RET_MACHINE_DEFER
+                    && context.segment_class == crate::SegmentClass::Segmented
+                {
+                    self.legacy_execution
+                        .as_mut()
+                        .unwrap()
+                        .machine_jit
+                        .counters()
+                        .chained_defers[0] += 1;
+                }
+                self.machine_tail_result::<ROUTED, ORDER>(
+                    vm,
+                    ir,
+                    context,
+                    result.code,
+                    result.ordinal,
+                    remaining - result.prefix_steps,
+                    exit_word,
+                )
+            }
+        };
+        let (mut progress, stop) = match last {
+            Compiled::Done { count, stop } => (completed(count), stop),
+            Compiled::Walk(progress) => (progress, false),
+        };
+        progress.steps += result.prefix_steps;
+        progress.retired += result.prefix_retired;
+        if stop {
+            // Stop is a resolver hint: the next turn must use a guarded lookup.
+            self.legacy_execution.as_mut().unwrap().links.clear();
+        }
+        Compiled::Walk(progress)
+    }
+
+    /// `RET_MACHINE_STRING` (xj-to9.76): a string singleton took
+    /// `ordinal`'s steps. The walk result is the interpreted walk's of as
+    /// many turns, one element each (`execute_checked`): none retired but
+    /// the last, at the instruction's completion, with RIP held at it until
+    /// then. Out of line, so the block results of other units keep their
+    /// code.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn finish_string<const ROUTED: bool, const ORDER: u8>(
+        &mut self,
+        vm: &Vm,
+        ir: &Arc<IrBlock>,
+        context: MachineContext,
+        ordinal: u64,
+        remaining: u64,
+        exit_word: &AtomicU64,
+        prefix_retired: u64,
+    ) -> Compiled {
         use crate::jit_abi::machine::{STRING_DEFER, STRING_RETIRED, STRING_STEPS};
         let steps = ordinal & STRING_STEPS;
         let retired = ordinal & STRING_RETIRED != 0;
         let deferred = ordinal & STRING_DEFER != 0;
+        self.prepare_string_result(ir, prefix_retired);
         let counters = self
             .legacy_execution
             .as_mut()
@@ -3034,6 +3351,10 @@ impl Vcpu {
             .machine_jit
             .counters();
         counters.string_steps += steps;
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            counters.string_entries += 1;
+        }
         census(counters, CHAIN_END_STRING);
         if deferred {
             counters.helper_defers += 1;
@@ -3057,8 +3378,17 @@ impl Vcpu {
         // `execute_protected_block` and `execute_paged` drop a
         // comparison's saved flags before any other string.
         let execution = self.legacy_execution.as_mut().unwrap();
-        execution.rep_flags = None;
+        if let Some(saved) = execution.rep_flags.as_mut() {
+            saved.cursor = RepFlags::cursor(&self.cpu);
+            saved.flags = self.cpu.flags;
+            saved.system_flags = self.cpu.rflags_system;
+        }
         if !deferred {
+            if retired {
+                execution.rep_flags = None;
+            } else if let Some(saved) = execution.rep_flags.as_mut() {
+                saved.retired += prefix_retired;
+            }
             return Compiled::Walk(machine_jit::string_progress(steps, retired));
         }
         debug_assert!(!retired && steps < remaining);
@@ -3069,6 +3399,9 @@ impl Vcpu {
         }
         let suffix =
             self.deferred::<ROUTED, ORDER>(vm, ir, context, 0, remaining - steps, exit_word);
+        if let Some(saved) = self.legacy_execution.as_mut().unwrap().rep_flags.as_mut() {
+            saved.retired += prefix_retired;
+        }
         Compiled::Walk(Progress {
             steps: steps + suffix.steps,
             ..suffix
@@ -3604,10 +3937,32 @@ fn run_machine_chain<'g>(
             fits,
         );
         if !matched || !fits {
+            if t.edge & STRING_EDGE != 0 {
+                return string_edge(
+                    cpu,
+                    ctx,
+                    u64::from(ir.icount),
+                    guard.epoch(),
+                    lifetime,
+                    exit_word,
+                    remaining,
+                    chain_flags,
+                    chain_edge,
+                    paging,
+                    chained,
+                    cur,
+                    prefix,
+                    t,
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    counters,
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    vm,
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    retired,
+                );
+            }
             let reason = if matched {
                 CHAIN_END_BUDGET
-            } else if t.edge == STRING_EDGE {
-                CHAIN_END_STRING
             } else if t.flags != chain_flags {
                 CHAIN_END_FLAGS
             } else {
@@ -3745,6 +4100,363 @@ fn run_machine_chain_segment<'g>(
         }
     }
     (code, cur, prefix)
+}
+
+// A cold caller already running the string dispatcher encountered another
+// string target in the plain loop. Return its untouched edge to that caller.
+const RET_STRING_EDGE: u64 = u64::MAX - 2;
+
+// Keep cold Rust accounting behind the same non-unwinding boundary as native
+// helper calls, preserving the ordinary chain's and entry's unwind properties.
+#[inline(always)]
+fn native_string_boundary<F: FnOnce() -> R, R>(body: F) -> R {
+    #[cold]
+    #[inline(never)]
+    unsafe extern "C" fn invoke<F: FnOnce() -> R, R>(opaque: *mut u8) {
+        // SAFETY: the initialized payload is exclusive and live for this call.
+        let payload =
+            unsafe { &mut *opaque.cast::<(std::mem::MaybeUninit<F>, std::mem::MaybeUninit<R>)>() };
+        // SAFETY: this thunk consumes the initialized closure exactly once.
+        let body = unsafe { payload.0.as_ptr().read() };
+        payload.1.write(body());
+    }
+    let mut payload = (
+        std::mem::MaybeUninit::new(body),
+        std::mem::MaybeUninit::<R>::uninit(),
+    );
+    // SAFETY: invoke consumes F and initializes R before returning. Its C
+    // boundary cannot unwind past the payload, whose moved F is never dropped twice.
+    unsafe {
+        invoke::<F, R>(std::ptr::from_mut(&mut payload).cast());
+        payload.1.assume_init()
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn string_edge<'g>(
+    cpu: &mut CpuState,
+    ctx: &mut MemCtx,
+    n: u64,
+    epoch: u64,
+    lifetime: &crate::code_lifetime::CodeLifetime,
+    exit_word: &AtomicU64,
+    remaining: u64,
+    chain_flags: u32,
+    chain_edge: u64,
+    paging: Option<&super::paging::State>,
+    chained: &mut u64,
+    cur: Option<&'g MachineTarget>,
+    prefix: u64,
+    target: &'g MachineTarget,
+    #[cfg(any(test, feature = "test-hooks"))] counters: &mut MachineJitCounters,
+    #[cfg(any(test, feature = "test-hooks"))] vm: &Vm,
+    #[cfg(any(test, feature = "test-hooks"))] retired: u64,
+) -> (u64, Option<&'g MachineTarget>, u64) {
+    native_string_boundary(|| {
+        // SAFETY: the compiling run retains this vCPU's view.
+        let view = ctx.ret_stack as *mut crate::jit_abi::machine::MachineTlb;
+        if unsafe { (*compiled_string_state(view)).active } {
+            return (RET_STRING_EDGE, cur, prefix);
+        }
+        let completed = cur.map_or(n, |t| u64::from(t.icount));
+        let done = prefix + completed;
+        if let Some(reason) = string_edge_end(
+            cpu,
+            target,
+            lifetime,
+            epoch,
+            exit_word,
+            remaining - done,
+            chain_flags,
+            chain_edge,
+            paging,
+            #[cfg(any(test, feature = "test-hooks"))]
+            vm,
+            #[cfg(any(test, feature = "test-hooks"))]
+            counters,
+        ) {
+            #[cfg(any(test, feature = "test-hooks"))]
+            census(counters, reason);
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let _ = reason;
+            return (RET_CHAIN, cur, prefix);
+        }
+        // A separate announcement keeps the plain loop's guard and its initial
+        // IR pointer out of the loop's live register set.
+        // SAFETY: this vCPU's view is retained by the run.
+        let domain = unsafe {
+            (*compiled_string_state(view))
+                .lifetime
+                .as_ref()
+                .unwrap()
+                .clone()
+        };
+        let mut participant = domain.participant();
+        let guard = participant.enter();
+        if guard.epoch() != epoch {
+            return (RET_CHAIN, cur, prefix);
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            counters.continues += 1;
+            counters.compiled_retired += completed;
+        }
+        let (code, last, prefix) = crate::vm::device::with_in_block(|hook| {
+            if let Some(hook) = hook {
+                hook.advance(&target.ir, completed);
+            }
+            run_string_units(
+                cpu,
+                ctx,
+                &guard,
+                lifetime,
+                exit_word,
+                remaining,
+                chain_flags,
+                chain_edge,
+                paging,
+                chained,
+                hook,
+                done,
+                done,
+                target,
+                #[cfg(any(test, feature = "test-hooks"))]
+                counters,
+                #[cfg(any(test, feature = "test-hooks"))]
+                vm,
+                #[cfg(any(test, feature = "test-hooks"))]
+                retired,
+            )
+        });
+        // SAFETY: the caller's original epoch announcement remains active until
+        // it clones this descriptor's IR. It pins every unit the cold guard used.
+        (
+            code,
+            last.map(|t| unsafe { &*(t as *const MachineTarget) }),
+            prefix,
+        )
+    })
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn string_edge_end(
+    cpu: &CpuState,
+    target: &MachineTarget,
+    lifetime: &crate::code_lifetime::CodeLifetime,
+    epoch: u64,
+    word: &AtomicU64,
+    remaining: u64,
+    flags: u32,
+    edge: u64,
+    paging: Option<&super::paging::State>,
+    #[cfg(any(test, feature = "test-hooks"))] vm: &Vm,
+    #[cfg(any(test, feature = "test-hooks"))] counters: &mut MachineJitCounters,
+) -> Option<usize> {
+    if word.load(Ordering::Relaxed) != 0 {
+        Some(CHAIN_END_WORD)
+    } else if lifetime.epoch() != epoch {
+        Some(CHAIN_END_EPOCH)
+    } else if target.edge & !STRING_EDGE != edge
+        && !paged_chain_target(
+            cpu,
+            paging,
+            target.edge & !STRING_EDGE,
+            edge,
+            #[cfg(any(test, feature = "test-hooks"))]
+            vm,
+            #[cfg(any(test, feature = "test-hooks"))]
+            counters,
+            #[cfg(any(test, feature = "test-hooks"))]
+            {
+                remaining >= u64::from(target.icount)
+            },
+        )
+    {
+        Some(if target.flags != flags {
+            CHAIN_END_FLAGS
+        } else {
+            CHAIN_END_PAGE
+        })
+    } else if remaining < u64::from(target.icount) {
+        Some(CHAIN_END_BUDGET)
+    } else {
+        None
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_string_units<'g>(
+    cpu: &mut CpuState,
+    ctx: &mut MemCtx,
+    guard: &'g crate::code_lifetime::ExecutionGuard<'_>,
+    lifetime: &crate::code_lifetime::CodeLifetime,
+    exit_word: &AtomicU64,
+    remaining: u64,
+    flags: u32,
+    edge: u64,
+    paging: Option<&super::paging::State>,
+    chained: &mut u64,
+    hook: Option<&crate::vm::device::InBlock>,
+    mut prefix_steps: u64,
+    mut prefix_retired: u64,
+    mut target: &'g MachineTarget,
+    #[cfg(any(test, feature = "test-hooks"))] counters: &mut MachineJitCounters,
+    #[cfg(any(test, feature = "test-hooks"))] vm: &Vm,
+    #[cfg(any(test, feature = "test-hooks"))] retired: u64,
+) -> (u64, Option<&'g MachineTarget>, u64) {
+    use crate::jit_abi::machine::{MachineTlb, StringChainResult, STRING_RETIRED, STRING_STEPS};
+    let view = ctx.ret_stack as *mut MachineTlb;
+    // SAFETY: this vCPU alone runs this cold dispatcher.
+    unsafe {
+        (*compiled_string_state(view)).active = true;
+    }
+    let (code, ordinal, slot) = loop {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            counters.entries += 1;
+            counters.chained += 1;
+        }
+        *chained += 1;
+        if target.edge & STRING_EDGE != 0 {
+            // SAFETY: this vCPU's helper is not running while its budget is set.
+            unsafe {
+                (*view).budget = remaining - prefix_steps;
+            }
+        }
+        ctx.machine_ordinal = 0;
+        // SAFETY: the validated descriptor and executable entry are pinned by guard.
+        let mut code = unsafe { crate::jit_abi::call_block_in_mode(target.entry, cpu, ctx) };
+        if code == RET_CHAIN {
+            let (next_code, last, prefix) = run_machine_chain(
+                cpu,
+                ctx,
+                &target.ir,
+                guard,
+                lifetime,
+                exit_word,
+                remaining - prefix_steps,
+                flags,
+                edge,
+                paging,
+                chained,
+                hook,
+                #[cfg(any(test, feature = "test-hooks"))]
+                counters,
+                #[cfg(any(test, feature = "test-hooks"))]
+                vm,
+                #[cfg(any(test, feature = "test-hooks"))]
+                (retired + prefix_retired),
+            );
+            code = next_code;
+            target = last.unwrap_or(target);
+            prefix_steps += prefix;
+            prefix_retired += prefix;
+        }
+        let ordinal = ctx.machine_ordinal;
+        if code == RET_LINK && ordinal & crate::jit_abi::machine::FAR_TRANSFER != 0 {
+            // CS changed: complete through the far result's full context refresh.
+            // Its next turn performs the ordinary guarded far-target lookup.
+            #[cfg(any(test, feature = "test-hooks"))]
+            far::note_far(counters, &target.ir);
+            break (
+                RET_MACHINE_FAR_RESULT,
+                (RET_LINK << 32) | (ordinal & (HELPER_DEFER | u64::from(u32::MAX))),
+                0,
+            );
+        }
+        let string = code == RET_MACHINE_STRING;
+        let completed = if string { 1 } else { u64::from(target.icount) };
+        let steps = if string {
+            ordinal & STRING_STEPS
+        } else {
+            completed
+        };
+        if string && ordinal & STRING_RETIRED == 0 {
+            break (code, ordinal, 0);
+        }
+        let next = if string {
+            // SAFETY: this slot belongs to the unit just called under guard.
+            let next = unsafe { (*(ctx.link_slot as *const AtomicU64)).load(Ordering::Acquire) };
+            if next == 0 {
+                break (code, ordinal, ctx.link_slot);
+            }
+            // SAFETY: filled slots name immutable descriptors retained by guard.
+            unsafe { &*(next as *const MachineTarget) }
+        } else if code == RET_STRING_EDGE {
+            // SAFETY: the plain loop returned this still-pinned string edge.
+            unsafe { &*(ctx.next_entry as *const MachineTarget) }
+        } else {
+            break (
+                code,
+                ordinal,
+                if code == RET_LINK { ctx.link_slot } else { 0 },
+            );
+        };
+        #[cfg(any(test, feature = "test-hooks"))]
+        if string {
+            edge_hook(vm, exit_word, retired + prefix_retired + completed);
+        }
+        if let Some(reason) = string_edge_end(
+            cpu,
+            next,
+            lifetime,
+            guard.epoch(),
+            exit_word,
+            remaining - prefix_steps - steps,
+            flags,
+            edge,
+            paging,
+            #[cfg(any(test, feature = "test-hooks"))]
+            vm,
+            #[cfg(any(test, feature = "test-hooks"))]
+            counters,
+        ) {
+            #[cfg(any(test, feature = "test-hooks"))]
+            census(counters, reason);
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let _ = reason;
+            break (if string { code } else { RET_CHAIN }, ordinal, 0);
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            counters.continues += 1;
+            counters.compiled_retired += completed;
+            if string {
+                counters.string_steps += steps;
+                counters.string_entries += 1;
+                counters.string_chains += 1;
+            }
+        }
+        if let Some(hook) = hook {
+            if string {
+                hook.advance_string(&next.ir, steps);
+            } else {
+                hook.advance(&next.ir, completed);
+            }
+        }
+        prefix_retired += completed;
+        prefix_steps += steps;
+        target = next;
+    };
+    // SAFETY: the caller consumes this payload after compiled execution ends.
+    unsafe {
+        (*compiled_string_state(view)).ctx = 0;
+        (*compiled_string_state(view)).active = false;
+        (*compiled_string_state(view)).result = Some(StringChainResult {
+            code,
+            ordinal,
+            prefix_steps,
+            prefix_retired,
+            epoch: guard.epoch(),
+            link_slot: slot,
+        });
+    }
+    (RET_MACHINE_STRING_CHAIN, Some(target), 0)
 }
 
 /// Resolve an empty executable slot off the compiled turn's hot path.
@@ -3954,7 +4666,10 @@ pub(super) fn capture_admitted(cpu: &CpuState, context: MachineContext, ir: &IrB
     match context.segment_class {
         crate::SegmentClass::Direct => machine_jit::direct_block(ir),
         crate::SegmentClass::Checked => checked_page(cpu, ir) && machine_jit::checked_block(ir),
-        crate::SegmentClass::Segmented => checked_page(cpu, ir) && machine_jit::segmented_block(ir),
+        crate::SegmentClass::Segmented => {
+            checked_page(cpu, ir)
+                && (machine_jit::segmented_block(ir) || machine_jit::string_singleton(ir))
+        }
         crate::SegmentClass::Flat32 => {
             matches!(BlockWalk::for_flat32(ir), BlockWalk::Direct)
                 || machine_jit::system_singleton(ir)

@@ -1023,6 +1023,17 @@ thread_local! {
     static IN_BLOCK: std::cell::Cell<*const InBlock> =
         const { std::cell::Cell::new(std::ptr::null()) };
 }
+
+/// Recover this dispatch call's hook on a cold string edge. Keeping the hook
+/// out of that edge's arguments lets the plain loop reuse its null-hook register.
+pub(super) fn with_in_block<R>(f: impl FnOnce(Option<&InBlock>) -> R) -> R {
+    IN_BLOCK.with(|slot| {
+        // SAFETY: publication retains the hook until the dispatch scope ends.
+        // A nested handler has disarmed it and must not borrow its running Run.
+        let hook = unsafe { slot.get().as_ref() }.filter(|hook| !hook.run.get().is_null());
+        f(hook)
+    })
+}
 /// Published hooks on all threads: a Trap miss with none published (every
 /// run without a handler) returns before the thread-local lookup. Kept over a
 /// lookup alone, which costs the Exit path about 22 host instructions per MMIO
@@ -1188,6 +1199,12 @@ impl InBlock {
         self.code_segment.set(selector);
     }
 
+    pub(crate) fn advance_string(&self, ir: &Arc<crate::ir::IrBlock>, steps: u64) {
+        self.advance(ir, 1);
+        if !self.run.get().is_null() {
+            self.steps.set(self.steps.get() + steps - 1);
+        }
+    }
     /// `sole_access(block, ip)`, from the kept verdicts when one names this
     /// block and instruction. A kept block stays alive, so its address
     /// names no other block.

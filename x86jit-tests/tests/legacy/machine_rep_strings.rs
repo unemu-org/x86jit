@@ -502,8 +502,7 @@ fn a_fault_inside_a_string_lands_at_its_element() {
 /// string ends after that element, and the next turn fetches the NOP and a
 /// STOSB without REP. A REP STOSD fills code-page bytes no instruction
 /// holds, and watched data pages see every store.
-#[test]
-fn a_string_that_writes_code_ends_at_that_element() {
+fn string_code_writes(segmented: bool) {
     let patch = |alias: bool| {
         let build = |target: u32, own: u32| {
             asm(move |a| {
@@ -550,7 +549,12 @@ fn a_string_that_writes_code_ends_at_that_element() {
         assert_eq!(code[0xa], 0x40, "INC EAX at the loop's start");
         code
     };
-    let nops = |vm: &Vm, _: &mut Vcpu| vm.write_bytes(0x6000, &[0x90; 8]).unwrap();
+    let nops = |vm: &Vm, cpu: &mut Vcpu| {
+        vm.write_bytes(0x6000, &[0x90; 8]).unwrap();
+        if segmented {
+            cpu.cpu.legacy.segments[1].limit = 0x000f_ffff;
+        }
+    };
     for model in MODELS {
         for (alias, setup) in [
             (false, UNPAGED),
@@ -571,6 +575,9 @@ fn a_string_that_writes_code_ends_at_that_element() {
                 },
             ),
         ] {
+            if segmented && !setup.paged {
+                continue;
+            }
             for subject in SUBJECTS {
                 for budget in [2u64, 3, 7, 100_000] {
                     let what = format!(
@@ -595,6 +602,16 @@ fn a_string_that_writes_code_ends_at_that_element() {
             }
         }
     }
+}
+
+#[test]
+fn a_string_that_writes_code_ends_at_that_element() {
+    string_code_writes(false);
+}
+
+#[test]
+fn a_segmented_string_that_writes_code_ends_at_that_element() {
+    string_code_writes(true);
 }
 
 /// The strings run compiled: a page-sized REP MOVSD and REP STOSB complete
@@ -636,11 +653,8 @@ fn a_rep_string_runs_compiled() {
             "{name}: {c:?}"
         );
         assert!(c.helper_defers <= 8, "{name}: {c:?}");
-        let string = MachineJitCounters::CHAIN_END_NAMES
-            .iter()
-            .position(|n| *n == "string")
-            .unwrap();
-        assert!(c.chain_ends[string] >= 100, "{name}: {c:?}");
+        assert!(c.string_entries >= 100, "{name}: {c:?}");
+        assert!(c.string_chains >= 90, "{name}: {c:?}");
     }
 }
 
@@ -880,4 +894,666 @@ fn a_move_between_aliased_views_repeats_as_its_iterations_do() {
     // The first byte, copied onward through the alias.
     assert_eq!(bytes, [11, 11]);
     assert!(a.machine_jit_counters_for_test().string_steps > 0);
+}
+
+// SDM Vol 2A §3.3 CMPS/LODS; Vol 2B §4.3 MOVS/STOS/SCAS/REP: address size selects
+// indices/count independently of operand size; ES is the fixed destination.
+fn paged_string_bytes(
+    code_bits: u32,
+    address_bits: u32,
+    elem: u8,
+    kind: u8,
+    repeat: u8,
+    source: u8,
+) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if repeat != 0 {
+        bytes.push(repeat);
+    }
+    if address_bits != code_bits {
+        bytes.push(0x67);
+    }
+    if elem != 1 && u32::from(elem) * 8 != code_bits {
+        bytes.push(0x66);
+    }
+    bytes.push(source);
+    bytes.push(kind + u8::from(elem != 1));
+    bytes
+}
+
+fn paged_segment_setup(vm: &Vm, cpu: &mut Vcpu, code_bits: u32) {
+    use x86jit_core::legacy::SegmentId;
+    if code_bits == 16 {
+        cpu.cpu.legacy.segments[SegmentId::Cs as usize].attributes &= !0x4000;
+    }
+    cpu.cpu.legacy.segments[SegmentId::Ds as usize].base = 0x10000;
+    cpu.cpu.legacy.segments[SegmentId::Es as usize].base = 0x20000;
+    cpu.cpu.legacy.segments[SegmentId::Fs as usize].base = 0x10000;
+    vm.write_bytes(0x10000, &vec![0x11; 0x10000]).unwrap();
+    vm.write_bytes(0x20000, &vec![0x11; 0x10000]).unwrap();
+}
+
+fn paged_sizes(model: CpuModel, code_bits: u32) {
+    for address_bits in [16, 32] {
+        for elem in [1, 2, 4] {
+            for back in [false, true] {
+                for setup in [PAGED, PAGED_USER] {
+                    let mut a = CodeAssembler::new(code_bits).unwrap();
+                    let mut top = a.create_label();
+                    a.mov(ebp, 3u32).unwrap();
+                    a.mov(eax, 0x1111_1111u32).unwrap();
+                    a.set_label(&mut top).unwrap();
+                    if back {
+                        a.std().unwrap();
+                    } else {
+                        a.cld().unwrap();
+                    }
+                    for kind in [0xa4, 0xaa, 0xac, 0xa6, 0xae] {
+                        for repeat in if kind == 0xa6 || kind == 0xae {
+                            vec![0, 0xf3, 0xf2]
+                        } else {
+                            vec![0, 0xf3]
+                        } {
+                            for count in [0, 1, 7, 257] {
+                                let upper = if address_bits == 16 { 0x1234_0000 } else { 0 };
+                                // Include both directions through the 16-bit index wrap.
+                                let index = if count == 257 && address_bits == 16 {
+                                    if back {
+                                        0
+                                    } else {
+                                        0x10000 - u32::from(elem)
+                                    }
+                                } else if back {
+                                    0x6800
+                                } else {
+                                    0x6000
+                                };
+                                a.mov(esi, upper | index).unwrap();
+                                a.mov(edi, upper | index).unwrap();
+                                a.mov(ecx, upper | count).unwrap();
+                                a.db(&paged_string_bytes(
+                                    code_bits,
+                                    address_bits,
+                                    elem,
+                                    kind,
+                                    repeat,
+                                    if count & 1 == 0 { 0x64 } else { 0x3e },
+                                ))
+                                .unwrap();
+                                a.inc(ebx).unwrap();
+                            }
+                        }
+                    }
+                    a.dec(ebp).unwrap();
+                    a.jne(top).unwrap();
+                    a.hlt().unwrap();
+                    let code = a.assemble(0x1000).unwrap();
+                    assert!(code.len() < 0x1000);
+                    for subject in [
+                        Subject::Mode(MachineJitMode::Forced),
+                        Subject::Mode(MachineJitMode::Delayed(1)),
+                    ] {
+                        for budget in [3, 17, 100_000] {
+                            let what = format!("{model:?} code={code_bits} addr={address_bits} elem={elem} back={back} user={} {subject:?} budget={budget}", setup.user);
+                            let (c, stop) = lockstep(
+                                model,
+                                &code,
+                                subject,
+                                setup,
+                                &|vm, cpu| paged_segment_setup(vm, cpu, code_bits),
+                                StepOptions::default(),
+                                &mut |_| budget,
+                                &what,
+                            );
+                            assert!(
+                                matches!(
+                                    stop,
+                                    StepStop::Exit(Exit::Hlt | Exit::Exception { vector: 13, .. })
+                                ),
+                                "{what}: {stop:?}"
+                            );
+                            if subject == Subject::Mode(MachineJitMode::Forced) {
+                                assert!(
+                                    c.string_entries > 0 && c.string_steps > 0,
+                                    "{what}: {c:?}"
+                                );
+                                if budget == 100_000 {
+                                    assert!(c.string_chains > 0, "{what}: {c:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn paged_segmented_strings_sizes_386_16() {
+    paged_sizes(CpuModel::I80386, 16);
+}
+#[test]
+fn paged_segmented_strings_sizes_386_32() {
+    paged_sizes(CpuModel::I80386, 32);
+}
+#[test]
+fn paged_segmented_strings_sizes_486_16() {
+    paged_sizes(CpuModel::I80486Dx, 16);
+}
+#[test]
+fn paged_segmented_strings_sizes_486_32() {
+    paged_sizes(CpuModel::I80486Dx, 32);
+}
+
+/// The comparison flags at entry differ from the flags of the equal
+/// iterations. A fault after several successful comparisons must restore
+/// that entry image (SDM Vol 2B §4.3 REPE/REPNE), across every host slice.
+#[test]
+fn paged_comparison_fault_restores_the_original_flags() {
+    for model in MODELS {
+        for setup in [PAGED, PAGED_USER] {
+            for kind in [0xa6, 0xae] {
+                for source_fault in [false, true] {
+                    if kind == 0xae && source_fault {
+                        continue;
+                    }
+                    for budget in 1..=12 {
+                        let source = if source_fault {
+                            NOT_PRESENT - 8
+                        } else {
+                            0x6000
+                        };
+                        let dest = if source_fault {
+                            0x7000
+                        } else {
+                            NOT_PRESENT - 8
+                        };
+                        let code = asm(|a| {
+                            a.mov(eax, 0x1111_1111u32).unwrap();
+                            a.mov(esi, source as u32).unwrap();
+                            a.mov(edi, dest as u32).unwrap();
+                            a.mov(ecx, 20u32).unwrap();
+                            a.db(&[0x39, 0xc8]).unwrap(); // CMP EAX,ECX
+                            a.db(&paged_string_bytes(32, 32, 2, kind, 0xf3, 0x3e))
+                                .unwrap();
+                            a.hlt().unwrap();
+                        });
+                        let (c, stop) = lockstep(model, &code, Subject::Mode(MachineJitMode::Forced), setup,
+                            &|vm, _| {
+                                vm.write_bytes(0x6000, &[0x11; 64]).unwrap();
+                                vm.write_bytes(0x7000, &[0x11; 64]).unwrap();
+                                vm.write_bytes(NOT_PRESENT - 16, &[0x11; 16]).unwrap();
+                            }, StepOptions::default(), &mut |_| budget,
+                            &format!("comparison fault {model:?} kind={kind:x} source={source_fault} budget={budget}"));
+                        assert!(
+                            matches!(stop, StepStop::Exit(Exit::Exception { vector: 14, .. })),
+                            "{stop:?}"
+                        );
+                        if budget > 1 {
+                            assert!(c.string_steps > 0, "{c:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn paged_segment_checks_and_operand_handoffs_keep_their_order() {
+    use x86jit_core::legacy::SegmentId;
+    for model in MODELS {
+        for setup in [PAGED, PAGED_USER] {
+            for (source, dest, source_limit, target_limit, readonly) in [
+                (0x6000, 0x7000, 0x6005, u32::MAX, false),
+                (0x6000, 0x7000, u32::MAX, 0x7005, false),
+                (0x6000, 0x7000, u32::MAX, u32::MAX, true),
+                (MMIO as u32, 0x7000, u32::MAX, u32::MAX, false),
+                (0x6000, MMIO as u32, u32::MAX, u32::MAX, false),
+                (ROM as u32, 0x7000, u32::MAX, u32::MAX, false),
+                (0x6000, ROM as u32, u32::MAX, u32::MAX, false),
+                (SUPERVISOR as u32 - 4, 0x7000, u32::MAX, u32::MAX, false),
+                (0x6000, USER_READ_ONLY as u32 - 4, u32::MAX, u32::MAX, false),
+                (NOT_PRESENT as u32, 0x7000, u32::MAX, 0, true),
+            ] {
+                for kind in [0xa4, 0xaa, 0xac, 0xa6, 0xae] {
+                    let code = asm(|a| {
+                        a.mov(esi, source).unwrap();
+                        a.mov(edi, dest).unwrap();
+                        a.mov(ecx, 7u32).unwrap();
+                        a.mov(eax, 0x1111_1111u32).unwrap();
+                        a.cld().unwrap();
+                        a.db(&paged_string_bytes(32, 32, 2, kind, 0xf3, 0x64))
+                            .unwrap();
+                        a.hlt().unwrap();
+                    });
+                    for budget in 1..=10 {
+                        lockstep(model, &code, Subject::Mode(MachineJitMode::Forced), setup,
+                            &|vm, cpu| {
+                                vm.write_bytes(0x6000, &[0x11; 64]).unwrap();
+                                vm.write_bytes(0x7000, &[0x11; 64]).unwrap();
+                                let segments = &mut cpu.cpu.legacy.segments;
+                                segments[SegmentId::Ds as usize].limit = 0xfffe;
+                                segments[SegmentId::Fs as usize].limit = source_limit;
+                                segments[SegmentId::Es as usize].limit = target_limit;
+                                if readonly { segments[SegmentId::Es as usize].attributes &= !2; }
+                            }, StepOptions::default(), &mut |_| budget,
+                            &format!("operand order {model:?} user={} kind={kind:x} src={source:x} dst={dest:x} sl={source_limit:x} dl={target_limit:x} ro={readonly} budget={budget}", setup.user));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn two_vcpus_run_paged_strings_with_separate_budgets() {
+    let code = asm(|a| {
+        let mut top = a.create_label();
+        a.mov(ebp, 30u32).unwrap();
+        a.set_label(&mut top).unwrap();
+        a.mov(esi, ebx).unwrap();
+        a.mov(edi, edx).unwrap();
+        a.mov(ecx, 257u32).unwrap();
+        a.rep().movsw().unwrap();
+        a.dec(ebp).unwrap();
+        a.jne(top).unwrap();
+        a.hlt().unwrap();
+    });
+    let (avm, a0) = machine(
+        JitBackend::new(),
+        CpuModel::I80486Dx,
+        &code,
+        Subject::Mode(MachineJitMode::Forced),
+        PAGED,
+        5,
+    );
+    let (bvm, b0) = machine(
+        JitBackend::new(),
+        CpuModel::I80486Dx,
+        &code,
+        Subject::Mode(MachineJitMode::Off),
+        PAGED,
+        5,
+    );
+    let mut a1 = avm.new_vcpu();
+    let mut b1 = bvm.new_vcpu();
+    a1.cpu = a0.cpu.clone();
+    b1.cpu = b0.cpu.clone();
+    for vm in [&avm, &bvm] {
+        for i in 0..2u64 {
+            let bytes: Vec<u8> = (0..514).map(|j| (j * 37 + i) as u8).collect();
+            vm.write_bytes(0x11000 + i * 0x2000, &bytes).unwrap();
+        }
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = [(a0, b0), (a1, b1)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (mut a, mut b))| {
+                let avm = &avm;
+                let bvm = &bvm;
+                scope.spawn(move || {
+                    for cpu in [&mut a, &mut b] {
+                        cpu.cpu.gpr[3] = 0x1000 + i as u64 * 0x2000;
+                        cpu.cpu.gpr[2] = 0x8000 + i as u64 * 0x2000;
+                        cpu.cpu.legacy.segments[1].base = 0x10000;
+                        cpu.cpu.legacy.segments[2].base = 0x20000;
+                    }
+                    for call in 0..10_000 {
+                        let budget = 1 + (call * 31 + i as u64 * 7) % 521;
+                        let ar = a.run_steps(avm, budget, StepOptions::default()).unwrap();
+                        let br = b.run_steps(bvm, budget, StepOptions::default()).unwrap();
+                        assert_eq!(format!("{ar:?}"), format!("{br:?}"));
+                        same(&a, &b, "two vCPUs");
+                        if matches!(ar.stop(), StepStop::Exit(Exit::Hlt)) {
+                            assert!(a.machine_jit_counters_for_test().string_steps > 1000);
+                            return;
+                        }
+                    }
+                    panic!("a vCPU did not finish");
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
+    same_memory(&avm, &bvm, &SPANS, "two vCPUs");
+}
+
+#[test]
+fn paged_strings_resume_at_each_element_after_external_events() {
+    for kind in [0xa4, 0xaa, 0xac, 0xa6, 0xae] {
+        let code = asm(|a| {
+            a.mov(esi, 0x6000u32).unwrap();
+            a.mov(edi, 0x7000u32).unwrap();
+            a.mov(ecx, 17u32).unwrap();
+            a.mov(eax, 0x1111_1111u32).unwrap();
+            a.cld().unwrap();
+            a.db(&paged_string_bytes(32, 16, 2, kind, 0xf3, 0x3e))
+                .unwrap();
+            a.hlt().unwrap();
+        });
+        for elements in 1..17 {
+            for event in 0..3 {
+                let (avm, mut a) = machine(
+                    JitBackend::new(),
+                    CpuModel::I80486Dx,
+                    &code,
+                    Subject::Mode(MachineJitMode::Forced),
+                    PAGED,
+                    5,
+                );
+                let (bvm, mut b) = machine(
+                    JitBackend::new(),
+                    CpuModel::I80486Dx,
+                    &code,
+                    Subject::Mode(MachineJitMode::Off),
+                    PAGED,
+                    5,
+                );
+                for vm in [&avm, &bvm] {
+                    vm.write_bytes(0x6000, &[0x11; 64]).unwrap();
+                    vm.write_bytes(0x7000, &[0x11; 64]).unwrap();
+                }
+                let ar = a
+                    .run_steps(&avm, 5 + elements, StepOptions::default())
+                    .unwrap();
+                let br = b
+                    .run_steps(&bvm, 5 + elements, StepOptions::default())
+                    .unwrap();
+                assert_eq!(format!("{ar:?}"), format!("{br:?}"));
+                same(&a, &b, "before external event");
+                assert_eq!(a.cpu.gpr[1], 17 - elements);
+                for cpu in [&mut a, &mut b] {
+                    match event {
+                        0 => cpu.exit_request().request_exit(),
+                        1 => {
+                            cpu.cpu.flags.if_ = true;
+                            cpu.inject_irq(0x40);
+                        }
+                        _ => cpu.nmi_line().unwrap().raise(),
+                    }
+                }
+                let options = StepOptions::default().with_stop_when_irq_ready(true);
+                let ar = a.run_steps(&avm, 100, options).unwrap();
+                let br = b.run_steps(&bvm, 100, options).unwrap();
+                assert_eq!(format!("{ar:?}"), format!("{br:?}"));
+                same(&a, &b, "after external event");
+                same_memory(&avm, &bvm, &SPANS, "external event");
+                if event == 0 {
+                    assert!(matches!(ar.stop(), StepStop::Exit(Exit::Interrupted)));
+                    let ar = a.run_steps(&avm, 100, StepOptions::default()).unwrap();
+                    let br = b.run_steps(&bvm, 100, StepOptions::default()).unwrap();
+                    assert_eq!(format!("{ar:?}"), format!("{br:?}"));
+                    same(&a, &b, "resumed after stop");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_device_after_a_chained_rep_observes_both_counts() {
+    use x86jit_core::{
+        DeviceContext, DeviceDeadline, DeviceIo, DeviceRange, DeviceRequest, DeviceResult,
+    };
+    #[derive(Default)]
+    struct Port(Vec<DeviceRequest>);
+    impl DeviceIo for Port {
+        fn access(
+            &mut self,
+            request: &DeviceRequest,
+            context: &mut DeviceContext<'_>,
+        ) -> DeviceResult {
+            self.0.push(request.clone());
+            if self.0.len().is_multiple_of(3) {
+                context
+                    .set_deadline(DeviceDeadline::Steps(request.position.steps + 17))
+                    .unwrap();
+            }
+            DeviceResult::Handled(0)
+        }
+    }
+    for mmio in [false, true] {
+        let code = asm(|a| {
+            let mut top = a.create_label();
+            a.mov(ebp, 30u32).unwrap();
+            a.set_label(&mut top).unwrap();
+            a.mov(esi, 0x6000u32).unwrap();
+            a.mov(edi, 0x7000u32).unwrap();
+            a.mov(ecx, 37u32).unwrap();
+            a.rep().movsb().unwrap();
+            if mmio {
+                // Two accesses make the compiled unit defer: its slow walk must
+                // own this block's IR after a cold string-chain continuation.
+                a.mov(al, byte_ptr(MMIO as u32)).unwrap();
+                a.mov(ah, byte_ptr(MMIO as u32 + 1)).unwrap();
+            } else {
+                a.in_(al, 0x61i32).unwrap();
+            }
+            a.dec(ebp).unwrap();
+            a.jne(top).unwrap();
+            a.hlt().unwrap();
+        });
+        for budget in [7, 100_000] {
+            let (mut avm, mut a) = machine(
+                JitBackend::new(),
+                CpuModel::I80386,
+                &code,
+                Subject::Mode(MachineJitMode::Forced),
+                PAGED,
+                5,
+            );
+            let (mut bvm, mut b) = machine(
+                JitBackend::new(),
+                CpuModel::I80386,
+                &code,
+                Subject::Mode(MachineJitMode::Off),
+                PAGED,
+                5,
+            );
+            let range = if mmio {
+                DeviceRange::Mmio(MMIO..MMIO + 2)
+            } else {
+                DeviceRange::Ports(0x61..0x62)
+            };
+            avm.register_device_range(range.clone()).unwrap();
+            bvm.register_device_range(range).unwrap();
+            let (mut ad, mut bd) = (Port::default(), Port::default());
+            for call in 0..10_000 {
+                let slice = if call == 0 { budget.min(100) } else { budget };
+                let ar = a
+                    .run_steps_with_devices(&avm, slice, StepOptions::default(), Some(&mut ad))
+                    .unwrap();
+                let br = b
+                    .run_steps_with_devices(&bvm, slice, StepOptions::default(), Some(&mut bd))
+                    .unwrap();
+                assert_eq!(format!("{ar:?}"), format!("{br:?}"));
+                same(&a, &b, "device after REP");
+                assert_eq!(ad.0, bd.0);
+                if matches!(ar.stop(), StepStop::Exit(Exit::Hlt)) {
+                    break;
+                }
+            }
+            assert_eq!(ad.0.len(), if mmio { 60 } else { 30 });
+            if budget > 100 {
+                // First-entry strings end their turn. Require the device
+                // observations to include continuation from a chained string.
+                assert!(
+                    a.machine_jit_counters_for_test().string_chains > 0,
+                    "{:?}",
+                    a.machine_jit_counters_for_test()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn paged_segmented_overlapping_copies_follow_df() {
+    for elem in [1, 2, 4] {
+        for back in [false, true] {
+            for ahead in [false, true] {
+                let code = asm(|a| {
+                    a.mov(esi, 0x6800u32).unwrap();
+                    a.mov(edi, if ahead == back { 0x67ffu32 } else { 0x6801 })
+                        .unwrap();
+                    a.mov(ecx, 17u32).unwrap();
+                    if back {
+                        a.std().unwrap();
+                    } else {
+                        a.cld().unwrap();
+                    }
+                    a.db(&paged_string_bytes(32, 16, elem, 0xa4, 0xf3, 0x3e))
+                        .unwrap();
+                    a.hlt().unwrap();
+                });
+                for budget in 1..=20 {
+                    lockstep(CpuModel::I80386, &code, Subject::Mode(MachineJitMode::Forced), PAGED,
+                        &|vm, cpu| {
+                            let bytes: Vec<u8> = (0..4096).map(|i| (i * 37 + i / 251) as u8).collect();
+                            vm.write_bytes(0x16000, &bytes).unwrap();
+                            cpu.cpu.legacy.segments[1].base = 0x10000;
+                            cpu.cpu.legacy.segments[2].base = 0x10000;
+                        }, StepOptions::default(), &mut |_| budget,
+                        &format!("segmented overlap elem={elem} back={back} ahead={ahead} budget={budget}"));
+                }
+            }
+        }
+    }
+}
+
+/// Two vCPUs share the compiled units and their link slots, while each
+/// resolves its own block for the same instruction. The first vCPU runs the
+/// loop until its string is a chained unit; the second then starts a REPNE
+/// SCASB or REPE CMPSW whose first slice arrives through that chain and whose
+/// later slice faults on a not-present page. The fault restores the flags from
+/// before the repeated instruction (SDM Vol 2B §4.3 REPE/REPNE), whichever
+/// block each slice ran from: the delivered EFLAGS and, delivered in the
+/// guest, the pushed image (SDM Vol 3A §6.12.1) equal the interpreter's.
+#[test]
+fn a_chained_comparison_fault_on_a_second_vcpu_restores_the_original_flags() {
+    use super::machine_j1_lockstep::with_exception_delivery;
+    use x86jit_core::legacy::SegmentId;
+    use x86jit_core::ExceptionDelivery;
+    const HANDLER: u64 = 0x1c00;
+    const IDT: u64 = 0x2800;
+    let subjects = [
+        Subject::Mode(MachineJitMode::Forced),
+        Subject::Mode(MachineJitMode::Delayed(1)),
+        Subject::Background(1),
+    ];
+    for model in MODELS {
+        for code_bits in [16u32, 32] {
+            for setup in [PAGED, PAGED_USER] {
+                for (kind, elem, repeat) in [(0xae, 1, 0xf2), (0xa6, 2, 0xf3)] {
+                    let mut a = CodeAssembler::new(code_bits).unwrap();
+                    let mut top = a.create_label();
+                    a.set_label(&mut top).unwrap();
+                    a.mov(eax, 0x2222_2222u32).unwrap();
+                    a.mov(esi, 0x6000u32).unwrap();
+                    a.mov(edi, NOT_PRESENT as u32 - 8).unwrap();
+                    a.mov(ecx, ebx).unwrap();
+                    a.db(&[0x39, 0xc8]).unwrap(); // CMP (E)AX,(E)CX
+                    a.db(&paged_string_bytes(code_bits, 32, elem, kind, repeat, 0x3e))
+                        .unwrap();
+                    a.dec(ebp).unwrap();
+                    a.jne(top).unwrap();
+                    // JMP $, which CPL 3 may execute.
+                    a.db(&[0xeb, 0xfe]).unwrap();
+                    let code = a.assemble(0x1000).unwrap();
+                    assert!(code.len() < (HANDLER - 0x1000) as usize);
+                    let end = 0x1000 + code.len() as u64 - 2;
+                    for subject in subjects {
+                        for budget in [2u64, 3, 5, 9] {
+                            let what = format!(
+                                "{model:?} code={code_bits} user={} kind={kind:x} {subject:?} budget={budget}",
+                                setup.user
+                            );
+                            let backend = JitBackend::new();
+                            let handle = backend.tier_up_handle();
+                            let pair = with_exception_delivery(ExceptionDelivery::InGuest, || {
+                                [
+                                    machine(backend, model, &code, subject, setup, 5),
+                                    machine(
+                                        JitBackend::new(),
+                                        model,
+                                        &code,
+                                        Subject::Mode(MachineJitMode::Off),
+                                        setup,
+                                        5,
+                                    ),
+                                ]
+                            });
+                            let mut vcpus = Vec::new();
+                            let vms: Vec<Vm> = pair
+                                .into_iter()
+                                .map(|(vm, mut first)| {
+                                    vm.write_bytes(0x6000, &[0x11; 64]).unwrap();
+                                    vm.write_bytes(NOT_PRESENT - 16, &[0x11; 16]).unwrap();
+                                    vm.write_bytes(HANDLER, &[0xeb, 0xfe]).unwrap(); // JMP $
+                                                                                     // A 32-bit interrupt gate to the handler (SDM Vol 3A §6.11).
+                                    let selector = first.cpu.cs as u64;
+                                    let gate = (HANDLER & 0xffff)
+                                        | selector << 16
+                                        | 0x8e << 40
+                                        | (HANDLER >> 16) << 48;
+                                    vm.write_bytes(IDT + 14 * 8, &gate.to_le_bytes()).unwrap();
+                                    first.cpu.legacy.idtr.base = IDT as u32;
+                                    first.cpu.legacy.idtr.limit = 0x7ff;
+                                    if code_bits == 16 {
+                                        first.cpu.legacy.segments[SegmentId::Cs as usize]
+                                            .attributes &= !0x4000;
+                                    }
+                                    let mut second = vm.new_vcpu();
+                                    second.cpu = first.cpu.clone();
+                                    // The first vCPU's strings end before the
+                                    // not-present page; the second's reach it once.
+                                    first.cpu.gpr[3] = 4;
+                                    first.cpu.gpr[5] = 50;
+                                    second.cpu.gpr[3] = 20;
+                                    second.cpu.gpr[5] = 1;
+                                    vcpus.push((first, second));
+                                    vm
+                                })
+                                .collect();
+                            let (mut s0, mut s1) = vcpus.remove(0);
+                            let (mut r0, mut r1) = vcpus.remove(0);
+                            let (svm, rvm) = (&vms[0], &vms[1]);
+                            // Warm and publish the units, then fill the links.
+                            let start = s0.cpu.clone();
+                            for pass in 0..2 {
+                                if pass == 1 {
+                                    handle.wait_idle();
+                                    s0.cpu = start.clone();
+                                    r0.cpu = start.clone();
+                                }
+                                let sr = s0.run_steps(svm, 2_000, StepOptions::default()).unwrap();
+                                let rr = r0.run_steps(rvm, 2_000, StepOptions::default()).unwrap();
+                                assert_eq!(s0.cpu.rip, end, "{what}: {sr:?}");
+                                assert_eq!(format!("{sr:?}"), format!("{rr:?}"), "{what}");
+                                same(&s0, &r0, &what);
+                            }
+                            for call in 0..40 {
+                                let at = format!("{what} call {call}");
+                                let sr = s1.run_steps(svm, budget, StepOptions::default()).unwrap();
+                                let rr = r1.run_steps(rvm, budget, StepOptions::default()).unwrap();
+                                assert_eq!(format!("{sr:?}"), format!("{rr:?}"), "{at}");
+                                same(&s1, &r1, &at);
+                                same_memory(svm, rvm, &SPANS, &at);
+                            }
+                            assert_eq!(s1.cpu.rip, HANDLER, "{what}: the fault was delivered");
+                            if subject == Subject::Mode(MachineJitMode::Forced) {
+                                let c = s1.machine_jit_counters_for_test();
+                                assert!(c.string_chains > 0 || c.chained > 0, "{what}: {c:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
