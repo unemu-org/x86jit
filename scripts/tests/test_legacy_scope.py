@@ -111,6 +111,10 @@ REVIEWED_ENTRY_POINTS = {
     "x86jit-core/src/vm/device/tests.rs": {"model::CpuModel"},
     # Machine-only Exit/completion census across catalogue families.
     "x86jit-core/src/vm/legacy/exit_census.rs": {"model::CpuModel"},
+    # The unit tests of vm/legacy.rs (moved out of its inline modules): Machine
+    # witnesses select catalogue models and build task-switch fixtures.
+    "x86jit-core/src/vm/legacy/tests.rs": {"interp::legacy::tasks", "model::CpuModel"},
+    "x86jit-core/src/vm/legacy/virtual8086_key_tests.rs": {"model::CpuModel"},
     # The cfg(test) paged-link lifetime witness creates a Machine vCPU.
     # Far-op classification requires a segmented Machine legacy_context.
     "x86jit-core/src/vm/legacy/links.rs": {
