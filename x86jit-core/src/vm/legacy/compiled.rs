@@ -852,6 +852,14 @@ enum Admission {
     Checked,
 }
 
+// The answer reads the block's IR alone, which the slot's address names
+// while the block lives: no clock (xj-zw2.5).
+impl crate::vm::invalidation::Assumes for Admission {
+    const ASSUMES: crate::vm::invalidation::ClockSet = crate::vm::invalidation::ClockSet::EMPTY;
+}
+pub(in crate::vm) const ADMISSION_MEMO_ASSUMES: crate::vm::invalidation::ClockSet =
+    <Admission as crate::vm::invalidation::Assumes>::ASSUMES;
+
 /// A block's compiled entry as this vCPU caches it: the slot a proof or a
 /// link reaches through the block it returns (decision-30 §2, §6).
 // Optimization row: memo entry.
@@ -1332,7 +1340,13 @@ impl State {
         };
         // The slot's weak reference keeps its block's address from being
         // reused, and a shared block is immutable.
-        slot.admission == admission && std::ptr::eq(slot.ir.as_ptr(), Arc::as_ptr(ir))
+        let admitted =
+            slot.admission == admission && std::ptr::eq(slot.ir.as_ptr(), Arc::as_ptr(ir));
+        #[cfg(any(test, feature = "test-hooks"))]
+        if admitted {
+            crate::vm::invalidation::kept(crate::vm::invalidation::Dependent::AdmissionMemo);
+        }
+        admitted
     }
 }
 

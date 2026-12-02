@@ -2798,7 +2798,7 @@ impl Vcpu {
             self.cpu.legacy.a20_enabled = u8::from(enabled);
             // A device handler sets the line inside a run (xj-to9.59).
             if let Some(execution) = &mut self.legacy_execution {
-                execution.a20_changed();
+                execution.on(invalidation::Event::A20);
             }
         }
     }
@@ -2839,7 +2839,10 @@ impl Vcpu {
                 .and_then(|e| e.pending_a20_enabled.take())
             {
                 self.cpu.legacy.a20_enabled = u8::from(enabled);
-                self.legacy_execution.as_mut().unwrap().a20_changed();
+                self.legacy_execution
+                    .as_mut()
+                    .unwrap()
+                    .on(invalidation::Event::A20);
             }
         }
     }

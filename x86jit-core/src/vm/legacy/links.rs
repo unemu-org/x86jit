@@ -72,6 +72,18 @@ struct Link {
     pages: Option<Arc<[(u32, u64)]>>,
 }
 
+// A link holds while its run, source generation, selection and proof-map
+// version do (`follow_link`); a paged link's code pages stand in for the TLB
+// generation, whose advance only makes them translate again (xj-zw2.5).
+impl crate::vm::invalidation::Assumes for Link {
+    const ASSUMES: crate::vm::invalidation::ClockSet = {
+        use crate::vm::invalidation::Clock::{ProofMap, Run, Selection, Source};
+        crate::vm::invalidation::ClockSet::of(&[Source, ProofMap, Selection, Run])
+    };
+}
+pub(in crate::vm) const SUCCESSOR_LINKS_ASSUMES: crate::vm::invalidation::ClockSet =
+    <Link as crate::vm::invalidation::Assumes>::ASSUMES;
+
 // Optimization row: successor links.
 #[derive(Default)]
 pub(super) struct Links {
@@ -83,8 +95,9 @@ pub(super) struct Links {
     // last miss that made no link.
     seen: [(u64, u64, u64); SLOTS],
     run: u64,
-    // Whether the protected proof maps may be linked: no fetch policy.
-    protected: bool,
+    // Whether the protected proof maps may be linked: no fetch policy. Set
+    // at each run's entry, before `on(Event::RunBoundary)`.
+    pub(super) protected: bool,
     // The consultation whose full lookup this turn may link.
     pending: Option<Miss>,
     #[cfg(test)]
@@ -123,22 +136,76 @@ impl Links {
             &mut self.slots[index]
         }
     }
-    /// A new run: no earlier link matches its tag.
-    pub(super) fn begin_run(&mut self, protected: bool) {
-        if !self.paged_live.is_empty() {
-            self.release_paged();
+    /// The run clock's invalidation entry point (xj-zw2.5,
+    /// `vm::invalidation`): a new run, whose tag no earlier link matches, or
+    /// a reset that drops every link. Every event has an arm; only the arms
+    /// of events whose clocks include `Clock::Run` advance the run serial,
+    /// which debug builds check. A link compares every other clock where it
+    /// is followed (`follow_link`); the identity restarts that make the
+    /// unpaged links unreachable drop them where they restart
+    /// (`invalidate_translations`, `enter_context`). With a constant event
+    /// `on` folds to the call of its arm.
+    #[inline(always)]
+    pub(super) fn on(&mut self, event: crate::vm::invalidation::Event) {
+        use crate::vm::invalidation::Event;
+        #[cfg(debug_assertions)]
+        let before = self.run;
+        match event {
+            Event::RunBoundary => {
+                if !self.paged_live.is_empty() {
+                    self.release_paged();
+                }
+                self.run += 1;
+            }
+            Event::Restore => self.clear(),
+            // Compared where a link is followed: the source generation, the
+            // selection serial and identity, the proof-map version, and a
+            // paged link's pages.
+            Event::CodeStore
+            | Event::HostWrite
+            | Event::Promotion
+            | Event::Map
+            | Event::Unmap
+            | Event::Cr3Load
+            | Event::Invlpg { .. }
+            | Event::PagingControl
+            | Event::Selection
+            | Event::A20
+            | Event::ProofEviction => {}
+            // No input of a link: a live field reads its bytes when it runs,
+            // and a link holds an interpreted block, no unit.
+            Event::LivePatch
+            | Event::Demotion
+            | Event::UnitPublish
+            | Event::UnitSuspend
+            | Event::UnitRevive
+            | Event::UnitRetire => {}
         }
-        self.run += 1;
-        self.protected = protected;
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            crate::vm::invalidation::clocks(event).has(crate::vm::invalidation::Clock::Run)
+                || self.run == before,
+            "{event:?} advanced the run clock its table entry omits"
+        );
     }
     /// Earlier runs cannot follow these links. Release their IR before proof
     /// eviction can mistake those references for active users.
     #[cold]
     #[inline(never)]
     fn release_paged(&mut self) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        crate::vm::invalidation::refused(
+            crate::vm::invalidation::Dependent::SuccessorLinks,
+            self.paged_live.len() as u64,
+        );
         for index in self.paged_live.drain(..) {
             self.paged[index] = None;
         }
+    }
+    /// Test-only: the links held now.
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn held(&self) -> u64 {
+        self.slots.iter().chain(self.paged.iter()).flatten().count() as u64
     }
     /// A compiled data reload retained its class and identity. The next
     /// target's segment assumptions still hold; normal entry checks retain
@@ -159,6 +226,11 @@ impl Links {
     }
 
     pub(super) fn invalidate_unpaged(&mut self) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        crate::vm::invalidation::refused(
+            crate::vm::invalidation::Dependent::SuccessorLinks,
+            self.slots.iter().flatten().count() as u64,
+        );
         self.slots.iter_mut().for_each(|slot| *slot = None);
         #[cfg(test)]
         {
@@ -172,6 +244,11 @@ impl Links {
     pub(super) fn drop_path(&mut self, path: LinkPath) {
         for slot in self.slots.iter_mut().chain(self.paged.iter_mut()) {
             if slot.as_ref().is_some_and(|link| link.path == path) {
+                #[cfg(any(test, feature = "test-hooks"))]
+                crate::vm::invalidation::refused(
+                    crate::vm::invalidation::Dependent::SuccessorLinks,
+                    1,
+                );
                 *slot = None;
             }
         }
@@ -212,6 +289,11 @@ impl Links {
     #[cold]
     #[inline(never)]
     pub(super) fn clear(&mut self) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        crate::vm::invalidation::refused(
+            crate::vm::invalidation::Dependent::SuccessorLinks,
+            self.held(),
+        );
         self.paged_live.clear();
         self.slots
             .iter_mut()
@@ -378,6 +460,10 @@ impl Execution {
         cpu: &CpuState,
         lookup: Lookup,
     ) -> Result<(Arc<IrBlock>, BlockWalk), bool> {
+        #[cfg(feature = "test-hooks")]
+        if self.event_at.is_some_and(|(rip, ..)| rip == cpu.rip) {
+            self.fire_event_at(vm);
+        }
         let Some(path) = self.link_path(&lookup) else {
             return Err(false);
         };
@@ -389,6 +475,18 @@ impl Execution {
         let identity = self.link_identity(path, cpu);
         let run = self.links.run;
         let index = slot(cpu.rip);
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(link) = &self.links.slots[index] {
+            if link.rip == cpu.rip
+                && link.path == path
+                && (link.run != run || link.generation != generation || link.identity != identity)
+            {
+                crate::vm::invalidation::refused(
+                    crate::vm::invalidation::Dependent::SuccessorLinks,
+                    1,
+                );
+            }
+        }
         let Some(link) = self.links.slots[index].as_mut().filter(|link| {
             link.rip == cpu.rip
                 && link.physical == lookup.physical
@@ -431,6 +529,8 @@ impl Execution {
         link.used = true;
         let found = (Arc::clone(&link.ir), link.walk);
         probe!(LINKS);
+        #[cfg(any(test, feature = "test-hooks"))]
+        crate::vm::invalidation::kept(crate::vm::invalidation::Dependent::SuccessorLinks);
         #[cfg(test)]
         {
             self.links.followed += 1;
@@ -449,8 +549,26 @@ impl Execution {
         debug_assert_eq!(self.link_path(&lookup), Some(LinkPath::Paged));
         let path = LinkPath::Paged;
         let index = paged_slot(cpu.rip);
+        // Test-only: the link of this IP was found stale on a clock it
+        // assumes, and is checked again or dropped (its pages stand in for
+        // the TLB generation).
+        #[cfg(any(test, feature = "test-hooks"))]
+        let mut stale = false;
         if let Some(link) = self.links.paged.get_mut(index).and_then(Option::as_mut) {
             let state = self.paging.as_mut().unwrap();
+            #[cfg(any(test, feature = "test-hooks"))]
+            if link.rip == cpu.rip
+                && (link.run != self.links.run
+                    || link.selection != self.recent.selection
+                    || link.generation != vm.cache.proof_generation()
+                    || link.identity[1] != state.version())
+            {
+                stale = true;
+                crate::vm::invalidation::refused(
+                    crate::vm::invalidation::Dependent::SuccessorLinks,
+                    1,
+                );
+            }
             // A selection serial covers every stamped input. Neither the
             // source map nor a fetched translation moved: reconciliation
             // would leave this identity and proof unchanged.
@@ -473,6 +591,8 @@ impl Execution {
                 state.transaction = None;
                 state.linked(&found.0);
                 probe!(LINKS);
+                #[cfg(any(test, feature = "test-hooks"))]
+                crate::vm::invalidation::kept(crate::vm::invalidation::Dependent::SuccessorLinks);
                 #[cfg(test)]
                 {
                     self.links.followed += 1;
@@ -567,6 +687,10 @@ impl Execution {
             state.linked(&found.0);
         }
         probe!(LINKS);
+        #[cfg(any(test, feature = "test-hooks"))]
+        if !stale {
+            crate::vm::invalidation::kept(crate::vm::invalidation::Dependent::SuccessorLinks);
+        }
         #[cfg(test)]
         {
             self.links.followed += 1;

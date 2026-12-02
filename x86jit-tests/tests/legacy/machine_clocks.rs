@@ -1,6 +1,7 @@
-//! xj-zw2.5: the invalidation matrix of the paging TLB's, the code
-//! lifetime's and the source clock's dependents, one test per (event,
-//! dependent) of `x86jit_core::vm::invalidation`.
+//! xj-zw2.5: the invalidation matrix of the converted owners' dependents
+//! (the paging TLB, the code lifetime, the source clock, the per-vCPU
+//! selection, links and proof maps), one test per (event, dependent) of
+//! `x86jit_core::vm::invalidation`.
 //!
 //! Each cell runs a paged Intel486 program twice over its loop on two
 //! machines: the subject with every cache on (compiled with
@@ -25,10 +26,18 @@
 //! refused at least one entry of the dependent during the second pass, or,
 //! where the event refuses the entries' key first (`key_first`), at least one
 //! key; elsewhere it must have refused none and used at least one as kept.
-use super::machine_j1_lockstep::{asm, machine, same, same_memory, Subject, PAGE_TABLE, ROM};
+//!
+//! The run's own dependents (the selection stamps, the lane slots, the
+//! successor links) take their events inside one run instead (`cell_in_run`):
+//! a run boundary refuses every link, so an event between runs would show
+//! nothing of its own. The admission memo's cells run with a Segmented paged
+//! class, whose admission the memo keeps.
+use super::machine_j1_lockstep::{asm, live, machine, same, same_memory, Subject, PAGE_TABLE, ROM};
 use super::machine_j34_paged::PAGED;
 use iced_x86::code_asm::*;
-use x86jit_core::vm::invalidation::{clocks, reached_for_test, Clock, Dependent, Event, EVENTS};
+use x86jit_core::vm::invalidation::{
+    clocks, reached_at_mark_for_test, reached_for_test, Clock, Dependent, Event, EVENTS,
+};
 use x86jit_core::{
     CpuModel, Exit, MachineJitMode, Prot, RegionKind, StepOptions, StepStop, Vcpu, Vm,
 };
@@ -196,8 +205,10 @@ fn pte(page: u32) -> u64 {
 
 /// One machine of the pair: the regions above ROM split so that one page can
 /// be mapped and one unmapped, the callee, the code-store target and both
-/// frames of each moved page.
-fn build(code: &[u8], mode: MachineJitMode) -> (Vm, Vcpu) {
+/// frames of each moved page. `segmented` moves ES's base off zero, which no
+/// instruction reads: the paged class is then Segmented, whose admission
+/// the memo keeps (`compiled.rs`, `segmented_admitted`), not Flat32.
+fn build(code: &[u8], mode: MachineJitMode, segmented: bool) -> (Vm, Vcpu) {
     let (mut vm, mut cpu) = machine(
         JitBackend::new(),
         CpuModel::I80486Dx,
@@ -209,6 +220,9 @@ fn build(code: &[u8], mode: MachineJitMode) -> (Vm, Vcpu) {
     // The Intel486 keeps CR0.ET set (Intel486 PRM §4.1.3 p. 4-6), as every
     // MOV to CR0 leaves it: a CR0 round trip then restores the same value.
     cpu.cpu.legacy.cr0 |= 0x10;
+    if segmented {
+        cpu.cpu.legacy.segments[2].base = 0x1000;
+    }
     let ram = ROM + 0x1000;
     vm.unmap(ram, (0x120000 - ram) as usize).unwrap();
     vm.map(ram, (SPARE - ram) as usize, Prot::RWX, RegionKind::Ram)
@@ -248,13 +262,18 @@ fn run(vm: &Vm, cpu: &mut Vcpu, what: &str) -> bool {
 fn cell(event: Event, dependent: Dependent) {
     let what = format!("{event:?} x {dependent:?}");
     let code = program(&*stub(event, dependent));
-    let mode = if dependent == Dependent::CompiledView || lifetime(dependent) {
+    let compiled = matches!(
+        dependent,
+        Dependent::CompiledView | Dependent::AdmissionMemo
+    );
+    let mode = if compiled || lifetime(dependent) {
         MachineJitMode::Forced
     } else {
         MachineJitMode::Off
     };
-    let (mut avm, mut a) = build(&code, mode);
-    let (mut bvm, mut b) = build(&code, MachineJitMode::Off);
+    let segmented = dependent == Dependent::AdmissionMemo;
+    let (mut avm, mut a) = build(&code, mode, segmented);
+    let (mut bvm, mut b) = build(&code, MachineJitMode::Off, segmented);
     bvm.set_reference_mode_for_test(true);
     b.set_complete_paged_identity_for_test(true);
     // The operand view records the mapping it was filled under at its second
@@ -299,6 +318,75 @@ fn cell(event: Event, dependent: Dependent) {
     }
 }
 
+/// Whether `event` can be fired inside a run: all but a mapping change,
+/// which needs the VM exclusively, and the run boundary itself.
+fn in_run(event: Event) -> bool {
+    !matches!(event, Event::Map | Event::Unmap | Event::RunBoundary)
+}
+
+/// A cell of a dependent of the run (the selection, the links, the lane
+/// slots): every run's entry advances the selection and run clocks, so its
+/// event fires inside the run, at the successor-link consultation of the
+/// pass boundary, which a two-byte NOP takes instead of the port read
+/// (`Vcpu::event_at_for_test`): a guest event from the instructions after
+/// it, another one at the converted owners. The reference, without links,
+/// gets the guest's event only, which no owner event changes the result
+/// of; the TLBs are not compared. The second pass's links, joined in the
+/// same run as the first's, are reached after the event.
+fn cell_in_run(event: Event, dependent: Dependent) {
+    let what = format!("{event:?} x {dependent:?} in a run");
+    let mut code = program(&*stub(event, dependent));
+    let at = code
+        .windows(2)
+        .position(|w| w == [0xe4, MARKER])
+        .expect("the port read");
+    code[at..at + 2].copy_from_slice(&[0x66, 0x90]);
+    let (avm, mut a) = build(&code, MachineJitMode::Off, false);
+    let (mut bvm, mut b) = build(&code, MachineJitMode::Off, false);
+    bvm.set_reference_mode_for_test(true);
+    b.set_complete_paged_identity_for_test(true);
+    for (vm, cpu) in [(&avm, &mut a), (&bvm, &mut b)] {
+        cpu.run_steps(vm, 8, StepOptions::default()).unwrap();
+    }
+    let guest = matches!(
+        event,
+        Event::CodeStore
+            | Event::Cr3Load
+            | Event::Invlpg { .. }
+            | Event::PagingControl
+            | Event::Selection
+    );
+    a.event_at_for_test(
+        0x1000 + at as u64,
+        (!guest).then_some(event),
+        STORE_TARGET,
+        STORE_TARGET + 1,
+    );
+    assert!(!run(&avm, &mut a, &what));
+    let before = reached_at_mark_for_test(dependent).expect("the event fired");
+    let after = reached_for_test(dependent);
+    assert!(!run(&bvm, &mut b, &what));
+    assert_eq!(live(&a.cpu), live(&b.cpu), "{what}");
+    assert_eq!(a.retired_instructions(), b.retired_instructions(), "{what}");
+    same_memory(&avm, &bvm, &SPANS, &what);
+    let (refused, kept) = (after.refused - before.refused, after.kept - before.kept);
+    if clocks(event).intersects(dependent.assumes()) {
+        assert!(refused > 0, "{what}: no stale entry refused");
+    } else {
+        assert_eq!(refused, 0, "{what}: an entry refused");
+        assert!(kept > 0, "{what}: no entry used");
+    }
+}
+
+/// A cell of a dependent of the run: inside the run where the event can be.
+fn run_cell(event: Event, dependent: Dependent) {
+    if in_run(event) {
+        cell_in_run(event, dependent);
+    } else {
+        cell(event, dependent);
+    }
+}
+
 /// Calls `$cells!($dependent; name event, ...)` with one row per event, in
 /// `EVENTS` order.
 macro_rules! for_each_event {
@@ -333,6 +421,17 @@ macro_rules! cells {
             #[test]
             fn $name() {
                 super::cell($event, $dependent);
+            }
+        )*
+    };
+}
+
+macro_rules! run_cells {
+    ($dependent:expr; $($name:ident $event:expr,)*) => {
+        $(
+            #[test]
+            fn $name() {
+                super::run_cell($event, $dependent);
             }
         )*
     };
@@ -384,6 +483,26 @@ mod proof_bytes {
     for_each_event!(cells!(Dependent::ProofBytes));
 }
 
+mod selection_stamps {
+    use x86jit_core::vm::invalidation::{Dependent, Event};
+    for_each_event!(run_cells!(Dependent::SelectionStamps));
+}
+
+mod lane_slots {
+    use x86jit_core::vm::invalidation::{Dependent, Event};
+    for_each_event!(run_cells!(Dependent::LaneSlots));
+}
+
+mod successor_links {
+    use x86jit_core::vm::invalidation::{Dependent, Event};
+    for_each_event!(run_cells!(Dependent::SuccessorLinks));
+}
+
+mod admission_memo {
+    use x86jit_core::vm::invalidation::{Dependent, Event};
+    for_each_event!(cells!(Dependent::AdmissionMemo));
+}
+
 #[test]
 fn every_dependent_has_a_column() {
     assert_eq!(
@@ -396,6 +515,10 @@ fn every_dependent_has_a_column() {
             Dependent::Ring,
             Dependent::MemoEntry,
             Dependent::ProofBytes,
+            Dependent::SelectionStamps,
+            Dependent::LaneSlots,
+            Dependent::SuccessorLinks,
+            Dependent::AdmissionMemo,
         ]
     );
 }

@@ -56,14 +56,17 @@ def resolve_clocks(expr, text, depth=0):
         raise ValueError(f"unresolved ASSUMES chain at {expr!r}")
     expr = " ".join(expr.split())
     if "ClockSet::of" in expr:
-        return set(re.findall(r"Clock::(\w+)", expr))
+        listed = re.search(r"ClockSet::of\(\s*&\[(.*?)\]\s*\)", expr, re.S)
+        if listed is None:
+            raise ValueError(f"unparsed ClockSet::of in {expr!r}")
+        return {name.split("::")[-1].strip() for name in listed.group(1).split(",") if name.strip()}
     if "ClockSet::EMPTY" in expr:
         return set()
     impl = re.match(r"<\s*(?:[\w:]+::)?(\w+)(?:<[^>]*>)?\s+as\s+[\w:]*Assumes\s*>::ASSUMES$", expr) or \
         re.match(r"(?:[\w:]+::)?(\w+)::ASSUMES$", expr)
     if impl:
         found = re.search(
-            r"impl[^{;]*\bAssumes for %s(?:<[^>]*>)?\s*\{\s*const ASSUMES:[^=]*=(.*?);" % impl.group(1),
+            r"impl[^{;]*\bAssumes for %s(?:<[^>]*>)?\s*\{\s*const ASSUMES:[^=]*=(.*?);\s*\}" % impl.group(1),
             text, re.S)
         if not found:
             raise ValueError(f"no Assumes impl for {impl.group(1)}")
@@ -293,7 +296,7 @@ class OptimizationTableCatches(unittest.TestCase):
             "Witness", "`x86jit-tests/tests/legacy/machine_clocks.rs::proof_pages::no_such_event`"))
 
     def test_a_dependent_without_a_column(self):
-        self.assertIn("no `Dependent` variant", self.broken("Matrix", "Dependent::LaneSlots"))
+        self.assertIn("no `Dependent` variant", self.broken("Matrix", "Dependent::NoSuchDependent"))
 
     def test_a_missing_marker(self):
         self.assertIn("markers", self.broken("Name", "no such row"))

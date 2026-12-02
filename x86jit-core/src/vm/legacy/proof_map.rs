@@ -462,6 +462,47 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         self.version
     }
 
+    /// The proof-map clock's invalidation entry point (xj-zw2.5,
+    /// `vm::invalidation`): every event has an arm, and only the arms of
+    /// events whose clocks include `Clock::ProofMap` advance the version,
+    /// which debug builds check. Its other advances are per proof, where a
+    /// proof is dropped or replaced (`remove_because`, written bytes at
+    /// `reconcile`), or the map's owner drops every proof for its event
+    /// (`clear`, `reset`: a mapping change, a restore). With a constant
+    /// event `on` folds to the one add of its arm.
+    #[inline(always)]
+    pub(super) fn on(&mut self, event: crate::vm::invalidation::Event) {
+        use crate::vm::invalidation::Event;
+        let before = self.version;
+        match event {
+            // One proof leaves to keep the map within its bound (`evict`).
+            Event::ProofEviction => self.version = self.version.wrapping_add(1),
+            // Bytes: `reconcile` drops the proofs the writes overlap, each
+            // advancing the version.
+            Event::CodeStore
+            | Event::HostWrite
+            | Event::LivePatch
+            | Event::Promotion
+            | Event::Demotion => {}
+            // The owner's: `clear` or `reset` (`paging::State::invalidate`,
+            // `reconcile`'s mapping identity; a translation flush replaces
+            // the unpaged map).
+            Event::Map | Event::Unmap | Event::Restore | Event::Cr3Load => {}
+            // Keys and pages name these; a proof keeps its registration.
+            Event::Invlpg { .. }
+            | Event::PagingControl
+            | Event::Selection
+            | Event::A20
+            | Event::RunBoundary => {}
+            Event::UnitPublish | Event::UnitSuspend | Event::UnitRevive | Event::UnitRetire => {}
+        }
+        debug_assert!(
+            crate::vm::invalidation::clocks(event).has(crate::vm::invalidation::Clock::ProofMap)
+                || self.version == before,
+            "{event:?} advanced the proof-map clock its table entry omits"
+        );
+    }
+
     /// The sum of the proofs' weights.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn weight(&self) -> usize {
@@ -820,7 +861,7 @@ impl<K: ProofKey, V> ProofMap<K, V> {
                     sweep[1] += 1;
                     sweep[2] += u64::from(fallback);
                 }
-                self.version = self.version.wrapping_add(1);
+                self.on(crate::vm::invalidation::Event::ProofEviction);
                 self.release_entry(key, entry, why, None);
             }
             if left <= count && heavy <= target {

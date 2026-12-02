@@ -17,7 +17,10 @@ pub(super) use paging::PROOF_PAGES_ASSUMES;
 
 mod compiled;
 pub(crate) use compiled::compiled_string_state;
+pub(super) use compiled::ADMISSION_MEMO_ASSUMES;
 pub(super) use compiled::MEMO_ENTRY_ASSUMES;
+pub(super) use links::SUCCESSOR_LINKS_ASSUMES;
+pub(super) use paging::LANE_SLOTS_ASSUMES;
 pub(super) use proof_map::PROOF_BYTES_ASSUMES;
 
 #[cfg(feature = "test-hooks")]
@@ -732,6 +735,16 @@ struct Recent {
     complete: Option<(u64, u64)>,
 }
 
+// The identity a selection made holds while the selection serial does
+// (`complete`, and `paging::State::synced` beside it); a CR3 load or a
+// rollover restarts the identities (xj-zw2.5).
+impl crate::vm::invalidation::Assumes for Recent {
+    const ASSUMES: crate::vm::invalidation::ClockSet =
+        crate::vm::invalidation::ClockSet::of(&[crate::vm::invalidation::Clock::Selection]);
+}
+pub(super) const SELECTION_STAMPS_ASSUMES: crate::vm::invalidation::ClockSet =
+    <Recent as crate::vm::invalidation::Assumes>::ASSUMES;
+
 /// One of the last few retained identities (`Execution::recent`).
 #[derive(Clone, Copy)]
 struct RecentContext {
@@ -1394,6 +1407,10 @@ pub(super) struct Execution {
     // `contexts`; its epoch returns to the LRU when it leaves this list.
     // Boxed, off the dispatcher's hot fields.
     recent: Box<Recent>,
+    // Test-only: an event to fire at a link consultation of this IP, inside
+    // a run, with the bytes it wrote (`Vcpu::event_at_for_test`).
+    #[cfg(feature = "test-hooks")]
+    event_at: Option<(u64, Option<crate::vm::invalidation::Event>, u64, u64)>,
 }
 impl Execution {
     pub(super) fn operand_view_address(&mut self) -> usize {
@@ -1463,6 +1480,38 @@ impl Execution {
             flat32: flat32::State::default(),
             links: Box::default(),
             machine_jit: Box::default(),
+            #[cfg(feature = "test-hooks")]
+            event_at: None,
+        }
+    }
+    /// Test-only: deliver `event` to this vCPU's converted invalidation
+    /// owners alone (the paging TLB, the code lifetime of its compiled
+    /// runs, the selection and links, the proof maps), not to the state
+    /// around them.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn deliver_for_test(&mut self, event: crate::vm::invalidation::Event) {
+        if let Some(state) = self.paging.as_mut() {
+            state.tlb.get_mut().on(event);
+            state.proof_map_on_for_test(event);
+        }
+        self.flat32.proof_map_on_for_test(event);
+        if let Some(lifetime) = self.machine_jit.lifetime_for_test() {
+            lifetime.on(event);
+        }
+        self.on(event);
+    }
+    /// Test-only: the event of `event_at`, at its link consultation: the
+    /// counts are marked first (`invalidation::mark`).
+    #[cfg(feature = "test-hooks")]
+    #[cold]
+    pub(super) fn fire_event_at(&mut self, vm: &Vm) {
+        let Some((_, event, lo, hi)) = self.event_at.take() else {
+            return;
+        };
+        crate::vm::invalidation::mark(true);
+        if let Some(event) = event {
+            vm.deliver_event_for_test(event, lo, hi);
+            self.deliver_for_test(event);
         }
     }
     // Whether deliveries copy the registers they begin with for the delivery
@@ -1490,7 +1539,6 @@ impl Execution {
         if let Some(state) = self.machine_jit.compiling.as_deref_mut() {
             state.clear_direct_images();
         }
-        self.links.clear();
         self.smc_pages.clear();
         self.smc_dropped.clear();
         self.drain_dropped = false;
@@ -1498,10 +1546,9 @@ impl Execution {
         self.retained20.clear();
         self.last_direct_fetch = None;
         self.stall_count = 0;
-        self.context_dirty();
-        self.forget_paged_selection();
+        self.on(crate::vm::invalidation::Event::Restore);
         if let Some(paging) = &mut self.paging {
-            paging.reset();
+            paging.end_transactions();
         }
     }
     /// A code drop drained while `page` held the last Direct fetch or the
@@ -1661,11 +1708,82 @@ impl Execution {
     #[cold]
     #[inline(never)]
     pub(super) fn invalidate_paging(&mut self) {
-        self.context_dirty();
-        self.links.drop_path(links::LinkPath::Paged);
-        if let Some(paging) = &mut self.paging {
-            paging.invalidate(crate::vm::invalidation::Event::Restore);
+        self.on(crate::vm::invalidation::Event::Restore);
+    }
+    /// The execution state's invalidation entry point (xj-zw2.5,
+    /// `vm::invalidation`): what `event` does to the dispatcher's selection
+    /// (clock X: the selection serial, the context epoch and the identities
+    /// they select), then to the successor links (`Links::on`, clock R).
+    /// Every event has an arm; only the arms of events whose clocks include
+    /// `Clock::Selection` move the serial, the epoch or the identity
+    /// counter, which debug builds check. The selection's own steps
+    /// (`sync_class`, `reselect_recent`, the retained loads) move the serial
+    /// and the epoch where they select, and an epoch rollover restarts the
+    /// identities (`advance_epoch`): none of them is an event. The proof
+    /// maps advance their versions themselves (`ProofMap::on`). With a
+    /// constant event `on` folds to the calls of its arm.
+    #[inline(always)]
+    pub(super) fn on(&mut self, event: crate::vm::invalidation::Event) {
+        use crate::vm::invalidation::Event;
+        #[cfg(debug_assertions)]
+        let before = (
+            self.recent.selection,
+            self.context_epoch,
+            self.next_context_id,
+        );
+        match event {
+            // A stamped input written outside a block walk, or one a walk
+            // reported (`Outcome::context_changed`): the reselection
+            // compares the stamp again.
+            Event::Selection | Event::PagingControl => self.context_dirty(),
+            // Decision-18 §3: a CR3 load, equal values included, restarts
+            // every identity; the paged TLB flushed where it executed.
+            Event::Cr3Load => self.invalidate_translations(),
+            // The selection names the effective line, and no reselection
+            // follows (a device handler, an interruption point).
+            Event::A20 => {
+                self.context_dirty();
+                self.forget_segment_classes();
+            }
+            // A reset, a restore or the embedder's invalidation: the paging
+            // state's identities, proofs and TLB go, and every link.
+            Event::Restore => {
+                self.context_dirty();
+                self.forget_paged_selection();
+                if let Some(paging) = &mut self.paging {
+                    paging.invalidate(Event::Restore);
+                }
+            }
+            // The paging state compares the mapping identity at its next
+            // reconcile (`paging::State::reconcile`), and the run's first
+            // selection is forced (`legacy_context_for_run`).
+            Event::Map | Event::Unmap | Event::RunBoundary => {}
+            // Bytes and translations: proofs and links compare the source
+            // and TLB generations where they are used.
+            Event::CodeStore
+            | Event::HostWrite
+            | Event::LivePatch
+            | Event::Promotion
+            | Event::Demotion
+            | Event::Invlpg { .. } => {}
+            // Compiled units and a proof map's own eviction select nothing.
+            Event::UnitPublish
+            | Event::UnitSuspend
+            | Event::UnitRevive
+            | Event::UnitRetire
+            | Event::ProofEviction => {}
         }
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            crate::vm::invalidation::clocks(event).has(crate::vm::invalidation::Clock::Selection)
+                || (
+                    self.recent.selection,
+                    self.context_epoch,
+                    self.next_context_id
+                ) == before,
+            "{event:?} advanced the selection clock its table entry omits"
+        );
+        self.links.on(event);
     }
     /// An ordinary turn under an unpaged Checked identity (xj-to9.103): its
     /// multi-instruction proof, lifted as Segmented's are (`resolve_flat32`).
@@ -3544,7 +3662,7 @@ impl Vcpu {
     fn reselect_after_handoff(&mut self, context: &mut MachineContext) -> Result<(), Exit> {
         let model = self.legacy_model.expect("legacy model");
         let execution = self.legacy_execution.as_mut().unwrap();
-        execution.context_dirty();
+        execution.on(crate::vm::invalidation::Event::Selection);
         if context.paging_enabled {
             execution.forget_segment_classes();
         }
@@ -4349,7 +4467,7 @@ impl Vcpu {
             // Restoring entry CPU inputs after delivery must also reselect
             // their namespace, even when the context epoch did not advance.
             execution.validated = None;
-            execution.context_dirty();
+            execution.on(crate::vm::invalidation::Event::Selection);
             // A later restore of the incoming image must not revive its validated context.
             execution.advance_epoch();
             execution.forget_segment_classes();
@@ -4784,11 +4902,9 @@ impl Vcpu {
         // step, after a completed block whose context did not change.
         let linking = KIND >= MACHINE_DISPATCH && !SINGLE && !links::off();
         if linking {
-            self.legacy_execution
-                .as_mut()
-                .unwrap()
-                .links
-                .begin_run(vm.mem.fetch_policy.is_none());
+            let execution = self.legacy_execution.as_mut().unwrap();
+            execution.links.protected = vm.mem.fetch_policy.is_none();
+            execution.on(crate::vm::invalidation::Event::RunBoundary);
         }
         let mut link_from = false;
         macro_rules! machine_exit {
@@ -5733,7 +5849,7 @@ impl Vcpu {
                             if outcome.translations_invalidated {
                                 #[cfg(feature = "test-hooks")]
                                 diag::note_context(diag::ContextNote::Invalidated);
-                                execution.invalidate_translations();
+                                execution.on(crate::vm::invalidation::Event::Cr3Load);
                             }
                             if self.cpu.legacy.cr0 & (1 << 31) != 0 {
                                 context = match self.reselect_paged_context() {

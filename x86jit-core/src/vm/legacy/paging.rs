@@ -202,6 +202,14 @@ struct LaneSlot {
     plan: Plan,
 }
 
+// A slot's table is its block's while the proof map's version holds: no
+// proof was dropped or replaced since, so the block's address names it
+// (xj-zw2.5).
+impl Assumes for LaneSlot {
+    const ASSUMES: ClockSet = ClockSet::of(&[Clock::ProofMap]);
+}
+pub(in crate::vm) const LANE_SLOTS_ASSUMES: ClockSet = LaneSlot::ASSUMES;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Plan {
     ordinary: bool,
@@ -260,6 +268,13 @@ fn remember_lanes(
     }
     let address = Arc::as_ptr(ir) as usize;
     let slot = &mut slots[lanes_slot(Arc::as_ptr(ir))];
+    #[cfg(any(test, feature = "test-hooks"))]
+    if slot
+        .as_ref()
+        .is_some_and(|slot| slot.ir == address && slot.version != version)
+    {
+        crate::vm::invalidation::refused(crate::vm::invalidation::Dependent::LaneSlots, 1);
+    }
     if !slot
         .as_ref()
         .is_some_and(|slot| slot.ir == address && slot.version == version)
@@ -309,8 +324,9 @@ impl State {
         self.blocks.version()
     }
 
-    pub(super) fn reset(&mut self) {
-        self.invalidate(Event::Restore);
+    /// A reset's remainder after `invalidate(Event::Restore)`: no operand
+    /// transaction, event transaction or port completion stays open.
+    pub(super) fn end_transactions(&mut self) {
         self.transaction = None;
         self.event_transaction = None;
         self.port_input = None;
@@ -367,6 +383,19 @@ impl State {
         &std::cell::RefCell<crate::interp::legacy::paging::Tlb>,
     ) {
         let version = self.blocks.version();
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(Some(slot)) = self.lane_slots.get(lanes_slot(Arc::as_ptr(ir))) {
+            if slot.ir == Arc::as_ptr(ir) as usize {
+                if slot.version == version {
+                    crate::vm::invalidation::kept(crate::vm::invalidation::Dependent::LaneSlots);
+                } else {
+                    crate::vm::invalidation::refused(
+                        crate::vm::invalidation::Dependent::LaneSlots,
+                        1,
+                    );
+                }
+            }
+        }
         let insns: &[Insn] = match self.lane_slots.get(lanes_slot(Arc::as_ptr(ir))) {
             Some(Some(slot))
                 if optimization_enabled(METADATA)
@@ -409,6 +438,12 @@ impl State {
         self.transaction.is_none() && self.event_transaction.is_none() && self.port_input.is_none()
     }
 
+    /// Test-only: [`super::proof_map::ProofMap::on`] of the paged proofs.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn proof_map_on_for_test(&mut self, event: Event) {
+        self.blocks.on(event);
+    }
+
     /// Drop every proof and identity, and flush the TLB for `event`: a
     /// mapping change or a restore (`Tlb::on`).
     pub(super) fn invalidate(&mut self, event: Event) {
@@ -419,11 +454,19 @@ impl State {
         );
         self.blocks.clear(why!(Paging));
         // Every slot names an older version now; drop the tables they keep.
+        #[cfg(feature = "test-hooks")]
+        {
+            use crate::vm::invalidation::{refused, Dependent};
+            refused(
+                Dependent::LaneSlots,
+                self.lane_slots.iter().flatten().count() as u64,
+            );
+        }
         self.lane_slots.clear();
         self.tlb.get_mut().on(event);
         self.generation = self.tlb.get_mut().generation;
         self.stamp = None;
-        self.synced = None;
+        self.forget_synced();
         self.contexts.clear();
         self.retired.clear();
         self.retired_by_use.clear();
@@ -473,6 +516,17 @@ impl State {
         // A write drops the proofs whose bus sources it overlaps.
         self.blocks.reconcile(&vm.cache);
         let serial = selection.map(|(serial, _)| (serial, class));
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let (Some(serial), Some(synced)) = (serial, self.synced) {
+            if serial.0 == synced.0 && self.stamp.is_some() {
+                crate::vm::invalidation::kept(crate::vm::invalidation::Dependent::SelectionStamps);
+            } else if serial.0 != synced.0 {
+                crate::vm::invalidation::refused(
+                    crate::vm::invalidation::Dependent::SelectionStamps,
+                    1,
+                );
+            }
+        }
         if serial.is_none() || self.synced != serial || self.stamp.is_none() || reference_on() {
             let complete = selection.and_then(|(_, id)| id);
             self.reconcile_identity(cpu, model, class, complete);
@@ -512,6 +566,8 @@ impl State {
         selection: (u64, Option<u64>),
     ) -> u64 {
         if self.synced == Some((selection.0, class)) {
+            #[cfg(any(test, feature = "test-hooks"))]
+            crate::vm::invalidation::kept(crate::vm::invalidation::Dependent::SelectionStamps);
             self.blocks.reconcile(&vm.cache);
         } else {
             self.reconcile(
@@ -808,6 +864,16 @@ impl State {
     pub(super) fn load_cr3(&mut self) {
         self.tlb.get_mut().on(Event::Cr3Load);
         self.generation = self.tlb.get_mut().generation;
+        self.forget_synced();
+    }
+
+    /// The identity compares its stamp again at its next reconcile.
+    fn forget_synced(&mut self) {
+        #[cfg(feature = "test-hooks")]
+        crate::vm::invalidation::refused(
+            crate::vm::invalidation::Dependent::SelectionStamps,
+            u64::from(self.synced.is_some()),
+        );
         self.synced = None;
     }
 
@@ -815,7 +881,7 @@ impl State {
     /// (`Execution::invalidate_translations`, after a CR3 load or an epoch
     /// rollover): none names a recent entry any more.
     pub(super) fn forget_dispatch_ids(&mut self) {
-        self.synced = None;
+        self.forget_synced();
         for entry in self.recent.iter_mut().flatten() {
             entry.complete = u64::MAX;
         }
@@ -2041,7 +2107,7 @@ impl Vcpu {
         });
         match &outcome {
             Ok(o) if !o.context_changed && !o.translations_invalidated => {}
-            Ok(_) => execution.context_dirty(),
+            Ok(_) => execution.on(Event::Selection),
             Err(_) => execution.paged_walk_failed(&self.cpu, self.legacy_model.unwrap()),
         }
         if let Some(saved) = execution.rep_flags.as_mut() {
@@ -2434,15 +2500,21 @@ impl Vcpu {
     #[doc(hidden)]
     #[cfg(feature = "test-hooks")]
     pub fn deliver_event_for_test(&mut self, event: Event) {
-        let Some(execution) = self.legacy_execution.as_mut() else {
-            return;
-        };
-        if let Some(state) = execution.paging.as_mut() {
-            state.tlb.get_mut().on(event);
+        if let Some(execution) = self.legacy_execution.as_mut() {
+            execution.deliver_for_test(event);
         }
-        if let Some(lifetime) = execution.machine_jit.lifetime_for_test() {
-            lifetime.on(event);
-        }
+    }
+
+    /// At the next successor-link consultation of `rip` in a run, mark the
+    /// invalidation counts (`invalidation::reached_at_mark_for_test`) and
+    /// deliver `event`, if any, as `Vm::deliver_event_for_test` with the
+    /// bytes `[lo, hi)` and `Self::deliver_event_for_test` do: an event
+    /// inside a run, between two blocks a link may join.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn event_at_for_test(&mut self, rip: u64, event: Option<Event>, lo: u64, hi: u64) {
+        crate::vm::invalidation::mark(false);
+        self.legacy_execution.as_mut().unwrap().event_at = Some((rip, event, lo, hi));
     }
 
     /// Internal TLB contents: slot, page, frame, PTE, rights, fetched.
@@ -2532,15 +2604,6 @@ impl Execution {
         self.forget_segment_classes();
     }
 
-    /// The A20 line changed under a selection whose identity names it, and
-    /// no reselection follows.
-    #[cold]
-    #[inline(never)]
-    pub(in crate::vm) fn a20_changed(&mut self) {
-        self.context_dirty();
-        self.forget_segment_classes();
-    }
-
     /// A paged walk or event delivery ended in an exit. Segment loads it
     /// completed first were observed but not reselected: the state the
     /// selection stands for may come back (a restore), or this one be run
@@ -2549,7 +2612,7 @@ impl Execution {
     #[cold]
     #[inline(never)]
     pub(super) fn paged_walk_failed(&mut self, cpu: &CpuState, model: LegacyCpuModel) {
-        self.context_dirty();
+        self.on(Event::Selection);
         self.forget_segment_classes();
         if self.validated_context(cpu, model).is_none() {
             self.validated = None;

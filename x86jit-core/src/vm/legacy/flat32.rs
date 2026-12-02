@@ -122,6 +122,12 @@ pub(super) struct State {
 }
 
 impl State {
+    /// Test-only: [`super::proof_map::ProofMap::on`] of the unpaged proofs.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn proof_map_on_for_test(&mut self, event: crate::vm::invalidation::Event) {
+        self.blocks.on(event);
+    }
+
     #[cold]
     pub(super) fn prepare_images(&mut self, vm: &Vm) {
         // A compiling run cannot capture bytes for IR decoded before it.

@@ -25,10 +25,14 @@
 //! Converted owners: the paging TLB (`interp::legacy::paging::Tlb::on`),
 //! whose clock is [`Clock::Tlb`], the code lifetime
 //! (`code_lifetime::MachineDropBatch::on`), whose clock is
-//! [`Clock::Lifetime`], and the translation cache
-//! (`cache::TranslationCache::on`), whose clock is [`Clock::Source`]. The
-//! other clocks are named here so the event table is complete; their owners
-//! still advance them by direct calls.
+//! [`Clock::Lifetime`], the translation cache
+//! (`cache::TranslationCache::on`), whose clock is [`Clock::Source`], and
+//! the per-vCPU execution state: the dispatcher's selection
+//! (`vm::legacy::Execution::on`, [`Clock::Selection`]), its successor links
+//! (`links::Links::on`, [`Clock::Run`]) and its proof maps
+//! (`proof_map::ProofMap::on`, [`Clock::ProofMap`]). The mapping identity
+//! is named here so the event table is complete; `Memory` advances it by
+//! direct calls.
 //!
 //! The clock set of an event is the set it *may* advance: a store that
 //! retires no unit advances no lifetime epoch, but the store event lists it.
@@ -45,14 +49,14 @@ pub enum Clock {
     /// T: the paging TLB's generation and its view log
     /// (`interp::legacy::paging::Tlb`).
     Tlb,
-    /// X: the dispatcher's selection serial and context epoch
-    /// (`Execution::context_dirty`).
+    /// X: the dispatcher's selection serial and context epoch, and the
+    /// identities they select (`Execution::on`).
     Selection,
-    /// V: a proof map's version (`proof_map.rs`).
+    /// V: a proof map's version (`ProofMap::on`).
     ProofMap,
     /// M: the memory mapping identity (`Memory::mapping_identity`).
     Mapping,
-    /// R: the run serial (`links.rs`).
+    /// R: the run serial of the successor links (`Links::on`).
     Run,
 }
 
@@ -158,15 +162,17 @@ pub const fn clocks(event: Event) -> ClockSet {
     use Clock::{Lifetime as U, Mapping as M, ProofMap as V, Run as R, Selection as X};
     use Clock::{Source as S, Tlb as T};
     match event {
-        Event::CodeStore | Event::HostWrite => ClockSet::of(&[S, U]),
+        // A proof the written bytes overlap leaves its map at the map's
+        // next reconcile (`ProofMap::reconcile`), which advances V.
+        Event::CodeStore | Event::HostWrite => ClockSet::of(&[S, U, V]),
         Event::LivePatch => ClockSet::of(&[U]),
-        Event::Promotion => ClockSet::of(&[S]),
+        Event::Promotion => ClockSet::of(&[S, V]),
         Event::Demotion => ClockSet::EMPTY,
-        // A mapping change also drops the paging state, TLB included
-        // (`vm/legacy/paging.rs`, `State::reconcile`); a Trap map drops
-        // every unit (`Vm::map`).
-        Event::Map => ClockSet::of(&[M, S, U, T]),
-        Event::Unmap => ClockSet::of(&[M, S, U, T]),
+        // A mapping change also drops the paging state, TLB, proofs and
+        // identities included (`vm/legacy/paging.rs`, `State::reconcile`);
+        // a Trap map drops every unit (`Vm::map`).
+        Event::Map => ClockSet::of(&[M, S, U, T, V, X]),
+        Event::Unmap => ClockSet::of(&[M, S, U, T, V, X]),
         Event::Cr3Load => ClockSet::of(&[T, X]),
         Event::Invlpg { .. } => ClockSet::of(&[T]),
         Event::PagingControl | Event::A20 => ClockSet::of(&[T, X]),
@@ -175,7 +181,8 @@ pub const fn clocks(event: Event) -> ClockSet {
         Event::UnitSuspend | Event::UnitRetire => ClockSet::of(&[U]),
         Event::ProofEviction => ClockSet::of(&[V]),
         Event::RunBoundary => ClockSet::of(&[R]),
-        Event::Restore => ClockSet::of(&[T, X]),
+        // The paging state's proofs and the links go with the selection.
+        Event::Restore => ClockSet::of(&[T, X, V, R]),
     }
 }
 
@@ -273,10 +280,24 @@ pub enum Dependent {
     /// A proof's registered source bytes and the image it owns, paged or
     /// unpaged (`vm/legacy/proof_map.rs`, `ProofMap::reconcile`).
     ProofBytes,
+    /// The paging identity as last compared at a selection serial
+    /// (`vm/legacy/paging.rs`, `State::reconcile`), and the dispatcher's
+    /// recent entries that name it (`Execution::paging_selection`).
+    SelectionStamps,
+    /// A paged block's instruction table, kept at a proof-map version
+    /// (`vm/legacy/paging.rs`, `State::lanes_for`).
+    LaneSlots,
+    /// A successor link (`vm/legacy/links.rs`): a run, a source generation,
+    /// a selection and a proof-map version; a paged link's code pages stand
+    /// in for the TLB generation.
+    SuccessorLinks,
+    /// A memo slot's admission (`vm/legacy/compiled.rs`, `Admission`): a
+    /// function of the block's IR alone.
+    AdmissionMemo,
 }
 
 impl Dependent {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 11] = [
         Self::ProofPages,
         Self::CompiledView,
         Self::OperandView,
@@ -284,6 +305,10 @@ impl Dependent {
         Self::Ring,
         Self::MemoEntry,
         Self::ProofBytes,
+        Self::SelectionStamps,
+        Self::LaneSlots,
+        Self::SuccessorLinks,
+        Self::AdmissionMemo,
     ];
 
     pub const fn assumes(self) -> ClockSet {
@@ -295,6 +320,10 @@ impl Dependent {
             Self::Ring => <crate::jit_abi::RetStack as Assumes>::ASSUMES,
             Self::MemoEntry => super::legacy::MEMO_ENTRY_ASSUMES,
             Self::ProofBytes => super::legacy::PROOF_BYTES_ASSUMES,
+            Self::SelectionStamps => super::legacy::SELECTION_STAMPS_ASSUMES,
+            Self::LaneSlots => super::legacy::LANE_SLOTS_ASSUMES,
+            Self::SuccessorLinks => super::legacy::SUCCESSOR_LINKS_ASSUMES,
+            Self::AdmissionMemo => super::legacy::ADMISSION_MEMO_ASSUMES,
         }
     }
 
@@ -308,6 +337,10 @@ impl Dependent {
             Self::Ring => 3,
             Self::MemoEntry => 4,
             Self::ProofBytes => 5,
+            Self::SelectionStamps => 6,
+            Self::LaneSlots => 7,
+            Self::SuccessorLinks => 8,
+            Self::AdmissionMemo => 9,
         }
     }
 }
@@ -328,7 +361,8 @@ const _: () = {
 // count: they share their storage (`OperandView::attach`).
 #[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
-    static REACHED: std::cell::Cell<[[u64; 2]; 6]> = const { std::cell::Cell::new([[0; 2]; 6]) };
+    static REACHED: std::cell::Cell<[[u64; 2]; 10]> = const { std::cell::Cell::new([[0; 2]; 10]) };
+    static AT_MARK: std::cell::Cell<Option<[[u64; 2]; 10]>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -366,6 +400,22 @@ pub struct Reached {
 pub fn reached_for_test(dependent: Dependent) -> Reached {
     let [refused, kept] = REACHED.with(std::cell::Cell::get)[dependent.row()];
     Reached { refused, kept }
+}
+
+/// Test-only: remember the counts now, for [`reached_at_mark_for_test`]
+/// (an event fired inside a run, `Vcpu::event_at_for_test`).
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) fn mark(on: bool) {
+    let counts = on.then(|| REACHED.with(std::cell::Cell::get));
+    AT_MARK.with(|mark| mark.set(counts));
+}
+
+/// The counts of `dependent` at the last mark, if one was made since the
+/// event was set (`Vcpu::event_at_for_test`).
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn reached_at_mark_for_test(dependent: Dependent) -> Option<Reached> {
+    let [refused, kept] = AT_MARK.with(std::cell::Cell::get)?[dependent.row()];
+    Some(Reached { refused, kept })
 }
 
 #[cfg(test)]
