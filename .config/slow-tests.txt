@@ -290,3 +290,4 @@ x86jit-tests::legacy machine_rep_strings::paged_segment_checks_and_operand_hando
 
 x86jit-tests::legacy machine_far_pairs::paged_strings_before_far_transfers_keep_their_counts_and_context
 x86jit-tests::legacy machine_rep_strings::a_segmented_string_that_writes_code_ends_at_that_element
+x86jit-tests::legacy machine_store_filter::the_j1_programs_with_the_filter_on_and_off

@@ -34,7 +34,8 @@ pub use legacy::{ChainEdgeAction, MachineJitCounters, MachineJitMode};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use legacy::{
-    ColdCensus, ColdKey, ColdKeyStats, SegmentCensus, SegmentRow, SegmentStart, SmcCensus,
+    ChainEndCensus, ChainEndStats, ColdCensus, ColdKey, ColdKeyStats, LastTransfer, SegmentCensus,
+    SegmentRow, SegmentStart, SmcCensus,
 };
 mod nec;
 use crate::legacy::{ExecutionProfile, LegacyCpuModel};

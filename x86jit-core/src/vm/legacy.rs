@@ -35,7 +35,8 @@ pub(crate) fn paging_generation() -> u64 {
 pub use compiled::{ChainEdgeAction, MachineJitCounters, MachineJitMode};
 #[cfg(feature = "test-hooks")]
 pub use compiled::{
-    ColdCensus, ColdKey, ColdKeyStats, SegmentCensus, SegmentRow, SegmentStart, SmcCensus,
+    ChainEndCensus, ChainEndStats, ColdCensus, ColdKey, ColdKeyStats, LastTransfer, SegmentCensus,
+    SegmentRow, SegmentStart, SmcCensus,
 };
 use nmi::External;
 pub(super) use nmi::{NMI_BLOCKED, NMI_REMEMBERED};
@@ -5307,6 +5308,8 @@ impl Vcpu {
                     if armed {
                         hook.unwrap().arm_compiled(devices, self, &ir, steps);
                     }
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    let chain_end_before = self.chain_end_before(context);
                     let compiled = self.machine_progress::<ROUTED, ORDER>(
                         vm,
                         &ir,
@@ -5318,6 +5321,16 @@ impl Vcpu {
                         exit_word,
                         if armed { hook } else { None },
                     );
+                    // The turn's last block is the one whose exit ended
+                    // its chain.
+                    #[cfg(any(test, feature = "test-hooks"))]
+                    if let Some(before) = chain_end_before {
+                        let exiting = match &compiled {
+                            Some((_, Some(chain))) => chain.ir.clone(),
+                            _ => ir.clone(),
+                        };
+                        self.chain_end_after(before, context, &exiting);
+                    }
                     if armed {
                         hook.unwrap().disarm();
                     }

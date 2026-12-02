@@ -17,6 +17,12 @@ use crate::jit_abi::{
 use crate::jit_abi::machine::HELPER_DEFER;
 
 #[cfg(any(test, feature = "test-hooks"))]
+mod chain_end_census;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use chain_end_census::ChainEndCensus;
+#[cfg(feature = "test-hooks")]
+pub use chain_end_census::{ChainEndStats, LastTransfer};
+#[cfg(any(test, feature = "test-hooks"))]
 mod segment_census;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use segment_census::SegmentCensus;
@@ -876,6 +882,16 @@ pub(super) struct Slot {
 #[doc(hidden)]
 pub type ColdKey = (u64, u32, u32);
 
+/// Test-only: the chain-end census's view of a compiled turn's start
+/// (`Vcpu::chain_end_before`).
+#[cfg(any(test, feature = "test-hooks"))]
+pub(super) struct ChainEndBefore {
+    ends: [u64; CHAIN_ENDS],
+    far_chains: u64,
+    flags: u32,
+    cs_base: u32,
+}
+
 /// Test-only: one block key's history in [`ColdCensus`].
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
@@ -1226,6 +1242,8 @@ pub(super) struct Compiling {
     #[cfg(any(test, feature = "test-hooks"))]
     cold: Option<Box<ColdCensus>>,
     #[cfg(any(test, feature = "test-hooks"))]
+    chain_end: Option<Box<ChainEndCensus>>,
+    #[cfg(any(test, feature = "test-hooks"))]
     classes: Option<Box<ClassCensus>>,
     #[cfg(any(test, feature = "test-hooks"))]
     segments: Option<Box<SegmentCensus>>,
@@ -1264,6 +1282,8 @@ impl Default for Compiling {
             row: None,
             #[cfg(any(test, feature = "test-hooks"))]
             cold: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            chain_end: None,
             #[cfg(any(test, feature = "test-hooks"))]
             classes: None,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -1567,7 +1587,22 @@ fn block_bus(
     context: MachineContext,
     ir: &IrBlock,
 ) -> Option<u64> {
-    let linear = code_linear(cpu, ir.guest_start & 0xffff_ffff);
+    linear_bus(
+        cpu,
+        paging,
+        context,
+        code_linear(cpu, ir.guest_start & 0xffff_ffff),
+    )
+}
+
+/// [`block_bus`] of a linear start.
+#[inline(always)]
+fn linear_bus(
+    cpu: &CpuState,
+    paging: Option<&super::paging::State>,
+    context: MachineContext,
+    linear: u64,
+) -> Option<u64> {
     if !context.paging_enabled {
         return Some(
             crate::legacy::physical_span(
@@ -2094,6 +2129,109 @@ impl Vcpu {
             .as_ref()
             .and_then(|e| e.machine_jit.compiling.as_deref())
             .and_then(|c| c.cold.as_deref().cloned())
+    }
+
+    /// Test-only: record [`ChainEndCensus`] on this vCPU from its next turn
+    /// on. While it is off, a compiled turn pays one test of an empty option
+    /// (`chain_end_before`).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn enable_chain_end_census_for_test(&mut self) {
+        if let Some(execution) = self.legacy_execution.as_mut() {
+            execution
+                .machine_jit
+                .compiling
+                .get_or_insert_with(Box::default)
+                .chain_end
+                .get_or_insert_with(Box::default);
+        }
+    }
+
+    /// Test-only: the chain-end census, if it was enabled.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn chain_end_census_for_test(&self) -> Option<ChainEndCensus> {
+        self.legacy_execution
+            .as_ref()
+            .and_then(|e| e.machine_jit.compiling.as_deref())
+            .and_then(|c| c.chain_end.as_deref().cloned())
+    }
+
+    /// Test-only: what the chain-end census needs from before a compiled
+    /// turn, if it is on: the aggregate chain ends and far chains, the key
+    /// flags and the CS base.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[inline(always)]
+    pub(super) fn chain_end_before(&self, context: MachineContext) -> Option<ChainEndBefore> {
+        let state = self
+            .legacy_execution
+            .as_ref()?
+            .machine_jit
+            .compiling
+            .as_deref()?;
+        state
+            .chain_end
+            .is_some()
+            .then(|| self.chain_end_snapshot(state, context))
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cold]
+    #[inline(never)]
+    fn chain_end_snapshot(&self, state: &Compiling, context: MachineContext) -> ChainEndBefore {
+        ChainEndBefore {
+            ends: state.counters.chain_ends,
+            far_chains: state.counters.far_chains,
+            flags: key_flags(context, &self.cpu),
+            cs_base: self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize].base,
+        }
+    }
+
+    /// Test-only: charge the chain ends counted since `before` to `exiting`,
+    /// the turn's last block: the block whose exit ended its chain.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cold]
+    #[inline(never)]
+    pub(super) fn chain_end_after(
+        &mut self,
+        before: ChainEndBefore,
+        context: MachineContext,
+        exiting: &IrBlock,
+    ) {
+        let Some(execution) = self.legacy_execution.as_mut() else {
+            return;
+        };
+        let paging = execution.paging.as_deref();
+        let Some(state) = execution.machine_jit.compiling.as_deref_mut() else {
+            return;
+        };
+        let mut delta = state.counters.chain_ends;
+        for (d, b) in delta.iter_mut().zip(before.ends) {
+            *d -= b;
+        }
+        if delta.iter().all(|&d| d == 0) {
+            return;
+        }
+        // A far chain changed CS and the flags within the turn: then take
+        // the CPU's after it, best effort.
+        let (flags, cs_base) = if state.counters.far_chains == before.far_chains {
+            (before.flags, before.cs_base)
+        } else {
+            (
+                key_flags(context, &self.cpu),
+                self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize].base,
+            )
+        };
+        let linear = (u64::from(cs_base) + (exiting.guest_start & 0xffff_ffff)) & 0xffff_ffff;
+        let bus = linear_bus(&self.cpu, paging, context, linear).unwrap_or(u64::MAX);
+        if let Some(census) = state.chain_end.as_deref_mut() {
+            census.record(
+                (bus, exiting.guest_start as u32, flags),
+                linear,
+                exiting,
+                &delta,
+            );
+        }
     }
 
     /// Test-only: record [`ClassCensus`] on this vCPU from its next turn on.

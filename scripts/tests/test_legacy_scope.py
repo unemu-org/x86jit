@@ -97,6 +97,13 @@ REVIEWED_ENTRY_POINTS = {
     "x86jit-core/src/vm/legacy/compiled/far.rs": {
         "interp::legacy::paging",
     },
+    # The chain-end census classifies a Machine block's last transfer; its
+    # cfg(test) witness lifts encodings for an explicitly selected Machine
+    # profile.
+    "x86jit-core/src/vm/legacy/compiled/chain_end_census.rs": {
+        "lift::legacy::instruction_for_profile",
+        "model::profile_for_generation",
+    },
     # Device callback witnesses explicitly select Machine catalogue entries.
     "x86jit-core/src/vm/device/tests.rs": {"model::CpuModel"},
     # Machine-only Exit/completion census across catalogue families.
