@@ -75,7 +75,7 @@ fn a_loop_over_more_pages_than_the_bound_sweeps_and_re_resolves() {
     assert_eq!(cpu.cpu.gpr[3], N * sum);
     let census = cpu.proof_map_census_for_test().unwrap();
     let report = census.report(5);
-    let paged = &census.paged;
+    let paged = census.paged.as_ref().unwrap();
     assert_eq!(paged.bound, BOUND, "{report}");
     assert!(paged.entries <= BOUND && paged.entries > 0, "{report}");
     assert!(paged.bytes > 0 && paged.bytes <= paged.budget, "{report}");
@@ -104,11 +104,16 @@ fn a_loop_over_more_pages_than_the_bound_sweeps_and_re_resolves() {
     );
     assert!(paged.misses > 0 && lifts >= paged.misses, "{report}");
     // The program never runs unpaged.
-    assert_eq!(census.unpaged.lifts.iter().sum::<u64>(), 0, "{report}");
+    assert_eq!(
+        census.unpaged.as_ref().unwrap().lifts.iter().sum::<u64>(),
+        0,
+        "{report}"
+    );
     // Taking an interval restarts the counts, not the map.
     let taken = cpu.take_proof_map_census_for_test().unwrap();
     assert_eq!(taken, census);
     let after = cpu.proof_map_census_for_test().unwrap();
-    assert_eq!((after.paged.sweeps, after.paged.misses), (0, 0));
-    assert_eq!(after.paged.entries, paged.entries);
+    let after_paged = after.paged.as_ref().unwrap();
+    assert_eq!((after_paged.sweeps, after_paged.misses), (0, 0));
+    assert_eq!(after_paged.entries, paged.entries);
 }

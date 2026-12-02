@@ -1640,7 +1640,12 @@ impl Execution {
         self.forget_paged_selection();
         self.direct_proofs.clear();
         self.blocks.clear();
+        // A census of the unpaged map (test-hooks) counts across the reset.
+        #[cfg(feature = "test-hooks")]
+        let census = self.flat32.take_census_state();
         self.flat32 = flat32::State::default();
+        #[cfg(feature = "test-hooks")]
+        self.flat32.adopt_census(census);
         self.contexts.clear();
         self.next_context_id = 0;
         self.recent.slots = [None; RECENT_CONTEXTS];

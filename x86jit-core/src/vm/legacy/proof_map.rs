@@ -392,6 +392,21 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         self.census.get_or_insert_with(Box::default);
     }
 
+    /// Test-only: move this map's census out, so a replacement map can keep
+    /// counting where this one stopped (`adopt_census`).
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn take_census_state(&mut self) -> Option<Box<super::proof_census::MapCensus>> {
+        self.census.take()
+    }
+
+    /// Test-only: continue a census moved out by `take_census_state`.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn adopt_census(&mut self, census: Option<Box<super::proof_census::MapCensus>>) {
+        if census.is_some() {
+            self.census = census;
+        }
+    }
+
     /// Test-only: the proof-map census of this map under `bound` and
     /// `budget`, if it is on; `take` restarts its counts.
     #[cfg(feature = "test-hooks")]

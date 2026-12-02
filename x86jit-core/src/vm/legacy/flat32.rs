@@ -166,6 +166,18 @@ impl State {
         self.blocks.enable_census();
     }
 
+    /// Test-only: move the unpaged map's census out (`adopt_census`).
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn take_census_state(&mut self) -> Option<Box<super::proof_census::MapCensus>> {
+        self.blocks.take_census_state()
+    }
+
+    /// Test-only: continue a census moved out by `take_census_state`.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn adopt_census(&mut self, census: Option<Box<super::proof_census::MapCensus>>) {
+        self.blocks.adopt_census(census);
+    }
+
     /// Test-only: the unpaged map's proof-map census, if it is on.
     #[cfg(feature = "test-hooks")]
     pub(super) fn census(&self) -> Option<super::proof_census::ProofMapStats> {

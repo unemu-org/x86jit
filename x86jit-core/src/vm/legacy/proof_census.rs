@@ -96,18 +96,23 @@ impl ProofMapStats {
 #[doc(hidden)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProofMapCensus {
-    /// The unpaged Flat32 and Segmented map (`flat32.rs`).
-    pub unpaged: ProofMapStats,
-    /// The paged map (`paging.rs`).
-    pub paged: ProofMapStats,
+    /// The unpaged Flat32 and Segmented map (`flat32.rs`); `None` when its
+    /// census is off.
+    pub unpaged: Option<ProofMapStats>,
+    /// The paged map (`paging.rs`); `None` before paging state exists.
+    pub paged: Option<ProofMapStats>,
 }
 
 impl ProofMapCensus {
     /// The census as text, with each map's `top` causes of removal and lift.
     pub fn report(&self, top: usize) -> String {
         let mut out = String::from("proof-map census:\n");
-        self.unpaged.report(&mut out, "unpaged", top);
-        self.paged.report(&mut out, "paged", top);
+        for (map, name) in [(&self.unpaged, "unpaged"), (&self.paged, "paged")] {
+            match map {
+                Some(map) => map.report(&mut out, name, top),
+                None => out.push_str(&format!("  {name}: census off\n")),
+            }
+        }
         out
     }
 }
@@ -193,10 +198,11 @@ impl crate::Vcpu {
     #[doc(hidden)]
     pub fn proof_map_census_for_test(&self) -> Option<ProofMapCensus> {
         let execution = self.legacy_execution.as_ref()?;
-        Some(ProofMapCensus {
-            unpaged: execution.flat32.census()?,
-            paged: execution.paging.as_ref()?.census()?,
-        })
+        let census = ProofMapCensus {
+            unpaged: execution.flat32.census(),
+            paged: execution.paging.as_ref().and_then(|p| p.census()),
+        };
+        (census.unpaged.is_some() || census.paged.is_some()).then_some(census)
     }
 
     /// Test-only: the proof-map census since it was enabled or last taken,
@@ -204,9 +210,24 @@ impl crate::Vcpu {
     #[doc(hidden)]
     pub fn take_proof_map_census_for_test(&mut self) -> Option<ProofMapCensus> {
         let execution = self.legacy_execution.as_mut()?;
-        Some(ProofMapCensus {
-            unpaged: execution.flat32.take_census()?,
-            paged: execution.paging.as_mut()?.take_census()?,
-        })
+        let census = ProofMapCensus {
+            unpaged: execution.flat32.take_census(),
+            paged: execution.paging.as_mut().and_then(|p| p.take_census()),
+        };
+        (census.unpaged.is_some() || census.paged.is_some()).then_some(census)
+    }
+}
+
+#[cfg(all(test, feature = "test-hooks"))]
+mod tests {
+    /// A translation reset replaces the unpaged proof state; its census keeps
+    /// counting across it (the embedder's capture lost it).
+    #[test]
+    fn the_unpaged_census_survives_a_translation_reset() {
+        let mut execution = super::super::Execution::new();
+        execution.flat32.enable_census();
+        assert!(execution.flat32.census().is_some());
+        execution.invalidate_translations();
+        assert!(execution.flat32.census().is_some());
     }
 }
