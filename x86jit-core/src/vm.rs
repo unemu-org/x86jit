@@ -18,6 +18,8 @@ use crate::jit_abi::{
 pub(crate) mod device;
 mod i8086;
 mod legacy;
+#[cfg(feature = "test-hooks")]
+pub(crate) mod port_census;
 pub(crate) use legacy::compiled_string_state;
 
 #[cfg(feature = "test-hooks")]
@@ -34,9 +36,12 @@ pub use legacy::{ChainEdgeAction, MachineJitCounters, MachineJitMode};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use legacy::{
-    ChainEndCensus, ChainEndStats, ColdCensus, ColdKey, ColdKeyStats, LastTransfer, SegmentCensus,
-    SegmentRow, SegmentStart, SmcCensus,
+    ChainEndCensus, ChainEndStats, ColdCensus, ColdKey, ColdKeyStats, LastTransfer, ProofMapCensus,
+    ProofMapStats, SegmentCensus, SegmentRow, SegmentStart, SmcCensus,
 };
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use port_census::{PortCensus, PortStats};
 mod nec;
 use crate::legacy::{ExecutionProfile, LegacyCpuModel};
 use crate::lift::{
@@ -2131,6 +2136,8 @@ impl Vm {
             cpu,
             exit_request: ExitRequest { word },
             dispatch_memory: self.mem.dispatch_identity(),
+            #[cfg(feature = "test-hooks")]
+            port_census: None,
             interruption_evidence: None,
             syscall_evidence: None,
             engine_sections: AtomicU64::new(0),
@@ -2404,6 +2411,9 @@ pub struct Vcpu {
     /// chain edges poll only the word, so a run on a replaced `Vm::mem`
     /// registers it there first (`sync_dispatch_word`).
     dispatch_memory: u64,
+    /// Test-only: the port census, outside a run (`port_census`).
+    #[cfg(feature = "test-hooks")]
+    port_census: Option<Box<port_census::PortCensus>>,
     interruption_evidence: Option<crate::InterruptionEvidence>,
     syscall_evidence: Option<crate::ExecutionEvidence>,
     engine_sections: AtomicU64,
@@ -3850,8 +3860,21 @@ impl Vcpu {
         // The twenty-bit walk never sets a REP flag origin (only
         // `execute_protected_block` does); its REP restart pair is recorded
         // at the end of `run_engine_attempt` (xj-50w.15).
+        #[cfg(feature = "test-hooks")]
+        let census = port_census::enter(&mut self.port_census);
         let result = self
             .run_engine_attempt::<KIND, STEPPED, DEVICES, OBSERVED>(vm, budget, options, devices);
+        #[cfg(feature = "test-hooks")]
+        if let Some(census) = census {
+            let exit = match &result {
+                Ok(StepRun {
+                    stop: StepStop::Exit(exit),
+                    ..
+                }) => Some(exit),
+                _ => None,
+            };
+            port_census::leave(census, &mut self.port_census, exit);
+        }
         if KIND >= MACHINE_DISPATCH && KIND != DIRECT20_DISPATCH && budget != Some(0) {
             self.finish_comparison_attempt(&result);
         }

@@ -50,6 +50,9 @@ pub(super) struct ProofMap<K, V> {
     weight: usize,
     // Off the proof hit path, out of line.
     index: Box<SourceIndex<K>>,
+    // The proof-map census, when it is on (xj-to9.153).
+    #[cfg(feature = "test-hooks")]
+    census: Option<Box<super::proof_census::MapCensus>>,
 }
 
 // No node: a chain's end, an empty free list.
@@ -197,6 +200,8 @@ impl<K, V> Default for ProofMap<K, V> {
                 #[cfg(feature = "test-hooks")]
                 peak: 0,
             }),
+            #[cfg(feature = "test-hooks")]
+            census: None,
         }
     }
 }
@@ -353,6 +358,62 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         })
     }
 
+    /// A resolver's lookup: `get`, counted by the proof-map census.
+    #[inline(always)]
+    pub(super) fn lookup(&self, key: &K) -> Option<&V> {
+        let found = self.get(key);
+        #[cfg(feature = "test-hooks")]
+        if let Some(census) = &self.census {
+            let count = if found.is_some() {
+                &census.hits
+            } else {
+                &census.misses
+            };
+            count.set(count.get() + 1);
+        }
+        found
+    }
+
+    /// A resolver's first lookup, whose miss looks again in the cold
+    /// resolve (`lookup`): `get`, its hit counted by the proof-map census.
+    #[inline(always)]
+    pub(super) fn lookup_hit(&self, key: &K) -> Option<&V> {
+        let found = self.get(key);
+        #[cfg(feature = "test-hooks")]
+        if let (Some(census), Some(_)) = (&self.census, found) {
+            census.hits.set(census.hits.get() + 1);
+        }
+        found
+    }
+
+    /// Test-only: start the proof-map census of this map.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn enable_census(&mut self) {
+        self.census.get_or_insert_with(Box::default);
+    }
+
+    /// Test-only: the proof-map census of this map under `bound` and
+    /// `budget`, if it is on; `take` restarts its counts.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn census(
+        &self,
+        bound: usize,
+        budget: usize,
+    ) -> Option<super::proof_census::ProofMapStats> {
+        let shape = [self.len(), self.weight, self.index_bytes(), bound, budget];
+        Some(self.census.as_deref()?.snapshot(shape))
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn take_census(
+        &mut self,
+        bound: usize,
+        budget: usize,
+    ) -> Option<super::proof_census::ProofMapStats> {
+        let shape = [self.len(), self.weight, self.index_bytes(), bound, budget];
+        Some(self.census.as_deref_mut()?.read(true, shape))
+    }
+
     pub(super) fn contains_key(&self, key: &K) -> bool {
         self.proofs.contains_key(key)
     }
@@ -400,6 +461,9 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         self.version = self.version.wrapping_add(1);
         #[cfg(feature = "test-hooks")]
         for (key, entry) in self.proofs.drain() {
+            if let Some(census) = &mut self.census {
+                census.removed(&key, _why);
+            }
             self.index.remember(key, _why, None, entry.sources);
         }
         self.proofs.clear();
@@ -478,6 +542,10 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         }
         self.weight -= entry.weight;
         self.index.release(entry.slot, entry.group, entry.spans);
+        #[cfg(feature = "test-hooks")]
+        if let Some(census) = &mut self.census {
+            census.removed(&key, _why);
+        }
         #[cfg(feature = "test-hooks")]
         self.index.remember(key, _why, _write, entry.sources);
     }
@@ -595,6 +663,8 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         // and the others in map order for when too few are cold.
         let mut gone: Vec<K> = Vec::new();
         let mut rest: Vec<(K, usize)> = Vec::new();
+        #[cfg(feature = "test-hooks")]
+        let visited = self.proofs.len();
         for (key, entry) in &self.proofs {
             if (left > count || heavy > weight) && !entry.used.get() && !hot(&entry.proof) {
                 gone.push(*key);
@@ -605,6 +675,8 @@ impl<K: ProofKey, V> ProofMap<K, V> {
             }
             entry.used.set(false);
         }
+        #[cfg(feature = "test-hooks")]
+        let cold = gone.len();
         for (key, w) in rest {
             if left <= count && heavy <= weight {
                 break;
@@ -612,6 +684,14 @@ impl<K: ProofKey, V> ProofMap<K, V> {
             gone.push(key);
             left -= 1;
             heavy -= w;
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Some(census) = &mut self.census {
+            let stats = &mut census.stats;
+            stats.sweeps += 1;
+            stats.visited += visited as u64;
+            stats.swept += gone.len() as u64;
+            stats.swept_hot += (gone.len() - cold) as u64;
         }
         for key in gone {
             self.remove_because(&key, why, None);
@@ -669,7 +749,13 @@ impl<K: ProofKey, V> ProofMap<K, V> {
                 cold_weight += entry.weight;
             }
         }
+        #[cfg(feature = "test-hooks")]
+        let mut sweep = [proofs.len() as u64, 0, 0];
         for fallback in [false, true] {
+            #[cfg(feature = "test-hooks")]
+            {
+                sweep[0] += proofs.len() as u64;
+            }
             let mut eligible = if fallback { proofs.len() } else { cold };
             let mut available = if fallback { self.weight } else { cold_weight };
             for (key, entry) in proofs.extract_if(|_, entry| {
@@ -700,6 +786,11 @@ impl<K: ProofKey, V> ProofMap<K, V> {
                     false
                 }
             }) {
+                #[cfg(feature = "test-hooks")]
+                {
+                    sweep[1] += 1;
+                    sweep[2] += u64::from(fallback);
+                }
                 self.version = self.version.wrapping_add(1);
                 self.release_entry(key, entry, why, None);
             }
@@ -709,6 +800,14 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         }
         for entry in proofs.values() {
             entry.used.set(false);
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Some(census) = &mut self.census {
+            let stats = &mut census.stats;
+            stats.sweeps += 1;
+            stats.visited += sweep[0];
+            stats.swept += sweep[1];
+            stats.swept_hot += sweep[2];
         }
         self.proofs = proofs;
         debug_assert!(self.weight + incoming <= budget);
@@ -809,7 +908,7 @@ impl<K: ProofKey> SourceIndex<K> {
 #[cfg(feature = "test-hooks")]
 impl<K: ProofKey + super::diag::DiagKey, V> ProofMap<K, V> {
     pub(super) fn record_lift(
-        &self,
+        &mut self,
         vm: &Vm,
         class: super::diag::ProofClass,
         key: &K,
@@ -848,6 +947,7 @@ impl<K: ProofKey + super::diag::DiagKey, V> ProofMap<K, V> {
                 bus: sources.and_then(|s| s.first()).map(|&(lo, _)| lo),
             });
         }
+        let key_copy = *key;
         let (key, key_diff) = diag.key(key);
         diag.record(ReliftRecord {
             class,
@@ -859,6 +959,9 @@ impl<K: ProofKey + super::diag::DiagKey, V> ProofMap<K, V> {
             key,
             key_diff,
         });
+        if let Some(census) = &mut self.census {
+            census.lifted(&key_copy, cause);
+        }
     }
 }
 

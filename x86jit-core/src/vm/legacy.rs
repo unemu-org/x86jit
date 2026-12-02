@@ -22,6 +22,8 @@ pub(crate) mod diag;
 mod flat32;
 pub(super) mod links;
 pub(super) mod live;
+#[cfg(feature = "test-hooks")]
+mod proof_census;
 mod proof_map;
 #[cfg(feature = "test-hooks")]
 mod reference;
@@ -52,6 +54,8 @@ pub use compiled::{
 };
 use nmi::External;
 pub(super) use nmi::{NMI_BLOCKED, NMI_REMEMBERED};
+#[cfg(feature = "test-hooks")]
+pub use proof_census::{ProofMapCensus, ProofMapStats};
 
 /// Machine dispatch counters for cost probes, compiled only with
 /// `test-hooks`: blocks executed, context reselections, lifts, proof hits

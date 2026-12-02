@@ -6741,6 +6741,12 @@ where
                                 value: None,
                             });
                         }
+                        #[cfg(feature = "test-hooks")]
+                        crate::vm::port_census::string_element(
+                            ir.guest_start,
+                            cpu.gpr[RDX] as u16,
+                            last,
+                        );
                         outcome.exit = Some(Exit::PortIo {
                             port: cpu.gpr[RDX] as u16,
                             size: *elem,

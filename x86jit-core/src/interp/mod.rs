@@ -6113,6 +6113,8 @@ fn walk_ops<
                     });
                     cpu.rip = cur_addr.get();
                 }
+                #[cfg(feature = "test-hooks")]
+                crate::vm::port_census::string_element(cur_addr.get(), cpu.gpr[2] as u16, last);
                 return WalkResult::exit(Exit::PortIo {
                     port: cpu.gpr[2] as u16,
                     size: *elem,

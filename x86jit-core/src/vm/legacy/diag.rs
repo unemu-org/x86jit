@@ -144,11 +144,11 @@ impl ReliftCause {
         Self::Retry(RetryKind::Promotion),
         Self::Unpublished,
     ];
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         Self::ALL.iter().position(|&c| c == self).unwrap()
     }
 }
-const CAUSES: usize = 22;
+pub(crate) const CAUSES: usize = 22;
 
 /// Why a paged vCPU's TLB generation advanced (xj-to9.70). A generation
 /// names the TLB's fetched entries: it advances when one of them leaves or is

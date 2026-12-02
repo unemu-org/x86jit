@@ -266,8 +266,8 @@ pub use vm::{ChainEdgeAction, MachineJitCounters, MachineJitMode};
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub use vm::{
-    ChainEndCensus, ChainEndStats, ColdCensus, ColdKey, ColdKeyStats, LastTransfer, SegmentCensus,
-    SegmentRow, SegmentStart, SmcCensus,
+    ChainEndCensus, ChainEndStats, ColdCensus, ColdKey, ColdKeyStats, LastTransfer, PortCensus,
+    PortStats, ProofMapCensus, ProofMapStats, SegmentCensus, SegmentRow, SegmentStart, SmcCensus,
 };
 #[cfg(feature = "test-hooks")]
 pub use vm::{

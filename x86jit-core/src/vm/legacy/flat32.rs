@@ -160,6 +160,24 @@ impl State {
         self.last == Some((Arc::as_ptr(ir) as usize, self.blocks.version()))
     }
 
+    /// Test-only: start the proof-map census of the unpaged map.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn enable_census(&mut self) {
+        self.blocks.enable_census();
+    }
+
+    /// Test-only: the unpaged map's proof-map census, if it is on.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn census(&self) -> Option<super::proof_census::ProofMapStats> {
+        self.blocks.census(MAX_PROOFS, MAX_PROOF_BYTES)
+    }
+
+    /// Test-only: as `census`, restarting its counts.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn take_census(&mut self) -> Option<super::proof_census::ProofMapStats> {
+        self.blocks.take_census(MAX_PROOFS, MAX_PROOF_BYTES)
+    }
+
     /// The proofs' weight now and its peak since the last call.
     #[cfg(feature = "test-hooks")]
     pub(super) fn take_weight(&mut self) -> (usize, usize) {
@@ -203,7 +221,7 @@ impl State {
             }
             if let Some(proof) = self
                 .blocks
-                .get(&key)
+                .lookup(&key)
                 .filter(|p| p.permit.as_ref().is_none_or(|p| p.is_current()))
             {
                 probe!(PROOFS);

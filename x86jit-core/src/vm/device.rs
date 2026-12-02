@@ -954,6 +954,18 @@ impl Run<'_> {
                 }
                 cpu.device_cpu_mut().invalidate |= effects.invalidate;
                 self.deadline = effects.deadline;
+                #[cfg(feature = "test-hooks")]
+                if let Exit::PortIo {
+                    port, size, dir, ..
+                } = *exit
+                {
+                    super::port_census::transfer(
+                        port,
+                        size,
+                        dir == PortDir::Out,
+                        super::port_census::Outcome::Served,
+                    );
+                }
                 match exit {
                     Exit::PortIo {
                         dir: PortDir::In, ..
@@ -1483,7 +1495,7 @@ pub(crate) fn in_block_port(ip: u64, write: bool, port: u16, size: u8, value: u6
         retired_instructions: unit_start.retired_instructions + 1,
         steps: unit_start.steps + 1,
     };
-    serve(
+    let answer = serve(
         hook,
         run,
         vm,
@@ -1496,7 +1508,12 @@ pub(crate) fn in_block_port(ip: u64, write: bool, port: u16, size: u8, value: u6
         size,
         value,
         None,
-    )
+    );
+    #[cfg(feature = "test-hooks")]
+    if answer.is_some() {
+        super::port_census::transfer(port, size, write, super::port_census::Outcome::Compiled);
+    }
+    answer
 }
 /// The completed instructions before the one at `ip` in `ir`, each retiring
 /// once and charging one step; a block with a string operation before it
@@ -1656,6 +1673,10 @@ pub(crate) fn in_pass_port(
         value,
         None,
     );
+    #[cfg(feature = "test-hooks")]
+    if answer.is_some() {
+        super::port_census::transfer(port, size, write, super::port_census::Outcome::Served);
+    }
     #[cfg(test)]
     if answer.is_some() {
         IN_PASS_TEST.with(|t| t.set(t.get() + 1));

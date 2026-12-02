@@ -163,6 +163,26 @@ pub(super) struct State {
     pub(super) test_complete: bool,
 }
 
+#[cfg(feature = "test-hooks")]
+impl State {
+    /// Test-only: start the proof-map census of the paged map.
+    pub(super) fn enable_census(&mut self) {
+        self.blocks.enable_census();
+    }
+
+    /// Test-only: the paged map's proof-map census, if it is on.
+    pub(super) fn census(&self) -> Option<super::proof_census::ProofMapStats> {
+        self.blocks
+            .census(self.test_bound.unwrap_or(MAX_BLOCKS), MAX_BLOCK_BYTES)
+    }
+
+    /// Test-only: as `census`, restarting its counts.
+    pub(super) fn take_census(&mut self) -> Option<super::proof_census::ProofMapStats> {
+        self.blocks
+            .take_census(self.test_bound.unwrap_or(MAX_BLOCKS), MAX_BLOCK_BYTES)
+    }
+}
+
 struct LaneSlot {
     ir: usize,
     version: u64,
@@ -925,7 +945,7 @@ impl State {
             let generation = self.tlb.get_mut().generation;
             let mut moved = false;
             let found = bus
-                .and_then(|_| self.blocks.get(&key))
+                .and_then(|_| self.blocks.lookup_hit(&key))
                 .filter(|p| p.permit.as_ref().is_none_or(|p| p.is_current()));
             if found.is_some() && reference_on() {
                 // A reference run lifts again: the proof is dropped as one
@@ -1046,7 +1066,7 @@ impl State {
             let generation = self.tlb.get_mut().generation;
             let mut moved = false;
             let found = bus
-                .and_then(|_| self.blocks.get(&key))
+                .and_then(|_| self.blocks.lookup(&key))
                 .filter(|p| p.permit.as_ref().is_none_or(|p| p.is_current()));
             if found.is_some() && reference_on() {
                 // A reference run lifts again: the proof is dropped as one
