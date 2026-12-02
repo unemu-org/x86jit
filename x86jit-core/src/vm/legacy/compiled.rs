@@ -1839,8 +1839,9 @@ fn paged_chain_target(
 /// §2.4): a descriptor, stored with Release under the lifetime's lock only
 /// while `fill.epoch` is current and `entry` live, so a slot that a
 /// retirement cleared is never refilled with a dead entry. `ir` is the block
-/// the turn resolved and `key` its unit's; a unit that reads a field live
-/// gives the target its own block (`MachineSpans::target_ir`).
+/// the turn resolved and `key` its unit's; the descriptor is made from the
+/// unit's record, and one that reads a field live gives the target its own
+/// block (`MachineUnit::target_ir`).
 #[cold]
 #[inline(never)]
 fn fill_slot(
@@ -1851,10 +1852,7 @@ fn fill_slot(
     ir: &Arc<IrBlock>,
     linear: u64,
 ) {
-    let target = MachineTarget {
-        entry,
-        ir: ir.clone(),
-        icount: ir.icount,
+    let edge = crate::code_lifetime::MachineEdge {
         flags: fill.flags,
         code_segment: (
             fill.code_segment.base,
@@ -1874,7 +1872,7 @@ fn fill_slot(
     // which advances the epoch.
     let _ = unsafe {
         vm.cache
-            .publish_machine_target_if_current(fill.epoch, key, target, fill.slot)
+            .publish_machine_target_if_current(fill.epoch, key, entry, ir, edge, fill.slot)
     };
 }
 
@@ -2998,7 +2996,7 @@ impl Vcpu {
                 });
             }
         }
-        let last = cur.map(|t| t.ir.clone());
+        let last = cur.map(|t| t.ir().clone());
         drop(guard);
         if vm.time_enabled {
             crate::time_stats::interpreted();
@@ -4025,7 +4023,7 @@ fn run_machine_chain<'g>(
     let mut start: Option<&MachineTarget> = None;
     let mut prefix = 0;
     loop {
-        let first = start.map_or(ir, |t| &*t.ir);
+        let first = start.map_or(ir, |t| &**t.ir());
         let (code, last, local) = run_machine_chain_segment(
             cpu,
             ctx,
@@ -4112,7 +4110,7 @@ fn run_machine_chain<'g>(
             let _ = reason;
             return (code, cur, prefix);
         }
-        debug_assert_eq!(cpu.rip, t.ir.guest_start, "a chained block's entry");
+        debug_assert_eq!(cpu.rip, t.ir().guest_start, "a chained block's entry");
         #[cfg(any(test, feature = "test-hooks"))]
         {
             counters.continues += 1;
@@ -4120,17 +4118,17 @@ fn run_machine_chain<'g>(
             counters.entries += 1;
             counters.chained += 1;
             counters.chained_loads +=
-                machine_jit::continuing_loads(cur.map_or(ir, |t| &*t.ir), completed);
+                machine_jit::continuing_loads(cur.map_or(ir, |t| &**t.ir()), completed);
         }
         if let Some(hook) = hook {
-            hook.advance(&t.ir, completed);
+            hook.advance(t.ir(), completed);
         }
         *chained += 1;
         prefix = done;
         start = Some(t);
         ctx.machine_ordinal = 0;
         debug_assert!(
-            !machine_jit::string_singleton(&t.ir),
+            !machine_jit::string_singleton(t.ir()),
             "a chain entered a string singleton"
         );
         // SAFETY: the segment validated the word and epoch, the cold probe
@@ -4169,9 +4167,9 @@ fn run_machine_chain_segment<'g>(
     loop {
         let completed = cur.map_or(n, |t| u64::from(t.icount));
         #[cfg(debug_assertions)]
-        machine_jit::assert_canonical_loads(cpu, cur.map_or(ir, |t| &*t.ir), completed);
+        machine_jit::assert_canonical_loads(cpu, cur.map_or(ir, |t| &**t.ir()), completed);
         debug_assert!(
-            static_successor(cur.map_or(ir, |t| &*t.ir), cpu.rip),
+            static_successor(cur.map_or(ir, |t| &**t.ir()), cpu.rip),
             "a chained block completed at {:#x}, no successor of its block",
             cpu.rip
         );
@@ -4204,7 +4202,7 @@ fn run_machine_chain_segment<'g>(
             let _ = reason;
             break;
         }
-        debug_assert_eq!(cpu.rip, t.ir.guest_start, "a chained block's entry");
+        debug_assert_eq!(cpu.rip, t.ir().guest_start, "a chained block's entry");
         #[cfg(any(test, feature = "test-hooks"))]
         {
             counters.continues += 1;
@@ -4212,18 +4210,18 @@ fn run_machine_chain_segment<'g>(
             counters.entries += 1;
             counters.chained += 1;
             counters.chained_loads +=
-                machine_jit::continuing_loads(cur.map_or(ir, |t| &*t.ir), completed);
+                machine_jit::continuing_loads(cur.map_or(ir, |t| &**t.ir()), completed);
         }
         // §4.4: the in-block device hook follows the running block.
         if let Some(hook) = hook {
-            hook.advance(&t.ir, completed);
+            hook.advance(t.ir(), completed);
         }
         *chained += 1;
         prefix = done;
         cur = Some(t);
         ctx.machine_ordinal = 0;
         debug_assert!(
-            !machine_jit::string_singleton(&t.ir),
+            !machine_jit::string_singleton(t.ir()),
             "a chain entered a string singleton"
         );
         // SAFETY: published only while live (`fill_slot`), and its
@@ -4343,7 +4341,7 @@ fn string_edge<'g>(
         }
         let (code, last, prefix) = crate::vm::device::with_in_block(|hook| {
             if let Some(hook) = hook {
-                hook.advance(&target.ir, completed);
+                hook.advance(target.ir(), completed);
             }
             run_string_units(
                 cpu,
@@ -4473,7 +4471,7 @@ fn run_string_units<'g>(
             let (next_code, last, prefix) = run_machine_chain(
                 cpu,
                 ctx,
-                &target.ir,
+                target.ir(),
                 guard,
                 lifetime,
                 exit_word,
@@ -4500,7 +4498,7 @@ fn run_string_units<'g>(
             // CS changed: complete through the far result's full context refresh.
             // Its next turn performs the ordinary guarded far-target lookup.
             #[cfg(any(test, feature = "test-hooks"))]
-            far::note_far(counters, &target.ir);
+            far::note_far(counters, target.ir());
             break (
                 RET_MACHINE_FAR_RESULT,
                 (RET_LINK << 32) | (ordinal & (HELPER_DEFER | u64::from(u32::MAX))),
@@ -4572,9 +4570,9 @@ fn run_string_units<'g>(
         }
         if let Some(hook) = hook {
             if string {
-                hook.advance_string(&next.ir, steps);
+                hook.advance_string(next.ir(), steps);
             } else {
-                hook.advance(&next.ir, completed);
+                hook.advance(next.ir(), completed);
             }
         }
         prefix_retired += completed;

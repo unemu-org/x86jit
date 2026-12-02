@@ -75,7 +75,7 @@ fn far_chain_target(
     let Ok(context) = crate::derive_legacy_context(model, cpu) else {
         return false;
     };
-    if target.ir.guest_start != cpu.rip
+    if target.ir().guest_start != cpu.rip
         || target.flags != key_flags(context, cpu)
         || target.code_segment != (cs.base, cs.limit, cs.attributes)
         || target.mxcsr_mode != cpu.mxcsr & crate::jit_abi::fp::MODE_MASK
@@ -210,11 +210,11 @@ fn run_far_chain<'g>(
     let follow = follow && !paging.is_some_and(|p| p.test_complete);
     if !follow {
         #[cfg(any(test, feature = "test-hooks"))]
-        note_far(counters, start.map_or(ir, |t| &t.ir));
+        note_far(counters, start.map_or(ir, |t| t.ir()));
         return (code, start, prefix);
     }
     loop {
-        let first = start.map_or(ir, |t| &*t.ir);
+        let first = start.map_or(ir, |t| &**t.ir());
         let (returned, last, local) = if is_far(code) {
             (code, None, 0)
         } else {
@@ -248,7 +248,7 @@ fn run_far_chain<'g>(
         let cur = last.or(start);
         if is_far(code) {
             #[cfg(any(test, feature = "test-hooks"))]
-            note_far(counters, cur.map_or(ir, |t| &t.ir));
+            note_far(counters, cur.map_or(ir, |t| t.ir()));
         }
         if code != UNEQUAL_EDGE && code != RET_MACHINE_FAR {
             return (code, cur, prefix);
@@ -309,7 +309,7 @@ fn run_far_chain<'g>(
             }
             return (code, cur, prefix);
         }
-        debug_assert_eq!(cpu.rip, t.ir.guest_start, "a chained block's entry");
+        debug_assert_eq!(cpu.rip, t.ir().guest_start, "a chained block's entry");
         #[cfg(any(test, feature = "test-hooks"))]
         {
             counters.continues += 1;
@@ -317,20 +317,20 @@ fn run_far_chain<'g>(
             counters.entries += 1;
             counters.chained += 1;
             counters.chained_loads +=
-                machine_jit::continuing_loads(cur.map_or(ir, |t| &*t.ir), completed);
+                machine_jit::continuing_loads(cur.map_or(ir, |t| &**t.ir()), completed);
         }
         if let Some(hook) = hook {
             if far {
                 hook.reload_code_segment(cpu.cs);
             }
-            hook.advance(&t.ir, completed);
+            hook.advance(t.ir(), completed);
         }
         *chained += 1;
         prefix = done;
         start = Some(t);
         ctx.machine_ordinal = 0;
         debug_assert!(
-            !machine_jit::string_singleton(&t.ir),
+            !machine_jit::string_singleton(t.ir()),
             "a chain entered a string singleton"
         );
         // SAFETY: the segment validated the word and epoch, the cold probe

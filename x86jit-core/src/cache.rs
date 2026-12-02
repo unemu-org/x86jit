@@ -539,6 +539,62 @@ struct SharedMachineProof {
     image: Arc<MachineLiftImage>,
 }
 
+/// One compiled Machine unit (decision-30 §2), the value of the Machine map
+/// under its key: what it runs, what it was compiled from, and whether it is
+/// entered. Its sources are in the span index, in the published or the
+/// suspect coverage as `state` says. Created by `publish_machine` from its
+/// request's record; suspended by a store into its sources and revived by an
+/// equal fresh lift (decision-27, amendment of 2026-11-30); dropped by
+/// retirement, a clear and a code-lifetime teardown. Changed only under the
+/// spans lock and the Machine map's, both exclusive.
+pub(crate) struct MachineUnit {
+    // `Compiled`: `publish_machine` publishes no other block.
+    block: CachedBlock,
+    // The block it was compiled from, when it reads a field live: its sources
+    // leave the field out (`target_ir`).
+    live_ir: Option<Arc<IrBlock>>,
+    // The bytes it was compiled from. Without them a store retires it.
+    image: Option<Arc<MachineLiftImage>>,
+    state: UnitState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnitState {
+    /// Entered, its sources in `MachineSpans::cached`.
+    Published,
+    /// Revoked by a store into its sources, kept for a fresh lift to compare
+    /// with; its sources in `MachineSpans::suspect`, `age` its place in
+    /// `MachineSpans::suspect_order`.
+    Suspect { age: u64 },
+}
+
+impl MachineUnit {
+    pub(crate) fn entry(&self) -> CompiledPtr {
+        let CachedBlock::Compiled { entry } = self.block else {
+            unreachable!("a Machine unit is compiled");
+        };
+        entry
+    }
+
+    /// The block to walk for the deferred rest of a chained entry of this
+    /// unit that `lookup`, the block its turn resolved, entered: `lookup`,
+    /// unless the unit reads a field live. A unit that bakes its bytes owns
+    /// them all: any store into them revokes the unit and its chain edges
+    /// before a lift of them goes stale. One that reads a field live outlives
+    /// the field's demotion, kept as a suspect whose other bytes were
+    /// rewritten unchanged, while `lookup` bakes the field's value: a patch of
+    /// the field then drops `lookup`'s proof, but not the unit nor its edges.
+    /// The block the unit was compiled from reads live exactly what the unit
+    /// does (decision-31 §2.2, amendment of 2026-12-01).
+    pub(crate) fn target_ir<'a>(&'a self, lookup: &'a Arc<IrBlock>) -> &'a Arc<IrBlock> {
+        self.live_ir.as_ref().unwrap_or(lookup)
+    }
+
+    fn is_suspect(&self) -> bool {
+        matches!(self.state, UnitState::Suspect { .. })
+    }
+}
+
 /// The compiled Machine units' share of the span index (decision-30 §2):
 /// coverage, in-flight requests and suppressed keys, as Application's.
 #[derive(Default)]
@@ -547,20 +603,18 @@ struct MachineSpans {
     shared_image_bytes: u64,
     cached: SourceIndex<MachineBlockKey, MachineHasher>,
     pending_sources: SourceIndex<MachineBlockKey, MachineHasher>,
-    pending: MachineMap<PendingTierUp>,
+    pending: MachineMap<MachineRequest>,
     interpreter_only: HashSet<MachineBlockKey, MachineHasher>,
-    pending_bytes: MachineMap<Arc<MachineLiftImage>>,
-    unit_bytes: MachineMap<Arc<MachineLiftImage>>,
-    // The block a published or suspect unit was compiled from, when it reads
-    // a field live (`target_ir`): its sources leave the field out.
-    unit_irs: MachineMap<Arc<IrBlock>>,
+    // The sources of the suspect units ([`UnitState::Suspect`]); `cached`
+    // holds those of the published ones and of interpreter-only keys.
     suspect: SourceIndex<MachineBlockKey, MachineHasher>,
+    // The suspects by age, the oldest retired first at the cap.
     suspect_order: std::collections::BTreeMap<u64, MachineBlockKey>,
-    suspect_age: MachineMap<u64>,
     next_suspect: u64,
     // Each cache owner charges the full allocation, of a byte image or of a
     // unit's block; sharing can only lower retained memory relative to this
-    // conservative weight.
+    // conservative weight. The owners are the units' and the requests'
+    // records ([`MachineUnit`], [`MachineRequest`]).
     snapshot_bytes: u64,
     #[cfg(feature = "test-hooks")]
     missing_images: MachineMap<&'static str>,
@@ -572,62 +626,94 @@ impl MachineSpans {
             + table_bytes::<(BlockKey, SharedMachineProof)>(self.shared_images.capacity())
             + self.cached.bytes()
             + self.pending_sources.bytes()
-            + table_bytes::<(MachineBlockKey, Arc<MachineLiftImage>)>(self.pending_bytes.capacity())
-            + table_bytes::<(MachineBlockKey, Arc<MachineLiftImage>)>(self.unit_bytes.capacity())
-            + table_bytes::<(MachineBlockKey, Arc<IrBlock>)>(self.unit_irs.capacity())
             + self.suspect.bytes()
             + (self.suspect_order.len()
                 * (std::mem::size_of::<(u64, MachineBlockKey)>()
                     + 3 * std::mem::size_of::<usize>())
                 * 2) as u64
-            + table_bytes::<(MachineBlockKey, u64)>(self.suspect_age.capacity())
             + self.snapshot_bytes
     }
 
-    /// The block to walk for the deferred rest of a chained `entry` of `key`
-    /// that `lookup`, the block its turn resolved, entered: `lookup`, unless
-    /// the unit reads a field live. A unit that bakes its bytes owns them all:
-    /// any store into them revokes the unit and its chain edges before a
-    /// lift of them goes stale. One that reads a field live outlives the
-    /// field's demotion, kept as a suspect whose other bytes were rewritten
-    /// unchanged, while `lookup` bakes the field's value: a patch of the field
-    /// then drops `lookup`'s proof, but not the unit nor its edges. The block
-    /// the unit was compiled from reads live exactly what the unit does.
-    /// `None` when `entry` is not `key`'s unit.
-    fn target_ir(
-        &self,
-        map: &MachineMap<CachedBlock>,
-        key: &MachineBlockKey,
-        entry: CompiledPtr,
-        lookup: &Arc<IrBlock>,
-    ) -> Option<Arc<IrBlock>> {
-        match map.get(key) {
-            Some(CachedBlock::Compiled { entry: unit })
-                if unit.0 == entry.0 && unit.generation() == entry.generation() =>
-            {
-                Some(self.unit_irs.get(key).unwrap_or(lookup).clone())
-            }
-            _ => None,
+    /// Charge a record's byte image and block.
+    fn charge(&mut self, image: Option<&Arc<MachineLiftImage>>, ir: Option<&Arc<IrBlock>>) {
+        self.snapshot_bytes +=
+            image.map_or(0, |image| image.weight() as u64) + ir.map_or(0, |ir| ir_weight(ir));
+    }
+
+    /// Release what [`Self::charge`] charged.
+    fn discharge(&mut self, image: Option<Arc<MachineLiftImage>>, ir: Option<Arc<IrBlock>>) {
+        self.snapshot_bytes -=
+            image.map_or(0, |image| image.weight() as u64) + ir.as_deref().map_or(0, ir_weight);
+    }
+
+    /// Forget `key`'s request: its record, charge and sources.
+    fn take_request(&mut self, key: &MachineBlockKey) -> Option<(MachineRequest, Option<Sources>)> {
+        let request = self.pending.remove(key)?;
+        self.discharge(request.image.clone(), request.tier.live_ir.clone());
+        Some((request, self.pending_sources.remove(key)))
+    }
+
+    /// Cancel `key`'s request after a store into its sources: the record
+    /// stays, so that its completion is refused, and releases the rest.
+    fn cancel_request(&mut self, key: &MachineBlockKey) {
+        let request = self.pending.get_mut(key).unwrap();
+        request.tier.cancelled = true;
+        let (image, ir) = (request.image.take(), request.tier.live_ir.take());
+        self.discharge(image, ir);
+        self.pending_sources.remove(key);
+    }
+
+    /// Suspend a published `unit` of `key` after a store into its sources
+    /// (decision-27, amendment of 2026-11-30). With `sources_moved` the
+    /// caller moves the whole published index to the suspect one.
+    fn suspend(&mut self, key: MachineBlockKey, unit: &mut MachineUnit, sources_moved: bool) {
+        debug_assert_eq!(unit.state, UnitState::Published);
+        if !sources_moved {
+            let sources = self.cached.remove(&key).unwrap();
+            self.suspect.insert(key, sources);
         }
-    }
-
-    fn remove_suspect(&mut self, key: &MachineBlockKey) -> Option<Vec<(u64, u32)>> {
-        let sources = self.suspect.remove(key)?;
-        let age = self.suspect_age.remove(key).unwrap();
-        self.suspect_order.remove(&age);
-        Some(sources)
-    }
-
-    fn insert_suspect(&mut self, key: MachineBlockKey, sources: Vec<(u64, u32)>) {
-        self.suspect.insert(key, sources);
-        self.order_suspect(key);
-    }
-
-    fn order_suspect(&mut self, key: MachineBlockKey) {
         let age = self.next_suspect;
         self.next_suspect = age.checked_add(1).expect("suspect sequence exhausted");
         self.suspect_order.insert(age, key);
-        self.suspect_age.insert(key, age);
+        unit.state = UnitState::Suspect { age };
+    }
+
+    /// Publish a suspect `unit` of `key` again: a fresh lift compared equal.
+    fn revive(&mut self, key: MachineBlockKey, unit: &mut MachineUnit) {
+        let UnitState::Suspect { age } = unit.state else {
+            unreachable!("only a suspect is revived");
+        };
+        let sources = self.suspect.remove(&key).unwrap();
+        self.suspect_order.remove(&age);
+        self.cached.insert(key, sources);
+        unit.state = UnitState::Published;
+    }
+
+    /// The sources a retired `unit` of `key` leaves, removed unless
+    /// `deferred` (a whole-index clear follows); with `unit` `None`, an
+    /// interpreter-only key's. Their count.
+    fn retire_sources(
+        &mut self,
+        key: &MachineBlockKey,
+        unit: Option<&MachineUnit>,
+        deferred: bool,
+    ) -> usize {
+        if deferred {
+            return self
+                .cached
+                .units
+                .get(key)
+                .or_else(|| self.suspect.units.get(key))
+                .map_or(0, Vec::len);
+        }
+        if let Some(sources) = self.cached.remove(key) {
+            return sources.len();
+        }
+        let sources = self.suspect.remove(key);
+        if let (Some(_), Some(UnitState::Suspect { age })) = (&sources, unit.map(|u| u.state)) {
+            self.suspect_order.remove(&age);
+        }
+        sources.map_or(0, |sources| sources.len())
     }
 
     #[cold]
@@ -740,13 +826,24 @@ fn ir_weight(ir: &IrBlock) -> u64 {
 
 struct PendingTierUp {
     // A Machine request's block that reads a field live, until it publishes
-    // (`MachineSpans::unit_irs`). `None` once cancelled.
+    // (`MachineUnit`). `None` once cancelled.
     live_ir: Option<Arc<IrBlock>>,
     queued_at: Option<crate::time_stats::MonotonicTime>,
     id: u64,
     cancelled: bool,
     generation: u64,
 }
+
+/// A Machine request's record: an Application request's, and the byte image
+/// of the lift it compiles, which its unit keeps (`MachineUnit`). `None` once
+/// cancelled.
+struct MachineRequest {
+    tier: PendingTierUp,
+    image: Option<Arc<MachineLiftImage>>,
+}
+
+/// A unit's or a request's guest byte spans, `(start, len)`.
+type Sources = Vec<(u64, u32)>;
 
 fn span_pages(start: u64, len: u32) -> std::ops::RangeInclusive<u64> {
     (start >> crate::memory::CODE_PAGE_BITS)
@@ -1109,7 +1206,7 @@ impl RewriteHistory {
 #[derive(Default)]
 struct MachineCache {
     rewrites: std::sync::OnceLock<Box<RewriteHistory>>,
-    map: RwLock<MachineMap<CachedBlock>>,
+    map: RwLock<MachineMap<MachineUnit>>,
     requests: Mutex<HashMap<u64, MachineBlockKey, MachineHasher>>,
     published: AtomicU64,
     inflight: AtomicU64,
@@ -1535,9 +1632,11 @@ impl TranslationCache {
 
     /// [`Self::publish_link_if_current`] for a Machine link slot: the target
     /// descriptor is registered only when the publication is allowed
-    /// (decision-31 §2.4). `target` is the descriptor of `key`'s unit as the
-    /// filling turn resolved it; its block becomes the one the unit's chained
-    /// DEFER must walk (`MachineSpans::target_ir`).
+    /// (decision-31 §2.4). `entry` is `key`'s unit as the filling turn
+    /// resolved it, `lookup` the block that turn entered it for; the
+    /// descriptor is made from the unit's record, which chooses the block
+    /// the unit's chained DEFER must walk (`MachineUnit::target_ir`). Refused
+    /// when `entry` is not `key`'s unit.
     ///
     /// # Safety
     /// As [`Self::publish_link_if_current`].
@@ -1545,20 +1644,25 @@ impl TranslationCache {
         &self,
         since_epoch: u64,
         key: &MachineBlockKey,
-        mut target: crate::code_lifetime::MachineTarget,
+        entry: CompiledPtr,
+        lookup: &Arc<IrBlock>,
+        edge: crate::code_lifetime::MachineEdge,
         slot: u64,
     ) -> bool {
         // Exclusive, as every slot publication ([`Self::publish_if_current`]).
         #[allow(clippy::readonly_write_lock)]
         let spans = self.spans.write().unwrap();
-        let (Some(machine), Some(units)) = (&spans.machine, self.machine.get()) else {
+        let (Some(_), Some(units)) = (&spans.machine, self.machine.get()) else {
             return false;
         };
-        let Some(ir) = machine.target_ir(&units.map.read().unwrap(), key, target.entry, &target.ir)
-        else {
-            return false;
+        let target = match units.map.read().unwrap().get(key) {
+            Some(unit)
+                if unit.entry().0 == entry.0 && unit.entry().generation() == entry.generation() =>
+            {
+                crate::code_lifetime::MachineTarget::new(unit, lookup, edge)
+            }
+            _ => return false,
         };
-        target.ir = ir;
         let _publication = self.map.publication();
         let entry = target.entry;
         // SAFETY: the caller's.
@@ -1588,12 +1692,12 @@ impl TranslationCache {
         lifetime.remove_publications(map.values());
         if let Some(cache) = self.machine.get() {
             let mut machine = cache.map.write().unwrap();
-            lifetime.remove_publications(machine.values());
-            for (key, block) in machine.iter() {
+            lifetime.remove_publications(machine.values().map(|unit| &unit.block));
+            for (key, unit) in machine.iter() {
                 #[cfg(feature = "test-hooks")]
                 self.diagnose_retirement(*key, "lifetime");
                 self.account_memory_replace(
-                    Some(block),
+                    Some(&unit.block),
                     spans
                         .machine
                         .as_ref()
@@ -1989,12 +2093,12 @@ impl TranslationCache {
     }
 
     fn machine_unit_locked(&self, spans: &SpanIndex, key: &MachineBlockKey) -> Option<CompiledPtr> {
-        if spans.machine.as_ref()?.suspect.units.contains_key(key) {
-            return None;
-        }
+        spans.machine.as_ref()?;
         let lifetime = self.code_lifetime();
         match self.machine.get()?.map.read().unwrap().get(key) {
-            Some(CachedBlock::Compiled { entry }) if lifetime.is_open() => Some(*entry),
+            Some(unit) if unit.state == UnitState::Published && lifetime.is_open() => {
+                Some(unit.entry())
+            }
             _ => None,
         }
     }
@@ -2116,17 +2220,14 @@ impl TranslationCache {
             crate::churn::diagnostic("reactivate", "lookup-generation");
             return None;
         }
-        let block = map.get(key)?;
-        let CachedBlock::Compiled { entry } = block else {
-            return None;
-        };
-        let entry = *entry;
-        if machine.suspect.units.contains_key(key) {
+        let unit = map.get(key)?;
+        let entry = unit.entry();
+        if unit.is_suspect() {
             #[cfg(feature = "test-hooks")]
-            Self::diagnose_comparison(machine, key, generation, ir, image);
+            Self::diagnose_comparison(machine, unit, key, generation, ir, image);
             let equal = image.is_some_and(|fresh| {
                 fresh.valid_for(key, generation)
-                    && machine.unit_bytes.get(key).is_some_and(|old| {
+                    && unit.image.as_ref().is_some_and(|old| {
                         machine.suspect.units.get(key).is_some_and(|sources| {
                             sources.iter().all(|&(start, len)| {
                                 let offset = (start - key.physical_pc) as usize;
@@ -2160,8 +2261,7 @@ impl TranslationCache {
             }
             #[cfg(feature = "test-hooks")]
             crate::churn::diagnostic("reactivate", "success");
-            let sources = machine.remove_suspect(key).unwrap();
-            machine.cached.insert(*key, sources);
+            machine.revive(*key, map.get_mut(key).unwrap());
             #[cfg(feature = "test-hooks")]
             if crate::churn::on() {
                 crate::churn::note(crate::churn::Event::SuspectPressure(
@@ -2185,7 +2285,7 @@ impl TranslationCache {
     fn retire_machine_unit(
         &self,
         machine: &mut MachineSpans,
-        map: &mut MachineMap<CachedBlock>,
+        map: &mut MachineMap<MachineUnit>,
         key: &MachineBlockKey,
     ) {
         let lifetime = self.code_lifetime();
@@ -2196,7 +2296,7 @@ impl TranslationCache {
     fn retire_machine_unit_in_batch(
         &self,
         machine: &mut MachineSpans,
-        map: &mut MachineMap<CachedBlock>,
+        map: &mut MachineMap<MachineUnit>,
         key: &MachineBlockKey,
         batch: &mut crate::code_lifetime::MachineDropBatch<'_>,
         defer_sources: bool,
@@ -2209,28 +2309,14 @@ impl TranslationCache {
         if crate::churn::on() && machine.suspect.units.contains_key(key) {
             crate::churn::note(crate::churn::Event::UnitRetired(*key));
         }
-        let block = map.remove(key);
-        batch.remove_publications(block.as_ref().into_iter());
-        let source_count = if defer_sources {
-            machine
-                .cached
-                .units
-                .get(key)
-                .or_else(|| machine.suspect.units.get(key))
-                .map_or(0, Vec::len)
-        } else {
-            machine
-                .cached
-                .remove(key)
-                .or_else(|| machine.remove_suspect(key))
-                .map_or(0, |sources| sources.len())
-        };
-        self.account_memory_replace(block.as_ref(), source_count, None, 0);
-        machine.snapshot_bytes -= machine
-            .unit_bytes
-            .remove(key)
-            .map_or(0, |b| b.weight() as u64);
-        machine.snapshot_bytes -= machine.unit_irs.remove(key).map_or(0, |ir| ir_weight(&ir));
+        let unit = map.remove(key);
+        let block = unit.as_ref().map(|unit| &unit.block);
+        batch.remove_publications(block.into_iter());
+        let source_count = machine.retire_sources(key, unit.as_ref(), defer_sources);
+        self.account_memory_replace(block, source_count, None, 0);
+        if let Some(unit) = unit {
+            machine.discharge(unit.image, unit.live_ir);
+        }
         machine.interpreter_only.remove(key);
         #[cfg(feature = "test-hooks")]
         if crate::churn::on() && !defer_sources {
@@ -2252,13 +2338,15 @@ impl TranslationCache {
         };
         let map = self.machine_cache().map.read().unwrap();
         let mut live = 0;
-        for (key, block) in map.iter() {
-            assert!(matches!(block, CachedBlock::Compiled { .. }));
+        for (key, unit) in map.iter() {
+            assert!(matches!(unit.block, CachedBlock::Compiled { .. }));
             // There is one map value per complete key. It is indexed in exactly
-            // one state; replacement and reactivation use this same spans lock.
+            // one state, its record's; replacement and reactivation use this
+            // same spans lock.
             let cached = machine.cached.units.contains_key(key);
             let suspect = machine.suspect.units.contains_key(key);
             assert_ne!(cached, suspect);
+            assert_eq!(suspect, unit.is_suspect());
             live += usize::from(cached);
         }
         assert!(machine.suspect.units.len() <= MACHINE_SUSPECT_CAP);
@@ -2321,6 +2409,7 @@ impl TranslationCache {
     #[cfg(feature = "test-hooks")]
     fn diagnose_comparison(
         machine: &MachineSpans,
+        unit: &MachineUnit,
         key: &MachineBlockKey,
         generation: u64,
         ir: &IrBlock,
@@ -2341,7 +2430,7 @@ impl TranslationCache {
             diagnostic("reactivate", "capture-key");
             Self::diagnose_image_key(&fresh.key, key);
         }
-        let Some(old) = machine.unit_bytes.get(key) else {
+        let Some(old) = &unit.image else {
             diagnostic("reactivate", "unit-image-missing");
             return;
         };
@@ -2419,7 +2508,7 @@ impl TranslationCache {
     /// write does. Refused, with why, when the key is suppressed, a request
     /// is in flight, or the generation moved. `live_ir` is the block to
     /// compile when it reads a field live; the unit keeps it
-    /// (`MachineSpans::target_ir`).
+    /// (`MachineUnit::target_ir`).
     pub(crate) fn begin_machine_tier_up(
         &self,
         key: MachineBlockKey,
@@ -2451,14 +2540,19 @@ impl TranslationCache {
             .expect("tier-up request IDs exhausted");
         let id = spans.next_request;
         on_mark(&source_spans);
+        let exact = image.filter(|image| image.generation <= generation && image.key == key);
         spans.machine_spans().pending.insert(
             key,
-            PendingTierUp {
-                live_ir: live_ir.cloned(),
-                queued_at: crate::time_stats::enabled().then(crate::time_stats::MonotonicTime::now),
-                id,
-                cancelled: false,
-                generation,
+            MachineRequest {
+                tier: PendingTierUp {
+                    live_ir: live_ir.cloned(),
+                    queued_at: crate::time_stats::enabled()
+                        .then(crate::time_stats::MonotonicTime::now),
+                    id,
+                    cancelled: false,
+                    generation,
+                },
+                image: exact.cloned(),
             },
         );
         spans
@@ -2466,8 +2560,7 @@ impl TranslationCache {
             .pending_sources
             .insert(key, source_spans);
         let machine = spans.machine_spans();
-        machine.snapshot_bytes += live_ir.map_or(0, |ir| ir_weight(ir));
-        let exact = image.filter(|image| image.generation <= generation && image.key == key);
+        machine.charge(exact, live_ir);
         #[cfg(feature = "test-hooks")]
         if crate::churn::on() {
             let reason = match image {
@@ -2485,10 +2578,6 @@ impl TranslationCache {
             } else {
                 machine.missing_images.insert(key, reason);
             }
-        }
-        if let Some(image) = exact {
-            machine.snapshot_bytes += image.weight() as u64;
-            machine.pending_bytes.insert(key, image.clone());
         }
         self.coverage_bytes
             .store(spans.coverage_bytes(), Ordering::Relaxed);
@@ -2518,17 +2607,10 @@ impl TranslationCache {
     pub(crate) fn abandon_machine_tier_up(&self, key: MachineBlockKey, mem: &crate::Memory) {
         let source = {
             let mut spans = self.spans.write().unwrap();
-            let machine = spans.machine_spans();
-            machine.snapshot_bytes -= machine
-                .pending
-                .remove(&key)
-                .and_then(|pending| pending.live_ir)
-                .map_or(0, |ir| ir_weight(&ir));
-            machine.snapshot_bytes -= machine
-                .pending_bytes
-                .remove(&key)
-                .map_or(0, |b| b.weight() as u64);
-            let source = spans.machine_spans().pending_sources.remove(&key);
+            let source = spans
+                .machine_spans()
+                .take_request(&key)
+                .and_then(|(_, source)| source);
             self.coverage_bytes
                 .store(spans.coverage_bytes(), Ordering::Relaxed);
             source
@@ -2554,7 +2636,7 @@ impl TranslationCache {
             .machine_spans()
             .pending
             .get(&key)
-            .is_none_or(|p| p.id != request_id)
+            .is_none_or(|p| p.tier.id != request_id)
         {
             #[cfg(feature = "test-hooks")]
             churn_rejected("superseded request");
@@ -2563,14 +2645,10 @@ impl TranslationCache {
             self.code_lifetime().discard(&block);
             return false;
         }
-        let pending = spans.machine_spans().pending.remove(&key).unwrap();
-        let bytes = spans.machine_spans().pending_bytes.remove(&key);
-        spans.machine_spans().snapshot_bytes -= bytes.as_ref().map_or(0, |b| b.weight() as u64)
-            + pending.live_ir.as_deref().map_or(0, ir_weight);
-        let source_spans = spans.machine_spans().pending_sources.remove(&key);
+        let (request, source_spans) = spans.machine_spans().take_request(&key).unwrap();
         self.coverage_bytes
             .store(spans.coverage_bytes(), Ordering::Relaxed);
-        if pending.cancelled {
+        if request.tier.cancelled {
             #[cfg(feature = "test-hooks")]
             churn_rejected("cancelled by a store");
             self.record_tier_bg_rejected_generation();
@@ -2579,7 +2657,7 @@ impl TranslationCache {
         }
         let source_spans = source_spans.expect("a Machine request registers its sources");
         let mut map = self.machine_cache().map.write().unwrap();
-        if spans.machine_spans().suspect.units.contains_key(&key) {
+        if map.get(&key).is_some_and(MachineUnit::is_suspect) {
             #[cfg(feature = "test-hooks")]
             let _scope = crate::churn::Scope::enter("replacement");
             self.retire_machine_unit(spans.machine_spans(), &mut map, &key);
@@ -2623,7 +2701,7 @@ impl TranslationCache {
         #[cfg(feature = "test-hooks")]
         if crate::churn::on() {
             crate::churn::diagnostic(
-                if bytes.is_some() {
+                if request.image.is_some() {
                     "publication/with-image"
                 } else {
                     "publication/no-image"
@@ -2636,15 +2714,17 @@ impl TranslationCache {
                 .unwrap()
                 .remove(&key);
         }
-        map.insert(key, block);
-        if let Some(bytes) = bytes {
-            spans.machine_spans().snapshot_bytes += bytes.weight() as u64;
-            spans.machine_spans().unit_bytes.insert(key, bytes);
-        }
-        if let Some(ir) = pending.live_ir {
-            spans.machine_spans().snapshot_bytes += ir_weight(&ir);
-            spans.machine_spans().unit_irs.insert(key, ir);
-        }
+        let machine = spans.machine_spans();
+        machine.charge(request.image.as_ref(), request.tier.live_ir.as_ref());
+        map.insert(
+            key,
+            MachineUnit {
+                block,
+                live_ir: request.tier.live_ir,
+                image: request.image,
+                state: UnitState::Published,
+            },
+        );
         spans.machine_spans().interpreter_only.remove(&key);
         spans.machine_spans().cached.insert(key, source_spans);
         self.coverage_bytes
@@ -2677,12 +2757,20 @@ impl TranslationCache {
             let mut map = self.machine_cache().map.write().unwrap();
             self.invalidation_blocks_dropped
                 .fetch_add(victims.len() as u64, Ordering::Relaxed);
-            batch.revoke_units(victims.iter().filter_map(|key| map.get(key)));
+            batch.revoke_units(
+                victims
+                    .iter()
+                    .filter_map(|key| map.get(key))
+                    .map(|unit| &unit.block),
+            );
             let suspended: Vec<_> = if store {
-                victims.iter().map(|key| {
-                    machine.unit_bytes.contains_key(key)
-                        && matches!(map.get(key), Some(CachedBlock::Compiled { entry }) if batch.suspend(*entry))
-                }).collect()
+                victims
+                    .iter()
+                    .map(|key| {
+                        map.get(key)
+                            .is_some_and(|unit| unit.image.is_some() && batch.suspend(unit.entry()))
+                    })
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -2705,7 +2793,7 @@ impl TranslationCache {
                     if !store {
                         crate::churn::diagnostic("suspect-rejected", "store-flag-unset");
                         crate::churn::diagnostic("suspect/store-flag", crate::churn::scope());
-                    } else if !machine.unit_bytes.contains_key(key) {
+                    } else if !map.get(key).is_some_and(|unit| unit.image.is_some()) {
                         crate::churn::diagnostic("suspect-rejected", "no-image");
                         crate::churn::diagnostic(
                             "suspect/no-image",
@@ -2715,11 +2803,11 @@ impl TranslationCache {
                                 .copied()
                                 .unwrap_or("publication-unclassified"),
                         );
-                    } else if !matches!(map.get(key), Some(CachedBlock::Compiled { .. })) {
+                    } else if !map.contains_key(key) {
                         crate::churn::diagnostic("suspect-rejected", "not-compiled");
                     }
                 }
-                if store && matches!(map.get(key), Some(CachedBlock::Compiled { .. })) {
+                if store && map.contains_key(key) {
                     self.machine_cache()
                         .rewrites
                         .get_or_init(Box::default)
@@ -2727,49 +2815,40 @@ impl TranslationCache {
                     #[cfg(feature = "test-hooks")]
                     crate::churn::diagnostic("history", "recorded");
                 }
-                if store && machine.unit_bytes.contains_key(key) {
-                    if let Some(CachedBlock::Compiled { .. }) = map.get(key) {
-                        if suspended[index] {
-                            if skip != 0 {
-                                skip -= 1;
-                                #[cfg(feature = "test-hooks")]
-                                let _scope = crate::churn::Scope::enter("capacity");
-                                self.retire_machine_unit_in_batch(
-                                    machine, &mut map, key, batch, false,
-                                );
-                                #[cfg(feature = "test-hooks")]
-                                crate::churn::diagnostic("suspect-pressure", "cap-evicted");
-                                continue;
-                            }
-                            if machine.suspect.units.len() == MACHINE_SUSPECT_CAP {
-                                let oldest = *machine.suspect_order.first_key_value().unwrap().1;
-                                #[cfg(feature = "test-hooks")]
-                                let _scope = crate::churn::Scope::enter("capacity");
-                                self.retire_machine_unit_in_batch(
-                                    machine, &mut map, &oldest, batch, false,
-                                );
-                                #[cfg(feature = "test-hooks")]
-                                crate::churn::diagnostic("suspect-pressure", "cap-evicted");
-                            }
-                            if move_sources {
-                                machine.order_suspect(*key);
-                            } else {
-                                let sources = machine.cached.remove(key).unwrap();
-                                machine.insert_suspect(*key, sources);
-                            }
+                if store && map.get(key).is_some_and(|unit| unit.image.is_some()) {
+                    if suspended[index] {
+                        if skip != 0 {
+                            skip -= 1;
                             #[cfg(feature = "test-hooks")]
-                            if crate::churn::on() {
-                                crate::churn::note(crate::churn::Event::UnitSuspected(*key));
-                                crate::churn::note(crate::churn::Event::SuspectPressure(
-                                    machine.suspect_order.len() as u32,
-                                    MACHINE_SUSPECT_CAP as u32,
-                                ));
-                            }
+                            let _scope = crate::churn::Scope::enter("capacity");
+                            self.retire_machine_unit_in_batch(machine, &mut map, key, batch, false);
+                            #[cfg(feature = "test-hooks")]
+                            crate::churn::diagnostic("suspect-pressure", "cap-evicted");
                             continue;
                         }
+                        if machine.suspect.units.len() == MACHINE_SUSPECT_CAP {
+                            let oldest = *machine.suspect_order.first_key_value().unwrap().1;
+                            #[cfg(feature = "test-hooks")]
+                            let _scope = crate::churn::Scope::enter("capacity");
+                            self.retire_machine_unit_in_batch(
+                                machine, &mut map, &oldest, batch, false,
+                            );
+                            #[cfg(feature = "test-hooks")]
+                            crate::churn::diagnostic("suspect-pressure", "cap-evicted");
+                        }
+                        machine.suspend(*key, map.get_mut(key).unwrap(), move_sources);
                         #[cfg(feature = "test-hooks")]
-                        crate::churn::diagnostic("suspect-rejected", "suspend-refused");
+                        if crate::churn::on() {
+                            crate::churn::note(crate::churn::Event::UnitSuspected(*key));
+                            crate::churn::note(crate::churn::Event::SuspectPressure(
+                                machine.suspect_order.len() as u32,
+                                MACHINE_SUSPECT_CAP as u32,
+                            ));
+                        }
+                        continue;
                     }
+                    #[cfg(feature = "test-hooks")]
+                    crate::churn::diagnostic("suspect-rejected", "suspend-refused");
                 }
                 #[cfg(feature = "test-hooks")]
                 if crate::churn::on()
@@ -2787,7 +2866,6 @@ impl TranslationCache {
                 machine.cached = SourceIndex::default();
                 machine.suspect = SourceIndex::default();
                 machine.suspect_order.clear();
-                machine.suspect_age.clear();
                 #[cfg(feature = "test-hooks")]
                 crate::churn::note(crate::churn::Event::SuspectPressure(
                     0,
@@ -2801,14 +2879,7 @@ impl TranslationCache {
                 if crate::churn::on() {
                     crate::churn::note(crate::churn::Event::RequestCancelled);
                 }
-                let pending = machine.pending.get_mut(&key).unwrap();
-                pending.cancelled = true;
-                machine.snapshot_bytes -= pending.live_ir.take().map_or(0, |ir| ir_weight(&ir));
-                machine.snapshot_bytes -= machine
-                    .pending_bytes
-                    .remove(&key)
-                    .map_or(0, |b| b.weight() as u64);
-                machine.pending_sources.remove(&key);
+                machine.cancel_request(&key);
             }
         }
         !victims.is_empty()
@@ -3560,7 +3631,8 @@ impl Drop for TranslationCache {
                 .get_mut()
                 .map(|machine| machine.map.get_mut().unwrap())
                 .into_iter()
-                .flat_map(|map| map.values()),
+                .flat_map(|map| map.values())
+                .map(|unit| &unit.block),
         );
     }
 }
@@ -4483,6 +4555,36 @@ mod tests {
         c.end_tier_up(k(0x1000));
         assert_eq!(c.tier_pending_len(), 0);
     }
+    /// The byte images the Machine units and the Machine requests own.
+    fn machine_images(
+        cache: &TranslationCache,
+    ) -> (
+        MachineMap<Arc<MachineLiftImage>>,
+        Vec<Arc<MachineLiftImage>>,
+    ) {
+        let spans = cache.spans.read().unwrap();
+        let requests = spans.machine.as_ref().map_or(Vec::new(), |machine| {
+            machine
+                .pending
+                .values()
+                .filter_map(|request| request.image.clone())
+                .collect()
+        });
+        let units = cache
+            .machine
+            .get()
+            .map_or(MachineMap::default(), |machine| {
+                machine
+                    .map
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|(key, unit)| Some((*key, unit.image.clone()?)))
+                    .collect()
+            });
+        (units, requests)
+    }
+
     fn machine_key_for_test(pc: u64) -> MachineBlockKey {
         MachineBlockKey {
             physical_pc: pc,
@@ -4669,15 +4771,14 @@ mod tests {
         let weight = ir_weight(&live);
         let sources = vec![(0x1000, 1), (0x1002, 1)];
         let charged = |cache: &TranslationCache| {
-            let spans = cache.spans.read().unwrap();
-            let machine = spans.machine.as_ref().unwrap();
-            let images: usize = machine
-                .unit_bytes
+            let (units, requests) = machine_images(cache);
+            let images: usize = units
                 .values()
-                .chain(machine.pending_bytes.values())
+                .chain(&requests)
                 .map(|image| image.weight())
                 .sum();
-            machine.snapshot_bytes - images as u64
+            let spans = cache.spans.read().unwrap();
+            spans.machine.as_ref().unwrap().snapshot_bytes - images as u64
         };
         let request = |cache: &TranslationCache| {
             let image =
@@ -4711,10 +4812,7 @@ mod tests {
         };
         let slots = std::cell::RefCell::new(Vec::new());
         let fill = |cache: &TranslationCache, key, entry, lookup: &Arc<IrBlock>| {
-            let target = crate::code_lifetime::MachineTarget {
-                entry,
-                ir: lookup.clone(),
-                icount: 2,
+            let edge = crate::code_lifetime::MachineEdge {
                 flags: 0,
                 edge: 0,
                 code_segment: (0, 0, 0),
@@ -4726,11 +4824,18 @@ mod tests {
             let address = Arc::as_ptr(&slot) as u64;
             // SAFETY: `slots` keeps the slot to the end of the test.
             let filled = unsafe {
-                cache.publish_machine_target_if_current(cache.epoch(), key, target, address)
+                cache.publish_machine_target_if_current(
+                    cache.epoch(),
+                    key,
+                    entry,
+                    lookup,
+                    edge,
+                    address,
+                )
             };
             let stored = slot.load(Ordering::Acquire) as *const crate::code_lifetime::MachineTarget;
             // SAFETY: a stored descriptor is live in this epoch.
-            let stored = unsafe { stored.as_ref() }.map(|target| target.ir.clone());
+            let stored = unsafe { stored.as_ref() }.map(|target| target.ir().clone());
             assert_eq!(filled, stored.is_some());
             stored
         };
@@ -5269,15 +5374,7 @@ mod tests {
             )
             .is_none());
         assert_eq!(lifetime.retired_units().len(), 1);
-        assert!(cache
-            .spans
-            .read()
-            .unwrap()
-            .machine
-            .as_ref()
-            .unwrap()
-            .unit_bytes
-            .is_empty());
+        assert!(machine_images(&cache).0.is_empty());
     }
 
     #[test]
@@ -5355,9 +5452,10 @@ mod tests {
         cache.invalidate_overlapping(0, u64::MAX, || {});
         assert_eq!(lifetime.retired_units().len(), MACHINE_SUSPECT_CAP + 44);
         assert!(cache.machine.get().unwrap().map.read().unwrap().is_empty());
+        assert!(machine_images(&cache).0.is_empty());
         let spans = cache.spans.read().unwrap();
         let machine = spans.machine.as_ref().unwrap();
-        assert!(machine.suspect.units.is_empty() && machine.unit_bytes.is_empty());
+        assert!(machine.suspect.units.is_empty());
         assert!(cache
             .memory_counts
             .iter()
@@ -5385,9 +5483,8 @@ mod tests {
             .unwrap();
         cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
         assert!(!cache.publish_machine(key, compiled(), None, id, |_| {}));
-        let spans = cache.spans.read().unwrap();
-        let machine = spans.machine.as_ref().unwrap();
-        assert!(machine.pending_bytes.is_empty() && machine.unit_bytes.is_empty());
+        let (units, requests) = machine_images(&cache);
+        assert!(requests.is_empty() && units.is_empty());
     }
     #[test]
     fn a_suspect_is_released_on_unmap_and_code_lifetime_reset() {
@@ -5449,14 +5546,14 @@ mod tests {
                 .generation(),
             entry.generation()
         );
-        let spans = cache.spans.read().unwrap();
-        let machine = spans.machine.as_ref().unwrap();
-        let bytes: usize = machine
-            .pending_bytes
-            .values()
-            .chain(machine.unit_bytes.values())
+        let (units, requests) = machine_images(&cache);
+        let bytes: usize = requests
+            .iter()
+            .chain(units.values())
             .map(|b| b.weight())
             .sum();
+        let spans = cache.spans.read().unwrap();
+        let machine = spans.machine.as_ref().unwrap();
         assert_eq!(machine.snapshot_bytes, bytes as u64);
     }
     #[test]
@@ -5710,17 +5807,7 @@ mod tests {
             .register(CompiledPtr::new(0x100000 as *const u8), 64)
             .entry();
         assert!(cache.publish_machine(key, CachedBlock::Compiled { entry }, None, id, |_| {}));
-        assert_eq!(
-            &**cache
-                .spans
-                .read()
-                .unwrap()
-                .machine
-                .as_ref()
-                .unwrap()
-                .unit_bytes[&key],
-            bytes
-        );
+        assert_eq!(&**machine_images(&cache).0[&key], bytes);
         cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
         assert!(cache
             .spans

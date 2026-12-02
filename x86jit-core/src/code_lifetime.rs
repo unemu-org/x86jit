@@ -320,13 +320,14 @@ impl SlotIndex {
 /// What a filled Machine link slot points to (decision-31 §2.2): the
 /// successor unit's entry, the block a chained DEFER walks (the one it was
 /// entered for, or, when the unit reads a field live, the one it was compiled
-/// from: `cache::MachineSpans::target_ir`), its instruction count and its key
+/// from: `cache::MachineUnit::target_ir`), its instruction count and its key
 /// flags, which a chain edge reads after one dependent load.
-/// Immutable once published, and retired with the IBTC descriptors: when
-/// slots are cleared, then freed after execution grace.
+/// Made only from the unit's record ([`Self::new`]), immutable once
+/// published, and retired with the IBTC descriptors: when slots are cleared,
+/// then freed after execution grace.
 pub struct MachineTarget {
     pub entry: CompiledPtr,
-    pub ir: Arc<crate::ir::IrBlock>,
+    ir: Arc<crate::ir::IrBlock>,
     pub icount: u32,
     /// The successor's `MachineBlockKey::flags`.
     pub flags: u32,
@@ -337,6 +338,44 @@ pub struct MachineTarget {
     /// CS cache and FP mode of the complete compiled key.
     pub code_segment: (u32, u32, u16),
     pub mxcsr_mode: u32,
+}
+
+/// The parts of a [`MachineTarget`] the filling turn gives: its edge's key
+/// (`MachineTarget::flags`, `edge`, `code_segment`, `mxcsr_mode`).
+pub(crate) struct MachineEdge {
+    pub(crate) flags: u32,
+    pub(crate) edge: u64,
+    pub(crate) code_segment: (u32, u32, u16),
+    pub(crate) mxcsr_mode: u32,
+}
+
+impl MachineTarget {
+    /// The descriptor of `unit`, entered for `lookup` by the filling turn:
+    /// the unit chooses the block (`MachineUnit::target_ir`).
+    pub(crate) fn new(
+        unit: &crate::cache::MachineUnit,
+        lookup: &Arc<crate::ir::IrBlock>,
+        edge: MachineEdge,
+    ) -> Self {
+        let ir = unit.target_ir(lookup).clone();
+        // One key, one extent: a lift of it decodes the same instructions.
+        debug_assert_eq!(ir.icount, lookup.icount);
+        Self {
+            entry: unit.entry(),
+            icount: ir.icount,
+            ir,
+            flags: edge.flags,
+            edge: edge.edge,
+            code_segment: edge.code_segment,
+            mxcsr_mode: edge.mxcsr_mode,
+        }
+    }
+
+    /// The block a chained DEFER walks.
+    #[inline(always)]
+    pub fn ir(&self) -> &Arc<crate::ir::IrBlock> {
+        &self.ir
+    }
 }
 
 /// Shared by a backend and every cache publishing its units. No registry lock is
