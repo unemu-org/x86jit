@@ -706,9 +706,10 @@ fn interp_mxcsr<const DEFAULT: bool>(cpu: &CpuState) -> u32 {
     }
 }
 
-/// The block walk at these parameters, through the `walk_copies` submodule
-/// that holds its instantiation. The choice reads only const parameters, so it
-/// is made at compile time.
+/// The block walk at these parameters (an application retry walk at the
+/// general values of two of them, see below), through the `walk_copies`
+/// submodule that holds its instantiation. The choice reads only const
+/// parameters, so it is made at compile time.
 #[inline(always)]
 fn interpret_block_inner<
     const RETRY: bool,
@@ -731,13 +732,16 @@ fn interpret_block_inner<
 ) -> BlockResult {
     macro_rules! copy {
         ($copies:ident) => {
+            copy!($copies, DEFAULT, STOP_WHEN_IRQ_READY)
+        };
+        ($copies:ident, $default:tt, $stop:tt) => {
             walk_copies::$copies::block::<
                 RETRY,
                 ROUTED,
-                DEFAULT,
+                $default,
                 ORDER,
                 STEPPED,
-                STOP_WHEN_IRQ_READY,
+                $stop,
                 MACHINE,
                 STR_MMIO,
                 DIRECT20,
@@ -745,6 +749,20 @@ fn interpret_block_inner<
             >(ir, cpu, mem, scratch, info, steps)
         };
     }
+    // An application retry walk (an MMIO resume, or the re-execution of
+    // `split_block`) is cold, so it runs the general copy of two parameters:
+    // - `DEFAULT` false. A default walk is the general one with MXCSR read as
+    //   zero (`interp_mxcsr`, the `*_mode` helpers), and its callers choose it
+    //   only while `cpu.mxcsr & MODE_MASK` is zero; every helper reads only
+    //   those bits (RC, FTZ, DAZ), and a walk ends with `ModeChange` at the
+    //   first MXCSR write (LDMXCSR, FXRSTOR, XRSTOR).
+    // - `STOP_WHEN_IRQ_READY` false in a block walk: only a stepped walk reads it.
+    // `ROUTED` stays: recovery mode preflights the regions of every selected
+    // element of a masked or narrowing store (`preflight_store`), so a store
+    // that reaches a gap faults before the bytes and device writes it makes
+    // without recovery. A Machine walk has one value of each of the two
+    // (`DEFAULT` true, `STOP_WHEN_IRQ_READY` false), so it has none to fold.
+    //
     // Nested `if`s on single const parameters: rustc instantiates only the
     // branch they select.
     if MACHINE {
@@ -760,7 +778,13 @@ fn interpret_block_inner<
             copy!(m3)
         }
     } else if STEPPED {
-        if ROUTED {
+        if RETRY {
+            if ROUTED {
+                copy!(m5, false, STOP_WHEN_IRQ_READY)
+            } else {
+                copy!(m7, false, STOP_WHEN_IRQ_READY)
+            }
+        } else if ROUTED {
             if DEFAULT {
                 copy!(m4)
             } else {
@@ -770,6 +794,12 @@ fn interpret_block_inner<
             copy!(m6)
         } else {
             copy!(m7)
+        }
+    } else if RETRY {
+        if ROUTED {
+            copy!(m9, false, false)
+        } else {
+            copy!(m11, false, false)
         }
     } else if ROUTED {
         if DEFAULT {
