@@ -493,6 +493,7 @@ impl<K, S: Default> Default for SourceIndex<K, S> {
 /// Exact bytes owned by a lifted source proof, then shared with its request
 /// and publication. Reconciliation may advance the owning proof's generation;
 /// it never changes this validated lift generation or this byte image.
+// Optimization row: lift images.
 pub(crate) struct MachineLiftImage {
     pub(crate) key: MachineBlockKey,
     pub(crate) generation: u64,
@@ -548,6 +549,7 @@ struct SharedMachineProof {
 /// equal fresh lift (decision-27, amendment of 2026-11-30); dropped by
 /// retirement, a clear and a code-lifetime teardown. Changed only under the
 /// spans lock and the Machine map's, both exclusive.
+// Optimization row: suspect units.
 pub(crate) struct MachineUnit {
     // `Compiled`: `publish_machine` publishes no other block.
     block: CachedBlock,
@@ -1059,6 +1061,7 @@ impl<K: Copy + Eq + std::hash::Hash, S: std::hash::BuildHasher + Clone> SourceIn
 
 /// Shared translation cache. Cloned-out on `get` so no lock guard is held
 /// across block execution (which may mutate memory -> SMC invalidation) (§9.2).
+// Optimization row: shared translation cache.
 pub struct TranslationCache {
     memory_counts: [AtomicU64; 4],
     coverage_bytes: AtomicU64,
@@ -1144,6 +1147,7 @@ pub struct TranslationCache {
     // Interpreted blocks dropped by a code write while nothing else held
     // them, by key, their op lists emptied, for the next lift to refill
     // (`take_recycled_block`, xj-to9.71). A leaf lock.
+    // Optimization row: recycled blocks.
     recycled: Mutex<Vec<(BlockKey, Arc<IrBlock>)>>,
 }
 
@@ -1160,6 +1164,7 @@ const VICTIMS_RETAINED: usize = 64;
 // an ordinary compilation; byte comparison and source generations grant entry.
 const REWRITE_HISTORY: usize = 1 << 14;
 pub(crate) const MACHINE_SUSPECT_CAP: usize = 4096;
+// Optimization row: rewrite history.
 struct RewriteHistory([AtomicU64; REWRITE_HISTORY]);
 impl Default for RewriteHistory {
     fn default() -> Self {
@@ -1224,6 +1229,7 @@ const WRITTEN_LOG: usize = 256;
 
 /// The generation each recorded advance led to and the bytes it wrote, in
 /// generation order. An advance missing here wrote unknown bytes.
+// Optimization row: written log.
 #[derive(Default)]
 struct WrittenLog {
     ranges: std::collections::VecDeque<(u64, u64, u64)>,

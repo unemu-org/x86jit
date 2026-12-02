@@ -40,6 +40,7 @@ struct Entry<V> {
 /// bytes the writes recorded since the map's generation overlap
 /// ([`crate::cache::TranslationCache::written_since`]); an unrecorded
 /// advance drops every proof, as any advance did before.
+// Optimization row: proof map.
 pub(super) struct ProofMap<K, V> {
     proofs: EngineMap<K, Entry<V>>,
     generation: u64,

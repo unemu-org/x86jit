@@ -102,6 +102,7 @@ pub(super) fn weight<K: super::proof_map::ProofKey>(
         + super::proof_map::index_weight(key, sources)
 }
 
+// Optimization row: unpaged proofs.
 struct Proof {
     ir: Arc<IrBlock>,
     walk: BlockWalk,

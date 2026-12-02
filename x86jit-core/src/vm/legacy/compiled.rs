@@ -843,6 +843,7 @@ enum Request {
 /// How a slot's block was admitted when the slot was made: an answer that
 /// depends on the block's IR only, so it holds in every epoch and before the
 /// block has a unit. The turn's live tests still run every turn.
+// Optimization row: admission memo.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Admission {
     Direct,
@@ -853,6 +854,7 @@ enum Admission {
 
 /// A block's compiled entry as this vCPU caches it: the slot a proof or a
 /// link reaches through the block it returns (decision-30 §2, §6).
+// Optimization row: memo entry.
 pub(super) struct Slot {
     // Keeps the block's address from being reused while it names this slot.
     // Weak, so that the memo does not make the block's proof look held
@@ -1061,6 +1063,7 @@ fn memo_index(ir: &Arc<IrBlock>) -> usize {
 /// does not count it. A kept slot of a dropped block is pruned when its set
 /// is next scanned (`prune`); until then its weak reference keeps the
 /// block's allocation, which the proof maps count as freed.
+// Optimization row: victim table.
 const VICTIM_SETS: usize = 512;
 const VICTIM_WAYS: usize = 8;
 const _: () = assert!(std::mem::size_of::<Option<Slot>>() <= 88);
@@ -1150,6 +1153,7 @@ fn take_victim(victims: &mut Option<Box<[Option<Slot>]>>, ir: &Arc<IrBlock>) -> 
 /// entered around every call, so retired code is not reclaimed while it runs
 /// (spec §9.1; decision-17).
 /// A page where code writes dropped compiled units (decision-27 §2.5).
+// Optimization row: hot pages.
 #[derive(Clone, Copy, Default)]
 struct HotPage {
     page: u64,
@@ -1223,6 +1227,7 @@ pub(super) struct Compiling {
     // A requested Direct memo can outlive its shared proof after a flush.
     // These strong pairs retain that IR's image until the next run or reset;
     // lookup still requires a current registered proof.
+    // Optimization row: direct images.
     direct_images: Vec<(Arc<IrBlock>, Arc<crate::cache::MachineLiftImage>)>,
     pub(super) counters: MachineJitCounters,
     memo: Box<[Option<Slot>]>,
@@ -1266,6 +1271,7 @@ pub(super) struct Compiling {
     /// from now on.
     ports_wanted: bool,
     /// Kept suffixes of real-mode Direct blocks (`direct_suffix`).
+    // Optimization row: direct suffixes.
     suffixes: Box<[Option<DirectSuffix>]>,
 }
 

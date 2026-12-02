@@ -688,6 +688,7 @@ const RECENT_CONTEXTS: usize = 4;
 // keeps a block per instruction it ran, which only the program's size
 // bounds. A block is one instruction's IR (about 1–2 KiB) and its bytes:
 // about 4–8 MiB.
+// Optimization row: checked blocks.
 const MAX_CHECKED_BLOCKS: usize = 4096;
 // Retired instructions after its latest code drop for which a Direct page
 // keeps its one-instruction lowering (`smc_pages`, xj-to9.106). Without the
@@ -697,6 +698,7 @@ const MAX_CHECKED_BLOCKS: usize = 4096;
 // at the cost of one multi-instruction lift that the drop discards.
 const SMC_PAGE_WINDOW: u64 = 1 << 16;
 
+// Optimization row: retained contexts.
 struct RetainedContext {
     id: u64,
     last_used: u64,
@@ -956,6 +958,7 @@ struct MachineBoundary {
 // Qualified while MachineContext is unchanged. Keeping the Arc prevents
 // address reuse; every probe still follows an authoritative VM cache lookup.
 // Edited entry, context-changing helpers/events, faults and reset clear it.
+// Optimization row: direct proofs.
 #[derive(Default)]
 struct DirectProofs {
     slots: [Option<(Arc<IrBlock>, BlockWalk)>; 8],
@@ -1355,6 +1358,7 @@ pub(super) struct Execution {
     shutdown: bool,
     pub(super) pending_a20_enabled: Option<bool>,
     direct_proofs: DirectProofs,
+    // Optimization row: SMC retained pages.
     smc_pages: Vec<u64>,
     // The retired count at the latest code drop each page of `smc_pages`
     // took part in, for its expiry (`SMC_PAGE_WINDOW`).
@@ -2452,6 +2456,7 @@ impl Vcpu {
 /// from, which keeps the source's address from being reused while it is a key.
 /// The bound is `RETRY_SLICES` source blocks and their slices, held past their
 /// proofs at most until replaced, a translation flush or an execution reset.
+// Optimization row: retry slices.
 #[derive(Default)]
 pub(super) struct RetrySlices {
     entries: [Option<(Arc<IrBlock>, Arc<IrBlock>)>; RETRY_SLICES],

@@ -79,6 +79,7 @@ impl Hash for Key {
     }
 }
 
+// Optimization row: paged proof pages.
 struct Proof {
     ir: Arc<IrBlock>,
     // Computed once at lift: whether the block takes the ordinary walk.
@@ -120,6 +121,7 @@ pub(super) struct State {
     // with its last use. A Flat32 identity is not interned: its id is its
     // stamp (`LegacyContextStamp::reduced_word`).
     contexts: EngineMap<LegacyContextStamp, (u64, u64)>,
+    // Optimization row: paged identity table.
     retired: EngineMap<Arc<LegacyContextStamp>, (u64, u64)>,
     // `retired` by last use and id, least recent first (xj-to9.85): a full
     // map finds the stamp it forgets without a scan.
@@ -145,6 +147,7 @@ pub(super) struct State {
     // The selection serial (`Execution::selection`) and segment class at
     // which `stamp` last matched the live state;
     // `None` after any other comparison (xj-to9.59).
+    // Optimization row: paged selection skip.
     synced: Option<(u64, crate::SegmentClass)>,
     // Resolves that found the serial unchanged and compared nothing.
     #[cfg(test)]
@@ -156,6 +159,7 @@ pub(super) struct State {
     // alive, so its address names that block (`holds`). Successor links
     // name the version too, so a block run after any change of it was
     // resolved again first and its slot refilled.
+    // Optimization row: paged lane slots.
     lane_slots: Vec<Option<LaneSlot>>,
     // The table of an ordinary block run without one in `lane_slots`.
     lane_scratch: Vec<Insn>,

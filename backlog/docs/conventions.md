@@ -105,6 +105,30 @@ is where they live.
 - Don't add error handling, fallbacks, or validation for scenarios that can't happen at the call site. Trust internal code; validate only at system boundaries (the public `map`/`write_bytes`/`run` surface).
 - If a refactor would be cleaner alongside a fix but isn't required, defer it — open an issue instead.
 
+## Optimization rows
+
+### Accepted by the maintainer 2026-12-03 (xj-zw2.10)
+
+Every cache or optimization of the Machine and legacy dispatch is a row of
+[`optimizations.md`](optimizations.md), marked beside its type with
+`// Optimization row: <name>.`; `scripts/tests/test_optimizations.py` checks
+the rows against the code. For a new one:
+
+- **The landing adds its row.** Every column filled from the code, `UNKNOWN`
+  where nobody has established it, never a guess. Its clocks are
+  `vm::invalidation::Clock` variants; a clock it needs that does not exist is
+  added there first, with the events that advance it.
+- **Budgets per landing: at most 400 product lines, and at most one new cache
+  or one new piece of state.** Tests and docs do not count.
+- **A new field in `Execution`, a `State` or `Compiling` names its clock** in
+  its comment: the `Clock` that refuses what it holds, or `none` and why.
+- **No new map keyed by `MachineBlockKey`.** A unit's state belongs in its
+  record (`cache::MachineUnit`), not in another map parallel to it.
+- **One mechanism per landing.** Two optimizations that each need the other
+  land in sequence, each with its row and its measurement.
+- **Above 400 product lines, the maintainer agrees first** on a return
+  threshold: the measured benefit below which the change goes back out.
+
 ## When in doubt
 
 - Read the relevant spec.md section (every module cites one) and the matching ADR in [`../decisions/`](../decisions/).

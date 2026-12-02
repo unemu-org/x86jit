@@ -32,6 +32,7 @@ pub(crate) struct AdapterState<'a> {
 /// never depends on a TLB entry that a later walk of the lane replaced, and
 /// the frame's slots, the descriptors of one table page and the TSS fields
 /// cost one translation each.
+// Optimization row: paged fast lanes.
 #[derive(Default)]
 struct LaneWindows {
     pages: [Option<LanePage>; 8],
@@ -488,6 +489,7 @@ const _: () = assert!(TLB_ENTRIES.is_power_of_two());
 ///   but a retained load trusts the bits for the selected identity, which
 ///   names the line (`Execution::a20_changed`).
 /// - reset (`Execution::reset_execution_state`).
+// Optimization row: segment classes.
 #[derive(Default)]
 pub(crate) struct SegmentClasses {
     caches: [legacy::SegmentCache; 6],
@@ -603,6 +605,7 @@ impl SegmentClasses {
 /// entry was replaced walks again. A flush advances the generation too: a
 /// CR3 load, equal values included, or a change of another walk input
 /// empties the TLB, and every proof walks its code pages again.
+// Optimization row: paging TLB.
 pub(crate) struct Tlb {
     pub(crate) segments: SegmentClasses,
     entries: [Option<Entry>; TLB_ENTRIES],
@@ -1093,6 +1096,7 @@ fn permitted(cpu: &CpuState, access: AccessKind, privilege: Privilege, rights: u
 }
 
 pub(crate) const METADATA: u8 = 1;
+// Optimization row: paged lowerings.
 pub(crate) const STACK_WALK: u8 = 2;
 pub(crate) const SINGLE_PASS: u8 = 4;
 pub(crate) const ROLLBACK_GROUPS: u8 = 8;

@@ -289,6 +289,7 @@ pub const RET_STACK_LEN: usize = 64;
 /// (wrap), underflow, stale frames after an epoch change, and cross-`run()` reuse
 /// can each cause a missed prediction but never a wrong control transfer. No RSP
 /// tracking is needed.
+// Optimization row: return ring.
 #[repr(C)]
 pub struct RetStack {
     /// Monotonic push count; the live frame index is `sp & (RET_STACK_LEN - 1)`.

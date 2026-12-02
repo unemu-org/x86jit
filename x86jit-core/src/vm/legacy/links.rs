@@ -72,6 +72,7 @@ struct Link {
     pages: Option<Arc<[(u32, u64)]>>,
 }
 
+// Optimization row: successor links.
 #[derive(Default)]
 pub(super) struct Links {
     slots: [Option<Link>; SLOTS],

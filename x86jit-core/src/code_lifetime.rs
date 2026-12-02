@@ -332,6 +332,7 @@ impl SlotIndex {
 /// Made only from the unit's record ([`Self::new`]), immutable once
 /// published, and retired with the IBTC descriptors: when slots are cleared,
 /// then freed after execution grace.
+// Optimization row: chain slots.
 pub struct MachineTarget {
     pub entry: CompiledPtr,
     ir: Arc<crate::ir::IrBlock>,

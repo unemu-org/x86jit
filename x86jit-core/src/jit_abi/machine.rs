@@ -154,6 +154,7 @@ pub fn tag_offsets(cpl: u8) -> (i32, i32) {
 /// The vCPU's shadow return ring for compiled Machine CALL and RET
 /// (decision-31 §2.1) follows the entries, at [`RING_OFFSET`]: Machine code
 /// reaches both through `MemCtx::ret_stack`, so `MemCtx` keeps its layout.
+// Optimization row: compiled view.
 #[repr(C)]
 pub struct MachineTlb {
     pub entries: [FastEntry; TLB_SLOTS],
@@ -175,6 +176,7 @@ pub struct MachineTlb {
 }
 
 /// String-only state. Ordinary entry and chain code never reads these fields.
+// Optimization row: string run state.
 #[derive(Default)]
 pub(crate) struct StringRun {
     pub lifetime: Option<std::sync::Arc<crate::code_lifetime::CodeLifetime>>,
@@ -544,6 +546,7 @@ impl Drop for OperandScope {
 }
 
 /// Per-vCPU view storage. No allocation until an operand or compiled entry uses it.
+// Optimization row: operand view.
 #[derive(Default)]
 pub(crate) struct OperandView {
     inner: std::cell::UnsafeCell<OperandStorage>,

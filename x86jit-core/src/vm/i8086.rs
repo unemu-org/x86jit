@@ -768,6 +768,7 @@ struct Retained {
 
 /// One vCPU's retained twenty-bit blocks, by physical entry address, and
 /// the ops buffer their lifts share.
+// Optimization row: twenty-bit retained blocks.
 #[derive(Default)]
 pub(super) struct RetainedBlocks {
     blocks: std::collections::HashMap<

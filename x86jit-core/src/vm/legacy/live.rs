@@ -68,6 +68,7 @@ const MAX_LIVE: usize = 256;
 /// A write count whose field could not be read live; it is not retried.
 const REFUSED: u32 = u32::MAX;
 
+// Optimization row: live fields.
 #[derive(Default)]
 pub(crate) struct LiveFields {
     #[cfg(test)]

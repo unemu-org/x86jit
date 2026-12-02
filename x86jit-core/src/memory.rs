@@ -1083,6 +1083,7 @@ impl std::ops::Deref for CodePages {
 /// second fence: its setter fenced before it released the alias lock. A
 /// cleared slot means no page on it was tagged, when a store needs no
 /// notice either.
+// Optimization row: store filter.
 pub(crate) struct CodeCover {
     slots: Box<[CoverSlot]>,
     #[cfg(any(test, feature = "test-hooks"))]
