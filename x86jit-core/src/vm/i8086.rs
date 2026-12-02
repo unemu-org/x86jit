@@ -220,22 +220,31 @@ fn unfetch(spans: &mut Vec<(u64, u32)>, sink: &mut Sink<'_, '_>, len: u32) {
     }
 }
 
-/// A fetch's byte strings, kept by the lift of one block so that its
-/// instructions reuse them: the fetched bytes (the first fifteen, the
-/// evidence), the bytes after the prefixes, and the decoded form.
-struct Buffers {
+/// A lift's working vectors, kept by its caller so that its instructions,
+/// and a retained block's relifts, reuse them: a fetch's byte strings (the
+/// fetched bytes, the first fifteen of them the evidence; the bytes after the
+/// prefixes; the decoded form) and an instruction's ops before and after
+/// their twenty-bit lowering. A relift that allocates also makes its cost
+/// depend on the allocator's state, which the process's address layout
+/// changes (xj-zw2.13).
+pub(super) struct Buffers {
     original: Vec<u8>,
     suffix: Vec<u8>,
     bytes: Vec<u8>,
+    values: Vec<IrOp>,
+    part: Vec<IrOp>,
 }
 
-impl Buffers {
-    fn new() -> Self {
+impl Default for Buffers {
+    fn default() -> Self {
         // Fifteen bytes of evidence; longer prefix runs grow the buffers.
+        // Sixteen ops hold a typical instruction's.
         Self {
             original: Vec::with_capacity(15),
             suffix: Vec::with_capacity(16),
             bytes: Vec::with_capacity(16),
+            values: Vec::with_capacity(16),
+            part: Vec::new(),
         }
     }
 }
@@ -262,6 +271,7 @@ fn fetch<const NEC: bool>(
         original,
         suffix,
         bytes,
+        ..
     } = buffers;
     original.clear();
     suffix.clear();
@@ -510,6 +520,7 @@ fn lift_block(
     resume: Option<Resume>,
     mut bounds: Option<&mut Vec<Boundary>>,
     mut image: Vec<IrOp>,
+    buffers: &mut Buffers,
 ) -> Result<(IrBlock, bool), Exit> {
     let nec_model = profile.isa == crate::ModelIsa::NecV20;
     let (mut combined, mut tg, mut ip, done) = match resume {
@@ -519,13 +530,12 @@ fn lift_block(
             (None, crate::ir::TempGen::new(), cpu.rip as u16, 0)
         }
     };
-    let mut buffers = Buffers::new();
     let mut complete = true;
     for _ in done..16 {
         let fetched = if nec_model {
-            fetch::<true>(vm, cpu, ip, &mut buffers, sink, spans, word, profile)
+            fetch::<true>(vm, cpu, ip, buffers, sink, spans, word, profile)
         } else {
-            fetch::<false>(vm, cpu, ip, &mut buffers, sink, spans, word, profile)
+            fetch::<false>(vm, cpu, ip, buffers, sink, spans, word, profile)
         };
         let Decoded {
             insn,
@@ -555,7 +565,16 @@ fn lift_block(
                 form, &insn, evidence, ip, len, next, profile, lock, &mut tg,
             ),
             None => crate::lift::i8086::instruction(
-                &insn, bytes, evidence, ip, len, next, restart, profile, &mut tg,
+                &insn,
+                bytes,
+                evidence,
+                ip,
+                len,
+                next,
+                restart,
+                profile,
+                &mut tg,
+                (&mut buffers.values, std::mem::take(&mut buffers.part)),
             ),
         };
         if lock {
@@ -637,6 +656,10 @@ fn lift_block(
             ir.temp_count = tg.count();
         } else {
             ops.append(&mut part.ops);
+        }
+        // The emptied vector, with its capacity, for the next instruction.
+        buffers.part = std::mem::take(&mut part.ops);
+        if combined.is_none() {
             combined = Some(part);
         }
         if let Some(bounds) = bounds.as_deref_mut() {
@@ -699,6 +722,7 @@ pub(super) fn resolve(
         }
     }
     let mut ops = Vec::with_capacity(64);
+    let mut buffers = Buffers::default();
     loop {
         let source = crate::memory::LiftSource::new(&vm.mem);
         let generation = vm.cache.publication_generation();
@@ -716,6 +740,7 @@ pub(super) fn resolve(
             None,
             None,
             Vec::new(),
+            &mut buffers,
         )?;
         if !source.validate() || permit.as_ref().is_some_and(|p| !p.is_current()) {
             continue;
@@ -767,7 +792,7 @@ struct Retained {
 }
 
 /// One vCPU's retained twenty-bit blocks, by physical entry address, and
-/// the ops buffer their lifts share.
+/// the ops and working buffers their lifts share.
 // Optimization row: twenty-bit retained blocks.
 #[derive(Default)]
 pub(super) struct RetainedBlocks {
@@ -777,6 +802,7 @@ pub(super) struct RetainedBlocks {
         std::hash::BuildHasherDefault<crate::cache::cache_hash::BlockHasher>,
     >,
     ops: Vec<IrOp>,
+    buffers: Buffers,
     /// Counts entries; the least recently entered block is evicted.
     clock: u64,
     /// Lifts that kept the instructions before a changed byte.
@@ -981,13 +1007,20 @@ fn lift_retained(
         demote(retained, smc_pages, physical);
         return resolve(vm, cpu, word, physical);
     }
-    // The previous block's vectors, reused.
-    let (mut spans, mut snapshot, mut bounds, image) = match entry {
+    // The previous block's vectors and, when no one else holds it, its
+    // shared allocation, reused.
+    let (mut spans, mut snapshot, mut bounds, image, shell) = match entry {
         Some(mut block) => {
             let image = Arc::get_mut(&mut block.ir)
                 .map(|ir| std::mem::take(&mut ir.ops))
                 .unwrap_or_default();
-            (block.spans, block.bytes, block.bounds, image)
+            (
+                block.spans,
+                block.bytes,
+                block.bounds,
+                image,
+                Some(block.ir),
+            )
         }
         None => Default::default(),
     };
@@ -1002,6 +1035,7 @@ fn lift_retained(
         resume,
         Some(&mut bounds),
         image,
+        &mut retained.buffers,
     )?;
     // The entry page was checked at this epoch, through the kept block's
     // spans or before the lift.
@@ -1013,7 +1047,18 @@ fn lift_retained(
         demote(retained, smc_pages, physical);
         return resolve(vm, cpu, word, physical);
     }
-    let ir = Arc::new(ir);
+    // A uniquely owned block was held by this vCPU's map alone: nothing can
+    // tell the reused allocation from a new one.
+    let ir = match shell {
+        Some(mut shell) => match Arc::get_mut(&mut shell) {
+            Some(slot) => {
+                *slot = ir;
+                shell
+            }
+            None => Arc::new(ir),
+        },
+        None => Arc::new(ir),
+    };
     retained.clock += 1;
     let retained_clock = retained.clock;
     let blocks = &mut retained.blocks;

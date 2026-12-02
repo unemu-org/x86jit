@@ -727,16 +727,18 @@ pub(crate) fn instruction(
     restart_ip: u16,
     profile: &'static crate::ModelProfile,
     tg: &mut TempGen,
+    (values, mut result): (&mut Vec<IrOp>, Vec<IrOp>),
 ) -> Result<IrBlock, LiftError> {
-    // One allocation for a typical instruction's ops instead of a growth
-    // series per instruction lifted.
-    let mut values = Vec::with_capacity(16);
+    // `values` is the caller's scratch and `result` the vector the block's
+    // ops go into, both kept by the caller across instructions, so a relift
+    // allocates nothing once their capacities suffice (xj-zw2.13).
+    values.clear();
     values.push(IrOp::InsnStart {
         guest_addr: u64::from(start),
     });
     // Shared lowering reads this entry, never the generation projection.
     let mut ops = legacy::ContextOps {
-        ops: &mut values,
+        ops: &mut *values,
         context: CONTEXT,
         profile: Some(profile),
     };
@@ -929,13 +931,13 @@ pub(crate) fn instruction(
         })
     {
         let mut normalized = Vec::new();
-        for mut op in values {
+        for mut op in values.drain(..) {
             unmasked_count(&mut op, &mut normalized, tg);
             normalized.push(op);
         }
-        values = normalized;
+        *values = normalized;
     }
-    legacy::defer_store_flags(&mut values, tg);
+    legacy::defer_store_flags(values, tg);
     if values
         .iter()
         .any(|op| matches!(op, IrOp::Trap { vector, .. } if *vector > q.max_processor_interrupt))
@@ -944,8 +946,9 @@ pub(crate) fn instruction(
     }
     let word_bus = word_bus(profile);
     // The ops, a sequential terminator and the walk marker.
-    let mut result = Vec::with_capacity(values.len() + 2);
-    for op in values {
+    result.clear();
+    result.reserve(values.len() + 2);
+    for op in values.drain(..) {
         match op {
             IrOp::Load {
                 dst, addr, size, ..
@@ -1330,6 +1333,7 @@ mod tests {
             0x100,
             profile,
             &mut TempGen::new(),
+            (&mut Vec::new(), Vec::new()),
         )
         .unwrap();
         format!("{:?}", ir.ops)
