@@ -25,10 +25,6 @@ const DEFAULT_SEEDS: [(u64, u64); 3] = [(0, 4), (6, 5), (6, 6)];
 /// with chains off; the assertions fail only with debug assertions on. Remove an
 /// entry when its defect is fixed.
 const KNOWN: &[(u8, u64)] = &[
-    // A chained CMPS deferral stops at its second operand's device access: the
-    // retry ledger holds address 0 for the first operand.
-    (0, 1306),
-    (0, 2707),
     // Assertion, in the interpreted run: a stamped field changed at an unchanged
     // selection serial.
     (2, 2),

@@ -295,3 +295,4 @@ x86jit-tests::legacy machine_far_pairs::descriptor_refusals_match_the_interprete
 x86jit-tests::legacy machine_j5_segmented::two_code_descriptors_key_their_own_units
 x86jit-tests::legacy machine_random::protected_and_segmented
 x86jit-tests::legacy machine_store_filter::lane_stores_beside_code_race_another_vcpus_lifts
+x86jit-tests::legacy machine_real_mode::a_deferred_string_keeps_its_device_ledger_on_either_walk

@@ -6066,7 +6066,7 @@ fn walk_ops<
                 };
                 let value = if *dir_out {
                     let (mem, _ordering) = mem.helper(Some(ordering::Direction::Read));
-                    match string_load::<true, DIRECT20, _>(
+                    match string_load::<true, DIRECT20, false, _>(
                         cpu,
                         mem,
                         cur_addr.get(),
@@ -6481,7 +6481,7 @@ fn walk_ops<
                     // Select RAM/MMIO only when a string executes, keeping scalar
                     // dispatch independent of string state.
                     let stop = if !MACHINE {
-                        string_run_bounded_direct::<ROUTED, STOP_WHEN_IRQ_READY, _>(
+                        string_run_bounded_direct::<ROUTED, STOP_WHEN_IRQ_READY, false, _>(
                             cpu,
                             mem,
                             *op,
@@ -6504,6 +6504,7 @@ fn walk_ops<
                             STOP_WHEN_IRQ_READY,
                             STR_MMIO,
                             false,
+                            false,
                             _,
                         >(
                             cpu,
@@ -6521,7 +6522,14 @@ fn walk_ops<
                             *retired,
                         )
                     } else if !STR_MMIO {
-                        string_run_bounded_direct_inner::<ROUTED, STOP_WHEN_IRQ_READY, false, true, _>(
+                        string_run_bounded_direct_inner::<
+                            ROUTED,
+                            STOP_WHEN_IRQ_READY,
+                            false,
+                            true,
+                            false,
+                            _,
+                        >(
                             cpu,
                             mem,
                             *op,
@@ -11000,7 +11008,7 @@ pub(crate) fn string_run_mode<const CHILD: bool, M: StrMem>(
     exit_request: Option<&std::sync::atomic::AtomicU64>,
 ) -> Option<StringStop> {
     if !CHILD && cpu.mmio_retry_active {
-        return string_run_specialized::<false, false, false, true, false, M>(
+        return string_run_specialized::<false, false, false, true, false, false, M>(
             cpu,
             mem,
             op,
@@ -11016,7 +11024,7 @@ pub(crate) fn string_run_mode<const CHILD: bool, M: StrMem>(
             (),
         );
     }
-    string_run_specialized::<false, CHILD, false, false, false, M>(
+    string_run_specialized::<false, CHILD, false, false, false, false, M>(
         cpu,
         mem,
         op,
@@ -11052,7 +11060,7 @@ fn string_run_bounded<const ROUTED: bool, const STOP_WHEN_IRQ_READY: bool, M: In
     retired: u64,
 ) -> Option<WalkResult> {
     shadows.complete_before(retired);
-    match string_run_specialized::<false, false, true, true, STOP_WHEN_IRQ_READY, _>(
+    match string_run_specialized::<false, false, true, true, STOP_WHEN_IRQ_READY, false, _>(
         cpu,
         mem,
         op,
@@ -11091,6 +11099,7 @@ fn string_run_bounded<const ROUTED: bool, const STOP_WHEN_IRQ_READY: bool, M: In
 fn string_run_bounded_direct<
     const ROUTED: bool,
     const STOP_WHEN_IRQ_READY: bool,
+    const BUS_KEYS: bool,
     M: InterpreterMemory,
 >(
     cpu: &mut CpuState,
@@ -11112,7 +11121,7 @@ fn string_run_bounded_direct<
     let ram = !cpu.mmio_retry_active && mem.0.normal().trap_window().is_none();
     match (ram, matches!(rep, RepKind::None)) {
         (true, true) => {
-            string_run_bounded_direct_inner::<ROUTED, STOP_WHEN_IRQ_READY, false, false, _>(
+            string_run_bounded_direct_inner::<ROUTED, STOP_WHEN_IRQ_READY, false, false, BUS_KEYS, _>(
                 cpu,
                 mem,
                 op,
@@ -11129,7 +11138,7 @@ fn string_run_bounded_direct<
             )
         }
         (true, false) => {
-            string_run_bounded_direct_inner::<ROUTED, STOP_WHEN_IRQ_READY, false, true, _>(
+            string_run_bounded_direct_inner::<ROUTED, STOP_WHEN_IRQ_READY, false, true, BUS_KEYS, _>(
                 cpu,
                 mem,
                 op,
@@ -11146,7 +11155,7 @@ fn string_run_bounded_direct<
             )
         }
         (false, true) => {
-            string_run_bounded_direct_inner::<ROUTED, STOP_WHEN_IRQ_READY, true, false, _>(
+            string_run_bounded_direct_inner::<ROUTED, STOP_WHEN_IRQ_READY, true, false, BUS_KEYS, _>(
                 cpu,
                 mem,
                 op,
@@ -11163,7 +11172,7 @@ fn string_run_bounded_direct<
             )
         }
         (false, false) => {
-            string_run_bounded_direct_inner::<ROUTED, STOP_WHEN_IRQ_READY, true, true, _>(
+            string_run_bounded_direct_inner::<ROUTED, STOP_WHEN_IRQ_READY, true, true, BUS_KEYS, _>(
                 cpu,
                 mem,
                 op,
@@ -11189,6 +11198,7 @@ fn string_run_bounded_direct_inner<
     const STOP_WHEN_IRQ_READY: bool,
     const MMIO: bool,
     const REPEATING: bool,
+    const BUS_KEYS: bool,
     M: InterpreterMemory,
 >(
     cpu: &mut CpuState,
@@ -11207,7 +11217,7 @@ fn string_run_bounded_direct_inner<
 ) -> Option<WalkResult> {
     shadows.complete_before(retired);
     let result = if REPEATING {
-        string_run_specialized::<false, false, true, MMIO, STOP_WHEN_IRQ_READY, _>(
+        string_run_specialized::<false, false, true, MMIO, STOP_WHEN_IRQ_READY, BUS_KEYS, _>(
             cpu,
             mem,
             op,
@@ -11223,7 +11233,7 @@ fn string_run_bounded_direct_inner<
             &mut *shadows,
         )
     } else {
-        string_run_specialized::<false, false, false, MMIO, false, _>(
+        string_run_specialized::<false, false, false, MMIO, false, BUS_KEYS, _>(
             cpu,
             mem,
             op,
@@ -11283,7 +11293,7 @@ fn string_run_real_bounded<const ROUTED: bool, const STOP: bool, M: InterpreterM
         && (!source || cpu.gpr[RSI] & u64::from(elem - 1) == 0)
         && (!destination || cpu.gpr[RDI] & u64::from(elem - 1) == 0)
     {
-        return string_run_bounded_direct::<ROUTED, STOP, _>(
+        return string_run_bounded_direct::<ROUTED, STOP, true, _>(
             cpu,
             mem,
             op,
@@ -11334,7 +11344,7 @@ fn string_run_real_bounded<const ROUTED: bool, const STOP: bool, M: InterpreterM
                 if source {
                     let address = src_base + si;
                     if let Err(trap) =
-                        string_load::<true, false, _>(cpu, mem, cur_addr, 0, address, elem)
+                        string_load::<true, false, true, _>(cpu, mem, cur_addr, 0, address, elem)
                     {
                         return Some(
                             trap_out(cpu, cur_addr, trap, address, elem, AccessKind::Read, 0)
@@ -11358,7 +11368,7 @@ fn string_run_real_bounded<const ROUTED: bool, const STOP: bool, M: InterpreterM
         }
         let remaining = steps.remaining;
         steps.remaining = remaining.min(1);
-        let result = string_run_bounded_direct::<ROUTED, STOP, _>(
+        let result = string_run_bounded_direct::<ROUTED, STOP, true, _>(
             cpu,
             mem,
             op,
@@ -11385,8 +11395,19 @@ fn string_run_real_bounded<const ROUTED: bool, const STOP: bool, M: InterpreterM
 // Transfer identities are iteration-local slots, not addresses: read and write
 // at the same physical address are distinct device obligations. The ordinary
 // vector ledger remains address-keyed; these paths cannot share an owner.
+//
+// `BUS_KEYS`: the Machine's real-mode Shared walk (`string_run_real_bounded`)
+// keys its transfers as the Machine's ordinary walk keys the same instruction's
+// (`legacy::read_physical`, `legacy::write_physical`), since a device retry
+// may own the one walk's ledger in one run and the other's in another (a page
+// a store retains for one-instruction blocks is interpreted there and compiled
+// elsewhere, xj-to9.146): a read by its bus address and, at bit 32, its index
+// among the iteration's reads (`slot`); a write by its bus address with bit
+// 63 and its value. A Direct-class linear address is its bus address
+// (`raw_direct`: with A20 off no selector is above F000h, so none passes
+// 1 MiB).
 #[inline(always)]
-fn string_load<const MMIO: bool, const WRAPPED: bool, M: StrMem>(
+fn string_load<const MMIO: bool, const WRAPPED: bool, const BUS_KEYS: bool, M: StrMem>(
     cpu: &mut CpuState,
     mem: &M,
     rip: u64,
@@ -11397,8 +11418,9 @@ fn string_load<const MMIO: bool, const WRAPPED: bool, M: StrMem>(
     if WRAPPED {
         return i8086::string_load(cpu, mem, rip, slot, addr, elem);
     }
+    let key = if BUS_KEYS { addr | (slot << 32) } else { slot };
     if MMIO {
-        if let Some(v) = cpu.mmio_part(rip, slot) {
+        if let Some(v) = cpu.mmio_part(rip, key) {
             return Ok(v);
         }
     }
@@ -11406,7 +11428,7 @@ fn string_load<const MMIO: bool, const WRAPPED: bool, M: StrMem>(
         Err(MemTrap::Mmio) if MMIO => {
             if let Some(v) = cpu.pending_mmio.take() {
                 let v = v & mask(elem);
-                cpu.record_mmio_part(rip, slot, v);
+                cpu.record_mmio_part(rip, key, v);
                 Ok(v)
             } else {
                 Err(MemTrap::Mmio)
@@ -11417,7 +11439,7 @@ fn string_load<const MMIO: bool, const WRAPPED: bool, M: StrMem>(
 }
 
 #[inline(always)]
-fn string_store<const MMIO: bool, const WRAPPED: bool, M: StrMem>(
+fn string_store<const MMIO: bool, const WRAPPED: bool, const BUS_KEYS: bool, M: StrMem>(
     cpu: &mut CpuState,
     mem: &M,
     rip: u64,
@@ -11428,13 +11450,18 @@ fn string_store<const MMIO: bool, const WRAPPED: bool, M: StrMem>(
     if WRAPPED {
         return i8086::string_store(cpu, mem, rip, addr, value, elem);
     }
-    if MMIO && cpu.mmio_part(rip, 1).is_some() {
+    let (key, recorded) = if BUS_KEYS {
+        (addr | (1 << 63), value & mask(elem))
+    } else {
+        (1, 0)
+    };
+    if MMIO && cpu.mmio_part(rip, key).is_some() {
         return Ok(());
     }
     match mem.sstore(addr, value, elem) {
         Err(MemTrap::Mmio) if MMIO && cpu.pending_mmio_write => {
             cpu.pending_mmio_write = false;
-            cpu.record_mmio_part(rip, 1, 0);
+            cpu.record_mmio_part(rip, key, recorded);
             Ok(())
         }
         other => other,
@@ -11450,6 +11477,7 @@ fn string_run_specialized<
     const STEPPED: bool,
     const MMIO: bool,
     const STOP_WHEN_IRQ_READY: bool,
+    const BUS_KEYS: bool,
     M: StrMem,
 >(
     cpu: &mut CpuState,
@@ -11533,7 +11561,9 @@ fn string_run_specialized<
             StrOp::Movs => {
                 let sa = src_lin(cpu.gpr[RSI]);
                 let da = dst_lin(cpu.gpr[RDI]);
-                let v = match string_load::<MMIO, WRAPPED, M>(cpu, mem, cur_addr, 0, sa, elem) {
+                let v = match string_load::<MMIO, WRAPPED, BUS_KEYS, M>(
+                    cpu, mem, cur_addr, 0, sa, elem,
+                ) {
                     Ok(v) => v,
                     Err(t) => {
                         if CHILD {
@@ -11543,7 +11573,9 @@ fn string_run_specialized<
                         return trap(cpu, cur_addr, sa, false, t, 0, elem).map(StringStop::Fault);
                     }
                 };
-                if let Err(t) = string_store::<MMIO, WRAPPED, M>(cpu, mem, cur_addr, da, v, elem) {
+                if let Err(t) =
+                    string_store::<MMIO, WRAPPED, BUS_KEYS, M>(cpu, mem, cur_addr, da, v, elem)
+                {
                     if CHILD {
                         cpu.rip = cur_addr;
                         return Some(StringStop::Interrupted);
@@ -11556,7 +11588,9 @@ fn string_run_specialized<
             StrOp::Stos => {
                 let da = dst_lin(cpu.gpr[RDI]);
                 let v = cpu.gpr[RAX] & m;
-                if let Err(t) = string_store::<MMIO, WRAPPED, M>(cpu, mem, cur_addr, da, v, elem) {
+                if let Err(t) =
+                    string_store::<MMIO, WRAPPED, BUS_KEYS, M>(cpu, mem, cur_addr, da, v, elem)
+                {
                     if CHILD {
                         cpu.rip = cur_addr;
                         return Some(StringStop::Interrupted);
@@ -11567,7 +11601,9 @@ fn string_run_specialized<
             }
             StrOp::Lods => {
                 let sa = src_lin(cpu.gpr[RSI]);
-                let v = match string_load::<MMIO, WRAPPED, M>(cpu, mem, cur_addr, 0, sa, elem) {
+                let v = match string_load::<MMIO, WRAPPED, BUS_KEYS, M>(
+                    cpu, mem, cur_addr, 0, sa, elem,
+                ) {
                     Ok(v) => v,
                     Err(t) => {
                         if CHILD {
@@ -11582,7 +11618,11 @@ fn string_run_specialized<
             }
             StrOp::Scas => {
                 let da = dst_lin(cpu.gpr[RDI]);
-                let b = match string_load::<MMIO, WRAPPED, M>(cpu, mem, cur_addr, 1, da, elem) {
+                // SCAS's one read is its first under bus keys.
+                let slot = u64::from(!BUS_KEYS);
+                let b = match string_load::<MMIO, WRAPPED, BUS_KEYS, M>(
+                    cpu, mem, cur_addr, slot, da, elem,
+                ) {
                     Ok(v) => v,
                     Err(t) => {
                         if CHILD {
@@ -11599,7 +11639,9 @@ fn string_run_specialized<
             StrOp::Cmps => {
                 let sa = src_lin(cpu.gpr[RSI]);
                 let da = dst_lin(cpu.gpr[RDI]);
-                let a = match string_load::<MMIO, WRAPPED, M>(cpu, mem, cur_addr, 0, sa, elem) {
+                let a = match string_load::<MMIO, WRAPPED, BUS_KEYS, M>(
+                    cpu, mem, cur_addr, 0, sa, elem,
+                ) {
                     Ok(v) => v,
                     Err(t) => {
                         if CHILD {
@@ -11609,7 +11651,9 @@ fn string_run_specialized<
                         return trap(cpu, cur_addr, sa, false, t, 0, elem).map(StringStop::Fault);
                     }
                 };
-                let b = match string_load::<MMIO, WRAPPED, M>(cpu, mem, cur_addr, 1, da, elem) {
+                let b = match string_load::<MMIO, WRAPPED, BUS_KEYS, M>(
+                    cpu, mem, cur_addr, 1, da, elem,
+                ) {
                     Ok(v) => v,
                     Err(t) => {
                         if CHILD {

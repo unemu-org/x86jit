@@ -1436,7 +1436,7 @@ pub(super) fn string<const ROUTED: bool, const STOP: bool, M: InterpreterMemory>
     let src = bus_tag(legacy::selector(cpu, source), 0) | bus(word_bus);
     let dst = bus_tag(cpu.es, 0) | bus(word_bus);
     // NEC UM p. 12-14: REPC/REPNC end on CY as REPE/REPNE end on Z.
-    let result = string_run_specialized::<true, false, true, true, STOP, _>(
+    let result = string_run_specialized::<true, false, true, true, STOP, false, _>(
         cpu,
         mem,
         kind,

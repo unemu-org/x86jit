@@ -1184,3 +1184,257 @@ fn leave_retires_compiled_on_the_ordinary_direct_walk() {
         }
     }
 }
+
+/// One device transfer the guest made, as the device saw it, or an MMIO
+/// exit the embedder answered.
+#[derive(Debug, PartialEq, Eq)]
+enum Seen {
+    Device { address: u64, size: u8, write: bool },
+    Exit { address: u64, size: u8, write: bool },
+}
+
+/// Serves every third read and every write; the others fall back to an
+/// exit the embedder answers (`answer`). A read's value depends on its
+/// address alone, so equal addresses compare equal.
+#[derive(Default)]
+struct Bus(Vec<Seen>);
+
+impl x86jit_core::DeviceIo for Bus {
+    fn access(
+        &mut self,
+        q: &x86jit_core::DeviceRequest,
+        _: &mut x86jit_core::DeviceContext<'_>,
+    ) -> x86jit_core::DeviceResult {
+        let write = q.direction == x86jit_core::DeviceDirection::Write;
+        self.0.push(Seen::Device {
+            address: q.address,
+            size: q.size,
+            write,
+        });
+        if write || self.0.len().is_multiple_of(3) {
+            x86jit_core::DeviceResult::Handled(q.address ^ 0x5a5a_a5a5)
+        } else {
+            x86jit_core::DeviceResult::Fallback
+        }
+    }
+}
+
+/// A string instruction of [`a_deferred_string_keeps_its_device_ledger_on_either_walk`]:
+/// its bytes (prefixes and opcode), its first SI and DI (offsets into the
+/// device page from `DS`), its element size and whether it writes.
+struct Case {
+    name: &'static str,
+    bytes: &'static [u8],
+    si: u16,
+    di: u16,
+    size: u8,
+    writes: bool,
+}
+
+/// xj-to9.146: a string whose two operands are device transfers, on a page
+/// the interpreter keeps on its one-instruction walk (a store into it, the
+/// Checked singleton) while compiled code, once the store is a window of
+/// retired instructions old (`SMC_PAGE_WINDOW`), defers the string from a
+/// chained block into the Shared walk. Both walks keep the transfer the
+/// embedder answered first in the retry ledger while the second one exits
+/// (decision-16 §3), under the same key, and neither repeats or reorders a
+/// transfer: per element the source (DS:SI) and then the destination
+/// (ES:DI), each once (SDM Vol 2A §3.2 CMPS Operation, temp := SRC1 - SRC2;
+/// Vol 2B §4.3 MOVS Operation; Vol 2B REP pp. 4-563–4-564: an interrupted
+/// repeat resumes at the current element). Budgets from one step, with and
+/// without a device that serves some transfers in process, chains on and
+/// off, against the reference interpreter.
+#[test]
+fn a_deferred_string_keeps_its_device_ledger_on_either_walk() {
+    let cases = [
+        Case {
+            name: "repe cmpsb",
+            bytes: &[0xf3, 0xa6],
+            si: 0x3010,
+            di: 0x3010,
+            size: 1,
+            writes: false,
+        },
+        Case {
+            name: "repne a32 cmpsw",
+            bytes: &[0xf2, 0x67, 0xa7],
+            si: 0x3800,
+            di: 0x3004,
+            size: 2,
+            writes: false,
+        },
+        Case {
+            name: "rep movsb",
+            bytes: &[0xf3, 0xa4],
+            si: 0x3100,
+            di: 0x3200,
+            size: 1,
+            writes: true,
+        },
+    ];
+    const PASSES: u16 = 4;
+    const COUNT: u16 = 3;
+    for Case {
+        name,
+        bytes: string,
+        si: si_start,
+        di: di_start,
+        size,
+        writes,
+    } in cases
+    {
+        let mut code = asm(|a| {
+            let mut outer = a.create_label();
+            let mut inner = a.create_label();
+            // At 0000h: BA imm16. Rewriting its immediate with the same
+            // value is a store into code: the interpreter keeps the page.
+            a.mov(dx, 2u32).unwrap();
+            a.mov(word_ptr(1).cs(), 2u32).unwrap();
+            // Retire past the window, so compiled code takes the page again.
+            a.set_label(&mut outer).unwrap();
+            a.mov(cx, 0x8010u32).unwrap();
+            a.set_label(&mut inner).unwrap();
+            a.loop_(inner).unwrap();
+            a.dec(dx).unwrap();
+            a.jne(outer).unwrap();
+            a.mov(bp, u32::from(PASSES)).unwrap();
+            a.jmp(0x100).unwrap();
+        });
+        code.resize(0x100, 0x90);
+        // At 0100h: the indices and count; the string; DEC BP; JNZ 0100h; HLT.
+        // MOV ESI, MOV EDI and MOV ECX: an A32 string takes all 32 bits.
+        code.extend([0x66, 0xbe]);
+        code.extend(u32::from(si_start).to_le_bytes());
+        code.extend([0x66, 0xbf]);
+        code.extend(u32::from(di_start).to_le_bytes());
+        code.extend([0x66, 0xb9]);
+        code.extend(u32::from(COUNT).to_le_bytes());
+        code.extend(string);
+        let back = 0x100i32 - (code.len() as i32 + 3);
+        code.extend([0x4d, 0x75, back as u8, 0xf4]);
+        // The transfers the program makes, in order: per element the source,
+        // then the destination.
+        let mut expected = Vec::new();
+        for _ in 0..PASSES {
+            for e in 0..u64::from(COUNT) {
+                let step = e * u64::from(size);
+                let source = (u64::from(DS) << 4) + u64::from(si_start) + step;
+                let destination = (u64::from(DS) << 4) + u64::from(di_start) + step;
+                expected.push((source, false));
+                expected.push((destination, writes));
+            }
+        }
+        for model in MODELS {
+            for device in [false, true] {
+                for chain_off in [false, true] {
+                    for budget in [1, 2, 3, 5, 8] {
+                        let what = format!(
+                            "{name} {model:?} device={device} chain_off={chain_off} \
+                             budget={budget}"
+                        );
+                        let setup = Program { chain_off, ..PLAIN };
+                        let (mut bvm, mut b) =
+                            machine(model, &code, Subject::Mode(MachineJitMode::Off), setup, 1);
+                        bvm.set_reference_mode_for_test(true);
+                        let (mut avm, mut a) = machine(
+                            model,
+                            &code,
+                            Subject::Mode(MachineJitMode::Forced),
+                            setup,
+                            1,
+                        );
+                        b.cpu.flags.df = false;
+                        a.cpu.flags.df = false;
+                        if device {
+                            let range = x86jit_core::DeviceRange::Mmio(MMIO..MMIO + 0x1000);
+                            avm.register_device_range(range.clone()).unwrap();
+                            bvm.register_device_range(range).unwrap();
+                        }
+                        let (mut ad, mut bd) = (Bus::default(), Bus::default());
+                        let mut ended = false;
+                        for call in 0..2000 {
+                            let slice = if call == 0 { 70_000 } else { budget };
+                            let options = StepOptions::default();
+                            let (ar, br) = if device {
+                                (
+                                    a.run_steps_with_devices(&avm, slice, options, Some(&mut ad))
+                                        .unwrap()
+                                        .into_run(),
+                                    b.run_steps_with_devices(&bvm, slice, options, Some(&mut bd))
+                                        .unwrap()
+                                        .into_run(),
+                                )
+                            } else {
+                                (
+                                    a.run_steps(&avm, slice, options).unwrap(),
+                                    b.run_steps(&bvm, slice, options).unwrap(),
+                                )
+                            };
+                            let at = format!("{what} call {call}");
+                            assert_eq!(format!("{ar:?}"), format!("{br:?}"), "{at}");
+                            same(&a, &b, &at);
+                            for (stop, seen) in [(ar.stop(), &mut ad.0), (br.stop(), &mut bd.0)] {
+                                if let StepStop::Exit(
+                                    Exit::MmioRead { addr, size, .. }
+                                    | Exit::MmioWrite { addr, size, .. },
+                                ) = stop
+                                {
+                                    seen.push(Seen::Exit {
+                                        address: *addr,
+                                        size: *size,
+                                        write: matches!(
+                                            stop,
+                                            StepStop::Exit(Exit::MmioWrite { .. })
+                                        ),
+                                    });
+                                }
+                            }
+                            assert_eq!(ad.0, bd.0, "{at}: transfers");
+                            let go = answer(&mut a, ar.stop());
+                            answer(&mut b, br.stop());
+                            same(&a, &b, &at);
+                            if !go {
+                                assert!(matches!(br.stop(), StepStop::Exit(Exit::Hlt)), "{at}");
+                                ended = true;
+                                break;
+                            }
+                        }
+                        assert!(ended, "{what}: the program ends");
+                        // Each transfer reaches the device or the embedder once:
+                        // a fallback's exit follows its device call directly.
+                        let mut made = Vec::new();
+                        for seen in &bd.0 {
+                            match *seen {
+                                Seen::Device {
+                                    address,
+                                    size: s,
+                                    write,
+                                } => {
+                                    assert_eq!(s, size, "{what}");
+                                    made.push((address, write));
+                                }
+                                Seen::Exit {
+                                    address,
+                                    size: s,
+                                    write,
+                                } => {
+                                    assert_eq!(s, size, "{what}");
+                                    if !device {
+                                        made.push((address, write));
+                                    } else {
+                                        assert_eq!(made.last(), Some(&(address, write)), "{what}");
+                                    }
+                                }
+                            }
+                        }
+                        assert_eq!(made, expected, "{what}: transfer order");
+                        if !chain_off && budget >= 4 {
+                            let c = a.machine_jit_counters_for_test();
+                            assert!(c.compiled_retired > 0, "{what}: {c:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
