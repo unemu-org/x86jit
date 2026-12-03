@@ -13,6 +13,7 @@ use std::hash::{Hash, Hasher};
 // this module's hot dispatcher code keeps its code-generation unit.
 mod nmi;
 mod paging;
+pub(crate) use paging::DEFAULT_PROOF_BUDGET as DEFAULT_PAGED_PROOF_BUDGET;
 pub(super) use paging::PROOF_PAGES_ASSUMES;
 
 mod compiled;

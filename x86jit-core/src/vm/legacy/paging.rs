@@ -11,16 +11,16 @@ use std::cell::Cell;
 
 // Bytes bind before this defensive count limit, even for singleton proofs.
 const MAX_BLOCKS: usize = 1 << 20;
-// Worst case: 32 MiB of charged paged proofs per vCPU, the unpaged map's
-// bound: 64 MiB of charged proof storage per vCPU for both. Hash/slab spare
-// capacity, registrations, successor links and allocator overhead are
-// additional; this is not a resident-memory cap.
-const MAX_BLOCK_BYTES: usize = 32 << 20;
+// Vm::set_paged_proof_budget bounds charged bytes per vCPU (128 MiB by
+// default), beside the unpaged map's 32 MiB. Hash/slab spare capacity,
+// registrations, successor links and allocator overhead are additional;
+// this is not a resident-memory cap.
+pub(crate) const DEFAULT_PROOF_BUDGET: usize = 128 << 20;
 const MAX_CONTEXTS: usize = 64;
 // Evicted interned stamps whose ids (and proofs) are kept for their return
 // (`State::evict_context`). A stamp is about 200 bytes: the two maps hold
 // at most 4,160, about 1 MB per vCPU with the retired order, beside the
-// proof map's 32 MiB.
+// proof map's configurable byte budget.
 const MAX_RETIRED: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -131,6 +131,8 @@ pub(super) struct State {
     model: Option<LegacyCpuModel>,
     memory: usize,
     blocks: super::proof_map::ProofMap<Key, Proof>,
+    // Clock: none; configuration refreshed on resolution, not proof validity.
+    proof_budget: Option<usize>,
     // The block `resolve` last returned a proof for and the map's version
     // then (`holds`).
     last: Option<(usize, ProofMapVersion)>,
@@ -185,14 +187,18 @@ impl State {
 
     /// Test-only: the paged map's proof-map census, if it is on.
     pub(super) fn census(&self) -> Option<super::proof_census::ProofMapStats> {
-        self.blocks
-            .census(self.test_bound.unwrap_or(MAX_BLOCKS), MAX_BLOCK_BYTES)
+        self.blocks.census(
+            self.test_bound.unwrap_or(MAX_BLOCKS),
+            self.proof_budget.unwrap_or(DEFAULT_PROOF_BUDGET),
+        )
     }
 
     /// Test-only: as `census`, restarting its counts.
     pub(super) fn take_census(&mut self) -> Option<super::proof_census::ProofMapStats> {
-        self.blocks
-            .take_census(self.test_bound.unwrap_or(MAX_BLOCKS), MAX_BLOCK_BYTES)
+        self.blocks.take_census(
+            self.test_bound.unwrap_or(MAX_BLOCKS),
+            self.proof_budget.unwrap_or(DEFAULT_PROOF_BUDGET),
+        )
     }
 }
 
@@ -996,6 +1002,7 @@ impl State {
         ordinary: bool,
         selection: Option<(SelectionSerial, Option<u64>)>,
     ) -> Result<(Arc<IrBlock>, bool), Exit> {
+        self.proof_budget = Some(vm.paged_proof_budget());
         let walk_wrote = Cell::new(false);
         loop {
             vm.handle_smc(exit_word);
@@ -1355,15 +1362,21 @@ impl State {
                 + lanes
                     .as_ref()
                     .map_or(0, |l| l.len() * std::mem::size_of::<Insn>());
+            if weight > vm.paged_proof_budget() {
+                return Ok((ir, ordinary));
+            }
             if !self.blocks.contains_key(&key) {
                 #[cfg(feature = "test-hooks")]
                 let bound = self.test_bound.unwrap_or(MAX_BLOCKS);
                 #[cfg(not(feature = "test-hooks"))]
                 let bound = MAX_BLOCKS;
-                self.blocks
-                    .make_room_paged(bound, MAX_BLOCK_BYTES, weight, why!(Bound), |proof| {
-                        Arc::strong_count(&proof.ir) > 1
-                    });
+                self.blocks.make_room_paged(
+                    bound,
+                    self.proof_budget.unwrap_or(DEFAULT_PROOF_BUDGET),
+                    weight,
+                    why!(Bound),
+                    |proof| Arc::strong_count(&proof.ir) > 1,
+                );
             }
             self.blocks.insert_image(
                 key,
@@ -3985,6 +3998,63 @@ mod tests {
     // to a stamp that can still name it, and the proof map stays within its
     // bound; a forgotten stamp lifts again under a new id, a retired one
     // returns to its id and its proof.
+    #[test]
+    fn paged_proof_budget_is_live_and_bounded() {
+        let model = crate::CpuModel::I80486Dx;
+        let mut vm = Vm::new(crate::VmConfig::flat(0x8000));
+        vm.set_cpu_model(model);
+        vm.map(0, 0x8000, crate::Prot::RWX, crate::RegionKind::Ram)
+            .unwrap();
+        vm.write_bytes(0x2000, &0x3007u32.to_le_bytes()).unwrap();
+        vm.write_bytes(0x3004, &0x4007u32.to_le_bytes()).unwrap();
+        vm.write_bytes(0x4000, b"\x40\xeb\x00").unwrap();
+        let mut cpu = vm.new_vcpu();
+        cpu.cpu.legacy.cr0 = 0x80000001;
+        cpu.cpu.legacy.cr3 = 0x2000;
+        cpu.cpu.legacy.a20_enabled = 1;
+        for (i, cache) in cpu.cpu.legacy.segments[..4].iter_mut().enumerate() {
+            cache.base = 0;
+            cache.limit = u32::MAX;
+            cache.attributes = if i == 0 { 0x409b } else { 0x4093 };
+        }
+        cpu.cpu.rip = 0x1000;
+        let mut state = State::default();
+        let exit = AtomicU64::new(0);
+        assert_eq!(vm.paged_proof_budget(), 128 << 20);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vm.set_paged_proof_budget(4095);
+        }))
+        .is_err());
+        assert_eq!(vm.paged_proof_budget(), 128 << 20);
+        for (round, budget) in [128 << 20, 4096, 8192].into_iter().enumerate() {
+            vm.set_paged_proof_budget(budget);
+            for k in 0..100 {
+                cpu.cpu.legacy.segments[0].limit = u32::MAX - (round as u32 * 100 + k);
+                let context = MachineContext {
+                    segment_class: crate::SegmentClass::Checked,
+                    ..derive_legacy_context(model.legacy_model(), &cpu.cpu).unwrap()
+                };
+                state
+                    .resolve(
+                        &vm,
+                        &mut cpu.cpu,
+                        model.legacy_model(),
+                        context,
+                        1,
+                        &exit,
+                        true,
+                        None,
+                    )
+                    .unwrap();
+                assert!(state.blocks.weight() <= vm.paged_proof_budget());
+            }
+            assert!(state.blocks.len() > 0);
+            if budget == 4096 {
+                assert!(state.blocks.len() < 100);
+            }
+        }
+    }
+
     #[test]
     fn retired_stamps_leave_one_at_a_time_with_their_proofs() {
         let model = crate::CpuModel::I80486Dx;

@@ -757,6 +757,7 @@ pub struct Vm {
     /// sight. Cuts one-shot compile cost (run-once blocks never reach the backend)
     /// while hot loops still tier up. Only meaningful with a compiling backend.
     tier_up_after: Option<u32>,
+    paged_proof_budget: usize,
     /// Test-only admission of compiled Machine blocks (decision-29 §9); `Off`
     /// in every production build.
     pub(crate) machine_jit: legacy::MachineJitMode,
@@ -1305,6 +1306,32 @@ impl Vm {
         self.backend.set_tiering(n.is_some());
     }
 
+    /// Set the charged paged-proof byte budget per vCPU (default: 128 MiB).
+    ///
+    /// Hash/slab spare capacity, registrations, successor links and allocator
+    /// overhead are additional: this is not a resident-memory cap. The default
+    /// avoids measured thrashing at 32 MiB: an embedder's animated workload
+    /// improved from 74% to 99.9% proof hits at 128 MiB.
+    ///
+    /// Existing vCPUs refresh the value at their next paged block resolution;
+    /// a lowered bound is enforced at the next insertion. Oversized proofs run
+    /// without caching. The unpaged map retains its separate 32 MiB budget.
+    ///
+    /// # Panics
+    /// Panics if `bytes` is below 4096, enough for a small singleton proof.
+    pub fn set_paged_proof_budget(&mut self, bytes: usize) {
+        assert!(
+            bytes >= 4096,
+            "paged proof budget must be at least 4096 bytes"
+        );
+        self.paged_proof_budget = bytes;
+    }
+
+    /// The charged paged-proof byte budget per vCPU; see [`Self::set_paged_proof_budget`].
+    pub fn paged_proof_budget(&self) -> usize {
+        self.paged_proof_budget
+    }
+
     /// Enable background tier-up: a hot block is compiled off the vcpu on the
     /// backend's worker thread and swapped in when it lands, so the hot dispatch never
     /// stalls for a compile. Only meaningful together with
@@ -1584,6 +1611,7 @@ impl Vm {
             backend,
             consistency: self.consistency,
             tier_up_after: self.tier_up_after,
+            paged_proof_budget: self.paged_proof_budget,
             machine_jit: self.machine_jit,
             machine_compile_requested: self.machine_compile_requested,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -1666,6 +1694,7 @@ impl Vm {
             backend,
             consistency,
             tier_up_after: None,
+            paged_proof_budget: legacy::DEFAULT_PAGED_PROOF_BUDGET,
             machine_jit,
             // No tier-up yet: only a test mode compiles.
             machine_compile_requested: machine_jit != legacy::MachineJitMode::Off,
