@@ -417,7 +417,9 @@ pub trait Backend: Send + Sync {
     /// (decision-30 §2): a [`TierUpUnit::Block`] whose `legacy_context` is an
     /// admitted compiled Machine class, compiled as a Machine block. The
     /// default is `false`, so a backend that does not know Machine IR is never
-    /// handed it, and Machine code stays interpreted.
+    /// handed it, and Machine code stays interpreted. `true` also promises
+    /// `materialize_machine`, which tier-up calls on the vcpu when background
+    /// tier-up is off (decision-37 A1).
     fn compiles_machine(&self) -> bool {
         false
     }
@@ -1236,8 +1238,8 @@ impl Vm {
 
     /// Recompute `machine_compile_requested` after a setting it names changed.
     fn refresh_machine_compile_requested(&mut self) {
-        self.machine_compile_requested = self.machine_jit != legacy::MachineJitMode::Off
-            || (self.tier_up_after.is_some() && self.tier_up_background);
+        self.machine_compile_requested =
+            self.machine_jit != legacy::MachineJitMode::Off || self.tier_up_after.is_some();
     }
 
     /// Test-only (decision-31 §8): whether compiled Machine blocks chain to
@@ -1308,9 +1310,15 @@ impl Vm {
     /// stalls for a compile. Only meaningful together with
     /// [`set_tier_up_after`](Vm::set_tier_up_after) and a backend that runs a
     /// compiler thread; on an `Unsupported` backend it degrades to inline tier-up.
+    ///
+    /// Off (the default), with `set_tier_up_after(Some(T1))`, a Machine VM's hot
+    /// block compiles inline too, on the vcpu at its T1-th eligible execution, and is
+    /// entered from that execution on (decision-37 A1). The switch then lands at the
+    /// same retired count in every run of one vcpu, which is what a repeatable
+    /// benchmark needs; each compile stalls the vcpu, as in Application tier-up. A
+    /// Machine VM that should stay interpreted leaves `tier_up_after` at `None`.
     pub fn set_tier_up_background(&mut self, on: bool) {
         self.tier_up_background = on;
-        self.refresh_machine_compile_requested();
     }
 
     /// Set the adaptive region tier-up threshold T2: a hot loop tiers up to a

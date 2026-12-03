@@ -84,6 +84,7 @@ mod machine_entry_refusals;
 mod machine_flag_elision;
 mod machine_flag_reuse;
 mod machine_game_census;
+mod machine_inline_tier;
 mod machine_j1_lockstep;
 mod machine_j2_devices;
 mod machine_j2b_chains;

@@ -437,8 +437,12 @@ pub(super) fn fresh_lookup(
 }
 
 /// Find or start this block's shared unit (decision-30 §2). A published unit
-/// is returned, with whether this call compiled it; otherwise a request is made: background in production, a
-/// synchronous compile in the Forced and Delayed test modes (decision-29 §9).
+/// is returned, with whether this call compiled it; otherwise a request is
+/// made: to the background worker in production with background tier-up,
+/// else a synchronous compile on this vCPU, published at once. That is the
+/// Forced and Delayed test modes (decision-29 §9) and, at T1, production
+/// with background tier-up off (decision-37 A1), whose publication then
+/// lands at the same retired count in every run of one vCPU.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -508,7 +512,7 @@ fn tier_up(
         }
     };
     let guest = crate::GuestUnit::machine(ir, key.code_segment.0, physical);
-    if vm.machine_jit == MachineJitMode::Off {
+    if vm.machine_jit == MachineJitMode::Off && vm.tier_up_background {
         let request = crate::TierUpRequest {
             machine_config: Some(config),
             precise_split_stores: vm.precise_split_stores,

@@ -189,10 +189,12 @@ pub(super) fn walk_class(ir: &IrBlock, paged: bool) -> &'static str {
     intern(if paged { format!("paged {name}") } else { name })
 }
 
-/// Whether a VM compiles its Flat32 blocks in production (decision-30 §2,
-/// items 1-3): hotness-gated background tier-up and [`admits`].
+/// Whether a VM compiles its Machine blocks in production (decision-30 §2,
+/// items 1-3, item 1 as decision-37 amends it): hotness-gated tier-up and
+/// [`admits`]. With background tier-up the worker compiles a hot block;
+/// without, the vCPU compiles it at T1 (`tier_up`).
 pub(super) fn production(vm: &Vm) -> bool {
-    vm.tier_up_after.is_some() && vm.tier_up_background && admits(vm)
+    vm.tier_up_after.is_some() && admits(vm)
 }
 
 /// Whether this run of a Machine VM compiles: in production, or under a test

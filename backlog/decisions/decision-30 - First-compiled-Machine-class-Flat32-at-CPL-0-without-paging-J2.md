@@ -74,7 +74,8 @@ commit, and the interpreter re-executes a deferred one from the state before it 
 1. `Vm::set_tier_up_after(Some(T1))` and `Vm::set_tier_up_background(true)` (`vm.rs:1185`,
    `:1198`). No new knob. With background off, Machine code stays interpreted: decision-27
    §2.2 forbids an inline compile on the vCPU in production. The synchronous switch point
-   witnesses need stays `MachineJitMode::Forced`, test-hooks only.
+   witnesses need stays `MachineJitMode::Forced`, test-hooks only. *Amended 2026-12-03 by
+   decision-37 (A1): see the amendment to §2 item 1 at the end.*
 2. The backend says it compiles Machine IR: a new `Backend::compiles_machine(&self) -> bool`,
    default `false`, `true` for `JitBackend`. That is additive. A wrapping or external backend
    that asserts `legacy_context.is_none()` in `tier_up_async` is then never handed Machine IR.
@@ -742,3 +743,23 @@ the live fields) is behind locks that a drain takes, or private to another vCPU.
   changed no byte of an engine translation. Such a store also advances no generation and
   is not counted toward a live field, so a field patched before its instruction was first
   lifted is promoted one relift later.
+
+## Amendment to §2 item 1 (2026-12-03, accepted by the maintainer, decision-37 A1, xj-to9.155)
+
+Item 1 now reads:
+
+1. `Vm::set_tier_up_after(Some(T1))`. With `Vm::set_tier_up_background(true)` the backend's
+   worker compiles a block that reaches T1, as before. With background off, the vCPU
+   compiles it itself at its T1-th eligible turn, through the synchronous path the `Forced`
+   test mode uses (`Backend::materialize_machine`, `handle_smc` after the compile,
+   publication under the generation check), and enters it on that turn. Each vCPU's
+   publications then land at the same retired count in every run, which benchmark cells
+   need; no promise holds across vCPUs. A Machine VM stays interpreted with
+   `tier_up_after` at `None`. This is decision-27 §2.2's original reading ("with
+   `tier_up_background` off, the Machine dispatcher compiles inline at T1, as Application
+   does"). `MachineJitMode::Forced` and `Delayed` stay test-hooks only.
+
+Visible change: an embedder that sets T1 with background off on a Machine VM gets compiled
+Machine code where it had the interpreter. Nothing is added to the per-turn or per-block
+path: the choice is in the cold `tier_up` and the per-run admission (`production`).
+Witnesses: `x86jit-tests/tests/legacy/machine_inline_tier.rs`.

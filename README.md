@@ -26,8 +26,9 @@ separate repository that is to be published.
   portable interpreter and a Cranelift JIT both execute it and must agree bit for bit; the
   interpreter is the JIT's oracle.
 - **Tiered execution.** Blocks start interpreted and compile once hot (`Vm::set_tier_up_after`),
-  optionally on a background compiler thread (`Vm::set_tier_up_background`). Hot loops can tier
-  up further into superblock regions (`JitBackend::with_superblocks`). Compiled blocks chain
+  optionally on a background compiler thread (`Vm::set_tier_up_background`); without it a block
+  compiles on the vCPU at the threshold, so the switch point repeats from run to run. Hot loops can
+  tier up further into superblock regions (`JitBackend::with_superblocks`). Compiled blocks chain
   directly and indirect branches are cached.
 - **x86-TSO memory-ordering tiers.** On weak hosts, `MemConsistency` (`Fast`, `AcqRel`,
   `FullTso`) selects the barriers around JIT inline loads and stores. `mfence` is a full barrier
