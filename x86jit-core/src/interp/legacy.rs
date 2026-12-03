@@ -410,7 +410,7 @@ fn flat32_segment_access(
 }
 
 #[inline]
-fn segment_access(
+pub(crate) fn segment_access(
     cpu: &CpuState,
     context: MachineContext,
     segment: SegmentId,

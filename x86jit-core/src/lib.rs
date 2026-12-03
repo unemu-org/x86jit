@@ -253,7 +253,7 @@ pub use time_stats::{
 pub use vm::device::{
     DeviceContext, DeviceDeadline, DeviceDirection, DeviceError, DeviceEvent, DeviceHandle,
     DeviceIo, DevicePosition, DeviceRange, DeviceRegistrationError, DeviceRequest, DeviceResult,
-    DeviceRun, DeviceSpace, DeviceStop,
+    DeviceRun, DeviceSpace, DeviceStop, StringRequest, StringResult,
 };
 pub use vm::{
     Backend, CompileFailureReason, ExitRequest, ForceRegionError, ForkError, InterpreterBackend,

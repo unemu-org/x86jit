@@ -138,11 +138,55 @@ pub enum DeviceStop {
     /// An exact instruction/iteration deadline has been reached.
     Deadline { position: DevicePosition },
 }
+/// A chunk of a REP INS or OUTS offered to `DeviceIo::string_transfer`
+/// (decision-36): `elements` transfers of `size` bytes at `port`. `position`
+/// is element 0's; element `i` is at `position.steps + i`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StringRequest {
+    pub port: u16,
+    /// Read is INS, Write is OUTS.
+    pub direction: DeviceDirection,
+    pub size: u8,
+    pub elements: u32,
+    pub rep: bool,
+    pub instruction_ip: u64,
+    pub code_segment: u16,
+    pub vcpu_id: u64,
+    pub position: DevicePosition,
+    pub unit_start: DevicePosition,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StringResult {
+    /// Elements `0..k` took effect, `1 <= k <= elements`, and nothing else.
+    Handled(u32),
+    /// Not offered for this port: element 0 is served with `access`.
+    NotSupported,
+    /// As `DeviceResult::Fallback` for element 0; no element took effect.
+    Fallback,
+    /// As `DeviceResult::DeviceFault` for element 0; no element took effect.
+    DeviceFault(DeviceError),
+}
 /// Bounded, synchronous, non-reentrant device service. Fallback and DeviceFault
 /// must have no device-private effects. Context effects commit only on Handled.
 /// No Send/Sync bound is required; cross-vCPU arbitration belongs to the embedder.
 pub trait DeviceIo {
     fn access(&mut self, request: &DeviceRequest, context: &mut DeviceContext<'_>) -> DeviceResult;
+    /// Transfer a chunk of a string instruction in one call (decision-36).
+    /// `buf` holds `elements * size` bytes in element order, little-endian:
+    /// the device fills it for INS, the engine for OUTS. Handled(k) must
+    /// leave the device as `k` calls to `access` would; context effects
+    /// land after element `k - 1`, so a device that would raise an event
+    /// earlier returns a smaller `k`.
+    fn string_transfer(
+        &mut self,
+        _request: &StringRequest,
+        _buf: &mut [u8],
+        _context: &mut DeviceContext<'_>,
+    ) -> StringResult {
+        StringResult::NotSupported
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -679,6 +723,30 @@ pub(super) struct Run<'a> {
     /// past: the walk then issued this transfer's ordinary handoff, which
     /// settles this result instead of calling the handler again.
     decided: Option<Box<Decided>>,
+    /// The REP INS or OUTS element a walk just issued, for the `access`
+    /// that serves it (decision-36).
+    pub string: Option<StringSite>,
+    /// The elements a served chunk ran past its first, which the
+    /// dispatcher adds to its steps after the access.
+    pub chunk_steps: u64,
+    /// The last port whose handler answered NotSupported in this run.
+    refused: Option<u16>,
+}
+/// Decision-36: where a walk issued a REP INS or OUTS element, and what of
+/// the dispatcher's turn bounds a chunk from it (`Vcpu::plan_string_chunk`).
+// Optimization row: bulk port strings.
+#[derive(Clone, Copy)]
+pub(super) struct StringSite {
+    pub out: bool,
+    pub size: u8,
+    pub address_bits: u8,
+    pub source: crate::legacy::SegmentId,
+    pub context: crate::legacy::MachineContext,
+    /// The instruction and its end.
+    pub ip: u64,
+    pub next: u64,
+    /// The most elements the step budget leaves, element 0 included.
+    pub room: u64,
 }
 impl Run<'static> {
     /// The Run of a dispatch call with no handler. No callback is made, so
@@ -787,6 +855,7 @@ impl Run<'_> {
         steps: u64,
         exit: &Exit,
     ) -> Option<Result<(), Exit>> {
+        let site = self.string.take();
         if vm.devices().poisoned() {
             return Some(Err(Exit::Device(crate::DeviceStop::Poisoned)));
         }
@@ -884,8 +953,105 @@ impl Run<'_> {
             unit_start: self.unit_start,
             cycles: None,
         };
+        if let Some(site) = site.filter(|s| {
+            space == DeviceSpace::Port
+                && s.out == (direction == DeviceDirection::Write)
+                && s.size == size
+                && s.ip == self.instruction_ip
+                && self.refused != Some(address as u16)
+                && !super::legacy::reference_on()
+        }) {
+            if let Some(served) = self.chunk(cpu, vm, exit, &request, &site) {
+                return served;
+            }
+        }
         let (result, effects) = self.call(vm, &request);
         self.settle(cpu, vm, exit, &request, result, effects)
+    }
+    /// Decision-36: offer the device a chunk that starts with this element
+    /// and settle element `k - 1`'s handoff as the per-element path would,
+    /// with elements before it complete. None serves element 0 with
+    /// `access`.
+    #[cold]
+    #[inline(never)]
+    fn chunk(
+        &mut self,
+        cpu: &mut Vcpu,
+        vm: &Vm,
+        exit: &Exit,
+        request: &DeviceRequest,
+        site: &StringSite,
+    ) -> Option<Option<Result<(), Exit>>> {
+        let mut storage = [0u8; 0x1000];
+        let position = request.position;
+        let plan = cpu.plan_string_chunk(vm, site, self.deadline, position.steps, &mut storage)?;
+        let buf = &mut storage[..plan.elements as usize * usize::from(site.size)];
+        let string = StringRequest {
+            port: request.address as u16,
+            direction: request.direction,
+            size: site.size,
+            elements: plan.elements,
+            rep: true,
+            instruction_ip: request.instruction_ip,
+            code_segment: request.code_segment,
+            vcpu_id: request.vcpu_id,
+            position,
+            unit_start: request.unit_start,
+        };
+        let mut context = DeviceContext {
+            vm,
+            fx: Effects::new(self.deadline),
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.handler
+                .as_deref_mut()
+                .unwrap()
+                .string_transfer(&string, buf, &mut context)
+        }));
+        let (effects, deadline) = (context.fx, self.deadline);
+        // A deadline the device set cannot stop the run inside the chunk,
+        // whose effects land at its end (decision-36 rule 7).
+        let early = |k: u32| {
+            let steps = position.steps + u64::from(k).saturating_sub(2);
+            let inside = DevicePosition { steps, ..position };
+            k > 1
+                && effects.deadline != deadline
+                && effects.deadline.is_some_and(|d| d.reached(inside))
+        };
+        // Every result but Handled(k) settles element 0's handoff: no
+        // element took effect (rule 4).
+        let k = match result {
+            Ok(StringResult::NotSupported) => {
+                self.refused = Some(string.port);
+                return None;
+            }
+            Ok(StringResult::Handled(k)) if (1..=plan.elements).contains(&k) && !early(k) => Ok(k),
+            Ok(StringResult::Handled(k)) if (1..=plan.elements).contains(&k) => {
+                Err(Ok(DeviceResult::DeviceFault(DeviceError::new(2))))
+            }
+            Ok(StringResult::Handled(_)) => Err(Err(Box::new("string_transfer count") as _)),
+            Ok(StringResult::Fallback) => Err(Ok(DeviceResult::Fallback)),
+            Ok(StringResult::DeviceFault(error)) => Err(Ok(DeviceResult::DeviceFault(error))),
+            Err(unwound) => Err(Err(unwound)),
+        };
+        let k = match k {
+            Ok(k) => k,
+            Err(result) => return Some(self.settle(cpu, vm, exit, request, result, effects)),
+        };
+        let Some(value) = cpu.commit_string_chunk(vm, site, &plan, k, buf) else {
+            let failed = Err(Box::new("string chunk store") as _);
+            return Some(self.settle(cpu, vm, exit, request, failed, effects));
+        };
+        self.chunk_steps = u64::from(k) - 1;
+        #[cfg(feature = "test-hooks")]
+        for i in 1..k {
+            let last = i + 1 == k && plan.count == u64::from(k);
+            super::port_census::string_element(site.ip, string.port, last);
+            let outcome = super::port_census::Outcome::Served;
+            super::port_census::transfer(string.port, site.size, site.out, outcome);
+        }
+        let handled = Ok(DeviceResult::Handled(value));
+        Some(self.settle(cpu, vm, exit, request, handled, effects))
     }
     fn call(
         &mut self,

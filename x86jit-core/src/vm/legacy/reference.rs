@@ -21,7 +21,9 @@
 //! - proof hits of the paged and the unpaged Flat32/Segmented/Checked proof
 //!   maps (`paging::State::resolve`, `flat32::State::resolve`): a found
 //!   proof is dropped and the block lifted again, as a proof whose pages
-//!   moved is.
+//!   moved is;
+//! - bulk port strings (`device::Run::chunk`, decision-36): every REP INS
+//!   and OUTS element is served by `DeviceIo::access` alone.
 //!
 //! Kept, with no uncached path to fall back to: the shared translation
 //! cache of real-mode and twenty-bit blocks, the retry slices and retained

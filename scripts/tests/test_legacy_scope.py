@@ -118,6 +118,12 @@ REVIEWED_ENTRY_POINTS = {
     # The reference mode of a Machine lockstep pair (test-hooks) turns the
     # paged instruction-table slots off for the Machine dispatcher's run.
     "x86jit-core/src/vm/legacy/reference.rs": {"interp::legacy::paging"},
+    # Decision-36: a bulk REP INS/OUTS chunk is planned only on the Machine
+    # dispatcher's legacy L::String path; it checks every element with the
+    # interpreter's segment and paged-TLB rules.
+    "x86jit-core/src/vm/legacy/port_strings.rs": {
+        "interp::legacy::paging", "interp::legacy::segment_access",
+    },
     # Device callback witnesses explicitly select Machine catalogue entries.
     "x86jit-core/src/vm/device/tests.rs": {"model::CpuModel"},
     # Machine-only Exit/completion census across catalogue families.

@@ -74,6 +74,7 @@ mod legacy_x87_bcd;
 mod machine_a20_handler;
 mod machine_after_demo;
 mod machine_big_real;
+mod machine_bulk_strings;
 mod machine_chain_end_census;
 mod machine_chain_ir;
 mod machine_churn_census;

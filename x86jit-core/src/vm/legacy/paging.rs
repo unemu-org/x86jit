@@ -136,7 +136,7 @@ pub(super) struct State {
     last: Option<(usize, ProofMapVersion)>,
     pub(super) lifts: u64,
     before_publication: Option<fn(&Vm)>,
-    port_input: Option<crate::interp::legacy::paging::PortPlan>,
+    pub(super) port_input: Option<crate::interp::legacy::paging::PortPlan>,
     pub(super) transaction: Option<crate::interp::legacy::paging::Transaction>,
     pub(super) event_transaction: Option<crate::interp::legacy::paging::Transaction>,
     // Every entry is a member of `contexts`; the least recently used one

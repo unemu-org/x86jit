@@ -2914,6 +2914,16 @@ impl Memory {
             .is_some_and(|word| word.load(Ordering::Relaxed) & m != 0)
     }
 
+    /// Whether `[addr, addr + len)` is in one RAM region on pages neither
+    /// code-tagged nor watched (decision-36: a bulk string chunk's bytes).
+    pub(crate) fn plain_ram(&self, addr: u64, len: u64) -> bool {
+        let watched = self.watch.count.load(Ordering::Relaxed) != 0;
+        self.region_at(addr, 1).is_ok_and(|r| {
+            r.kind == RegionKind::Ram && addr.saturating_add(len) <= r.start + r.size as u64
+        }) && code_page_range(addr, len)
+            .all(|p| !self.is_code_page(p) && !(watched && self.watch.is_watched(p)))
+    }
+
     /// Address of the live `watch_count` atomic, stored into `MemCtx` at run start so the
     /// JIT's inlined store gate loads the count **live** through it — not a run-start
     /// snapshot. A snapshot misses the 0→nonzero transition when another thread installs

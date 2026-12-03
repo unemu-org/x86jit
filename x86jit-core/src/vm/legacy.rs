@@ -28,6 +28,7 @@ pub(crate) mod diag;
 mod flat32;
 pub(super) mod links;
 pub(super) mod live;
+mod port_strings;
 #[cfg(feature = "test-hooks")]
 mod proof_census;
 mod proof_map;
@@ -39,7 +40,7 @@ use shape::{CodePlace, CodeShape};
 /// Whether this thread runs a reference run (`Vm::set_reference_mode_for_test`):
 /// the proof maps and the paged selection serial are not trusted.
 #[inline(always)]
-fn reference_on() -> bool {
+pub(super) fn reference_on() -> bool {
     #[cfg(feature = "test-hooks")]
     return reference::on();
     #[cfg(not(feature = "test-hooks"))]
@@ -4954,6 +4955,8 @@ impl Vcpu {
                         };
                         match devices.access(self, vm, steps, &exit) {
                             Some(Ok(())) => {
+                                // A served chunk ran its later elements too.
+                                steps += std::mem::take(&mut devices.chunk_steps);
                                 // The run goes on after a handoff that may
                                 // have left a walk which had reloaded a data
                                 // segment and so reported no context change
@@ -5730,6 +5733,28 @@ impl Vcpu {
                     };
                     devices.instruction_ip = port_ip;
                     devices.code_segment = self.cpu.cs;
+                    // Decision-36: a REP INS or OUTS element may start a
+                    // chunk where the boundaries after its elements would
+                    // deliver and stop nothing but on the step budget.
+                    if port
+                        && !direct20
+                        && !boundary.one_step
+                        && !boundary.task_pending
+                        && self.pending_irq.is_none()
+                        && self.legacy_execution.as_ref().is_some_and(|e| {
+                            e.event_retry.is_none()
+                                && e.handoff_service & HANDOFF_DEBUG == 0
+                                && e.pending_a20_enabled.is_none()
+                        })
+                        && self.exit_request.word.load(Ordering::Relaxed)
+                            & (EXIT_REQUESTED | NMI_EDGE)
+                            == 0
+                    {
+                        let room = limit.map_or(u64::MAX, |limit| {
+                            (limit + 1).saturating_sub(steps + progress.steps)
+                        });
+                        devices.string = port_strings::site(&ir, port_ip, context, room);
+                    }
                 }
                 if direct20 {
                     self.cpu.rip &= 0xffff;

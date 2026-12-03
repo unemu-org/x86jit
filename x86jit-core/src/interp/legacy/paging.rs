@@ -2420,6 +2420,20 @@ impl PortPlan {
     pub(crate) fn pending_mmio_linear_address(&self) -> Option<u32> {
         self.pending_mmio_linear
     }
+    /// Decision-36: the bus address of an iteration held in one span with
+    /// nothing of it stored yet.
+    pub(crate) fn single_bus(&self) -> Option<u64> {
+        (self.spans.len() == 1 && self.completed == 0 && self.pending_mmio_linear.is_none())
+            .then(|| self.spans[0].bus)
+    }
+    /// Decision-36: hand the span to a chunk's last element, `bytes` on in
+    /// the same page, owned by `cpu` as the chunk leaves it.
+    pub(crate) fn advance(&mut self, cpu: &CpuState, bytes: u64) {
+        let span = &mut self.spans[0];
+        span.linear = span.linear.wrapping_add(bytes as u32);
+        span.bus = span.bus.wrapping_add(bytes);
+        *self.inputs = cpu.clone();
+    }
     pub(crate) fn matches_owner(&self, cpu: &CpuState, memory: &Memory) -> bool {
         let Some(p) = cpu.port_string_in else {
             return false;
