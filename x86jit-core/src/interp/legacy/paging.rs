@@ -1982,7 +1982,7 @@ fn transfer_write<const ROUTED: bool, const ORDER: u8>(
         if cpu.pending_mmio_write {
             cpu.pending_mmio_write = false;
             cpu.record_mmio_part(cpu.rip, f.bus | ((index as u64) << 32) | (1 << 63), value);
-            mem.raw().note_write(f.bus, usize::from(f.bytes));
+            mem.raw().note_device_write(f.bus, usize::from(f.bytes));
             mem.note_write(f.bus, f.bytes);
         } else {
             return Err(transfer_failure(
@@ -4061,7 +4061,7 @@ pub(crate) fn finish_port_input<const ROUTED: bool, const ORDER: u8>(
                 f.bus | ((saved.completed as u64) << 32) | (1 << 63),
                 value,
             );
-            mem.raw().note_write(f.bus, usize::from(f.bytes));
+            mem.raw().note_device_write(f.bus, usize::from(f.bytes));
         } else if let Err(trap) = mem.raw().write(f.bus, value, f.bytes) {
             return Err(transfer_failure(
                 cpu,

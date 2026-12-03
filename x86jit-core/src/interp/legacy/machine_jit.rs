@@ -1008,18 +1008,22 @@ pub(crate) fn access(
             && cpu.pending_port_in.is_none(),
         "a compiled Machine access with transfer retry state"
     );
-    let ok = |physical: u64, bytes: u8| match memory.region_kind(physical, bytes) {
+    let ok = |kind| match kind {
         Ok(crate::RegionKind::Ram) => true,
         Ok(crate::RegionKind::Rom) => store.is_none(),
         _ => false,
     };
     let (physical, part) = legacy::physical_span(cpu, mask, addr, size);
-    if !ok(physical, part) {
+    let kind = memory.region_kind(physical, part);
+    if !ok(kind) {
         // Decision-30 §4: a whole transfer to a device served in process
         // completes here when the decision-28 in-block contract allows it;
         // any other result stays in the run's ledger, and the defer's
-        // re-execution settles it without calling the handler again.
-        if part == size && !routed && devices {
+        // re-execution settles it without calling the handler again. Only a
+        // Trap page's transfer reaches a device: under a registration whose
+        // page is now ROM or unmapped, the re-execution discards the store
+        // (`RegionKind::Rom`) or reports the miss, and calls no handler.
+        if part == size && !routed && devices && kind == Ok(crate::RegionKind::Trap) {
             if let Some(value) = crate::vm::device::in_block_access(
                 std::ptr::null(),
                 ip,
@@ -1046,7 +1050,7 @@ pub(crate) fn access(
         }
         let next = u64::from((addr as u32).wrapping_add(u32::from(part)));
         let (physical, rest) = legacy::physical_span(cpu, mask, next, size - part);
-        if rest != size - part || !ok(physical, rest) {
+        if rest != size - part || !ok(memory.region_kind(physical, rest)) {
             return Access::Defer;
         }
     }

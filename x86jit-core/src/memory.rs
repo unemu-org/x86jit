@@ -2563,6 +2563,27 @@ impl Memory {
         self.note_write_observed(addr, len, self);
     }
 
+    /// [`Self::note_write`] for an acknowledged device write: it expires the
+    /// source proofs of the bytes it overlaps, a declared code alias's
+    /// among them (paging design §3.5), but it writes no RAM, so it dirties
+    /// no watched page (decision-28: `watch_range` observes RAM writes).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn note_device_write(&self, addr: u64, len: usize) {
+        self.source_barrier.writer_fence();
+        for page in code_page_range(addr, len as u64) {
+            if self.is_code_page(page) {
+                let lo = addr.max(page << CODE_PAGE_BITS);
+                let hi = addr
+                    .saturating_add(len.max(1) as u64)
+                    .min((page + 1) << CODE_PAGE_BITS);
+                if self.may_write_code(lo, hi) {
+                    self.note_code_write(lo, hi, self);
+                }
+            }
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn note_write_observed(
         &self,

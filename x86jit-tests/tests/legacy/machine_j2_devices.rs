@@ -890,3 +890,130 @@ fn budget_one_paged_mmio_observes_a_device_stop() {
 fn budget_one_paged_mmio_observes_a_handler_deadline() {
     budget_one_mmio_boundary(true);
 }
+
+/// What [`edge_run`] does to the device page before the run, its
+/// registration kept: remap it as ROM, unmap it, or watch it and the RAM
+/// page at [`DATA`] (`Vm::watch_range`).
+#[derive(Clone, Copy, Debug)]
+enum Edge {
+    Rom,
+    Unmapped,
+    Watched,
+}
+
+/// `mov ebp, N; L: inc ecx; mov [9004h], ecx; mov [90F0h], ecx (Fallback);
+/// mov [6000h], ecx; dec ebp; jnz L; hlt`.
+fn edge_program(iterations: u32) -> Vec<u8> {
+    let mut a = CodeAssembler::new(32).unwrap();
+    let mut top = a.create_label();
+    a.mov(ebp, iterations).unwrap();
+    a.set_label(&mut top).unwrap();
+    a.inc(ecx).unwrap();
+    a.mov(dword_ptr(MMIO + 4), ecx).unwrap();
+    a.mov(dword_ptr(MMIO + 0xf0), ecx).unwrap();
+    a.mov(dword_ptr(DATA), ecx).unwrap();
+    a.dec(ebp).unwrap();
+    a.jne(top).unwrap();
+    a.hlt().unwrap();
+    a.assemble(0x1000).unwrap()
+}
+
+/// The stop that ended `subject`'s run of [`edge_program`] with `edge`
+/// applied, every MMIO exit completed on the way, its registers, the device
+/// transcript, the watched ranges written and the compiled-unit counters.
+fn edge_run(
+    subject: Subject,
+    edge: Edge,
+) -> (
+    String,
+    String,
+    Vec<DeviceRequest>,
+    Vec<(u64, u64)>,
+    x86jit_core::MachineJitCounters,
+) {
+    let (mut vm, mut cpu) = machine(&edge_program(50), subject);
+    match edge {
+        Edge::Rom => {
+            vm.unmap(MMIO, 0x1000).unwrap();
+            vm.map(MMIO, 0x1000, Prot::RX, RegionKind::Rom).unwrap();
+            vm.write_bytes(MMIO, &[0xa5; 0x1000]).unwrap();
+        }
+        Edge::Unmapped => vm.unmap(MMIO, 0x1000).unwrap(),
+        Edge::Watched => {
+            vm.watch_range(MMIO, 0x1000);
+            vm.watch_range(DATA, 0x1000);
+        }
+    }
+    let mut handler = Recorder::default();
+    let stop = loop {
+        let run = cpu
+            .run_steps_with_devices(&vm, 100_000, StepOptions::default(), Some(&mut handler))
+            .unwrap();
+        match run.into_stop() {
+            StepStop::Exit(Exit::MmioWrite { .. }) => cpu.complete_mmio_write(),
+            other => break format!("{other:?}"),
+        }
+    };
+    if matches!(edge, Edge::Rom) {
+        let mut rom = vec![0; 0x1000];
+        vm.read_bytes(MMIO, &mut rom).unwrap();
+        assert!(rom.iter().all(|&b| b == 0xa5), "{subject:?}: ROM written");
+    }
+    (
+        stop,
+        live(&cpu.cpu),
+        handler.requests,
+        vm.take_dirty_ranges(),
+        cpu.machine_jit_counters_for_test(),
+    )
+}
+
+/// A store to a page that is no longer a device region, though its
+/// registration stays, follows the region kind: ROM discards it
+/// (`RegionKind::Rom`) and an unmapped page reports it, without a handler
+/// call. Decision-28 serves Trap-region transfers alone.
+#[test]
+fn a_registered_range_off_a_trap_page_calls_no_handler() {
+    let check = || {
+        for edge in [Edge::Rom, Edge::Unmapped] {
+            let (stop, cpu, requests, _, _) = edge_run(Subject::Interpreted, edge);
+            assert!(requests.is_empty(), "{edge:?}: {requests:?}");
+            for subject in [Subject::Forced, Subject::Background] {
+                let (s, c, r, _, counters) = edge_run(subject, edge);
+                assert_eq!(s, stop, "{subject:?} {edge:?}");
+                assert_eq!(c, cpu, "{subject:?} {edge:?}");
+                assert_eq!(r, requests, "{subject:?} {edge:?}");
+                if matches!((subject, edge), (Subject::Forced, Edge::Rom)) {
+                    assert!(counters.compiled_retired > 0, "{counters:?}");
+                }
+            }
+        }
+    };
+    check();
+    paged(check);
+}
+
+/// Decision-28: `watch_range` observes RAM writes, not device dispatch. A
+/// served or completed store to a watched device page leaves it clean on
+/// every tier, unpaged and paged; the watched RAM page the loop writes is
+/// reported.
+#[test]
+fn a_device_store_to_a_watched_page_is_not_dirty() {
+    let check = || {
+        let (stop, cpu, requests, dirty, _) = edge_run(Subject::Interpreted, Edge::Watched);
+        assert_eq!(requests.len(), 100, "{requests:?}");
+        assert_eq!(dirty, [(DATA, 0x1000)]);
+        for subject in [Subject::Forced, Subject::Background] {
+            let (s, c, r, d, counters) = edge_run(subject, Edge::Watched);
+            assert_eq!(s, stop, "{subject:?}");
+            assert_eq!(c, cpu, "{subject:?}");
+            assert_eq!(r, requests, "{subject:?}");
+            assert_eq!(d, dirty, "{subject:?}");
+            if matches!(subject, Subject::Forced) {
+                assert!(counters.compiled_retired > 0, "{counters:?}");
+            }
+        }
+    };
+    check();
+    paged(check);
+}
