@@ -2477,6 +2477,48 @@ impl Vcpu {
             })
     }
 
+    /// Per retained proof: charged bytes, IR ops, IR capacity slack, block
+    /// header, instruction table, source index, lift image, inline proof,
+    /// page payload, Arc headers (IR, table, pages), and test-only source
+    /// ranges. The last four are outside the existing byte budget, as are map
+    /// capacity and registrations. Test-only ranges are absent in production.
+    /// Tables and IR shared with lane slots, links and compiled requests are
+    /// counted once here. LiveFields is VM-wide, not a per-proof allocation.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn paged_proof_storage_for_test(&self) -> Vec<[usize; 11]> {
+        let Some(state) = self
+            .legacy_execution
+            .as_ref()
+            .and_then(|e| e.paging.as_ref())
+        else {
+            return Vec::new();
+        };
+        state
+            .blocks
+            .storage()
+            .map(|(p, charged, image, diagnostic_sources)| {
+                let ops = p.ir.ops.len() * std::mem::size_of::<IrOp>();
+                let slack = (p.ir.ops.capacity() - p.ir.ops.len()) * std::mem::size_of::<IrOp>();
+                let header = std::mem::size_of::<IrBlock>();
+                let lanes = p.lanes.as_ref().map_or(0, |l| std::mem::size_of_val(&**l));
+                [
+                    charged,
+                    ops,
+                    slack,
+                    header,
+                    lanes,
+                    charged - ops - slack - header - lanes - image,
+                    image,
+                    std::mem::size_of::<Proof>(),
+                    std::mem::size_of_val(&*p.pages),
+                    (2 + usize::from(p.lanes.is_some())) * 2 * std::mem::size_of::<usize>(),
+                    diagnostic_sources,
+                ]
+            })
+            .collect()
+    }
+
     /// The bytes the paged proof map's source index holds now
     /// (`ProofMap::index_bytes`). Diagnostics only.
     #[doc(hidden)]
@@ -3772,8 +3814,13 @@ mod tests {
                     .unwrap()
                     .insns
                     .as_ptr();
+                let kept_len = state.lane_slots[lanes_slot(Arc::as_ptr(&a))]
+                    .as_ref()
+                    .unwrap()
+                    .insns
+                    .len();
                 // While the proof holds A, its run takes the kept table.
-                assert_eq!(table(&mut state, &a), (kept, a.ops.len()), "{model:?}");
+                assert_eq!(table(&mut state, &a), (kept, kept_len), "{model:?}");
                 // C: a block no proof holds (a retry slice), standing at an
                 // address A's slot names.
                 let c = retry_instruction(&a, a.guest_start + 1);

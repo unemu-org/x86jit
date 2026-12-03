@@ -574,6 +574,76 @@ fn routine_pieces() -> Vec<(u64, Vec<u8>)> {
     pieces
 }
 
+/// The wide game census with identity paging, including its timer/device
+/// traffic. Compare the retained interpreted and background-tiered proofs.
+#[test]
+fn paged_proof_storage_breakdown() {
+    let setup = |background| {
+        let (vm, mut cpu) = machine_with(routine_pieces(), background);
+        // 80386 PRM §5.2, Figs. 5-8–10: ordinary two-level identity paging.
+        vm.write_bytes(0x3e000, &0x3f007u32.to_le_bytes()).unwrap();
+        for page in 0..SIZE / 4096 {
+            vm.write_bytes(
+                0x3f000 + page * 4,
+                &((page as u32 * 4096) | 7).to_le_bytes(),
+            )
+            .unwrap();
+        }
+        cpu.cpu.legacy.cr3 = 0x3e000;
+        cpu.cpu.legacy.cr0 |= 0x8000_0000;
+        (vm, cpu)
+    };
+    let (avm, mut a) = setup(true);
+    let (bvm, mut b) = setup(false);
+    lockstep(&avm, &mut a, &bvm, &mut b, ROUTINE_TICK);
+    assert_eq!(
+        fixture::value(&avm, u64::from(FRAMES), 4),
+        u64::from(ROUTINE_FRAMES)
+    );
+    println!(
+        "compiled instructions: {}",
+        a.machine_jit_counters_for_test().compiled_retired
+    );
+    for (name, cpu) in [("background", &mut a), ("interpreted", &mut b)] {
+        let rows = cpu.paged_proof_storage_for_test();
+        assert!(rows.len() > 1000);
+        assert_eq!(
+            rows.iter().map(|r| r[0]).sum::<usize>(),
+            cpu.take_paged_proof_bytes_for_test().0
+        );
+        println!(
+            "{name}: {} proofs, index capacity {} bytes",
+            rows.len(),
+            cpu.paged_proof_index_bytes_for_test()
+        );
+        for (i, label) in [
+            "charged",
+            "ops",
+            "slack",
+            "block",
+            "lanes",
+            "index",
+            "image",
+            "proof",
+            "pages",
+            "arcs",
+            "test_only_sources",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut values: Vec<_> = rows.iter().map(|r| r[i]).collect();
+            values.sort_unstable();
+            println!(
+                "{label}: mean {:.1}, p50 {}, p90 {}",
+                values.iter().sum::<usize>() as f64 / values.len() as f64,
+                values[values.len() / 2],
+                values[values.len() * 9 / 10]
+            );
+        }
+    }
+}
+
 /// Bead xj-to9.78: the cold census of a working set larger than the
 /// per-vCPU memo. Prints the census, the distinct cold block keys against
 /// the cold turns, and how many keys reached the threshold.

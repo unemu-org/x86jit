@@ -31,6 +31,7 @@ them. A cell nobody has established says `UNKNOWN`.
 
 | Name | Owner | Assumes | Provides | Advanced or cleared by | Capacity and eviction | Off-switch | Reference mode | Witness | Matrix | Measured benefit |
 |---|---|---|---|---|---|---|---|---|---|---|
+| paged instruction table suffix | `x86jit-core/src/interp/legacy/paging.rs` `Insn` | none; immutable metadata derived from the owning block | published instruction tables omit entries after the last instruction marker, preserving entry layout and direct op indexing | freed with the owning table | one entry through the last marker; follows its proof and lane slots | none | not-covered | `x86jit-core/src/interp/legacy/paging/tests.rs::published_tables_end_at_the_last_instruction_marker` | not converted | paged game census: mean charged bytes 1289.5 -> 1176.2 (-8.8%); 89 paged perf cells at most +0.180% after the longer borderline-cell run; details below |
 | paged proof pages | `x86jit-core/src/vm/legacy/paging.rs` `Proof` | Tlb; bytes and key are the paged proof map's (row proof map) | a paged proof's code pages without a walk while the TLB generation holds (`validated`, vm/legacy/paging.rs:97) | a TLB generation advance revalidates every page (vm/legacy/paging.rs:403); a mapping change drops every proof (`State::reconcile`) | with the paged proof map | `reference_on` | off: proof hits of the paged | `x86jit-tests/tests/legacy/machine_clocks.rs::proof_pages::invlpg` | Dependent::ProofPages | 9b24ef06 (xj-to9.70): 83-98 % of an embedder's paged relifts came from TLB generation advances; machine32_loops paged cells -2.6 % to +0.6 % |
 | proof map | `x86jit-core/src/vm/legacy/proof_map.rs` `ProofMap` | Source; a mapping change drops every proof at use (`reconcile`), and the written log names the bytes of every recorded advance since the map's generation, an unrecorded one drops every proof | per-vCPU proofs that survive stores beside their bytes, indexed by 64-byte granule (proof_map.rs:62) | `reconcile` and `drop_written` (proof_map.rs:820, :830); every drop advances `version`, the ProofMap clock | paged: `MAX_BLOCKS` 1<<20 and `Vm::set_paged_proof_budget` (default 128 MiB per vCPU) (vm/legacy/paging.rs:12-17); unpaged: `MAX_PROOFS` 8192 and `MAX_PROOF_BYTES` 32 MiB (flat32.rs:84-90); second-chance sweep `make_room` (proof_map.rs:649) | `reference_on` | off: proof hits of the paged and the unpaged | `x86jit-tests/tests/legacy/machine_clocks.rs::proof_bytes::code_store` | Dependent::ProofBytes | 241c4cba (xj-to9.53): lifts per million steps 61,000 -> 0 in its retained-context cell; 944c417b (xj-to9.85): `drop_written` was 19.6 % self before the granule index |
 | unpaged proofs | `x86jit-core/src/vm/legacy/flat32.rs` `Proof` | Source, Mapping, Selection; key is the dispatcher identity (`LegacyBlockKey`) | multi-instruction Flat32, Segmented and Checked blocks without a lift | as the proof map; `invalidate_translations` replaces the state (vm/legacy.rs:1643) | with the unpaged proof map | `reference_on` | off: unpaged Flat32/Segmented/Checked proof maps | `x86jit-core/src/vm/legacy/flat32.rs::unrecorded_advances_and_mapping_changes_drop_every_proof` | not converted | 4de10257 (xj-to9.56): protected farcall -1.2 to -3.0 %, farseg -1.3 to -1.8 % |
@@ -68,3 +69,75 @@ them. A cell nobody has established says `UNKNOWN`.
 | direct images | `x86jit-core/src/vm/legacy/compiled.rs` `direct_images` | none; lookup still requires a current registered proof | a requested Direct memo's image past a flush of its shared proof | `begin_run` and `clear_direct_images` (vm/legacy/compiled.rs:1524, :1335) | until the next run or reset | none | absent | UNKNOWN | not converted | UNKNOWN |
 | shared translation cache | `x86jit-core/src/cache.rs` `TranslationCache` | Source, Lifetime | real-mode and twenty-bit blocks and compiled units shared by every vCPU | `invalidate_overlapping` drops the units a write overlaps | UNKNOWN | none | kept: the shared translation cache | `x86jit-core/src/cache/tests.rs::a_write_with_no_victims_leaves_the_epoch_alone` | not converted | UNKNOWN |
 | bulk port strings | `x86jit-core/src/vm/device.rs` `StringSite` | none; a chunk ends before any page that is not plain RAM (code-tagged, watched, MMIO, ROM, unmapped, not translated by the TLB) and checks its far element's segment limit, so no element of it can fault | one handler call and one dispatcher turn per chunk of a REP INS or OUTS instead of per element (decision-36) | no entries: a site is read once, by the access that serves its element (`Run::access`) | one chunk: at most one page, a 4 KiB stack buffer | `reference_on` | off: bulk port strings | `x86jit-tests/tests/legacy/machine_bulk_strings.rs::chunks_end_before_memory_that_is_not_plain_ram` | not converted | UNKNOWN; a 512-byte sector of REP INSW: 256 handler calls -> 1 or 2 (`a_sector_costs_one_or_two_calls_instead_of_256`), host time not measured |
+
+## Paged proof storage (xj-to9.157)
+
+`machine_game_census::paged_proof_storage_breakdown` runs the existing 512-routine
+working set with identity paging, timer interrupts and device traffic, comparing
+background compilation with interpretation at every embedder call. Both retain
+1,861 proofs. The test-hooks accessor `Vcpu::paged_proof_storage_for_test` reports
+retained allocations once per proof; the census checks their charged sum against
+the proof map. Measurements below use release Rust 1.98.1 on aarch64 macOS.
+
+The baseline's bytes per proof (mean / p50 / p90):
+
+- IR operations (`IrOp` = 72 bytes): 937.2 / 936 / 1584 (charged: yes).
+- IR capacity slack: 0 / 0 / 0 (charged: yes).
+- `IrBlock` header: 56 / 56 / 56 (charged: yes).
+- Instruction table (`Insn` = 16 bytes): 208.3 / 208 / 352 (charged: yes).
+- Source-index membership: 88 / 88 / 88 (charged: yes).
+- Retained lift image: 0 / 0 / 0 (charged: yes).
+- **Total charged**: **1289.5 / 1288 / 2080**.
+- Inline `Proof`: 128 / 128 / 128 (charged: no).
+- Page payload: 16 / 16 / 16 (charged: no).
+- IR/table/page Arc headers: 48 / 48 / 48 (charged: no).
+- Registration page-set allocation: 104 / 104 / 104 (charged: no).
+- Test-only source ranges: 36.4 / 48 / 48 (charged: no; absent in production).
+
+The reported source-index capacity is 187,840 bytes (100.9 per proof), **overlapping**
+the charged 88 bytes, not another additive component. The hash map also holds a
+second 56-byte key and 24 bytes of entry bookkeeping per production proof, beside
+its inline `Proof`; spare buckets, control bytes and allocator overhead are
+additional. The registration allocation was measured with a throwaway counting
+allocator around the same `BTreeSet<u64>`: one or two pages request 104 bytes on this
+toolchain. The inline set and shared registration handles are already in `Proof`.
+This is the existing charged-budget contract, not an RSS estimate.
+
+Lane slots and successor links share Arc payloads with the proof; they do not copy
+the IR, table or pages. A lane-slot miss can populate one scratch table per vCPU;
+that capacity is outside the proof budget. `LiveFields` is VM-wide and allocates
+nothing per proof. Its live operands reside in the already counted IR. Test-only
+source ranges are a separate copy of the registered ranges.
+
+The mechanism truncates the published table after its last `InsnStart` entry.
+Only instruction markers index it; the final entry still records the full IR end.
+Scratch construction, entry layout, classification and execution indexing stay
+the same. The existing weight formula multiplies the actual Arc slice length by
+`size_of::<Insn>()`, so it charges exactly the retained table payload.
+
+After truncation, instruction tables use **95.0 / 128 / 160** bytes per proof and
+total charged weight is **1176.2 / 1096 / 1888** bytes: **8.8% less on the mean**.
+The other components and proof count are unchanged. Table percentiles and total
+percentiles describe their own sorted distributions, so they need not add.
+`IrOp` and `Insn` retain their original sizes.
+
+Performance compares release `machine32_loops` binaries with `--features test-hooks`,
+base b36fb31a against the worktree, using retired host instructions per guest step.
+Each path uses seven separate processes per side, alternating base/candidate order,
+three serial rounds per process and 500,000 iterations (50,000 for V86 #GP's CX
+counter). The reported cell statistic is the median of those 21 samples. This
+checkout's perf gate uses `real16_loops` and a store probe; neither defines paged
+legacy cells. Application IR and execution are unchanged by this mechanism.
+
+The 89 cells across 13 paged paths range from -0.021% to +0.180%. The largest
+final increase is background CR3 switching: **56.810 -> 56.912 instructions/step**
+(+0.179546%). The forced-JIT CR3 cell initially measured 56.013 -> 56.127 (+0.203524%);
+a longer seven-process, three-round run at 3,000,000 iterations measured
+**55.953 -> 56.018** (+0.116169%). No other cell was repeated. Both phases are
+retained in [the per-cell CSV](../../bench/history/xj-to9.157-paged-proofs.csv);
+the longer phase is the final result for that cell. All final cells are within
++0.2%. The interpreter, segmented, CPL-3, background and V86 #GP paths are included.
+
+Validation: formatting and all-target/all-feature clippy pass; 1,998 legacy tests
+pass in each of debug and release, 740 core library tests and 270 Cranelift tests
+pass, and all 178 script tests pass. Generated-unit digests match without blessing.

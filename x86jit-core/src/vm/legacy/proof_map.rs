@@ -695,6 +695,19 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         self.proofs.values().map(|entry| &entry.proof)
     }
 
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn storage(&self) -> impl Iterator<Item = (&V, usize, usize, usize)> {
+        self.proofs.iter().map(|(key, entry)| {
+            let image = self.index.images.as_ref().and_then(|i| i.by_key.get(key));
+            (
+                &entry.proof,
+                entry.weight,
+                image.map_or(0, |(_, i)| i.weight()),
+                std::mem::size_of_val(&*entry.sources),
+            )
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn entries(&self) -> impl Iterator<Item = (&K, &V)> {
         self.proofs.iter().map(|(key, entry)| (key, &entry.proof))

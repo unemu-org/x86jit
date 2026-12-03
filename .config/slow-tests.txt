@@ -329,3 +329,4 @@ x86jit-tests::legacy machine_j5c_v86::operand_size_overrides_on_paragraph_loads_
 x86jit-tests::legacy machine_j5c_v86::paragraph_load_chains_keep_word_epoch_and_nmi_edge_checks
 x86jit-tests::legacy machine_store_filter::embedder_and_device_writes_beside_and_into_code
 x86jit-tests::legacy machine_store_filter::strings_and_pushes_beside_and_into_code
+x86jit-tests::legacy machine_game_census::paged_proof_storage_breakdown

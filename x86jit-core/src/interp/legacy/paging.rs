@@ -5223,6 +5223,7 @@ pub(crate) enum Class {
 /// block's table (`lanes`): the op index where it ends (the next marker, or
 /// the block's end), its guest length and its lane class.
 #[derive(Clone, Copy, Debug)]
+// Optimization row: paged instruction table suffix.
 pub(crate) struct Insn {
     pub(super) end: u32,
     pub(super) len: u32,
@@ -5306,6 +5307,14 @@ pub(crate) fn lanes_into(ir: &IrBlock, insns: &mut Vec<Insn>) {
 pub(crate) fn lanes(ir: &IrBlock) -> std::sync::Arc<[Insn]> {
     let mut insns = Vec::new();
     lanes_into(ir, &mut insns);
+    // Only instruction markers index the table. The final instruction's
+    // remaining ops need no entries, but its `end` still names the full IR.
+    let kept = ir
+        .ops
+        .iter()
+        .rposition(|op| matches!(op, IrOp::InsnStart { .. }))
+        .map_or(0, |at| at + 1);
+    insns.truncate(kept);
     insns.into()
 }
 

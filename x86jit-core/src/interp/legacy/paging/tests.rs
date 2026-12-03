@@ -1,5 +1,41 @@
 use super::*;
 
+#[test]
+fn published_tables_end_at_the_last_instruction_marker() {
+    let mut ir = IrBlock {
+        ops: vec![IrOp::InsnStart { guest_addr: 0x1000 }],
+        guest_start: 0x1000,
+        temp_count: 0,
+        guest_len: 1,
+        icount: 1,
+        mode: crate::CpuMode::Compat32,
+        legacy_context: None,
+        link_exit: false,
+    };
+    for count in 1..=32 {
+        ir.ops
+            .extend((0..12).map(|_| IrOp::SetCf { value: Some(false) }));
+        let mut reference = Vec::new();
+        lanes_into(&ir, &mut reference);
+        let published = lanes(&ir);
+        assert_eq!(published.len(), ir.ops.len() - 12);
+        for (at, op) in ir.ops.iter().enumerate() {
+            if matches!(op, IrOp::InsnStart { .. }) {
+                assert_eq!(
+                    format!("{:?}", published[at]),
+                    format!("{:?}", reference[at])
+                );
+            }
+        }
+        assert_eq!(published[published.len() - 1].end as usize, ir.ops.len());
+        ir.ops.push(IrOp::InsnStart {
+            guest_addr: 0x1000 + count,
+        });
+        ir.guest_len += 1;
+        ir.icount += 1;
+    }
+}
+
 /// Each field an instruction writes is in the group named here: an
 /// image of that group (and the core) reverts an edit of it, an image of
 /// every other group does not. With every group the images revert every
