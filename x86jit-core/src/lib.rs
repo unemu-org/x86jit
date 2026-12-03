@@ -174,7 +174,8 @@ pub use process_barrier::SourceBarrierMode;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 pub use process_barrier::{
-    with_barrier_flush_failure, with_barrier_success, with_barrier_unavailable,
+    degraded_writer_fences_for_test, with_barrier_flush_failure, with_barrier_success,
+    with_barrier_unavailable,
 };
 pub mod sha;
 pub mod state;

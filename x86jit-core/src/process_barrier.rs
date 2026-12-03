@@ -76,6 +76,8 @@ impl ProcessBarrier {
     #[inline(always)]
     pub(crate) fn writer_fence(&self) {
         if self.mode == SourceBarrierMode::Degraded {
+            #[cfg(any(test, feature = "test-hooks"))]
+            WRITER_FENCES.with(|n| n.set(n.get() + 1));
             fence(Ordering::SeqCst);
         } else {
             compiler_fence(Ordering::SeqCst);
@@ -164,6 +166,15 @@ thread_local! {
     static FORCE_UNAVAILABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FORCE_FLUSH_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FORCE_SUCCESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WRITER_FENCES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Degraded-mode writer fences this thread has issued (§10): a store's
+/// fence before its precise tag check.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn degraded_writer_fences_for_test() -> u64 {
+    WRITER_FENCES.with(|n| n.get())
 }
 
 /// Model successful host commands for single-threaded protocol witnesses.

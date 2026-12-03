@@ -1664,14 +1664,44 @@ These counters are independent relaxed snapshots.
   provides the corresponding private expedited operation (14.1 and later).
 - **Degraded mode (probe failure, macOS, other hosts):** ordinary interpreter/embedder
   memory stores reach a hardware SeqCst fence before its precise tag check.
-  The JIT receives a constant always-open watermark covering all valid RAM below
+  The Application JIT receives an always-open watermark covering all valid RAM below
   2^47, so every compiled store calls the same fenced notifier, even on untagged
   data pages. The precise code extent stays separate for sparse metadata walks.
-  The lifter's local full fence and source re-read now have matching writer-side
-  fences. If the writer misses the tag, its preceding byte store is visible at
-  re-read; if it observes the tag, ordinary dirty-range/publication validation
-  handles the write. Cost: a hardware fence on every store and a Rust helper call
-  on every compiled inline store; store-heavy guests can be substantially slower.
+  Compiled Machine stores keep the original unfenced tag/watch fast path while
+  the memory has only one vCPU. A second live registered vCPU (including one
+  registered after `Vm::mem` replacement) or a shared-address-space child permanently
+  sets the high bit of the existing watch-count atomic. Watch additions/removals
+  preserve this bit; real watch queries mask it out. Its address stays fixed in
+  `MemCtx`, and already-compiled stores reload its value at every store, so no
+  recompilation is needed. With this bit set every inline store calls the fenced
+  notifier (`machine_note`), and compiled REP runs fence between bulk host stores
+  and their tag re-read. Dropping back to one vCPU never clears the bit.
+
+  **Second-writer admission (Degraded only):** registration sets the sticky
+  forcing bit SeqCst, then scans each registered vCPU's quiescence word SeqCst.
+  Execution publishes `inside` SeqCst before re-reading the forcing bit SeqCst.
+  At run exit and before device, fetch-policy, CPU-source, trace-writer and
+  engine callbacks it executes a SeqCst fence after its last guest store and
+  publishes `outside`. Callback return re-enters and re-reads the bit. A
+  switcher acknowledges outside vCPUs directly; it wakes inside vCPUs through
+  the existing dispatch poll and waits for their fenced acknowledgements.
+  No callback waits for its own execution, and registration holds no run lock.
+  Every pre-switch store therefore precedes a full fence before the second
+  writer proceeds; every later store observes the forcing bit. Tracking ends
+  permanently after acknowledgement and observation; subsequent boundaries cost
+  at most one relaxed phase load, as do non-Degraded runs.
+
+  The dispatch wake bit has independent explicit-request and admission-reason
+  bits. One Acquire RMW consumes and classifies all three: a consumed explicit
+  request wins and acquires its preceding writes; a racing later request remains
+  pending. Admission alone transparently resumes with the remaining budget and
+  original device positions/deadlines, without returning an embedder interruption.
+
+  The lifter's full fence and source re-read have matching writer-side fences
+  once multiple writers are admitted. If a writer misses the tag, its preceding
+  byte store is visible at re-read; if it observes the tag, ordinary dirty-range
+  validation handles the write. Cost for multiple-writer Machine memories: a
+  fence and helper call on every inline store, and a fence per bulk REP run.
   Translation and interpretation remain available after a failed probe. Compiled
   masked, narrowing and REP helpers notify each committed element through the
   same fenced writer hook; x87/FXSAVE notify committed images and XSAVE uses
@@ -1849,7 +1879,8 @@ and 809,378,823/330,283,127 respectively. Each workload ran in its own process,
 serially, with alternating variant order. These short-run timings describe this
 measurement only; the compiled-store instruction increase remains about 145%.
 
-**Stopped, exited and newly created threads:** degraded mode needs no enumeration.
+**Stopped, exited and newly created threads:** after second-writer admission,
+degraded mode needs no enumeration.
 A stopped writer cannot pass its next tag check without first passing its fence;
 a writer that already missed the tag has ordered its byte store before that check.
 An exited writer has no future check/store, and its completed checks have the same

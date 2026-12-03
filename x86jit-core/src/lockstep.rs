@@ -281,6 +281,7 @@ fn write_record(trace: &Trace, p: &Pending, post: &SideState) {
     buf.extend_from_slice(&p.ea.unwrap_or(0).to_le_bytes());
     write_side(&mut buf, &p.pre);
     write_side(&mut buf, post);
+    let _outside = crate::memory::admission::outside();
     let _ = sink.writer.write_all(&buf);
 }
 

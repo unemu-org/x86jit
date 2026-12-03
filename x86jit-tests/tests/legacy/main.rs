@@ -80,6 +80,7 @@ mod machine_chain_end_census;
 mod machine_chain_ir;
 mod machine_churn_census;
 mod machine_clocks;
+mod machine_degraded_stores;
 mod machine_determinism;
 mod machine_entry_admission;
 mod machine_entry_refusals;

@@ -2056,9 +2056,8 @@ fn run(
     if routed || left == 0 {
         return 0;
     }
-    // SAFETY: the watch count `Memory` keeps for the whole run.
-    let watch = unsafe { &*(ctx.watch_count_ptr as *const std::sync::atomic::AtomicUsize) };
-    if kind != STRING_LODS && watch.load(Ordering::Relaxed) != 0 {
+    // The real watch count excludes the sticky second-writer flag (§10).
+    if kind != STRING_LODS && memory.watching() {
         return 0;
     }
     let size = u64::from(elem);
@@ -2163,11 +2162,18 @@ fn run(
     if let Some((e, _, _)) = target {
         // As an inline store's barrier (`machine_note`): a code tag or a watch
         // that another thread set during the run is reported for its bytes.
+        // The writer fence orders the run's stores before the tag load in
+        // Degraded mode (§10): a lift that tags the page, fences and re-reads
+        // it either sees the stored bytes or is seen here; without it SDM Vol
+        // 3A §11.2.3.4 Example 11-3 lets both loads miss the other store.
+        if memory.machine_stores_need_fence() {
+            memory.source_barrier.writer_fence();
+        }
         // SAFETY: as above.
         let code = unsafe {
             (*(e.tag_word as *const AtomicU64)).load(Ordering::Relaxed) >> e.tag_bit & 1 != 0
         };
-        if code || watch.load(Ordering::Relaxed) != 0 {
+        if code || memory.watching() {
             memory.note_write(written(&e), bytes as usize);
         }
     }

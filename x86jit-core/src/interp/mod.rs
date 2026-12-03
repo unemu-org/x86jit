@@ -12127,7 +12127,10 @@ pub fn tsc_run(cpu: &mut CpuState, aux: bool) {
             counter: 0x1234_5678,
             aux: 0,
         },
-        |source| source.read_tsc(cpu.source_id),
+        |source| {
+            let _outside = crate::memory::admission::outside();
+            source.read_tsc(cpu.source_id)
+        },
     );
     cpu.write_gpr(RAX, u64::from(sample.counter as u32), 4);
     cpu.write_gpr(RDX, sample.counter >> 32, 4);
@@ -12146,6 +12149,7 @@ pub fn random_run(
     set_flags: FlagMask,
 ) -> u64 {
     let value = if let Some(source) = &cpu.cpu_source {
+        let _outside = crate::memory::admission::outside();
         source.read_random(cpu.source_id, kind, size)
     } else {
         // A fixed wrapping LCG makes the per-vCPU fallback reproducible, including

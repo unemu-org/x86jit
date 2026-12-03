@@ -1562,7 +1562,9 @@ impl Translator<'_, '_> {
         let host = self.builder.ins().iadd(addend, addr);
         self.store_guest(host, value, size);
         // Code tag: the frame's live bit, read after the store as the
-        // Application barrier reads its watermark.
+        // Application barrier reads its watermark. No fence orders the two:
+        // in Degraded mode with multiple writers the watch count stays non-zero
+        // (`Memory::watch_count_ptr`), so the fenced `machine_note` decides.
         let word_ptr = self.builder.ins().load(
             types::I64,
             MemFlagsData::trusted(),

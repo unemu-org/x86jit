@@ -2132,14 +2132,21 @@ impl Vm {
         cpu.source_id = id;
         cpu.x87_precision = self.x87_precision; // transcendental precision
         let word = Arc::new(AtomicU64::new(0));
-        self.mem.register_dispatch_word(&word);
-        self.backend.register_dispatch_word(&word);
         let allocations = Arc::new(VcpuAllocations::default());
+        let admission = crate::memory::admission::State::new(&word);
+        self.mem.register_execution(&admission);
+        self.mem.register_vcpu(&word, &allocations);
+        self.backend.register_dispatch_word(&word);
         let mut registry = self.vcpu_memory.lock().unwrap();
         registry.retain(|weak| weak.strong_count() != 0);
         registry.push(Arc::downgrade(&allocations));
         drop(registry);
-        let mut fault_entry = Box::<VcpuCold>::default();
+        let mut fault_entry = Box::new(VcpuCold {
+            record: Default::default(),
+            devices: Default::default(),
+            operand_view: 0,
+            admission,
+        });
         if self.profile == ExecutionProfile::Machine {
             fault_entry.devices.state =
                 self.devices().add_cpu(&word, !self.device_table.is_empty());
@@ -2241,7 +2248,12 @@ struct FastEntry {
     entry: CompiledPtr,
 }
 
+// Shared wake bit keeps the compiled poll unchanged. Reason bits are consumed
+// with it in one Acquire RMW (spec.md §10); request_exit never clears admission.
 pub(crate) const EXIT_REQUESTED: u64 = 2;
+// §10: distinguish an admission wakeup from an embedder's exit request.
+pub(crate) const WRITER_ADMISSION_EXIT: u64 = 1 << 34;
+pub(crate) const EXPLICIT_EXIT: u64 = 1 << 35;
 
 /// Backend-to-vcpu notification in the dispatch word shared with SMC and exits.
 pub const CODE_SPACE_EXHAUSTED: u64 = 4;
@@ -2291,7 +2303,8 @@ impl ExitRequest {
     pub fn request_exit(&self) {
         // Release publishes preceding writes; run's consuming Acquire pairs with
         // this RMW. Preserve SMC and leave requests after consumption pending.
-        self.word.fetch_or(EXIT_REQUESTED, Ordering::Release);
+        self.word
+            .fetch_or(EXIT_REQUESTED | EXPLICIT_EXIT, Ordering::Release);
     }
 
     /// Whether a request is pending, without consuming it. Code that the
@@ -2303,7 +2316,7 @@ impl ExitRequest {
     /// lock-free atomic load of a word the handle already owns. The Acquire load
     /// makes writes that preceded the request visible.
     pub fn is_requested(&self) -> bool {
-        self.word.load(Ordering::Acquire) & EXIT_REQUESTED != 0
+        self.word.load(Ordering::Acquire) & EXPLICIT_EXIT != 0
     }
 }
 
@@ -2356,7 +2369,7 @@ impl std::fmt::Display for NmiUnsupported {
 impl std::error::Error for NmiUnsupported {}
 
 #[derive(Default)]
-struct VcpuAllocations {
+pub(crate) struct VcpuAllocations {
     scratch: AtomicU64,
     refills: AtomicU64,
 }
@@ -2542,13 +2555,13 @@ pub struct Vcpu {
 
 // Cold host-owned state shares the existing fault-record allocation. Keep
 // device bookkeeping out of the frequently accessed Machine execution layout.
-#[derive(Default)]
 #[repr(C)]
 struct VcpuCold {
     record: crate::jit_abi::fault::EntryRecord,
     devices: device::Cpu,
     // Non-owning address into the vCPU's retained Machine execution box.
     operand_view: usize,
+    admission: Arc<crate::memory::admission::State>,
 }
 impl std::ops::Deref for VcpuCold {
     type Target = crate::jit_abi::fault::EntryRecord;
@@ -3778,7 +3791,10 @@ impl Vcpu {
     #[cold]
     #[inline(never)]
     fn register_dispatch_word(&mut self, vm: &Vm) {
-        vm.mem.register_dispatch_word(&self.exit_request.word);
+        self.fault_entry.admission = crate::memory::admission::State::new(&self.exit_request.word);
+        vm.mem.register_execution(&self.fault_entry.admission);
+        vm.mem
+            .register_vcpu(&self.exit_request.word, &self.allocations);
         self.dispatch_memory = vm.mem.dispatch_identity();
     }
 
@@ -3855,6 +3871,122 @@ impl Vcpu {
 
     #[inline(always)]
     fn run_engine_devices<
+        const KIND: u8,
+        const STEPPED: bool,
+        const DEVICES: bool,
+        const OBSERVED: bool,
+    >(
+        &mut self,
+        vm: &Vm,
+        budget: Option<u64>,
+        options: StepOptions,
+        devices: &mut device::Run<'_>,
+    ) -> Result<StepRun, StepRunError> {
+        if KIND >= MACHINE_DISPATCH && self.fault_entry.admission.tracking() {
+            return self.run_tracking_devices::<KIND, STEPPED, DEVICES, OBSERVED>(
+                vm, budget, options, devices,
+            );
+        }
+        let result = self.run_admitted_engine_devices::<KIND, STEPPED, DEVICES, OBSERVED>(
+            vm, budget, options, devices,
+        );
+        if matches!(
+            &result,
+            Ok(StepRun {
+                stop: StepStop::Exit(Exit::Interrupted),
+                ..
+            })
+        ) && self.interruption_evidence.is_some_and(|e| e.internal)
+        {
+            return self.resume_admission::<KIND, STEPPED, DEVICES, OBSERVED>(
+                vm,
+                budget,
+                options,
+                devices,
+                result.as_ref().unwrap().steps,
+            );
+        }
+        result
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_tracking_devices<
+        const KIND: u8,
+        const STEPPED: bool,
+        const DEVICES: bool,
+        const OBSERVED: bool,
+    >(
+        &mut self,
+        vm: &Vm,
+        budget: Option<u64>,
+        options: StepOptions,
+        devices: &mut device::Run<'_>,
+    ) -> Result<StepRun, StepRunError> {
+        let budget = if STEPPED {
+            Some(budget.expect("stepped execution supplies a budget"))
+        } else {
+            budget
+        };
+        // Application writers already fence every store (§10).
+        let state = Arc::as_ptr(&self.fault_entry.admission);
+        // SAFETY: sync_dispatch_word precedes this wrapper. The engine cannot
+        // replace admission during a run, and the vCPU owns it through guard drop.
+        let admission =
+            (KIND >= MACHINE_DISPATCH).then(|| vm.mem.enter_execution(unsafe { &*state }));
+        let result = self.run_admitted_engine_devices::<KIND, STEPPED, DEVICES, OBSERVED>(
+            vm, budget, options, devices,
+        );
+        drop(admission);
+        if matches!(
+            &result,
+            Ok(StepRun {
+                stop: StepStop::Exit(Exit::Interrupted),
+                ..
+            })
+        ) && self.interruption_evidence.is_some_and(|e| e.internal)
+        {
+            return self.resume_admission::<KIND, STEPPED, DEVICES, OBSERVED>(
+                vm,
+                budget,
+                options,
+                devices,
+                result.as_ref().unwrap().steps,
+            );
+        }
+        result
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resume_admission<
+        const KIND: u8,
+        const STEPPED: bool,
+        const DEVICES: bool,
+        const OBSERVED: bool,
+    >(
+        &mut self,
+        vm: &Vm,
+        budget: Option<u64>,
+        options: StepOptions,
+        devices: &mut device::Run<'_>,
+        steps: u64,
+    ) -> Result<StepRun, StepRunError> {
+        if DEVICES {
+            devices.steps_base = steps;
+        }
+        let mut run = self.run_engine_devices::<KIND, STEPPED, DEVICES, OBSERVED>(
+            vm,
+            budget.map(|left| left.saturating_sub(steps)),
+            options,
+            devices,
+        )?;
+        run.steps += steps;
+        Ok(run)
+    }
+
+    #[inline(always)]
+    fn run_admitted_engine_devices<
         const KIND: u8,
         const STEPPED: bool,
         const DEVICES: bool,

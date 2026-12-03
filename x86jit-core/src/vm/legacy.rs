@@ -5033,7 +5033,7 @@ impl Vcpu {
                     }
                     devices.unit_start = crate::DevicePosition {
                         retired_instructions: self.retired,
-                        steps,
+                        steps: steps + devices.steps_base,
                     };
                     devices.instruction_ip = self.cpu.rip;
                     devices.code_segment = self.cpu.cs;
@@ -5552,7 +5552,7 @@ impl Vcpu {
                         if DEVICES {
                             devices.unit_start = crate::DevicePosition {
                                 retired_instructions: self.retired + count,
-                                steps: steps + count,
+                                steps: steps + count + devices.steps_base,
                             };
                             devices.instruction_ip = self.cpu.rip;
                             devices.code_segment = self.cpu.cs;
@@ -5731,7 +5731,7 @@ impl Vcpu {
                     devices.unit_start = crate::DevicePosition {
                         retired_instructions: self.retired + progress.retired
                             - u64::from(final_retired),
-                        steps: steps + progress.steps - u64::from(port),
+                        steps: steps + progress.steps - u64::from(port) + devices.steps_base,
                     };
                     devices.instruction_ip = port_ip;
                     devices.code_segment = self.cpu.cs;

@@ -512,6 +512,7 @@ fn tier_up(
         }
     };
     let guest = crate::GuestUnit::machine(ir, key.code_segment.0, physical);
+    let _outside = crate::memory::admission::outside();
     if vm.machine_jit == MachineJitMode::Off && vm.tier_up_background {
         let request = crate::TierUpRequest {
             machine_config: Some(config),

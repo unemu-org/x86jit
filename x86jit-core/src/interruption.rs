@@ -39,6 +39,7 @@ pub struct InterruptionEvidence {
     count: u64,
     execution: crate::ExecutionEvidence,
     chain_link: bool,
+    pub(crate) internal: bool,
 }
 
 impl Default for InterruptionEvidence {
@@ -48,6 +49,7 @@ impl Default for InterruptionEvidence {
             count: 0,
             execution: crate::ExecutionEvidence::new(crate::FaultPath::Unknown, 0),
             chain_link: false,
+            internal: false,
         }
     }
 }
@@ -104,6 +106,7 @@ pub(crate) struct EngineSection<'a> {
     dispatch: &'a AtomicU64,
     sections: &'a AtomicU64,
     kind: CriticalSectionKind,
+    _outside: crate::memory::admission::Outside,
 }
 
 impl<'a> EngineSection<'a> {
@@ -123,6 +126,7 @@ impl<'a> EngineSection<'a> {
             dispatch,
             sections,
             kind,
+            _outside: crate::memory::admission::outside(),
         }
     }
 }
@@ -144,13 +148,21 @@ impl Drop for EngineSection<'_> {
 
 pub(crate) fn consume(dispatch: &AtomicU64, sections: &AtomicU64) -> InterruptionEvidence {
     // Acquire requester writes without clearing SMC or backend notifications.
-    dispatch.fetch_and(!EXIT_REQUESTED, Ordering::Acquire);
+    // Classification and consumption share one Acquire RMW. A racing explicit
+    // request is either consumed here (and its writes acquired), or left for
+    // the next boundary. An internal wakeup alone is transparently retried.
+    let word = dispatch.fetch_and(
+        !(EXIT_REQUESTED | crate::vm::EXPLICIT_EXIT | crate::vm::WRITER_ADMISSION_EXIT),
+        Ordering::Acquire,
+    );
     let previous = sections.load(Ordering::Relaxed);
     debug_assert_eq!(previous & ACTIVE_MASK, 0, "yield inside an engine section");
     sections.store(0, Ordering::Relaxed);
     InterruptionEvidence {
         kinds: ((previous >> KINDS_SHIFT) & KIND_MASK) as u8,
         count: previous >> COUNT_SHIFT,
+        internal: word & crate::vm::WRITER_ADMISSION_EXIT != 0
+            && word & crate::vm::EXPLICIT_EXIT == 0,
         ..Default::default()
     }
 }
@@ -166,6 +178,25 @@ mod tests {
         CriticalSectionKind::TierUpWait,
         CriticalSectionKind::RegionBuild,
     ];
+
+    #[test]
+    fn admission_consumption_classifies_the_same_atomic_snapshot() {
+        use crate::vm::{EXPLICIT_EXIT, WRITER_ADMISSION_EXIT};
+        for explicit_before_consume in [false, true] {
+            let word = AtomicU64::new(EXIT_REQUESTED | WRITER_ADMISSION_EXIT);
+            let sections = AtomicU64::new(0);
+            if explicit_before_consume {
+                word.fetch_or(EXIT_REQUESTED | EXPLICIT_EXIT, Ordering::Release);
+            }
+            let first = consume(&word, &sections);
+            assert_eq!(first.internal, !explicit_before_consume);
+            if !explicit_before_consume {
+                word.fetch_or(EXIT_REQUESTED | EXPLICIT_EXIT, Ordering::Release);
+                assert!(!consume(&word, &sections).internal);
+            }
+            assert_eq!(word.load(Ordering::Acquire), 0);
+        }
+    }
 
     #[test]
     fn interruption_sections_record_each_kind_and_coalesce_requests() {

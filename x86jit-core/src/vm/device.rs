@@ -722,6 +722,8 @@ pub(super) struct Run<'a> {
     pub handler: Option<&'a mut dyn DeviceIo>,
     pub deadline: Option<DeviceDeadline>,
     pub unit_start: DevicePosition,
+    // §10: completed units before an internal second-writer admission retry.
+    pub steps_base: u64,
     pub instruction_ip: u64,
     pub code_segment: u16,
     /// A callback the in-block path made that the block could not continue
@@ -786,6 +788,7 @@ impl Run<'_> {
     }
     #[inline(never)]
     fn boundary_slow(&self, cpu: &mut Vcpu, steps: u64) -> Option<Exit> {
+        let steps = steps + self.steps_base;
         if cpu.legacy_memory_in_flight() || cpu.cpu.pending_port_in.is_some() {
             return None;
         }
@@ -842,7 +845,9 @@ impl Run<'_> {
             return remaining;
         }
         let mut remaining = match self.deadline {
-            Some(DeviceDeadline::Steps(n)) => remaining.min(n.saturating_sub(steps).max(1)),
+            Some(DeviceDeadline::Steps(n)) => {
+                remaining.min(n.saturating_sub(steps + self.steps_base).max(1))
+            }
             Some(DeviceDeadline::RetiredInstructions(n)) => {
                 remaining.min(n.saturating_sub(cpu.retired).max(1))
             }
@@ -953,7 +958,7 @@ impl Run<'_> {
             vcpu_id: cpu.device_cpu().id,
             position: DevicePosition {
                 retired_instructions: cpu.retired,
-                steps,
+                steps: steps + self.steps_base,
             },
             unit_start: self.unit_start,
             cycles: None,
@@ -1014,12 +1019,14 @@ impl Run<'_> {
             vm,
             fx: Effects::new(self.deadline),
         };
+        let outside = crate::memory::admission::outside();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.handler
                 .as_deref_mut()
                 .unwrap()
                 .string_transfer(&string, buf, &mut context)
         }));
+        drop(outside);
         let (effects, deadline) = (context.fx, self.deadline);
         // A deadline the device set cannot stop the run inside the chunk,
         // whose effects land at its end (decision-36 rule 7).
@@ -1076,12 +1083,14 @@ impl Run<'_> {
             vm,
             fx: Effects::new(self.deadline),
         };
+        let outside = crate::memory::admission::outside();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.handler
                 .as_deref_mut()
                 .unwrap()
                 .access(request, &mut context)
         }));
+        drop(outside);
         (result, context.fx)
     }
     fn settle(
@@ -1339,7 +1348,7 @@ impl InBlock {
         self.code_segment.set(state.cs);
         self.intr.set(cpu.device_cpu().intr);
         self.retired.set(cpu.retired);
-        self.steps.set(steps);
+        self.steps.set(steps + run.steps_base);
     }
     /// `arm` for a compiled Machine turn (decision-30 §4), whose entry
     /// conditions already exclude an open transfer or retry (E5) and a
@@ -1358,7 +1367,7 @@ impl InBlock {
         self.code_segment.set(cpu.cpu.cs);
         self.intr.set(cpu.device_cpu().intr);
         self.retired.set(cpu.retired);
-        self.steps.set(steps);
+        self.steps.set(steps + run.steps_base);
     }
     /// Decision-31 §4.4: a chained compiled block starts `completed`
     /// instructions after the armed one, and the hook follows it: its

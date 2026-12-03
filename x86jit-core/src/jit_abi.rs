@@ -181,6 +181,10 @@ pub struct MemCtx {
     /// race); the live load sees it on the next store. Zero means nothing is watched, so
     /// an unwatched run pays only a pointer load + branch on the inlined store path (the
     /// atomic stays shared-clean in L1).
+    /// In Degraded mode its high bit becomes permanently non-zero when a second
+    /// vCPU or shared-address-space child is admitted (§10). Single-vCPU Machine
+    /// stores keep the unfenced fast path; the address never changes. A run-entry
+    /// handshake orders pre-switch stores before the second writer can execute.
     pub watch_count_ptr: u64,
     /// In: raw `*const Memory` for the note-watched-write helper the JIT calls when
     /// `watch_count != 0`. Dereferenced only on that gated path; `for_memory` always

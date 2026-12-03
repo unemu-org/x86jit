@@ -34,6 +34,8 @@
 //! xj-to9.106: paths machine-real16-loader[-smc|-sticky][-bg] run a real-mode
 //! loader's mix (segment loads, REP strings, INT/IRET, far CALL/RETF) on the
 //! 80386 (`loader`), interpreted or background T1 = 50.
+//! MACHINE32_STEP_BUDGET=1 makes -sliced workloads measure single-step calls.
+//! MACHINE32_ADMITTED=1 completes a second-writer switch before measuring one vCPU.
 //! MACHINE32_DELIVERY_LOG=1 enables the vCPU's delivery log (64 entries), as
 //! an embedder's harness may (the sliced workloads disable it each slice).
 use std::sync::Arc;
@@ -533,6 +535,11 @@ fn setup(path: &str, work: &str) -> (Vm, x86jit_core::Vcpu) {
 
 fn execute(vm: &Vm, cpu: &mut x86jit_core::Vcpu, real: bool, n: u64, sliced: bool, cr3: bool) {
     // Real16 loops use DI, so split into runs without adding guest setup ops.
+    let step_budget = if sliced {
+        std::env::var("MACHINE32_STEP_BUDGET").map_or(64, |s| s.parse::<u64>().unwrap())
+    } else {
+        64
+    };
     let mut remaining = n;
     while remaining != 0 {
         let count = if real {
@@ -560,7 +567,7 @@ fn execute(vm: &Vm, cpu: &mut x86jit_core::Vcpu, real: bool, n: u64, sliced: boo
                     cpu.set_reg(reg, cpu.reg(reg));
                 }
                 let run = cpu
-                    .run_steps(vm, 64, x86jit_core::StepOptions::default())
+                    .run_steps(vm, step_budget, x86jit_core::StepOptions::default())
                     .unwrap();
                 if let x86jit_core::StepStop::Exit(exit) = run.into_stop() {
                     if !matches!(exit, Exit::BudgetExhausted) {
@@ -658,6 +665,9 @@ fn main() {
                     || seg16
                     || v86;
                 let (vm, mut cpu) = setup(path, work);
+                if std::env::var_os("MACHINE32_ADMITTED").is_some() {
+                    drop(vm.new_vcpu());
+                }
                 let cr3 = base_work == "cr3switch";
                 execute(&vm, &mut cpu, real, 10000, sliced, cr3);
                 cpu.set_reg(Reg::Rax, 0);

@@ -70,7 +70,10 @@ fn active_edge_hook(
     }
     match action {
         ChainEdgeAction::ExitRequest => {
-            exit_word.fetch_or(crate::vm::EXIT_REQUESTED, Ordering::Release);
+            exit_word.fetch_or(
+                crate::vm::EXIT_REQUESTED | crate::vm::EXPLICIT_EXIT,
+                Ordering::Release,
+            );
         }
         ChainEdgeAction::NmiEdge => {
             exit_word.fetch_or(crate::vm::NMI_EDGE, Ordering::Release);

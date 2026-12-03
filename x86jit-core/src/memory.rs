@@ -7,6 +7,7 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use crate::ir::RmwOp;
 
+pub(crate) mod admission;
 #[cfg(test)]
 mod cover_tests;
 mod sparse;
@@ -299,6 +300,7 @@ impl Backing {
             if let Some(f) = &ram.protect {
                 // SAFETY: `[off, off+len)` is caller-clamped inside `[0, self.len)`; the
                 // embedder `mprotect`s a page-aligned sub-range of the mapping it owns.
+                let _outside = admission::outside();
                 f(unsafe { self.ptr.add(off) }, len, accessible);
             }
         }
@@ -431,6 +433,7 @@ impl FetchPolicy {
         if word.load(Ordering::Acquire) & mask != 0 {
             return FetchVerdict::Allow;
         }
+        let _outside = admission::outside();
         let _time_policy = mem
             .time_enabled
             .then(crate::time_stats::FetchPhaseTimer::policy);
@@ -663,6 +666,8 @@ fn try_zeroed_words(words: usize) -> Result<Box<[AtomicU64]>, SparseError> {
     // SAFETY: the allocation has exactly the layout Box<[AtomicU64]> will release.
     Ok(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, words)) })
 }
+
+const FENCED_STORES: usize = 1 << (usize::BITS - 1);
 
 /// Embedder-registered DATA-range dirty tracking.
 ///
@@ -990,6 +995,9 @@ pub struct Memory {
     // Distinguishes this instance from every other Memory of the process, so
     // a vCPU notices a replaced `Vm::mem` and registers its word again.
     dispatch_identity: u64,
+    // §10: serializes registration only; execution publishes per-vCPU quiescence.
+    writer_admission: Mutex<Vec<Weak<admission::State>>>,
+    live_vcpus: Mutex<Vec<Weak<crate::vm::VcpuAllocations>>>,
     child_dispatch: crate::child::ChildDispatch,
     child_writes: Mutex<Vec<Weak<crate::child::ChildWrites>>>,
     // Embedder-registered DATA-range dirty tracking — a parallel facility to the SMC
@@ -1647,7 +1655,10 @@ impl Memory {
                         let _time = self
                             .time_enabled
                             .then(crate::time_stats::FetchPhaseTimer::approval);
-                        (policy.callback)(page << CODE_PAGE_BITS)
+                        {
+                            let _outside = admission::outside();
+                            (policy.callback)(page << CODE_PAGE_BITS)
+                        }
                     };
                     (page, verdict)
                 })
@@ -1805,6 +1816,8 @@ impl Memory {
         fetch: Option<crate::child::FrozenFetch>,
         snapshot: impl FnOnce() -> crate::child::CodeSnapshot,
     ) -> crate::ChildView<'vm> {
+        // A shared-address-space child is another writer even with one parent vCPU.
+        self.force_machine_store_fences();
         let writes = Arc::new(crate::child::ChildWrites::new(&regions));
         {
             let words = self.dispatch_words.lock().unwrap();
@@ -1991,6 +2004,8 @@ impl Memory {
             absorbed_last: AtomicU64::new(u64::MAX),
             dispatch_words: Mutex::new(Vec::new()),
             dispatch_identity: NEXT_DISPATCH_IDENTITY.fetch_add(1, Ordering::Relaxed),
+            writer_admission: Mutex::new(Vec::new()),
+            live_vcpus: Mutex::new(Vec::new()),
             child_dispatch: crate::child::ChildDispatch::default(),
             child_writes: Mutex::new(Vec::new()),
             watch,
@@ -2575,7 +2590,7 @@ impl Memory {
         observer.note_host_block_write(host, addr, len);
         // One relaxed load gates the (rare) data-watch path: an unwatched memory pays
         // nothing beyond this branch.
-        let watched = self.watch.count.load(Ordering::Relaxed) != 0;
+        let watched = self.watching();
         for page in code_page_range(addr, len as u64) {
             if self.is_code_page(page) {
                 return self.note_code_write_range(addr, len, observer);
@@ -2591,9 +2606,7 @@ impl Memory {
     fn note_code_write_range(&self, addr: u64, len: usize, observer: &impl InterpreterMemory) {
         // Within the one page whose tag the caller saw, with nothing watched.
         let end = addr.saturating_add(len.max(1) as u64);
-        if (addr ^ (end - 1)) >> CODE_PAGE_BITS == 0
-            && self.watch.count.load(Ordering::Relaxed) == 0
-        {
+        if (addr ^ (end - 1)) >> CODE_PAGE_BITS == 0 && !self.watching() {
             if self.may_write_code(addr, end) {
                 self.note_code_write(addr, end, observer);
             }
@@ -2613,7 +2626,7 @@ impl Memory {
     fn note_code_write_pages(&self, addr: u64, len: usize, observer: &impl InterpreterMemory) {
         // Finish the whole range here so the non-code path need not preserve
         // addr/len across a cold call. Repeated watch marks are idempotent.
-        let watched = self.watch.count.load(Ordering::Relaxed) != 0;
+        let watched = self.watching();
         for page in code_page_range(addr, len as u64) {
             if self.is_code_page(page) {
                 let lo = addr.max(page << CODE_PAGE_BITS);
@@ -2744,6 +2757,17 @@ impl Memory {
     #[inline(always)]
     pub(crate) fn dispatch_identity(&self) -> u64 {
         self.dispatch_identity
+    }
+
+    pub(crate) fn register_vcpu(
+        &self,
+        word: &Arc<AtomicU64>,
+        owner: &Arc<crate::vm::VcpuAllocations>,
+    ) {
+        self.register_dispatch_word(word);
+        let mut cpus = self.live_vcpus.lock().unwrap();
+        cpus.retain(|cpu| cpu.strong_count() != 0);
+        cpus.push(Arc::downgrade(owner));
     }
 
     pub(crate) fn register_dispatch_word(&self, word: &Arc<AtomicU64>) {
@@ -2917,7 +2941,7 @@ impl Memory {
     /// Whether `[addr, addr + len)` is in one RAM region on pages neither
     /// code-tagged nor watched (decision-36: a bulk string chunk's bytes).
     pub(crate) fn plain_ram(&self, addr: u64, len: u64) -> bool {
-        let watched = self.watch.count.load(Ordering::Relaxed) != 0;
+        let watched = self.watching();
         self.region_at(addr, 1).is_ok_and(|r| {
             r.kind == RegionKind::Ram && addr.saturating_add(len) <= r.start + r.size as u64
         }) && code_page_range(addr, len)
@@ -2932,8 +2956,24 @@ impl Memory {
     /// for the run: `Memory` is heap-pinned behind the embedder's `Arc`. Reading it costs
     /// one extra L1-cached load on the store fast path (the atomic is uncontended and
     /// shared-clean while unwatched), so an unwatched memory still pays ~nothing.
+    ///
+    /// Degraded Machine stores use the high bit as a sticky second-writer flag
+    /// (§10). The address stays fixed, including in an already-running MemCtx;
+    /// generated stores reload its value at every store. Watch registration and
+    /// removal preserve the flag. Rust callers use [`Self::watching`] for the
+    /// real page count.
     pub fn watch_count_ptr(&self) -> u64 {
         &self.watch.count as *const AtomicUsize as u64
+    }
+
+    #[inline(always)]
+    pub(crate) fn watching(&self) -> bool {
+        self.watch.count.load(Ordering::Relaxed) & !FENCED_STORES != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn machine_stores_need_fence(&self) -> bool {
+        self.watch.count.load(Ordering::Relaxed) & FENCED_STORES != 0
     }
 
     /// Base of the per-page watch BITMAP, so generated stores can test the bit for
@@ -4995,6 +5035,63 @@ fn apply_rmw(old: u64, src: u64, op: RmwOp, size: u8) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn degraded_admission_preserves_explicit_exit_requests() {
+        for explicit_first in [false, true] {
+            let vm =
+                crate::with_barrier_unavailable(|| crate::Vm::new(crate::VmConfig::flat(0x6000)));
+            let mut first = vm.new_vcpu();
+            let request = first.exit_request();
+            if explicit_first {
+                request.request_exit();
+            }
+            let _second = vm.new_vcpu();
+            if !explicit_first {
+                request.request_exit();
+            }
+            assert!(matches!(first.run(&vm, None), crate::Exit::Interrupted));
+            assert!(!request.is_requested());
+        }
+    }
+
+    #[test]
+    fn degraded_second_writer_waits_for_pre_switch_stores() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let mut vm =
+            crate::with_barrier_unavailable(|| crate::Vm::new(crate::VmConfig::flat(0x6000)));
+        vm.map(0, 0x6000, Prot::RWX, RegionKind::Ram).unwrap();
+        let word = Arc::new(AtomicU64::new(0));
+        let first = admission::State::new(&word);
+        vm.mem.register_execution(&first);
+        let old_run = vm.mem.enter_execution(&first);
+        let (done, completed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let second = vm.new_vcpu();
+                assert_eq!(vm.mem.read(0x4000, 4).unwrap(), 42);
+                done.send(()).unwrap();
+                second
+            });
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while word.load(Ordering::Acquire) & crate::vm::WRITER_ADMISSION_EXIT == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "admission did not wake the old run"
+                );
+                std::thread::yield_now();
+            }
+            assert!(vm.mem.machine_stores_need_fence());
+            assert!(completed.try_recv().is_err());
+            // SAFETY: this live RAM has no other writer; the new reader is blocked.
+            unsafe { (vm.mem.host_base().add(0x4000) as *mut u32).write(42) };
+            drop(old_run);
+            completed.recv_timeout(Duration::from_secs(1)).unwrap();
+        });
+        assert!(vm.mem.machine_stores_need_fence());
+    }
 
     #[test]
     fn private_source_registration_drops_only_its_last_unaliased_tag() {

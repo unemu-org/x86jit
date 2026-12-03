@@ -284,6 +284,101 @@ fn run(cpu: &mut Vcpu, vm: &Vm, n: u64, h: &mut dyn DeviceIo) -> DeviceRun {
         .unwrap()
 }
 #[test]
+fn second_vcpu_created_by_a_callback_preserves_positions_and_deadlines() {
+    let (vm, mut cpu) = crate::with_barrier_unavailable(|| {
+        setup(
+            CpuModel::I80386,
+            0,
+            &[0x43, 0xe6, 0x80, 0x43, 0xe6, 0x80, 0x43, 0xf4],
+        )
+    });
+    let mut second = None;
+    let mut positions = Vec::new();
+    let mut handler = Callback(|request: &DeviceRequest, context: &mut DeviceContext<'_>| {
+        positions.push((request.unit_start.steps, request.position.steps));
+        if second.is_none() {
+            second = Some(vm.new_vcpu());
+            context.set_deadline(DeviceDeadline::Steps(5)).unwrap();
+        }
+        DeviceResult::Handled(0)
+    });
+    let result = run(&mut cpu, &vm, 100, &mut handler);
+    assert_eq!(positions, [(1, 2), (3, 4)]);
+    assert_eq!(result.steps(), 5);
+    assert!(matches!(
+        result.stop(),
+        StepStop::Exit(Exit::Device(crate::DeviceStop::Deadline {
+            position: DevicePosition { steps: 5, .. }
+        }))
+    ));
+    assert_eq!(cpu.reg(Reg::Rbx), 3);
+}
+
+fn bounded_callback(test: impl FnOnce() + Send + 'static) {
+    let (done, completed) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        test();
+        done.send(()).unwrap();
+    });
+    completed
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("callback admission deadlocked");
+    thread.join().unwrap();
+}
+
+#[test]
+fn child_view_created_inside_device_callback() {
+    bounded_callback(|| {
+        let (vm, mut cpu) = crate::with_barrier_unavailable(|| {
+            setup(CpuModel::I80386, 0, &[0x43, 0xe6, 0x80, 0x43, 0xf4])
+        });
+        let mut called = false;
+        let mut handler = Callback(|_: &DeviceRequest, _: &mut DeviceContext<'_>| {
+            let child = vm.child_view(crate::CpuMode::Real16);
+            assert!(vm.mem.machine_stores_need_fence());
+            drop(child);
+            called = true;
+            DeviceResult::Handled(0)
+        });
+        let result = run(&mut cpu, &vm, 100, &mut handler);
+        assert!(called);
+        assert!(matches!(result.stop(), StepStop::Exit(Exit::Hlt)));
+        assert_eq!(cpu.reg(Reg::Rbx), 2);
+    });
+}
+
+#[test]
+fn second_vcpu_runs_inside_device_callback() {
+    bounded_callback(|| {
+        let (vm, mut cpu) = crate::with_barrier_unavailable(|| {
+            setup(CpuModel::I80386, 0, &[0x43, 0xe6, 0x80, 0x43, 0xf4])
+        });
+        let mut called = false;
+        let mut handler = Callback(|_: &DeviceRequest, _: &mut DeviceContext<'_>| {
+            let mut second = vm.new_vcpu();
+            second.cpu = CpuState::legacy_real_entry([0x1000, 0, 0, 0, 0, 0]);
+            for budget in [0, 1] {
+                let result = second
+                    .run_steps(&vm, budget, StepOptions::default())
+                    .unwrap();
+                assert_eq!(result.steps(), budget);
+                assert!(matches!(
+                    result.stop(),
+                    StepStop::Exit(Exit::BudgetExhausted)
+                ));
+            }
+            assert_eq!(second.reg(Reg::Rbx), 1);
+            called = true;
+            DeviceResult::Handled(0)
+        });
+        let result = run(&mut cpu, &vm, 100, &mut handler);
+        assert!(called);
+        assert!(matches!(result.stop(), StepStop::Exit(Exit::Hlt)));
+        assert_eq!(cpu.reg(Reg::Rbx), 2);
+    });
+}
+
+#[test]
 fn registration_quiescence_and_no_handler() {
     let (mut vm, mut cpu) = setup(CpuModel::I80386, 0, &[0xe4, 0x80, 0xf4]);
     for r in [
