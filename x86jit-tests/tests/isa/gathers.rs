@@ -132,7 +132,7 @@ fn gathers_all_forms_all_tiers(tier: usize) {
                     assert_eq!(cpu.cpu.vec_lanes(2), [0; 4]);
                     assert_eq!(cpu.cpu.vec_lanes(1), indices);
                     if tier == 2 {
-                        assert!(vm.cache.regions() > 0);
+                        assert!(vm.cache_stats().regions > 0);
                     }
                 }
             }
@@ -625,7 +625,7 @@ fn gathers_fault_order_and_first_element(tier: usize) {
                         }
                         assert_eq!(cpu.cpu.vec_lanes(2), masks);
                         if tier == 2 {
-                            assert!(vm.cache.regions() > 0);
+                            assert!(vm.cache_stats().regions > 0);
                         }
                     }
                 }
@@ -745,7 +745,7 @@ fn gathers_route_vsib_elements_to_mmio(tier: usize) {
                         assert_eq!(cpu.cpu.vec_lanes(0), expected);
                         assert_eq!(cpu.cpu.vec_lanes(2), [0; 4]);
                         if tier == 2 {
-                            assert!(vm.cache.regions() > 0);
+                            assert!(vm.cache_stats().regions > 0);
                         }
                     }
                 }
@@ -799,7 +799,7 @@ fn gathers_partial_register_progress_metadata(tier: usize) {
                         x86jit_core::Knowledge::Unknown
                     );
                     if tier == 2 {
-                        assert!(vm.cache.regions() > 0);
+                        assert!(vm.cache_stats().regions > 0);
                     }
                 }
             }

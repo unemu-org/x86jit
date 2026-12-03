@@ -121,7 +121,10 @@ fn xsave_all_forms_round_trip_all_components_and_tiers() {
                 );
             }
             if tier == 2 {
-                assert!(vm.cache.regions() > 0, "must execute a compiled region");
+                assert!(
+                    vm.cache_stats().regions > 0,
+                    "must execute a compiled region"
+                );
             }
             assert_eq!(u64_at(&vm, 512), 0xe7);
             assert_eq!(
@@ -144,7 +147,7 @@ fn xsave_all_forms_round_trip_all_components_and_tiers() {
             assert!(matches!(restored.run(&vm, None), Exit::Hlt));
             if tier == 2 {
                 assert!(
-                    vm.cache.regions() >= 2,
+                    vm.cache_stats().regions >= 2,
                     "save and restore must each compile a region"
                 );
             }
@@ -246,7 +249,10 @@ fn xsave_xcr0_masks_disabled_components_on_all_tiers() {
                     "tier={tier}, kind={kind}, mapped_extended={mapped_extended}: {exit:?}"
                 );
                 if tier == 2 {
-                    assert!(vm.cache.regions() > 0, "must execute a compiled region");
+                    assert!(
+                        vm.cache_stats().regions > 0,
+                        "must execute a compiled region"
+                    );
                 }
                 assert_eq!(cpu.cpu.ymm_hi, before.ymm_hi);
                 assert_eq!(cpu.cpu.zmm_hi, before.zmm_hi);
@@ -303,7 +309,10 @@ fn xsave_exception_metadata_matches_on_all_tiers() {
             let exit = cpu.run(&vm, None);
             assert!(matches!(exit, Exit::Exception { vector: v, .. } if v == vector));
             if tier == 2 {
-                assert!(vm.cache.regions() > 0, "must execute a compiled region");
+                assert!(
+                    vm.cache_stats().regions > 0,
+                    "must execute a compiled region"
+                );
             }
             let m = exit.fault_metadata().unwrap();
             let detail = (m.origin(), m.class(), m.error_code(), m.vector());

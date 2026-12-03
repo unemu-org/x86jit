@@ -53,16 +53,16 @@ fn popf_pushf_identity_toggle_probes() {
             // POPF/POPFD: PRM386 §17 p.17-130; 286 App.B pp.B-85–86.
             // Start with dirty embedder storage as well as attempted stack bits.
             cpu.cpu.rflags_system = IDENTITY;
-            vm.mem
+            vm.memory()
                 .write(0x8000, attempted | 2, if wide { 4 } else { 2 })
                 .unwrap();
             step(&vm, &mut cpu, 2);
             assert_eq!(cpu.cpu.rflags_system & IDENTITY, 0, "{model:?}");
             assert_eq!(
-                vm.mem.read(0x8000, if wide { 4 } else { 2 }).unwrap() & IDENTITY,
+                vm.memory().read(0x8000, if wide { 4 } else { 2 }).unwrap() & IDENTITY,
                 0
             );
-            assert_eq!(vm.mem.read(0x8000, 2).unwrap(), 2);
+            assert_eq!(vm.memory().read(0x8000, 2).unwrap(), 2);
         }
     }
 }
@@ -76,7 +76,7 @@ fn iret_identity_toggle_probes() {
             cpu.cpu.rflags_system = IDENTITY;
             let size = if wide { 4 } else { 2 };
             for (i, value) in [0x456, 0x100, attempted | 2].into_iter().enumerate() {
-                vm.mem
+                vm.memory()
                     .write(0x8000 + i as u64 * u64::from(size), value, size)
                     .unwrap();
             }
@@ -113,8 +113,8 @@ fn ud(model: CpuModel, name: &str, code: &[u8], guest: bool) {
         );
         assert_eq!(
             (
-                vm.mem.read(0x7ffa, 2).unwrap(),
-                vm.mem.read(0x7ffc, 2).unwrap()
+                vm.memory().read(0x7ffa, 2).unwrap(),
+                vm.memory().read(0x7ffc, 2).unwrap()
             ),
             (IP, 0x100)
         );
@@ -244,14 +244,14 @@ fn protected_default_width_flag_loads_clear_identity() {
         let size = if model == CpuModel::I80386 { 4 } else { 2 };
         let (vm, mut cpu) = protected(model, b"\x9d\x9c");
         cpu.cpu.rflags_system = IDENTITY;
-        vm.mem.write(0x8000, IDENTITY | 2, size).unwrap();
+        vm.memory().write(0x8000, IDENTITY | 2, size).unwrap();
         step(&vm, &mut cpu, 2);
         assert_eq!(cpu.cpu.rflags_system & IDENTITY, 0);
-        assert_eq!(vm.mem.read(0x8000, size).unwrap(), 2);
+        assert_eq!(vm.memory().read(0x8000, size).unwrap(), 2);
         let (vm, mut cpu) = protected(model, b"\xcf");
         cpu.cpu.rflags_system = IDENTITY;
         for (i, value) in [0x456, 8, IDENTITY | 2].into_iter().enumerate() {
-            vm.mem
+            vm.memory()
                 .write(0x8000 + i as u64 * u64::from(size), value, size)
                 .unwrap();
         }

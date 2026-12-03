@@ -51,7 +51,7 @@ impl Fixture {
         cpl: u8,
         delivery: x86jit_core::ExceptionDelivery,
     ) -> Self {
-        for page in (0..vm.mem.size()).step_by(0x1000) {
+        for page in (0..vm.memory().size()).step_by(0x1000) {
             vm.map(page, 0x1000, Prot::RWX, RegionKind::Ram).unwrap();
         }
         vm.set_cpu_model(model);
@@ -117,7 +117,7 @@ impl Fixture {
             code,
             self.model,
             &mut self.cpu.cpu,
-            &self.vm.mem,
+            self.vm.memory(),
         )
     }
     fn mov(&mut self, write: bool, offset: u32) -> Result<(), Exit> {
@@ -808,12 +808,13 @@ fn paged_fetch_physical_failures_report_actual_walk_writes() {
                                 FaultOrigin::GuestMap
                             }
                             _ => {
-                                f.vm.mem.set_host_fault_recovery(true);
+                                f.vm.set_host_fault_recovery(true);
                                 FaultOrigin::HostAccess
                             }
                         };
                         let exit = if failure == 4 {
-                            let host = f.vm.mem.host_base() as usize + CODE_FRAME as usize + 0x400;
+                            let host =
+                                f.vm.memory().host_base() as usize + CODE_FRAME as usize + 0x400;
                             x86jit_core::with_copy_out_fault(host..host + 1, usize::MAX, || {
                                 f.fetch_at(0x400)
                             })
@@ -988,8 +989,8 @@ fn paged_fetch_pg_transitions_and_explicit_embedder_invalidation() {
             let lifts = f.cpu.paging_cache_for_test().2;
             f.fetch_at(0x400).unwrap();
             assert!(f.cpu.paging_cache_for_test().2 > lifts);
-            assert!(f.vm.mem.is_code_page(u64::from(OTHER_FRAME >> 12)));
-            assert!(!f.vm.mem.is_code_page(u64::from(CODE_FRAME >> 12)));
+            assert!(f.vm.memory().is_code_page(u64::from(OTHER_FRAME >> 12)));
+            assert!(!f.vm.memory().is_code_page(u64::from(CODE_FRAME >> 12)));
         }
     }
 }
@@ -1009,8 +1010,8 @@ fn paged_fetch_physical_and_linear_alias_smc_cover_both_frames() {
             f.vm.write_bytes(u64::from(OTHER_FRAME), &[0x11]).unwrap();
             f.fetch_at(0xfff).unwrap();
             assert_eq!(f.cpu.cpu.gpr[0], 0x11);
-            assert!(f.vm.mem.is_code_page(u64::from(CODE_FRAME >> 12)));
-            assert!(f.vm.mem.is_code_page(u64::from(OTHER_FRAME >> 12)));
+            assert!(f.vm.memory().is_code_page(u64::from(CODE_FRAME >> 12)));
+            assert!(f.vm.memory().is_code_page(u64::from(OTHER_FRAME >> 12)));
             f.vm.write_bytes(u64::from(OTHER_FRAME), &[0x22]).unwrap();
             f.fetch_at(0xfff).unwrap();
             assert_eq!(f.cpu.cpu.gpr[0], 0x22);
@@ -1095,8 +1096,8 @@ fn paged_fetch_tlb_eviction_replaces_equal_byte_physical_proof() {
             // its bytes guarded there, until a write or the bound drops it.
             assert_eq!(after.1, before.1 + 2);
             assert_eq!(after.2, before.2 + 2);
-            assert!(f.vm.mem.is_code_page(u64::from(OTHER_FRAME >> 12)));
-            assert!(f.vm.mem.is_code_page(u64::from(CODE_FRAME >> 12)));
+            assert!(f.vm.memory().is_code_page(u64::from(OTHER_FRAME >> 12)));
+            assert!(f.vm.memory().is_code_page(u64::from(CODE_FRAME >> 12)));
             f.vm.write_bytes(u64::from(OTHER_FRAME) + 0x401, &[0x22])
                 .unwrap();
             f.fetch_at(0x400).unwrap();
@@ -1137,7 +1138,7 @@ fn paged_fetch_proof_survives_eviction_of_an_unchanged_translation() {
                 .paging_tlb_for_test()
                 .iter()
                 .any(|e| e.1 == 0 && e.2 == CODE_FRAME && e.5));
-            assert!(f.vm.mem.is_code_page(u64::from(CODE_FRAME >> 12)));
+            assert!(f.vm.memory().is_code_page(u64::from(CODE_FRAME >> 12)));
         }
     }
 }
@@ -1187,8 +1188,8 @@ fn paged_invlpg_of_a_data_page_keeps_proofs_and_of_a_code_page_takes_its_new_fra
         assert_eq!(after.2, before.2 + 1);
         // The old frame keeps its proof, keyed by that frame (xj-to9.75).
         assert_eq!(after.1, before.1 + 1);
-        assert!(f.vm.mem.is_code_page(u64::from(OTHER_FRAME >> 12)));
-        assert!(f.vm.mem.is_code_page(u64::from(CODE_FRAME >> 12)));
+        assert!(f.vm.memory().is_code_page(u64::from(OTHER_FRAME >> 12)));
+        assert!(f.vm.memory().is_code_page(u64::from(CODE_FRAME >> 12)));
     }
 }
 
@@ -1282,8 +1283,8 @@ fn paged_fetch_straddling_7fffh_and_8000h_keeps_both_entries_and_its_validation(
         f.fetch_at(0x7ff_fffe).unwrap();
         assert_eq!(f.cpu.cpu.gpr[0], 0x7766_5544);
         assert_eq!(f.cpu.paging_cache_for_test().2, before.2 + 1);
-        assert!(f.vm.mem.is_code_page(0xd));
-        assert!(!f.vm.mem.is_code_page(u64::from(OTHER_FRAME >> 12)));
+        assert!(f.vm.memory().is_code_page(0xd));
+        assert!(!f.vm.memory().is_code_page(u64::from(OTHER_FRAME >> 12)));
     }
 }
 
@@ -1392,7 +1393,7 @@ fn paged_cr3_load_to_another_frame_with_equal_bytes_relifts() {
         f.fetch_at(0x400).unwrap();
         let after = f.cpu.paging_cache_for_test();
         assert_eq!(after.2, before.2 + 1);
-        assert!(f.vm.mem.is_code_page(u64::from(OTHER_FRAME >> 12)));
+        assert!(f.vm.memory().is_code_page(u64::from(OTHER_FRAME >> 12)));
         // An SMC store to the new frame is seen by its proof.
         f.vm.write_bytes(u64::from(OTHER_FRAME) + 0x401, &[0x33])
             .unwrap();
@@ -1458,7 +1459,7 @@ fn paged_fetch_proofs_are_bounded_and_reset_discards_them() {
         assert!(after.0 > before.0);
         assert_eq!(after.1, 0);
         assert_eq!(after.2, before.2);
-        assert!(!f.vm.mem.is_code_page(u64::from(CODE_FRAME >> 12)));
+        assert!(!f.vm.memory().is_code_page(u64::from(CODE_FRAME >> 12)));
     }
 }
 
@@ -1492,14 +1493,18 @@ fn paged_fetch_flush_releases_pages_but_preserves_shared_cache_tags() {
         }
         let bus = u64::from(first) + 0x400;
         let key = BlockKey::new(bus, CpuMode::Compat32);
-        let ir = lift_block(&f.vm.mem, FetchAddr::flat(bus), CpuMode::Compat32).unwrap();
-        f.vm.cache.insert(
+        let ir = lift_block(f.vm.memory(), FetchAddr::flat(bus), CpuMode::Compat32).unwrap();
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            f.vm.test_support_cache()
+        }
+        .insert(
             key,
             CachedBlock::Interpreted(Arc::new(ir)),
             vec![(bus, 3)],
             |spans| {
                 for &(start, len) in spans {
-                    f.vm.mem.mark_code(start, len);
+                    f.vm.memory().mark_code(start, len);
                 }
             },
         );
@@ -1508,7 +1513,7 @@ fn paged_fetch_flush_releases_pages_but_preserves_shared_cache_tags() {
         }
         assert_eq!(f.cpu.paging_cache_for_test().1, 65);
         for index in 0..65 {
-            assert!(f.vm.mem.is_code_page(u64::from((first >> 12) + index)));
+            assert!(f.vm.memory().is_code_page(u64::from((first >> 12) + index)));
         }
         // Page 1's entry was replaced; its proof revalidates and holds.
         let before = f.cpu.paging_cache_for_test();
@@ -1516,17 +1521,38 @@ fn paged_fetch_flush_releases_pages_but_preserves_shared_cache_tags() {
         assert_eq!(f.cpu.paging_cache_for_test().2, before.2);
         f.cpu.invalidate_paging();
         assert_eq!(f.cpu.paging_cache_for_test().1, 0);
-        assert!(f.vm.mem.is_code_page(u64::from(first >> 12)));
-        assert!(f.vm.cache.get(key).is_some());
+        assert!(f.vm.memory().is_code_page(u64::from(first >> 12)));
+        assert!(unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            f.vm.test_support_cache()
+        }
+        .get(key)
+        .is_some());
         for index in 1..65 {
-            assert!(!f.vm.mem.is_code_page(u64::from((first >> 12) + index)));
+            assert!(!f.vm.memory().is_code_page(u64::from((first >> 12) + index)));
         }
         // A store to a released page publishes nothing.
-        let generation = f.vm.cache.publication_generation();
+        let generation = unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            f.vm.test_support_cache()
+        }
+        .publication_generation();
         f.vm.write_bytes(u64::from(first) + 0x1400, &[0x48])
             .unwrap();
-        assert_eq!(f.vm.cache.publication_generation(), generation);
-        assert!(f.vm.cache.get(key).is_some());
+        assert_eq!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                f.vm.test_support_cache()
+            }
+            .publication_generation(),
+            generation
+        );
+        assert!(unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            f.vm.test_support_cache()
+        }
+        .get(key)
+        .is_some());
     }
 }
 
@@ -1545,14 +1571,14 @@ fn paged_fetch_private_tags_follow_vcpu_lifetimes() {
         other.cpu.rip = 0x400;
         other.interpret_paged_for_test(&f.vm).unwrap();
         f.cpu.invalidate_paging();
-        assert!(f.vm.mem.is_code_page(u64::from(CODE_FRAME >> 12)));
+        assert!(f.vm.memory().is_code_page(u64::from(CODE_FRAME >> 12)));
         other.reset_execution_state(Default::default());
-        assert!(!f.vm.mem.is_code_page(u64::from(CODE_FRAME >> 12)));
+        assert!(!f.vm.memory().is_code_page(u64::from(CODE_FRAME >> 12)));
         other.cpu.rip = 0x400;
         other.interpret_paged_for_test(&f.vm).unwrap();
-        assert!(f.vm.mem.is_code_page(u64::from(CODE_FRAME >> 12)));
+        assert!(f.vm.memory().is_code_page(u64::from(CODE_FRAME >> 12)));
         drop(other);
-        assert!(!f.vm.mem.is_code_page(u64::from(CODE_FRAME >> 12)));
+        assert!(!f.vm.memory().is_code_page(u64::from(CODE_FRAME >> 12)));
         f.fetch_at(0x400).unwrap();
         // The registration owns only tracking metadata, so VM-first drop is safe.
         drop(f.vm);
@@ -1859,7 +1885,7 @@ fn paging_two_vcpus_set_each_accessed_and_dirty_bit_once() {
                     let counts = counts.clone();
                     let mut cpu = f.cpu.cpu.clone();
                     let code = f.code(true, OFFSET + cpu_index * 4);
-                    let memory = &f.vm.mem;
+                    let memory = f.vm.memory();
                     let directory = f.pde();
                     let table = f.pte();
                     cpu.gpr[0] = 0x1234_5678;
@@ -2108,7 +2134,7 @@ fn step4_rep_completed_iterations_survive_fault_and_checkpoint_restore() {
             f.fetch_at(0x400).unwrap();
             assert_eq!(f.cpu.cpu.gpr[1], 1);
             let saved = f.cpu.cpu.clone();
-            let mut ram = vec![0; f.vm.mem.size() as usize];
+            let mut ram = vec![0; f.vm.memory().size() as usize];
             for (page, bytes) in ram.chunks_mut(0x1000).enumerate() {
                 f.vm.read_bytes(page as u64 * 0x1000, bytes).unwrap();
             }
@@ -2500,8 +2526,11 @@ fn step4_in_guest_page_fault_frames_and_iret_both_gate_widths() {
             assert_eq!(f.cpu.cpu.legacy.cr2, LINEAR + 0x1000);
             assert_eq!(f.cpu.cpu.gpr[4], old_sp - u64::from(4 * size));
             let at = u64::from(DATA) + 0x800 - u64::from(4 * size);
-            assert_eq!(f.vm.mem.read(at, size).unwrap(), 0);
-            assert_eq!(f.vm.mem.read(at + u64::from(size), size).unwrap(), 0x400);
+            assert_eq!(f.vm.memory().read(at, size).unwrap(), 0);
+            assert_eq!(
+                f.vm.memory().read(at + u64::from(size), size).unwrap(),
+                0x400
+            );
             f.system_page(4, NEXT, 7);
             f.cpu.cpu.gpr[4] += u64::from(size); // handler discards #PF's error code
             let code = if size == 2 {
@@ -2545,7 +2574,7 @@ fn step4_nested_delivery_updates_cr2_and_obeys_double_fault_table() {
                 f.fetch_at(0x400).unwrap();
                 assert_eq!(f.cpu.cpu.rip, 0x900);
                 assert_eq!(f.cpu.cpu.legacy.cr2, BASE + 0x8000);
-                assert_eq!(f.vm.mem.read(u64::from(DATA) + 0x7f0, 4).unwrap(), 0);
+                assert_eq!(f.vm.memory().read(u64::from(DATA) + 0x7f0, 4).unwrap(), 0);
             } else {
                 // #GP's IDT entry absent; #PF's entry remains in the next page.
                 f.cpu.cpu.legacy.idtr.base = BASE + 0x6f90;
@@ -3506,11 +3535,14 @@ fn public_sparse_and_host_ram_alias_smc_and_restore() {
                     dtor: Box::new(move |_, _| drop(storage.take())),
                     protect: None,
                 };
-                Vm::with_backend_host_ram(
-                    VmConfig::flat(0x20000),
-                    Box::new(x86jit_core::InterpreterBackend),
-                    ram,
-                )
+                unsafe {
+                    // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+                    Vm::with_backend_host_ram(
+                        VmConfig::flat(0x20000),
+                        Box::new(x86jit_core::InterpreterBackend),
+                        ram,
+                    )
+                }
                 .unwrap()
             } else {
                 Vm::sparse(VmConfig::reserved(0x20000)).unwrap()
@@ -3738,13 +3770,16 @@ mod paged_host_fault {
                     }),
                     protect: None,
                 };
-                let mut vm = Vm::with_backend_host_ram(
-                    VmConfig::flat(len as u64),
-                    Box::new(x86jit_core::InterpreterBackend),
-                    ram,
-                )
+                let mut vm = {
+                    // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+                    Vm::with_backend_host_ram(
+                        VmConfig::flat(len as u64),
+                        Box::new(x86jit_core::InterpreterBackend),
+                        ram,
+                    )
+                }
                 .unwrap();
-                vm.mem.set_host_fault_recovery(true);
+                vm.set_host_fault_recovery(true);
                 let mut f = Fixture::with_vm(vm, CpuModel::I80386, true, 0);
                 f.code_mapping(0, CODE_FRAME);
                 f.put(u64::from(DATA), 0x1234_5678);
@@ -3916,7 +3951,7 @@ fn public_device_write_acknowledgement_invalidates_declared_code_alias() {
         f.vm.unmap(u64::from(DATA), 0x1000).unwrap();
         f.vm.map(u64::from(DATA), 0x1000, Prot::RWX, RegionKind::Trap)
             .unwrap();
-        f.vm.mem
+        f.vm.memory()
             .declare_code_alias(u64::from(DATA), u64::from(CODE_FRAME), 0x1000)
             .unwrap();
         let code = f.code(true, OFFSET + target);
@@ -4704,7 +4739,9 @@ fn tlb_embedder_edits_map_identity_and_reset_flush_data_translations() {
                         .unwrap();
                     replacement.put(replacement.pte(), NEXT | 7);
                     replacement.put(u64::from(NEXT), 0x22);
-                    std::mem::swap(&mut f.vm.mem, &mut replacement.vm.mem);
+                    // SAFETY: both fixtures are interpreter-only and idle. The next
+                    // fetch reconciles the replaced memory's identity.
+                    unsafe { f.vm.test_support_swap_memory(&mut replacement.vm) };
                 }
                 _ => unreachable!(),
             }

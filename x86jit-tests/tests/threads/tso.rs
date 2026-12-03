@@ -111,7 +111,7 @@ fn message_passing_violations(tier: MemConsistency) -> u64 {
     vm.map(0, FLAT as usize, Prot::RW, RegionKind::Ram).unwrap();
     for (addr, code) in [(WRITER_RIP, writer_code()), (READER_RIP, reader_code())] {
         for (i, b) in code.iter().enumerate() {
-            vm.mem.write(addr + i as u64, *b as u64, 1).unwrap();
+            vm.memory().write(addr + i as u64, *b as u64, 1).unwrap();
         }
     }
 
@@ -133,7 +133,7 @@ fn message_passing_violations(tier: MemConsistency) -> u64 {
     run_to_hlt(&vm, reader, &start);
     h.join().unwrap();
 
-    vm.mem.read(VIOL, 8).unwrap()
+    vm.memory().read(VIOL, 8).unwrap()
 }
 
 #[test]

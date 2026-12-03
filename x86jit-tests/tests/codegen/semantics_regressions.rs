@@ -67,25 +67,25 @@ fn run(code: &[u8], init: &Init, mode: CpuMode, jit: bool) -> Outcome {
     vcpu.cpu.flags.df = init.df;
     vcpu.cpu.rip = CODE;
 
-    let ir = lift_block(&vm.mem, FetchAddr::flat(CODE), mode).expect("lift block");
+    let ir = lift_block(vm.memory(), FetchAddr::flat(CODE), mode).expect("lift block");
     let result = if jit {
-        let entry = match vm.backend.materialize(
+        let entry = match vm.backend().materialize(
             &ir,
             vm.consistency,
-            vm.mem.trap_window(),
-            vm.mem.guest_base(),
+            vm.memory().trap_window(),
+            vm.memory().guest_base(),
         ) {
             CachedBlock::Compiled { entry, .. } => entry,
             _ => panic!("JIT backend must compile the block"),
         };
         // SAFETY: freshly compiled block for `vm`'s memory, run once.
-        unsafe { run_compiled(entry, &mut vcpu.cpu, &vm.mem, mode, vm.consistency) }
+        unsafe { run_compiled(entry, &mut vcpu.cpu, vm.memory(), mode, vm.consistency) }
     } else {
         let mut scratch = Vec::new();
         x86jit_core::interp::interpret_block(
             &ir,
             &mut vcpu.cpu,
-            &vm.mem,
+            vm.memory(),
             &mut scratch,
             &mut Default::default(),
         )

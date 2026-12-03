@@ -13,7 +13,7 @@ fn compile(bytes: &[u8], target: &str, tier: MemConsistency, opt: crate::OptLeve
     let mut vm = Vm::new(VmConfig::flat(0x10000));
     vm.map(0, 0x10000, Prot::RWX, RegionKind::Ram).unwrap();
     vm.write_bytes(0x1000, bytes).unwrap();
-    let ir = lift_block(&vm.mem, FetchAddr::flat(0x1000), CpuMode::Long64).unwrap();
+    let ir = lift_block(vm.memory(), FetchAddr::flat(0x1000), CpuMode::Long64).unwrap();
     compile_ir(&ir, target, tier, opt)
 }
 
@@ -453,7 +453,7 @@ fn guest_memory_helpers_follow_host_and_tier_rule() {
         let mut vm = Vm::new(VmConfig::flat(0x10000));
         vm.map(0, 0x10000, Prot::RWX, RegionKind::Ram).unwrap();
         vm.write_bytes(0x1000, &snippet(bytes, None, &[])).unwrap();
-        let ir = lift_block(&vm.mem, FetchAddr::flat(0x1000), CpuMode::Long64).unwrap();
+        let ir = lift_block(vm.memory(), FetchAddr::flat(0x1000), CpuMode::Long64).unwrap();
         cases.push((name, ir, loads, stores));
     }
     let fault = x86jit_core::ir::MemoryAccess::new(16, true, false);

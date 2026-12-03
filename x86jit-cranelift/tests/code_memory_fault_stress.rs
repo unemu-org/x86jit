@@ -64,19 +64,22 @@ fn campaign(deadline: Instant) {
             0,
         );
         assert_ne!(ptr, libc::MAP_FAILED);
-        Vm::with_backend_host_ram(
-            VmConfig::flat(len as u64),
-            Box::new(jit),
-            HostRam {
-                ptr: ptr.cast(),
-                len,
-                guest_base: 0,
-                protect: None,
-                dtor: Box::new(|p, n| {
-                    libc::munmap(p.cast(), n);
-                }),
-            },
-        )
+        {
+            // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+            Vm::with_backend_host_ram(
+                VmConfig::flat(len as u64),
+                Box::new(jit),
+                HostRam {
+                    ptr: ptr.cast(),
+                    len,
+                    guest_base: 0,
+                    protect: None,
+                    dtor: Box::new(|p, n| {
+                        libc::munmap(p.cast(), n);
+                    }),
+                },
+            )
+        }
         .unwrap()
     };
     vm.map(0, len, Prot::RWX, RegionKind::Ram).unwrap();
@@ -112,11 +115,15 @@ fn campaign(deadline: Instant) {
             mem.map(0, 65536, Prot::RWX, RegionKind::Ram).unwrap();
             mem.write_bytes(0x4000, &[0xf4]).unwrap();
             let ir = lift_block(&mem, FetchAddr::flat(0x4000), CpuMode::Long64).unwrap();
-            let domain = vm.cache.code_lifetime();
+            let domain = unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .code_lifetime();
             for _ in 0..CYCLES {
                 requests.recv_timeout(stress::remaining(deadline)).unwrap();
                 for _ in 0..4 {
-                    let block = vm.backend.materialize(&ir, MemConsistency::Fast, None, 0);
+                    let block = vm.backend().materialize(&ir, MemConsistency::Fast, None, 0);
                     assert!(matches!(block, CachedBlock::Compiled { .. }));
                     domain.discard(&block);
                     stress::until(deadline, || {
@@ -143,7 +150,9 @@ fn campaign(deadline: Instant) {
             unsafe {
                 assert_eq!(
                     libc::mprotect(
-                        (vm.mem.host_base() as *mut u8).add(data as usize).cast(),
+                        (vm.memory().host_base() as *mut u8)
+                            .add(data as usize)
+                            .cast(),
                         page,
                         libc::PROT_NONE
                     ),
@@ -163,15 +172,24 @@ fn campaign(deadline: Instant) {
             let raw = metadata.raw_host_fault().unwrap();
             assert_eq!(
                 raw.fault_address.or(raw.signal_address),
-                Some(vm.mem.host_base() as u64 + data)
+                Some(vm.memory().host_base() as u64 + data)
             );
-            let CachedBlock::Compiled { entry } =
-                vm.cache.get(BlockKey::new(pc, CpuMode::Long64)).unwrap()
-            else {
+            let CachedBlock::Compiled { entry } = unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .get(BlockKey::new(pc, CpuMode::Long64))
+            .unwrap() else {
                 panic!("fault must execute compiled code")
             };
-            let unit = vm.cache.code_lifetime().unit_at(entry.0 as usize).unwrap();
-            let trap_pc = (unit.host_start..unit.host_start + unit.host_len as usize)
+            let unit = unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .code_lifetime()
+            .unit_at(entry.address() as usize)
+            .unwrap();
+            let trap_pc = (unit.host_start()..unit.host_start() + unit.host_len() as usize)
                 .find(|host_pc| {
                     x86jit_core::codemap::lookup_trap(*host_pc)
                         .is_some_and(|site| site.guest_rip == pc + 5)
@@ -186,7 +204,9 @@ fn campaign(deadline: Instant) {
             unsafe {
                 assert_eq!(
                     libc::mprotect(
-                        (vm.mem.host_base() as *mut u8).add(data as usize).cast(),
+                        (vm.memory().host_base() as *mut u8)
+                            .add(data as usize)
+                            .cast(),
                         page,
                         libc::PROT_READ | libc::PROT_WRITE
                     ),
@@ -196,7 +216,11 @@ fn campaign(deadline: Instant) {
             let resumed = cpu.run(vm, Some(16));
             assert!(matches!(resumed, Exit::Hlt));
             assert!(resumed.fault_metadata().is_none());
-            vm.cache.invalidate_overlapping(0x1000, 0x2000, || {});
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .invalidate_overlapping(0x1000, 0x2000, || {});
             stress::until(deadline, || {
                 vm.memory_stats().backend.code_units_retired == 0
             });
@@ -215,7 +239,7 @@ fn campaign(deadline: Instant) {
     for event in events.iter().filter(|event| {
         event.kind == CodeLifecycleKind::Publish && matches!(event.code.guest_rip, 0x1000 | 0x1100)
     }) {
-        if !seen.insert(event.unit.host_start) {
+        if !seen.insert(event.unit.host_start()) {
             reused += 1;
         }
     }
@@ -304,8 +328,8 @@ fn nested_readers_delay_provider_release_of_retired_unit() {
                 panic!("compiled entry required")
             };
             let domain = jit.code_lifetime().unwrap();
-            let unit = domain.unit_at(entry.0 as usize).unwrap();
-            let sampled_pc = (unit.host_start..unit.host_start + unit.host_len as usize)
+            let unit = domain.unit_at(entry.address() as usize).unwrap();
+            let sampled_pc = (unit.host_start()..unit.host_start() + unit.host_len() as usize)
                 .find(|pc| x86jit_core::codemap::lookup(*pc).is_some())
                 .unwrap();
             SAMPLE_PC.store(sampled_pc, Ordering::Relaxed);
@@ -337,7 +361,7 @@ fn nested_readers_delay_provider_release_of_retired_unit() {
                 // no execution participant can account for the retained allocation.
                 stress::until(deadline, || {
                     jit.collect_retired_metadata();
-                    !x86jit_core::codemap::contains(unit.host_start)
+                    !x86jit_core::codemap::contains(unit.host_start())
                 });
                 for _ in 0..32 {
                     jit.collect_retired_metadata();

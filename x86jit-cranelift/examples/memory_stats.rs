@@ -116,7 +116,11 @@ fn main() {
     handle.wait_idle();
     sample("compiled", &vm);
     probe::snapshot("compiled", &ranges.lock().unwrap());
-    vm.cache.invalidate_overlapping(0, u64::MAX, || {});
+    unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .invalidate_overlapping(0, u64::MAX, || {});
     sample("invalidated", &vm);
     drop(cpus);
     sample("vcpus_dropped", &vm);

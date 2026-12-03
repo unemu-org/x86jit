@@ -867,7 +867,7 @@ pub unsafe fn call_block(entry: CompiledPtr, cpu: &mut CpuState, ctx: &mut MemCt
         return fp::call(
             cpu as *mut CpuState as *mut u8,
             ctx as *mut MemCtx as *mut u8,
-            entry.0,
+            entry.address(),
             fp::control(cpu.mxcsr),
         );
     }
@@ -885,7 +885,7 @@ pub(crate) unsafe fn call_block_in_mode(
     ctx: &mut MemCtx,
 ) -> u64 {
     synchronize_instruction_stream();
-    let f: CompiledFn = core::mem::transmute(entry.0);
+    let f: CompiledFn = core::mem::transmute(entry.address());
     f(
         cpu as *mut CpuState as *mut u8,
         ctx as *mut MemCtx as *mut u8,
@@ -922,10 +922,10 @@ pub unsafe fn run_compiled(
         RET_INTERRUPTED => StepResult::Exit(Exit::Interrupted),
         RET_UNMAPPED => StepResult::Exit(ctx.unmapped_exit(cpu, mode)),
         RET_UNMAPPED_DETAIL => {
-            StepResult::Exit(ctx.detailed_unmapped_exit(cpu, mem, mode, entry.0 as usize))
+            StepResult::Exit(ctx.detailed_unmapped_exit(cpu, mem, mode, entry.address() as usize))
         }
         RET_EXCEPTION_DETAIL => {
-            StepResult::Exit(ctx.detailed_exception_exit(cpu, mem, mode, entry.0 as usize))
+            StepResult::Exit(ctx.detailed_exception_exit(cpu, mem, mode, entry.address() as usize))
         }
         RET_HOST_FAULT_DETAIL if ctx.link_slot & 0x100 != 0 => {
             let fault_info = crate::codemap::lookup_fault_info(ctx.next_entry as usize, cpu.rip);

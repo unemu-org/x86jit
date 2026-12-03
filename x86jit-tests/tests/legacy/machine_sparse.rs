@@ -423,7 +423,12 @@ fn application_vms_on_sparse_backing_stay_interpreted() {
             cpu.cpu.rip = 0x1000;
             assert!(matches!(cpu.run(&vm, Some(100_000)), Exit::Hlt));
             assert_eq!(cpu.cpu.gpr[0], 1000);
-            let compiled = vm.cache.memory_stats().compiled_entries;
+            let compiled = unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .memory_stats()
+            .compiled_entries;
             assert_eq!(compiled == 0, sparse, "sparse={sparse} {tiering:?}");
         }
     }

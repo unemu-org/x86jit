@@ -227,8 +227,8 @@ fn child_store_notifies_late_tagged_code(sparse: bool) {
             vm.write_bytes(0x1000, code).unwrap();
             let entry = if code[0] == 0xf0 { 0x3ffb } else { 0x3ffe };
             vm.write_bytes(entry, &[0xb8, 0, 0, 0, 0, 0xf4]).unwrap();
-            assert!(!vm.mem.is_code_page(3));
-            assert!(!vm.mem.is_code_page(4));
+            assert!(!vm.memory().is_code_page(3));
+            assert!(!vm.memory().is_code_page(4));
             let mut parent = vm.new_vcpu();
             let view = if sparse {
                 vm.child_view_with(
@@ -256,8 +256,8 @@ fn child_store_notifies_late_tagged_code(sparse: bool) {
                 assert!(matches!(cpu.run(&vm, Some(100)), Exit::Hlt));
                 assert_eq!(cpu.cpu.gpr[0], 0);
             }
-            assert!(vm.mem.is_code_page(3));
-            assert!(vm.mem.is_code_page(4));
+            assert!(vm.memory().is_code_page(3));
+            assert!(vm.memory().is_code_page(4));
             let (patched, ready) = mpsc::channel();
             std::thread::scope(|scope| {
                 let vm = &vm;
@@ -413,11 +413,13 @@ mod protected {
                     };
                     let mut config = VmConfig::flat(base + len as u64);
                     config.consistency = tier;
-                    let mut vm =
+                    let mut vm = {
+                        // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
                         Vm::with_backend_host_ram(config, Box::new(InterpreterBackend), ram)
-                            .unwrap();
+                    }
+                    .unwrap();
                     vm.map(base, len, Prot::RWX, RegionKind::Ram).unwrap();
-                    vm.mem.set_host_fault_recovery(true);
+                    vm.set_host_fault_recovery(true);
                     let view = vm.child_view(CpuMode::Long64);
                     let mut arena = ChildArena::new(16);
                     let hole = base + 2 * page as u64;
@@ -753,7 +755,8 @@ fn child_invalidation_rejects_first_publication_already_compiling() {
         entered: Arc<Barrier>,
         release: Arc<Barrier>,
     }
-    impl Backend for PausedCompile {
+    // SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+    unsafe impl Backend for PausedCompile {
         fn code_lifetime(
             &self,
         ) -> Option<std::sync::Arc<x86jit_core::code_lifetime::CodeLifetime>> {
@@ -907,7 +910,7 @@ fn child_replays_stored_inline_corpus_against_both_backends() {
             assert_eq!(cpu.kmask, expected.cpu.kmask);
             for chunk in expected.mem {
                 let mut bytes = vec![0; chunk.bytes.len()];
-                vm.mem.read_bytes(chunk.addr, &mut bytes).unwrap();
+                vm.read_bytes(chunk.addr, &mut bytes).unwrap();
                 assert_eq!(bytes, chunk.bytes, "{}", vector.name);
             }
         }
@@ -951,7 +954,11 @@ fn child_masked_vectors_suppress_inactive_noncanonical_lanes() {
             } else {
                 Box::new(InterpreterBackend)
             };
-            let mut vm = Vm::with_backend_host_ram(VmConfig::flat(top), backend, ram).unwrap();
+            let mut vm = unsafe {
+                // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+                Vm::with_backend_host_ram(VmConfig::flat(top), backend, ram)
+            }
+            .unwrap();
             vm.map(base, 4096, Prot::RWX, RegionKind::Ram).unwrap();
             vm.write_bytes(base, &code).unwrap();
             vm.write_bytes(top - 16, &[0x12; 16]).unwrap();
@@ -1066,13 +1073,13 @@ fn discarded_source_probe_does_not_refuse_child_data_store() {
     vm.write_bytes(0x1000, &[0xc6, 0x07, 2, 0xf4]).unwrap();
     vm.write_bytes(0x3000, &[0xf4]).unwrap();
     let probe = x86jit_core::lift::lift_block(
-        &vm.mem,
+        vm.memory(),
         x86jit_core::lift::FetchAddr::flat(0x3000),
         CpuMode::Long64,
     )
     .unwrap();
     drop(probe);
-    assert!(!vm.mem.is_code_page(3));
+    assert!(!vm.memory().is_code_page(3));
     let mut normal = vm.new_vcpu();
     normal.set_reg(x86jit_core::Reg::Rip, 0x1000);
     normal.set_reg(x86jit_core::Reg::Rdi, 0x3000);

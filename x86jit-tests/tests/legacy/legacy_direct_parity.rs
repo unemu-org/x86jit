@@ -88,7 +88,12 @@ fn run(vm: &Vm, cpu: &mut Vcpu, budget: u64, trap: bool) -> Observation {
     let forced_checked = cpu.cpu.legacy.segments[SegmentId::Es as usize].attributes == 0x92;
     let result = cpu.run_steps(vm, budget, StepOptions::default()).unwrap();
     #[cfg(debug_assertions)]
-    if let Some(CachedBlock::Interpreted(ir)) = vm.cache.get(key) {
+    if let Some(CachedBlock::Interpreted(ir)) = unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .get(key)
+    {
         assert_eq!(ir.verify_temp_defs(), Ok(()));
     }
     let stop = match result.stop() {

@@ -143,13 +143,13 @@ fn edit(g: &mut Guest, saved: &mut CpuState, e: &Call) {
             // vCPUs are idle and interleaved by this thread. Notify the code
             // tracker exactly as an embedder writing its backing must do.
             unsafe {
-                vm.mem
+                vm.memory()
                     .host_base()
                     .cast_mut()
                     .add(patch as usize)
                     .write(e.value as u8);
             }
-            vm.mem.note_write(patch, 1);
+            vm.memory().note_write(patch, 1);
         }
         2 => {
             // Same-byte opcode rewrite after repeated immediate patches.
@@ -213,7 +213,7 @@ fn edit(g: &mut Guest, saved: &mut CpuState, e: &Call) {
             }
         }
         19 => {
-            let _ = vm.mem.declare_code_alias(0x4000, 0xa000, 0x1000);
+            let _ = vm.memory().declare_code_alias(0x4000, 0xa000, 0x1000);
         }
         // An LDT data selector without its cache (SDM Vol 3A §3.4.2).
         20 if !v86 => cpu.cpu.ds = 0x14 | u16::from(cpu.cpu.legacy.cpl),

@@ -100,7 +100,7 @@ fn fetch_policy_revocation_evicts_disjoint_same_page_code() {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         allow.store(false, Ordering::Release);
         // The notification is disjoint from every cached instruction byte.
-        vm.mem.note_write(PAGE, 1);
+        vm.memory().note_write(PAGE, 1);
         cpu.set_reg(Reg::Rip, entry);
         cpu.set_reg(Reg::Rax, 99);
         refused(&cpu.run(&vm, Some(100)), entry, entry, true);
@@ -201,9 +201,15 @@ fn fetch_policy_absent_preserves_advisory_protection() {
 }
 
 fn invalidate(vm: &Vm, addr: u64) {
-    vm.cache
-        .invalidate_overlapping(addr, addr + PAGE, || vm.mem.clear_code_page(addr / PAGE));
-    vm.backend.invalidate_links();
+    unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .invalidate_overlapping(addr, addr + PAGE, || unsafe {
+        // SAFETY: this bookkeeping witness invalidates affected code before resuming execution.
+        vm.memory().test_support_clear_code_page(addr / PAGE)
+    });
+    vm.backend().invalidate_links();
 }
 
 #[test]
@@ -242,13 +248,13 @@ fn fetch_policy_compiled_chain_and_region_invalidation() {
             assert!(matches!(cpu.run(&vm, Some(100)), Exit::Hlt));
         }
         if tier == 2 {
-            assert!(vm.cache.regions() > 0);
+            assert!(vm.cache_stats().regions > 0);
         } else {
-            assert!(vm.cache.chained() > 0);
+            assert!(vm.cache_stats().chained > 0);
         }
         deny.store(true, Ordering::Release);
         // A second vCPU drains the protection-change notification.
-        vm.mem.note_write(2 * PAGE, 1);
+        vm.memory().note_write(2 * PAGE, 1);
         vm.write_bytes(0, &[0xf4]).unwrap();
         let mut other = vm.new_vcpu();
         other.set_reg(Reg::Rip, 0);
@@ -286,7 +292,7 @@ fn fetch_policy_denied_region_tail_keeps_complete_instructions() {
     cpu.set_reg(Reg::Rip, PAGE);
     cpu.set_reg(Reg::Rax, 99);
     refused(&cpu.run(&vm, Some(100)), 2 * PAGE, 2 * PAGE - 2, true);
-    assert!(vm.cache.regions() > 0);
+    assert!(vm.cache_stats().regions > 0);
     assert_eq!(cpu.reg(Reg::Rbx), 1);
     assert_eq!(cpu.reg(Reg::Rax), 99);
 }
@@ -351,9 +357,9 @@ fn unmap_same_page(tier: usize) {
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         if tier == 2 {
-            assert!(vm.cache.regions() > 0);
+            assert!(vm.cache_stats().regions > 0);
         } else if tier == 1 {
-            assert!(vm.cache.chained() > 0);
+            assert!(vm.cache_stats().chained > 0);
         }
         deny.store(true, Ordering::Release);
         vm.unmap(PAGE + 0x800, 0x800).unwrap();
@@ -384,8 +390,14 @@ fn fetch_policy_clear_unmap_replace_and_fork_forget_approvals() {
         assert!(matches!(cpu.step_instruction(&vm), StepResult::Continue));
         // Exercise approval reset without a cached block.
         match clear {
-            0 => vm.mem.clear_code_page(1),
-            1 => vm.mem.clear_all_code_pages(),
+            0 => unsafe {
+                // SAFETY: this bookkeeping witness invalidates affected code before resuming execution.
+                vm.memory().test_support_clear_code_page(1)
+            },
+            1 => unsafe {
+                // SAFETY: this bookkeeping witness invalidates affected code before resuming execution.
+                vm.memory().test_support_clear_all_code_pages()
+            },
             _ => {
                 vm.unmap(0, 0x5000).unwrap();
                 vm.map(0, 0x5000, Prot::RWX, RegionKind::Ram).unwrap();
@@ -453,7 +465,7 @@ fn fetch_policy_callback_invalidation_on_another_vcpu() {
             deny.store(true, Ordering::Release);
             // No cache span exists yet. The other vCPU processes invalidation
             // while the callback blocks; this also detects held engine locks.
-            vm.mem.note_write(PAGE, 1);
+            vm.memory().note_write(PAGE, 1);
             let mut other = vm.new_vcpu();
             other.set_reg(Reg::Rip, 0);
             assert!(matches!(other.run(&vm, Some(100)), Exit::Hlt));
@@ -519,7 +531,14 @@ fn fetch_policy_background_discards_invalidated_work() {
                 cpu.set_reg(Reg::Rip, PAGE);
                 assert!(matches!(cpu.run(&vm, Some(100)), Exit::Hlt));
             }
-            assert!(vm.cache.tier_pending_len() > 0);
+            assert!(
+                unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .tier_pending_len()
+                    > 0
+            );
             let mut pause = Some(pause);
             if completed {
                 drop(pause.take());
@@ -529,8 +548,8 @@ fn fetch_policy_background_discards_invalidated_work() {
             deny.store(true, Ordering::Release);
             // Invalidate all approved translations while the compiler is paused or
             // its finished results are awaiting publication, using another vCPU.
-            vm.mem.note_write(PAGE, 1);
-            vm.mem.note_write(2 * PAGE, 1);
+            vm.memory().note_write(PAGE, 1);
+            vm.memory().note_write(2 * PAGE, 1);
             let mut other = vm.new_vcpu();
             other.set_reg(Reg::Rip, 0);
             assert!(matches!(other.run(&vm, Some(100)), Exit::Hlt));
@@ -547,7 +566,7 @@ fn fetch_policy_background_discards_invalidated_work() {
             cpu.set_reg(Reg::Rax, 99);
             refused(&cpu.run(&vm, Some(100)), 2 * PAGE, 2 * PAGE, true);
             assert_eq!(cpu.reg(Reg::Rax), 99);
-            assert!(vm.cache.tier_bg_rejected() > 0);
+            assert!(vm.cache_stats().tier_bg_rejected > 0);
         }
     }
 }
@@ -604,7 +623,7 @@ fn fetch_policy_step_write_notification_forgets_approval() {
     cpu.set_reg(Reg::Rip, PAGE);
     assert!(matches!(cpu.step_instruction(&vm), StepResult::Continue));
     deny.store(true, Ordering::Release);
-    vm.mem.note_write(PAGE, 1);
+    vm.memory().note_write(PAGE, 1);
     cpu.set_reg(Reg::Rip, PAGE);
     let StepResult::Exit(exit) = cpu.step_instruction(&vm) else {
         panic!("step must observe invalidation")
@@ -644,7 +663,14 @@ fn fetch_policy_background_region_denied_tail_keeps_prefix() {
     cpu.set_reg(Reg::Rip, PAGE);
     cpu.set_reg(Reg::Rax, 99);
     refused(&cpu.run(&vm, Some(100)), 2 * PAGE, 2 * PAGE - 2, false);
-    assert!(vm.cache.tier_pending_len() > 0);
+    assert!(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .tier_pending_len()
+            > 0
+    );
     drop(pause);
     handle.wait_idle();
     cpu.set_reg(Reg::Rip, PAGE);
@@ -652,8 +678,8 @@ fn fetch_policy_background_region_denied_tail_keeps_prefix() {
     refused(&cpu.run(&vm, Some(100)), 2 * PAGE, 2 * PAGE - 2, false);
     assert_eq!(cpu.reg(Reg::Rbx), 1);
     assert_eq!(cpu.reg(Reg::Rax), 99);
-    assert!(vm.cache.regions() > 0);
-    assert!(vm.cache.tier_bg_published() > 0);
+    assert!(vm.cache_stats().regions > 0);
+    assert!(vm.cache_stats().tier_bg_published > 0);
 }
 
 #[test]
@@ -731,10 +757,14 @@ fn fetch_policy_lift_cost() {
         let started = Instant::now();
         for i in 0..BLOCKS {
             let lift_started = Instant::now();
-            let ir =
-                lift_block(&vm.mem, FetchAddr::flat(PAGE + i * STRIDE), CpuMode::Long64).unwrap();
+            let ir = lift_block(
+                vm.memory(),
+                FetchAddr::flat(PAGE + i * STRIDE),
+                CpuMode::Long64,
+            )
+            .unwrap();
             lift_ns += lift_started.elapsed().as_nanos();
-            black_box(vm.backend.materialize(&ir, vm.consistency, None, 0));
+            black_box(vm.backend().materialize(&ir, vm.consistency, None, 0));
         }
         let total_ns = started.elapsed().as_nanos();
         assert_eq!(
@@ -802,7 +832,8 @@ fn fetch_policy_invalidation_before_first_publication_retries() {
         entered: mpsc::Sender<()>,
         release: Mutex<mpsc::Receiver<()>>,
     }
-    impl Backend for PausedBackend {
+    // SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+    unsafe impl Backend for PausedBackend {
         fn code_lifetime(
             &self,
         ) -> Option<std::sync::Arc<x86jit_core::code_lifetime::CodeLifetime>> {
@@ -869,7 +900,7 @@ fn fetch_policy_invalidation_before_first_publication_retries() {
         let entered = entered_rx.recv_timeout(Duration::from_secs(5));
         if entered.is_ok() {
             deny.store(true, Ordering::Release);
-            vm.mem.note_write(PAGE, 1);
+            vm.memory().note_write(PAGE, 1);
             let mut other = vm.new_vcpu();
             other.set_reg(Reg::Rip, 0);
             assert!(matches!(other.run(&vm, Some(100)), Exit::Hlt));
@@ -884,13 +915,15 @@ fn fetch_policy_invalidation_before_first_publication_retries() {
         assert_eq!(stats.block_misses, 3);
         assert_eq!(stats.fetch_misses, 2);
         assert_eq!(stats.fetch_hits.calls, 0);
-        assert!(vm
-            .cache
-            .get(x86jit_core::BlockKey::new(
-                PAGE,
-                x86jit_core::CpuMode::Long64
-            ))
-            .is_none());
+        assert!(unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .get(x86jit_core::BlockKey::new(
+            PAGE,
+            x86jit_core::CpuMode::Long64
+        ))
+        .is_none());
     }
 }
 
@@ -898,7 +931,8 @@ fn fetch_policy_invalidation_before_first_publication_retries() {
 fn fetch_policy_backend_without_cancellation_compiles_inline() {
     use x86jit_core::{ir::IrBlock, CachedBlock, MemConsistency, TierUpRequest, TierUpSubmit};
     struct LegacyBackend(JitBackend);
-    impl Backend for LegacyBackend {
+    // SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+    unsafe impl Backend for LegacyBackend {
         fn code_lifetime(
             &self,
         ) -> Option<std::sync::Arc<x86jit_core::code_lifetime::CodeLifetime>> {
@@ -935,7 +969,11 @@ fn fetch_policy_backend_without_cancellation_compiles_inline() {
         assert_eq!(cpu.reg(Reg::Rax), 42);
     }
     assert!(matches!(
-        vm.cache.get(x86jit_core::BlockKey::new(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .get(x86jit_core::BlockKey::new(
             PAGE,
             x86jit_core::CpuMode::Long64
         )),

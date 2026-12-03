@@ -196,21 +196,21 @@ fn guest_fib32(backend: Box<dyn Backend>, tier: TierCfg) -> (Vec<u8>, Counters) 
     }
     let out = format!("fib32={}", cpu.reg(Reg::Rax) as u32).into_bytes();
     let counters = Counters {
-        chained: vm.cache.chained(),
-        ibtc_filled: vm.cache.ibtc_filled(),
+        chained: vm.cache_stats().chained,
+        ibtc_filled: vm.cache_stats().ibtc_filled,
         fast_hits: cpu.fast_hits(),
-        misses: vm.cache.misses(),
-        compile_ns: vm.backend.compile_ns(),
+        misses: vm.cache_stats().misses,
+        compile_ns: vm.backend().compile_ns(),
         executed: cpu.executed_instructions(),
-        helper_calls: vm.backend.helper_calls().iter().map(|(_, n)| n).sum(),
+        helper_calls: vm.backend().helper_calls().iter().map(|(_, n)| n).sum(),
         top_helper: vm
-            .backend
+            .backend()
             .helper_calls()
             .first()
             .map(|(name, _)| *name)
             .unwrap_or(""),
         top_helper_calls: vm
-            .backend
+            .backend()
             .helper_calls()
             .first()
             .map(|(_, n)| *n)
@@ -265,21 +265,21 @@ pub fn guest_hotloop(backend: Box<dyn Backend>, tier: TierCfg, iters: u32) -> (V
     }
     let out = format!("hotloop={}", cpu.reg(Reg::Rax) as u32).into_bytes();
     let counters = Counters {
-        chained: vm.cache.chained(),
-        ibtc_filled: vm.cache.ibtc_filled(),
+        chained: vm.cache_stats().chained,
+        ibtc_filled: vm.cache_stats().ibtc_filled,
         fast_hits: cpu.fast_hits(),
-        misses: vm.cache.misses(),
-        compile_ns: vm.backend.compile_ns(),
+        misses: vm.cache_stats().misses,
+        compile_ns: vm.backend().compile_ns(),
         executed: cpu.executed_instructions(),
-        helper_calls: vm.backend.helper_calls().iter().map(|(_, n)| n).sum(),
+        helper_calls: vm.backend().helper_calls().iter().map(|(_, n)| n).sum(),
         top_helper: vm
-            .backend
+            .backend()
             .helper_calls()
             .first()
             .map(|(name, _)| *name)
             .unwrap_or(""),
         top_helper_calls: vm
-            .backend
+            .backend()
             .helper_calls()
             .first()
             .map(|(_, n)| *n)
@@ -336,21 +336,21 @@ fn run_code(
         }
     }
     let counters = Counters {
-        chained: vm.cache.chained(),
-        ibtc_filled: vm.cache.ibtc_filled(),
+        chained: vm.cache_stats().chained,
+        ibtc_filled: vm.cache_stats().ibtc_filled,
         fast_hits: cpu.fast_hits(),
-        misses: vm.cache.misses(),
-        compile_ns: vm.backend.compile_ns(),
+        misses: vm.cache_stats().misses,
+        compile_ns: vm.backend().compile_ns(),
         executed: cpu.executed_instructions(),
-        helper_calls: vm.backend.helper_calls().iter().map(|(_, n)| n).sum(),
+        helper_calls: vm.backend().helper_calls().iter().map(|(_, n)| n).sum(),
         top_helper: vm
-            .backend
+            .backend()
             .helper_calls()
             .first()
             .map(|(name, _)| *name)
             .unwrap_or(""),
         top_helper_calls: vm
-            .backend
+            .backend()
             .helper_calls()
             .first()
             .map(|(_, n)| *n)
@@ -576,13 +576,13 @@ pub fn guest_mmx(backend: Box<dyn Backend>, tier: TierCfg) -> (Vec<u8>, Counters
     let mut cpu = vm.new_vcpu();
     cpu.set_reg(Reg::Rip, CODE);
     assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
-    let calls = vm.backend.helper_calls();
+    let calls = vm.backend().helper_calls();
     let counters = Counters {
-        chained: vm.cache.chained(),
-        ibtc_filled: vm.cache.ibtc_filled(),
+        chained: vm.cache_stats().chained,
+        ibtc_filled: vm.cache_stats().ibtc_filled,
         fast_hits: cpu.fast_hits(),
-        misses: vm.cache.misses(),
-        compile_ns: vm.backend.compile_ns(),
+        misses: vm.cache_stats().misses,
+        compile_ns: vm.backend().compile_ns(),
         executed: cpu.executed_instructions(),
         helper_calls: calls.iter().map(|(_, n)| n).sum(),
         top_helper: calls.first().map(|(name, _)| *name).unwrap_or(""),
@@ -618,7 +618,7 @@ mod tests {
         vm.map(0x1000, 0x1000, Prot::RWX, RegionKind::Ram).unwrap();
         vm.write_bytes(0x1000, &[0xf4]).unwrap();
         let ir = x86jit_core::lift::lift_block(
-            &vm.mem,
+            vm.memory(),
             x86jit_core::lift::FetchAddr::flat(0x1000),
             x86jit_core::lift::CpuMode::Long64,
         )

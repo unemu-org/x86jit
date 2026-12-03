@@ -112,7 +112,7 @@ fn app_vm(
     let mut vm = Vm::with_backend(VmConfig::flat(0x10000), backend(tier));
     vm.set_cpu_mode(mode);
     vm.set_tier_up_after(None);
-    vm.mem.set_host_fault_recovery(routed);
+    vm.set_host_fault_recovery(routed);
     vm.map(0, 0x2000, Prot::RWX, RegionKind::Ram).unwrap();
     vm.map(LEFT, (EDGE - LEFT) as usize, Prot::RW, left)
         .unwrap();
@@ -132,8 +132,16 @@ fn app_vm(
 fn assert_compiled(vm: &Vm, tier: Tier) {
     match tier {
         Tier::Interp => {}
-        Tier::Block => assert!(vm.cache.memory_stats().compiled_entries > 0),
-        Tier::Region => assert!(vm.cache.regions() > 0),
+        Tier::Block => assert!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .memory_stats()
+            .compiled_entries
+                > 0
+        ),
+        Tier::Region => assert!(vm.cache_stats().regions > 0),
     }
 }
 
@@ -379,7 +387,7 @@ fn real16_frame_word_across_windows() {
         for windows in [false, true] {
             for routed in [false, true] {
                 let mut vm = legacy_vm(target, 0x10_0000);
-                vm.mem.set_host_fault_recovery(routed);
+                vm.set_host_fault_recovery(routed);
                 vm.map(0, 0x10000, Prot::RWX, RegionKind::Ram).unwrap();
                 if windows {
                     vm.map(0xd0000, 0x4000, Prot::RWX, RegionKind::Ram).unwrap();
@@ -447,7 +455,7 @@ fn real16_pairs() {
                             "{target:?} {kinds:?} width={width} routed={routed} store={store}"
                         );
                         let mut vm = legacy_vm(target, 0x10000);
-                        vm.mem.set_host_fault_recovery(routed);
+                        vm.set_host_fault_recovery(routed);
                         vm.map(0, 0x2000, Prot::RWX, RegionKind::Ram).unwrap();
                         vm.map(LEFT, (EDGE - LEFT) as usize, Prot::RW, kinds.0)
                             .unwrap();
@@ -546,7 +554,7 @@ fn gap_and_trap_spans_are_unchanged() {
                     if tier != Tier::Interp && !trap {
                         assert!(matches!(exit, Exit::Hlt), "{what}: {exit:?}");
                         let byte = if store { 0xff } else { 0x55 };
-                        assert_eq!(vm.mem.read(EDGE - 1, 1), Ok(byte), "{what}");
+                        assert_eq!(vm.memory().read(EDGE - 1, 1), Ok(byte), "{what}");
                         continue;
                     }
                     // A Trap span names the operand base. A gap span names the
@@ -561,7 +569,7 @@ fn gap_and_trap_spans_are_unchanged() {
                             if addr == expected && a == access),
                         "{what}: {exit:?}"
                     );
-                    assert_eq!(vm.mem.read(EDGE - 1, 1), Ok(0x55), "{what}");
+                    assert_eq!(vm.memory().read(EDGE - 1, 1), Ok(0x55), "{what}");
                 }
             }
         }
@@ -609,7 +617,7 @@ fn aligned_qword_across_ram_regions_never_tears() {
     const WORD: u64 = 0x4000;
     for routed in [false, true] {
         let mut vm = Vm::with_backend(VmConfig::flat(0x10000), Box::new(InterpreterBackend));
-        vm.mem.set_host_fault_recovery(routed);
+        vm.set_host_fault_recovery(routed);
         vm.map(0, 0x2000, Prot::RWX, RegionKind::Ram).unwrap();
         vm.map(LEFT, (WORD + 4 - LEFT) as usize, Prot::RW, RegionKind::Ram)
             .unwrap();
@@ -687,7 +695,7 @@ fn vstore16_split_then_gap(tier: Tier, routed: bool, window: bool) -> (Exit, Vec
     let mut vm = Vm::with_backend(VmConfig::flat(0x10000), backend(tier));
     vm.set_cpu_mode(CpuMode::Long64);
     vm.set_tier_up_after(None);
-    vm.mem.set_host_fault_recovery(routed);
+    vm.set_host_fault_recovery(routed);
     vm.map(0, 0x2000, Prot::RWX, RegionKind::Ram).unwrap();
     vm.map(LEFT, (EDGE - LEFT) as usize, Prot::RW, RegionKind::Ram)
         .unwrap();
@@ -925,7 +933,7 @@ mod reexecution {
         vm.write_bytes(0x1000, code).unwrap();
         // IVT: vectors 3, 6 and 0x21 -> 0000:1800 (HLT).
         for v in [3u64, 6, 0x21] {
-            vm.mem.write(v * 4, 0x1800, 4).unwrap();
+            vm.memory().write(v * 4, 0x1800, 4).unwrap();
         }
         vm.write_bytes(0x1800, &[0xf4]).unwrap();
         for i in 0..16u64 {

@@ -16,6 +16,7 @@ mod jit;
 mod lockstep_tool;
 mod pop_mem;
 mod real16_jit_guard;
+mod sealed_api;
 mod semantics_regressions;
 mod smoke;
 mod source_ids;

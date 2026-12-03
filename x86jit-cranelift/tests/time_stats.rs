@@ -31,7 +31,7 @@ fn eager_compiler_compiled_chains_and_sampled_helpers() {
     assert_eq!(first.helpers.calls, 260);
     assert_eq!(first.helpers.samples, 5);
     assert!(first.helpers.sample_ns > 0);
-    assert_eq!(first.chain_hits, vm.cache.chained());
+    assert_eq!(first.chain_hits, vm.cache_stats().chained);
     assert!(first.chain_hits >= 127);
     assert!(first.fetch_from_direct_link > 0);
     cpu.set_reg(Reg::Rip, 0x1000);
@@ -366,14 +366,23 @@ fn held_shard_counts_contention_only_while_enabled() {
     warm.set_reg(Reg::Rip, 0x1000);
     assert!(matches!(warm.run(&vm, None), Exit::Hlt));
     let key = BlockKey::new(0x1000, CpuMode::Long64);
-    let block = vm.cache.get(key).unwrap();
+    let block = unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .get(key)
+    .unwrap();
     for enabled in [false, true] {
         vm.set_time_accounting(enabled);
         let held = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                vm.cache.insert(key, block.clone(), vec![(0x1000, 1)], |_| {
+                unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .insert(key, block.clone(), vec![(0x1000, 1)], |_| {
                     held.wait();
                     release.wait();
                 });
@@ -412,7 +421,8 @@ fn sleeping_hit_drain_is_slow_and_publication_overlaps_hit_time() {
     use std::time::Duration;
     use x86jit_core::{Backend, CachedBlock, IrBlock, MemConsistency, TierUpFinished};
     struct SleepingDrain(JitBackend);
-    impl Backend for SleepingDrain {
+    // SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+    unsafe impl Backend for SleepingDrain {
         fn code_lifetime(
             &self,
         ) -> Option<std::sync::Arc<x86jit_core::code_lifetime::CodeLifetime>> {

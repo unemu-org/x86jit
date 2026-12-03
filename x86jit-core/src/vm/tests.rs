@@ -253,7 +253,8 @@ fn invalidation_before_private_probe_or_publication_never_resurrects_ibtc() {
         }
         RET_IBTC_MISS
     }
-    impl Backend for IndirectBackend {
+    // SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+    unsafe impl Backend for IndirectBackend {
         fn materialize(
             &self,
             ir: &IrBlock,
@@ -262,11 +263,14 @@ fn invalidation_before_private_probe_or_publication_never_resurrects_ibtc() {
             _: u64,
         ) -> CachedBlock {
             CachedBlock::Compiled {
-                entry: CompiledPtr::new(if ir.guest_start == 0x1000 {
-                    indirect as *const u8
-                } else {
-                    source_two as *const u8
-                }),
+                entry: unsafe {
+                    // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+                    CompiledPtr::new(if ir.guest_start == 0x1000 {
+                        indirect as *const u8
+                    } else {
+                        source_two as *const u8
+                    })
+                },
             }
         }
     }
@@ -276,7 +280,10 @@ fn invalidation_before_private_probe_or_publication_never_resurrects_ibtc() {
         vm.write_bytes(0x1000, &[0xf4]).unwrap();
         vm.write_bytes(0x2000, &[0xf4]).unwrap();
         let key = BlockKey::new(0x2000, CpuMode::Long64);
-        let old = CompiledPtr::new(source_one as *const u8);
+        let old = unsafe {
+            // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+            CompiledPtr::new(source_one as *const u8)
+        };
         vm.cache.insert(
             key,
             CachedBlock::Compiled { entry: old },
@@ -323,7 +330,10 @@ fn private_two_way_replacement_promotes_hits_and_flushes_both_ways() {
         .take(3)
         .collect();
     assert_eq!(keys.len(), 3);
-    let entry = CompiledPtr::new(std::ptr::dangling());
+    let entry = unsafe {
+        // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+        CompiledPtr::new(std::ptr::dangling())
+    };
     assert!(cpu.fast_get(0).is_none());
     cpu.fast_put(keys[0], entry);
     cpu.fast_put(keys[1], entry);
@@ -341,7 +351,7 @@ fn private_two_way_replacement_promotes_hits_and_flushes_both_ways() {
     for key in keys {
         assert!(cpu.fast_get(key).is_none());
     }
-    assert!(cpu.fast.iter().all(|e| e.entry.0.is_null()));
+    assert!(cpu.fast.iter().all(|e| e.entry.address().is_null()));
     assert_eq!(std::mem::size_of_val(&*cpu.fast), 48 * 1024);
 }
 
@@ -350,7 +360,8 @@ fn legacy_ir_is_rejected_before_application_backend_and_region_formation() {
     use crate::legacy::{CpuGeneration, LegacyCpuModel};
     use std::panic::{catch_unwind, AssertUnwindSafe};
     struct Probe(AtomicU64);
-    impl Backend for Probe {
+    // SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+    unsafe impl Backend for Probe {
         fn materialize(
             &self,
             _: &IrBlock,
@@ -539,16 +550,21 @@ impl SourceBackend {
             .expect("fixture writes a constant result");
         self.values.lock().unwrap().push(value);
         CachedBlock::Compiled {
-            entry: CompiledPtr::new(match value {
-                1 => source_one as *const u8,
-                2 => source_two as *const u8,
-                _ => panic!("unexpected fixture result"),
-            }),
+            entry: unsafe {
+                // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+                CompiledPtr::new(match value {
+                    1 => source_one as *const u8,
+                    2 => source_two as *const u8,
+                    _ => panic!("unexpected fixture result"),
+                })
+            },
         }
     }
 }
 
-impl Backend for SourceBackend {
+// SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+
+unsafe impl Backend for SourceBackend {
     fn region_caps(&self) -> Option<RegionCaps> {
         self.regions.then_some(RegionCaps {
             max_blocks: 8,
@@ -1003,7 +1019,8 @@ fn background_block_rejects_source_write_before_registration() {
 #[test]
 fn closed_domain_without_a_replacement_interprets_with_budget_and_exit() {
     struct ClosedBackend(Arc<crate::code_lifetime::CodeLifetime>);
-    impl Backend for ClosedBackend {
+    // SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+    unsafe impl Backend for ClosedBackend {
         fn code_lifetime(&self) -> Option<Arc<crate::code_lifetime::CodeLifetime>> {
             Some(self.0.clone())
         }
@@ -1068,12 +1085,16 @@ fn indirect_miss_after_retirement_does_not_probe_or_refill() {
     let mut vm = Vm::new(VmConfig::flat(0x4000));
     vm.map(0, 0x4000, Prot::RWX, RegionKind::Ram).unwrap();
     let domain = vm.cache.code_lifetime();
-    let source = domain
-        .register(CompiledPtr::new(source as *const u8), 1)
-        .entry();
-    let target = domain
-        .register(CompiledPtr::new(target as *const u8), 1)
-        .entry();
+    let source = unsafe {
+        // SAFETY: the fixture retains these extents as opaque identities, never executed.
+        domain.register(CompiledPtr::new(source as *const u8), 1)
+    }
+    .entry();
+    let target = unsafe {
+        // SAFETY: the fixture retains these extents as opaque identities, never executed.
+        domain.register(CompiledPtr::new(target as *const u8), 1)
+    }
+    .entry();
     for (rip, entry) in [(0x1000, source), (0x2000, target)] {
         vm.cache.insert(
             BlockKey::new(rip, CpuMode::Long64),
@@ -1110,7 +1131,8 @@ fn compiled_chain_does_not_probe_exhaustion_per_edge() {
         }
         RET_CHAIN
     }
-    impl Backend for ChainBackend {
+    // SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+    unsafe impl Backend for ChainBackend {
         fn code_space_exhausted(&self) -> bool {
             self.0.fetch_add(1, Ordering::Relaxed);
             false
@@ -1124,7 +1146,10 @@ fn compiled_chain_does_not_probe_exhaustion_per_edge() {
             _: u64,
         ) -> CachedBlock {
             CachedBlock::Compiled {
-                entry: CompiledPtr::new(chain as *const u8),
+                entry: unsafe {
+                    // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+                    CompiledPtr::new(chain as *const u8)
+                },
             }
         }
     }
@@ -1159,7 +1184,8 @@ fn vcpu() -> Vcpu {
 #[test]
 fn backing_policy_switch_cancels_publications_links_and_predictions() {
     struct LinkBackend(Arc<AtomicU64>);
-    impl Backend for LinkBackend {
+    // SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+    unsafe impl Backend for LinkBackend {
         fn materialize(
             &self,
             ir: &IrBlock,
@@ -1186,7 +1212,10 @@ fn backing_policy_switch_cancels_publications_links_and_predictions() {
         for cpu in &mut cpus {
             cpu.cpu.rip = 0x1000;
             assert!(matches!(cpu.run(&vm, Some(4)), Exit::Hlt));
-            cpu.fast_put(0x1000, CompiledPtr::new(std::ptr::dangling()));
+            cpu.fast_put(0x1000, unsafe {
+                // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+                CompiledPtr::new(std::ptr::dangling())
+            });
             cpu.ibtc_refills.insert(0x1000, IBTC_MEGAMORPHIC_CAP);
             cpu.ret_stack.sp = 1;
             cpu.ret_stack.entries[0] = [0x1000, 0x2000];
@@ -1215,7 +1244,7 @@ fn backing_policy_switch_cancels_publications_links_and_predictions() {
                     cpu.cpu.rip = 0x1000;
                     start.wait();
                     assert!(matches!(cpu.run(&vm, Some(4)), Exit::Hlt));
-                    assert!(cpu.fast.iter().all(|e| e.entry.0.is_null()));
+                    assert!(cpu.fast.iter().all(|e| e.entry.address().is_null()));
                     assert!(cpu.ibtc_refills.is_empty());
                     assert_eq!(cpu.ret_stack.sp, 0);
                 });
@@ -1233,7 +1262,10 @@ fn backing_policy_switch_cancels_publications_links_and_predictions() {
 #[test]
 fn reset_drops_private_predictors_and_deferrals_but_keeps_lifetime_state() {
     let mut cpu = vcpu();
-    cpu.fast_put(0x1234, CompiledPtr::new(std::ptr::dangling()));
+    cpu.fast_put(0x1234, unsafe {
+        // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+        CompiledPtr::new(std::ptr::dangling())
+    });
     cpu.ibtc_refills.insert(0x5678, IBTC_MEGAMORPHIC_CAP);
     cpu.ret_stack.sp = 1;
     cpu.ret_stack.entries[0] = [0x1234, 0x5678];
@@ -1263,7 +1295,7 @@ fn reset_drops_private_predictors_and_deferrals_but_keeps_lifetime_state() {
     cpu.cpu.pending_mmio_write = true;
     assert!(!cpu.cpu.mmio_retry_active);
     cpu.reset_execution_state(ResetOptions::default());
-    assert!(cpu.fast.iter().all(|e| e.entry.0.is_null()));
+    assert!(cpu.fast.iter().all(|e| e.entry.address().is_null()));
     assert!(cpu.ibtc_refills.is_empty());
     assert_eq!(cpu.ret_stack.sp, 0);
     assert_eq!(cpu.engine_sections.load(Ordering::Relaxed), 0);

@@ -674,15 +674,18 @@ impl CodeMemory {
             &mut r.decommitted,
             offset / page * page..(offset + size).div_ceil(page) * page,
         );
-        let unit = x86jit_core::code_lifetime::CodeUnit::new(r.rx + offset, host_len);
+        let unit = unsafe {
+            // SAFETY: the provider owns this aligned extent and retains it through finalization, publication and both grace periods.
+            x86jit_core::code_lifetime::CodeUnit::new(r.rx + offset, host_len)
+        };
         self.allocation_by_rx
-            .insert(unit.host_start, self.allocations.len());
+            .insert(unit.host_start(), self.allocations.len());
         self.allocations.push(Allocation {
             region: index,
             offset,
             start,
             len: size,
-            generation: unit.generation,
+            generation: unit.generation(),
         });
         let ptr = (r.rw + offset) as *mut u8;
         self.update_counters();
@@ -2540,7 +2543,7 @@ mod tests {
                 "{op:?}"
             );
             assert_failure(&shared.memory, op, libc::EPERM);
-            assert!(vm.backend.code_space_exhausted());
+            assert!(vm.backend().code_space_exhausted());
             let stats = vm.memory_stats().backend;
             assert_eq!(stats.code_provider_fallback, 0);
             assert_eq!(stats.compiled_units_total, 0);
@@ -2615,7 +2618,7 @@ mod tests {
         assert_eq!(stats.code_provider_fallback, 0);
         assert_eq!(stats.code_regions, 1);
         assert_eq!(stats.compiled_units_total, 1);
-        assert!(vm.backend.code_space_exhausted());
+        assert!(vm.backend().code_space_exhausted());
         // A vCPU reports exhaustion once, then resumes in the interpreter.
         assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
         assert_eq!(vm.memory_stats().backend.compiled_units_total, 1);
@@ -2764,7 +2767,7 @@ mod tests {
                 .unwrap(),
             x86jit_core::CachedBlock::Compiled { .. }
         ));
-        assert!(x86jit_core::codemap::contains(entry.0 as usize));
+        assert!(x86jit_core::codemap::contains(entry.address() as usize));
         let mut memory = CodeMemory::new(Arc::default());
         let address = memory.allocate(16, 16, JITMemoryKind::Executable).unwrap();
         memory
@@ -2922,7 +2925,15 @@ mod tests {
         cpu.set_reg(x86jit_core::Reg::Rip, 0x1000);
         assert!(matches!(cpu.run(&vm, Some(10)), x86jit_core::Exit::Hlt));
         assert_eq!(cpu.reg(x86jit_core::Reg::Rax), 42);
-        assert_eq!(vm.cache.memory_stats().compiled_entries, 0);
+        assert_eq!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .memory_stats()
+            .compiled_entries,
+            0
+        );
         for kind in [
             JITMemoryKind::Executable,
             JITMemoryKind::ReadOnly,
@@ -2945,13 +2956,16 @@ mod tests {
         assert!(!jit.shared.code_space_exhausted.load(Ordering::Relaxed));
         // SAFETY: refusal left the existing mapping readable and unchanged.
         assert_eq!(unsafe { address.read() }, 0x7f);
-        assert!(x86jit_core::codemap::contains(entry.0 as usize));
+        assert!(x86jit_core::codemap::contains(entry.address() as usize));
         assert_eq!(
             x86jit_core::codemap::register(0x1000, 8, Box::new([]), Box::new([])),
             Err(x86jit_core::codemap::CodeMapFull)
         );
-        assert!(!x86jit_core::codemap::unregister(entry.0 as usize, 1));
-        assert!(x86jit_core::codemap::contains(entry.0 as usize));
+        assert!(!x86jit_core::codemap::unregister(
+            entry.address() as usize,
+            1
+        ));
+        assert!(x86jit_core::codemap::contains(entry.address() as usize));
     }
 
     #[test]

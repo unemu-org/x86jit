@@ -93,7 +93,7 @@ fn interrupt(vm: Arc<Vm>, mut cpu: Vcpu, progress: u64) -> Option<Vcpu> {
     });
     let deadline = Instant::now() + TIMEOUT;
     loop {
-        if observed.mem.read(progress, 8).unwrap() >= 256 {
+        if observed.memory().read(progress, 8).unwrap() >= 256 {
             break;
         }
         if let Ok((exit, _)) = done_rx.try_recv() {
@@ -154,7 +154,7 @@ fn loop_interrupt(tier: Tier) {
         initial.set_reg(Reg::Rcx, count);
         initial.cpu.flags.cf = true;
         let seed = initial.cpu.clone();
-        vm.mem.write(DATA, 0, 8).unwrap();
+        vm.memory().write(DATA, 0, 8).unwrap();
         if let Some(interrupted) = interrupt(Arc::clone(&vm), initial, DATA) {
             // A request may win immediately before the final HLT, after the
             // finite loop has reached its limit. Retry that terminal boundary too.
@@ -171,10 +171,16 @@ fn loop_interrupt(tier: Tier) {
     assert!(interrupted.reg(Reg::Rax) < count);
     assert!(matches!(interrupted.cpu.rip, CODE | 0x100d));
     match tier {
-        Tier::Region => assert!(vm.cache.regions() > 0, "must execute a compiled region"),
+        Tier::Region => assert!(
+            vm.cache_stats().regions > 0,
+            "must execute a compiled region"
+        ),
         Tier::Chained => {
-            assert_eq!(vm.cache.regions(), 0);
-            assert!(vm.cache.chained() > 0, "must follow compiled chain edges");
+            assert_eq!(vm.cache_stats().regions, 0);
+            assert!(
+                vm.cache_stats().chained > 0,
+                "must follow compiled chain edges"
+            );
         }
         Tier::Interp => {}
     }
@@ -221,13 +227,13 @@ fn infinite_loop_interrupt(tier: Tier) {
     initial.cpu = CpuState::new();
     initial.cpu.rip = CODE;
     let seed = initial.cpu.clone();
-    vm.mem.write(DATA, 0, 8).unwrap();
+    vm.memory().write(DATA, 0, 8).unwrap();
     let interrupted = interrupt(Arc::clone(&vm), initial, DATA).unwrap();
     assert!(interrupted.reg(Reg::Rax) > 0);
     loop_reference(&code, &seed, &interrupted);
     match tier {
-        Tier::Region => assert!(vm.cache.regions() > 0),
-        Tier::Chained => assert!(vm.cache.chained() > 0),
+        Tier::Region => assert!(vm.cache_stats().regions > 0),
+        Tier::Chained => assert!(vm.cache_stats().chained > 0),
         Tier::Interp => {}
     }
 }
@@ -276,11 +282,9 @@ fn rep_interrupt_attempt(tier: Tier, movs: bool, count: u64) -> bool {
     warm.set_reg(Reg::Rsi, source);
     warm.set_reg(Reg::Rcx, 1);
     assert!(matches!(warm.run(&vm, None), Exit::Hlt));
-    vm.mem.write(SIGNAL, 0, 8).unwrap();
+    vm.memory().write(SIGNAL, 0, 8).unwrap();
     if movs {
-        vm.mem
-            .write_bytes(source, &vec![0x5a; count as usize])
-            .unwrap();
+        vm.write_bytes(source, &vec![0x5a; count as usize]).unwrap();
     }
     let mut initial = cpu(&vm);
     initial.set_reg(Reg::Rax, 0x5a);
@@ -297,7 +301,7 @@ fn rep_interrupt_attempt(tier: Tier, movs: bool, count: u64) -> bool {
         return false;
     };
     if matches!(tier, Tier::Region) {
-        assert!(vm.cache.regions() > 0);
+        assert!(vm.cache_stats().regions > 0);
     }
     let remaining = interrupted.reg(Reg::Rcx);
     if remaining == 0 || remaining == count {
@@ -349,17 +353,16 @@ fn rep_interrupt_attempt(tier: Tier, movs: bool, count: u64) -> bool {
         source + if movs { completed } else { 0 }
     );
     assert_eq!(interrupted.cpu.flags.to_rflags(), seed.flags.to_rflags());
-    assert_eq!(vm.mem.read(DATA + completed - 1, 1).unwrap(), 0x5a);
-    assert_eq!(vm.mem.read(DATA + completed, 1).unwrap(), 0);
+    assert_eq!(vm.memory().read(DATA + completed - 1, 1).unwrap(), 0x5a);
+    assert_eq!(vm.memory().read(DATA + completed, 1).unwrap(), 0);
     assert!(matches!(interrupted.run(&vm, None), Exit::Hlt));
     assert_eq!(interrupted.reg(Reg::Rcx), 0);
     assert_eq!(interrupted.reg(Reg::Rdi), DATA + count);
-    assert_eq!(vm.mem.read(DATA + count - 1, 1).unwrap(), 0x5a);
+    assert_eq!(vm.memory().read(DATA + count - 1, 1).unwrap(), 0x5a);
 
     let reference_vm = vm_for_reference(&code, source + count);
     if movs {
         reference_vm
-            .mem
             .write_bytes(source, &vec![0x5a; count as usize])
             .unwrap();
     }
@@ -369,11 +372,8 @@ fn rep_interrupt_attempt(tier: Tier, movs: bool, count: u64) -> bool {
     same_state(&interrupted.cpu, &reference.cpu);
     let mut actual_bytes = vec![0; count as usize];
     let mut expected_bytes = vec![0; count as usize];
-    vm.mem.read_bytes(DATA, &mut actual_bytes).unwrap();
-    reference_vm
-        .mem
-        .read_bytes(DATA, &mut expected_bytes)
-        .unwrap();
+    vm.read_bytes(DATA, &mut actual_bytes).unwrap();
+    reference_vm.read_bytes(DATA, &mut expected_bytes).unwrap();
     assert_eq!(actual_bytes, expected_bytes);
     true
 }
@@ -444,11 +444,15 @@ fn survives_smc_drain(tier: Tier) {
         if before_write {
             request.request_exit();
         }
-        vm.mem.write_bytes(CODE, &[0x48, 0xff, 0xc0, 0xf4]).unwrap();
+        vm.write_bytes(CODE, &[0x48, 0xff, 0xc0, 0xf4]).unwrap();
         if !before_write {
             request.request_exit();
         }
-        assert!(!vm.mem.take_dirty_code().is_empty());
+        assert!(!unsafe {
+            // SAFETY: this bookkeeping witness invalidates affected code before resuming execution.
+            vm.memory().test_support_take_dirty_code()
+        }
+        .is_empty());
         target.set_reg(Reg::Rip, CODE);
         assert!(matches!(target.run(&vm, None), Exit::Interrupted));
         assert_eq!(target.reg(Reg::Rax), 1);
@@ -493,7 +497,7 @@ fn mid_block_rep(tier: Tier, later_flags: bool) {
         warm.set_reg(Reg::Rdi, DATA);
         warm.set_reg(Reg::Rcx, 1);
         assert!(matches!(warm.run(&vm, None), Exit::Hlt));
-        vm.mem.write(SIGNAL, 0, 8).unwrap();
+        vm.memory().write(SIGNAL, 0, 8).unwrap();
         let mut initial = cpu(&vm);
         initial.set_reg(Reg::Rax, 0x5a);
         initial.set_reg(Reg::Rdi, DATA);
@@ -514,7 +518,7 @@ fn mid_block_rep(tier: Tier, later_flags: bool) {
         prefix.rip += REP_SIGNAL.len() as u64;
         assert!(matches!(
             x86jit_core::interp::step_one(
-                &vm.mem,
+                vm.memory(),
                 &mut prefix,
                 x86jit_core::CpuMode::Long64,
                 &mut Vec::new(),
@@ -531,7 +535,7 @@ fn mid_block_rep(tier: Tier, later_flags: bool) {
         assert!(completed > 0 && completed < count);
         assert_eq!(interrupted.reg(Reg::Rdi), DATA + completed);
         if matches!(tier, Tier::Region) {
-            assert!(vm.cache.regions() > 0);
+            assert!(vm.cache_stats().regions > 0);
         }
         assert!(matches!(interrupted.run(&vm, None), Exit::Hlt));
         assert_eq!(
@@ -640,7 +644,8 @@ unsafe extern "C" fn request_then_return(cpu: *mut u8, mem: *mut u8) -> u64 {
 struct RequestOnExitBackend {
     interpreted: bool,
 }
-impl Backend for RequestOnExitBackend {
+// SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+unsafe impl Backend for RequestOnExitBackend {
     fn code_lifetime(&self) -> Option<Arc<x86jit_core::code_lifetime::CodeLifetime>> {
         InterpreterBackend.code_lifetime()
     }
@@ -657,7 +662,10 @@ impl Backend for RequestOnExitBackend {
             InterpreterBackend.materialize(ir, consistency, mmio, guest_base)
         } else {
             x86jit_core::CachedBlock::Compiled {
-                entry: x86jit_core::CompiledPtr::new(request_then_return as *const () as *const u8),
+                entry: unsafe {
+                    // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+                    x86jit_core::CompiledPtr::new(request_then_return as *const () as *const u8)
+                },
             }
         }
     }
@@ -763,7 +771,7 @@ fn exit_request_legacy_string_helpers_remain_public() {
     state.gpr[7] = DATA;
     let result: Option<StrFault> = string_run(
         &mut state,
-        &vm.mem,
+        vm.memory(),
         StrOp::Stos,
         1,
         RepKind::None,
@@ -772,12 +780,12 @@ fn exit_request_legacy_string_helpers_remain_public() {
         0,
     );
     assert!(result.is_none());
-    assert_eq!(vm.mem.read(DATA, 1).unwrap(), 0x5a);
+    assert_eq!(vm.memory().read(DATA, 1).unwrap(), 0x5a);
 
     state.gpr[7] = 0;
     let result: Option<StrFault> = string_run_impl(
         &mut state,
-        &vm.mem,
+        vm.memory(),
         StrOp::Stos,
         1,
         RepKind::None,
@@ -787,12 +795,12 @@ fn exit_request_legacy_string_helpers_remain_public() {
         DATA + 1,
     );
     assert!(result.is_none());
-    assert_eq!(vm.mem.read(DATA + 1, 1).unwrap(), 0x5a);
+    assert_eq!(vm.memory().read(DATA + 1, 1).unwrap(), 0x5a);
 
     state.gpr[7] = 0x10000;
     let fault = string_run(
         &mut state,
-        &vm.mem,
+        vm.memory(),
         StrOp::Stos,
         1,
         RepKind::None,
@@ -836,7 +844,7 @@ fn interruption_boundary(tier: Tier, x87: bool, self_link: bool) {
     }
     initial.cpu = CpuState::new();
     initial.cpu.rip = CODE;
-    vm.mem.write(SIGNAL, 0, 8).unwrap();
+    vm.memory().write(SIGNAL, 0, 8).unwrap();
     let mut interrupted = interrupt(Arc::clone(&vm), initial, SIGNAL).unwrap();
     let evidence = interrupted.interruption_evidence().unwrap();
     assert_eq!(evidence.rip(), interrupted.cpu.rip);
@@ -965,7 +973,7 @@ fn nmi_machine(model: x86jit_core::CpuModel, rep: bool) -> (Arc<Vm>, Vcpu) {
     };
     vm.write_bytes(0x1000, code).unwrap();
     vm.write_bytes(0x1800, b"\xa0\x00\x50\xf4").unwrap();
-    vm.mem.write(8, 0x1800, 4).unwrap();
+    vm.memory().write(8, 0x1800, 4).unwrap();
     let mut cpu = vm.new_vcpu();
     cpu.cpu.rip = 0x1000;
     cpu.cpu.gpr[4] = 0x8000;
@@ -993,7 +1001,7 @@ fn nmi_line_raised_from_another_thread_reaches_a_running_machine() {
                 let raiser = thread::spawn(move || {
                     // Raise once the guest is running (the REP's first element).
                     let start = Instant::now();
-                    while rep && observed.mem.read(0x20000, 1).unwrap() != 0xcc {
+                    while rep && observed.memory().read(0x20000, 1).unwrap() != 0xcc {
                         assert!(start.elapsed() < TIMEOUT, "the guest never started");
                         std::hint::spin_loop();
                     }
@@ -1011,7 +1019,7 @@ fn nmi_line_raised_from_another_thread_reaches_a_running_machine() {
                 assert_eq!(cpu.cpu.gpr[0] & 0xff, 0x5a, "the flag is visible");
                 assert_eq!(cpu.cpu.rip, 0x1804);
                 assert!(!cpu.has_pending_nmi());
-                let saved = vm.mem.read(0x7ffa, 2).unwrap();
+                let saved = vm.memory().read(0x7ffa, 2).unwrap();
                 let count = cpu.cpu.gpr[1] & 0xffff;
                 if rep && count != 0 {
                     // Between iterations: the saved IP names the string

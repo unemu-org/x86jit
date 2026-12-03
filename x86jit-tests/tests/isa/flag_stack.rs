@@ -45,7 +45,7 @@ fn carry_and_flag_stack_all_tiers() {
             assert_eq!(cpu.reg(Reg::Rbx) & 0x8d5, 0x55);
             assert_eq!(cpu.reg(Reg::Rsp), 0x7000);
             if tier == 2 {
-                assert!(vm.cache.regions() > 0);
+                assert!(vm.cache_stats().regions > 0);
             }
         }
     }
@@ -76,7 +76,7 @@ fn selector_store_widths_all_tiers() {
             vm.read_bytes(0x6000, &mut data).unwrap();
             assert_eq!(data, [0x33, 0, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa]);
             if tier == 2 {
-                assert!(vm.cache.regions() > 0);
+                assert!(vm.cache_stats().regions > 0);
             }
         }
     }
@@ -127,7 +127,7 @@ fn popf_privilege_masks_and_operand_sizes_all_tiers() {
                         };
                         assert_eq!(cpu.reg(Reg::Rsp), 0x7000 + slot);
                         if tier == 2 {
-                            assert!(vm.cache.regions() > 0);
+                            assert!(vm.cache_stats().regions > 0);
                         }
                     }
                 }
@@ -181,7 +181,7 @@ fn cmc_before_fault_preserves_exact_flags_all_tiers() {
                 assert_eq!(cpu.reg(Reg::Rip), 0x1009);
                 assert_eq!(cpu.flags().to_rflags() & 0x8d5, expected);
                 if tier == 2 {
-                    assert!(vm.cache.regions() > 0);
+                    assert!(vm.cache_stats().regions > 0);
                 }
             }
         }
@@ -222,7 +222,7 @@ fn selector_reads_and_descriptor_load_exits_all_tiers() {
             }
             for form in forms {
                 let vm = machine(&form, mode, tier);
-                assert!(lift_block(&vm.mem, FetchAddr::flat(0x1005), mode).is_ok());
+                assert!(lift_block(vm.memory(), FetchAddr::flat(0x1005), mode).is_ok());
                 let mut cpu = vm.new_vcpu();
                 cpu.cpu.flags.zf = true;
                 cpu.set_reg(Reg::Rip, 0x1000);
@@ -343,7 +343,7 @@ fn iret_same_selectors_and_rejected_frames_all_tiers() {
                         );
                     }
                     if tier == 2 {
-                        assert!(vm.cache.regions() > 0);
+                        assert!(vm.cache_stats().regions > 0);
                     }
                 }
             }
@@ -392,7 +392,7 @@ fn flag_stack_faults_commit_nothing_all_tiers() {
                 assert_eq!(cpu.cpu.flags, before.flags);
                 assert_eq!(cpu.cpu.rflags_system, before.rflags_system);
                 if tier == 2 {
-                    assert!(vm.cache.regions() > 0);
+                    assert!(vm.cache_stats().regions > 0);
                 }
             }
             // All five IRETQ loads precede commits, including a late SS load fault.
@@ -453,7 +453,7 @@ fn word_pushf_and_wide_selector_all_tiers() {
             vm.read_bytes(0x6ff8, &mut data).unwrap();
             assert_eq!(data, [0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xd7, 0x0f]);
             if tier == 2 {
-                assert!(vm.cache.regions() > 0);
+                assert!(vm.cache_stats().regions > 0);
             }
         }
     }
@@ -585,7 +585,7 @@ fn flag_stack_native_witnesses() {
             vm.read_bytes(STACK, &mut actual).unwrap();
             assert_eq!(actual, native.mem[1].bytes, "case {case}, tier {tier}");
             if tier == 2 {
-                assert!(vm.cache.regions() > 0);
+                assert!(vm.cache_stats().regions > 0);
             }
         }
     }
@@ -611,7 +611,7 @@ fn syscall_saves_configured_rflags_all_tiers() {
                 ));
             }
             if tier == 2 {
-                assert!(vm.cache.regions() > 0);
+                assert!(vm.cache_stats().regions > 0);
             }
         }
     }
@@ -641,7 +641,7 @@ fn iretq_to_syscall_clears_saved_rf_all_tiers() {
             failures.push(format!("tier {tier}: R11={:#x}", cpu.reg(Reg::R11)));
         }
         if tier == 2 {
-            assert!(vm.cache.regions() > 0);
+            assert!(vm.cache_stats().regions > 0);
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
@@ -686,7 +686,7 @@ fn iret_nt_precedes_inaccessible_stack_all_tiers() {
                 assert_eq!((cpu.cpu.cs, cpu.cpu.ss), (before.cs, before.ss));
                 assert_eq!(cpu.reg(Reg::Rip), 0x1005);
                 if tier == 2 {
-                    assert!(vm.cache.regions() > 0);
+                    assert!(vm.cache_stats().regions > 0);
                 }
             }
         }
@@ -830,7 +830,7 @@ fn flag_stack_jit_and_region_match_interpreter() {
                     reference = Some(state);
                 }
                 if tier == 2 {
-                    assert!(vm.cache.regions() > 0);
+                    assert!(vm.cache_stats().regions > 0);
                 }
             }
         }

@@ -166,7 +166,7 @@ impl<W: Write + Send> Jitdump<W> {
             return;
         }
         let name = event.code.guest.symbol();
-        let code_len = event.unit.host_len as usize;
+        let code_len = event.unit.host_len() as usize;
         let total = LOAD_LEN + name.len() + 1 + code_len;
         if u32::try_from(total).is_err() || total > BACKLOG {
             self.state().lost += 1;
@@ -177,8 +177,8 @@ impl<W: Write + Send> Jitdump<W> {
             body.extend(word.to_ne_bytes());
         }
         // vma and code_addr: the code runs where it was written.
-        let address = event.unit.host_start as u64;
-        for word in [address, address, code_len as u64, event.unit.generation] {
+        let address = event.unit.host_start() as u64;
+        for word in [address, address, code_len as u64, event.unit.generation()] {
             body.extend(word.to_ne_bytes());
         }
         body.extend(name.as_bytes());

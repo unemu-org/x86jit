@@ -97,7 +97,10 @@ pub(super) fn published_code(unit: CodeUnit) -> Option<Vec<u8>> {
                 // thread until the callback below us returns: its range stays
                 // mapped and allocated to it, and sealed code is never written.
                 unsafe {
-                    std::slice::from_raw_parts(unit.host_start as *const u8, unit.host_len as usize)
+                    std::slice::from_raw_parts(
+                        unit.host_start() as *const u8,
+                        unit.host_len() as usize,
+                    )
                 }
                 .to_vec()
             })
@@ -231,7 +234,7 @@ impl Shared {
                 .find_map(|mode| {
                     self.lock_module(mode).as_ref().and_then(|jit| {
                         jit.functions
-                            .get(&unit.generation)
+                            .get(&unit.generation())
                             .map(|record| record.code)
                     })
                 })
@@ -240,7 +243,7 @@ impl Shared {
                 .retirement_announced
                 .lock()
                 .unwrap()
-                .insert(unit.generation);
+                .insert(unit.generation());
             if first {
                 Self::notify_observer(
                     &self.lifecycle_observer,
@@ -261,12 +264,12 @@ impl Shared {
                     "JIT metadata retirement",
                 );
                 let mut removals = self.retired_metadata.lock().unwrap();
-                let removal = match removals.entry(unit.generation) {
+                let removal = match removals.entry(unit.generation()) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         let Some(removal) = x86jit_core::codemap::unregister_with_completion(
-                            unit.host_start,
-                            unit.host_len,
+                            unit.host_start(),
+                            unit.host_len(),
                         ) else {
                             continue;
                         };
@@ -295,7 +298,7 @@ impl Shared {
             let mut found = false;
             for mode in [0, 1] {
                 if let Some(jit) = self.lock_module(mode).as_mut() {
-                    if let Some(record) = jit.functions.remove(&unit.generation) {
+                    if let Some(record) = jit.functions.remove(&unit.generation()) {
                         // SAFETY: unlinking, execution grace and exact range's
                         // signal-reader grace completed. No cross-unit relocation
                         // targets this ID; helpers and slots use indirect calls.
@@ -307,8 +310,8 @@ impl Shared {
                             // are gone, and both grace periods preceded release.
                             unsafe {
                                 jit.module.release_function_allocation(
-                                    unit.host_start as *const u8,
-                                    unit.generation,
+                                    unit.host_start() as *const u8,
+                                    unit.generation(),
                                 )
                             };
                         }
@@ -323,11 +326,11 @@ impl Shared {
             self.retired_metadata
                 .lock()
                 .unwrap()
-                .remove(&unit.generation);
+                .remove(&unit.generation());
             self.retirement_announced
                 .lock()
                 .unwrap()
-                .remove(&unit.generation);
+                .remove(&unit.generation());
             completed += 1;
         }
         completed

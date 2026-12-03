@@ -63,7 +63,9 @@ struct Compiled {
     region: bool,
 }
 
-impl Backend for Compiled {
+// SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+
+unsafe impl Backend for Compiled {
     fn code_lifetime(&self) -> Option<std::sync::Arc<x86jit_core::code_lifetime::CodeLifetime>> {
         self.jit.code_lifetime()
     }
@@ -196,31 +198,34 @@ fn vm(backend: Box<dyn Backend>, base: u64, page: usize) -> Vm {
             0,
         );
         assert_ne!(ptr, libc::MAP_FAILED);
-        let mut vm = Vm::with_backend_host_ram(
-            VmConfig::flat(base + len as u64),
-            backend,
-            HostRam {
-                ptr: ptr.cast(),
-                len,
-                guest_base: base,
-                protect: Some(Box::new(move |ptr, len, accessible| {
-                    let host_prot = if accessible {
-                        libc::PROT_READ | libc::PROT_WRITE
-                    } else {
-                        libc::PROT_NONE
-                    };
-                    let lo = ptr as usize & !(page - 1);
-                    let hi = (ptr as usize + len + page - 1) & !(page - 1);
-                    assert_eq!(
-                        libc::mprotect(lo as *mut libc::c_void, hi - lo, host_prot),
-                        0
-                    );
-                })),
-                dtor: Box::new(|ptr, len| {
-                    libc::munmap(ptr.cast(), len);
-                }),
-            },
-        )
+        let mut vm = {
+            // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+            Vm::with_backend_host_ram(
+                VmConfig::flat(base + len as u64),
+                backend,
+                HostRam {
+                    ptr: ptr.cast(),
+                    len,
+                    guest_base: base,
+                    protect: Some(Box::new(move |ptr, len, accessible| {
+                        let host_prot = if accessible {
+                            libc::PROT_READ | libc::PROT_WRITE
+                        } else {
+                            libc::PROT_NONE
+                        };
+                        let lo = ptr as usize & !(page - 1);
+                        let hi = (ptr as usize + len + page - 1) & !(page - 1);
+                        assert_eq!(
+                            libc::mprotect(lo as *mut libc::c_void, hi - lo, host_prot),
+                            0
+                        );
+                    })),
+                    dtor: Box::new(|ptr, len| {
+                        libc::munmap(ptr.cast(), len);
+                    }),
+                },
+            )
+        }
         .unwrap();
         vm.map(base, page * 4, Prot::RWX, RegionKind::Ram).unwrap();
         vm
@@ -282,7 +287,7 @@ fn case_mxcsr(kind: &str, region: bool, straddle: bool, mapped: bool, routed: bo
         base,
         page,
     );
-    jit.mem.set_host_fault_recovery(routed);
+    jit.set_host_fault_recovery(routed);
     for vm in [&interp, &jit] {
         vm.write_bytes(code_addr, &code).unwrap();
         if straddle {
@@ -308,7 +313,7 @@ fn case_mxcsr(kind: &str, region: bool, straddle: bool, mapped: bool, routed: bo
         unsafe {
             assert_eq!(
                 libc::mprotect(
-                    (jit.mem.host_base() as *mut u8).add(page * 4).cast(),
+                    (jit.memory().host_base() as *mut u8).add(page * 4).cast(),
                     page,
                     if kind == "readonly-store" {
                         libc::PROT_READ
@@ -339,7 +344,7 @@ fn case_mxcsr(kind: &str, region: bool, straddle: bool, mapped: bool, routed: bo
     assert_eq!(ACCESS_FAULTS.load(Ordering::Relaxed), 1);
     assert_eq!(ALIGNMENTS.load(Ordering::Relaxed), 0);
     assert_eq!(CLASSIFIER_ALLOCS.load(Ordering::Relaxed), 0);
-    assert_eq!(jit.cache.regions() > 0, region);
+    assert_eq!(jit.cache_stats().regions > 0, region);
     assert!(WIDTH.load(Ordering::Relaxed) > 0);
     assert_eq!(actual.reg(Reg::Rip), fault_rip);
     let details = actual_exit
@@ -360,7 +365,7 @@ fn case_mxcsr(kind: &str, region: bool, straddle: bool, mapped: bool, routed: bo
     let raw = *details
         .raw_host_fault()
         .expect("landing lost raw signal facts");
-    let host_address = jit.mem.host_base() as u64 + guard - base;
+    let host_address = jit.memory().host_base() as u64 + guard - base;
     assert_eq!(raw.fault_address.or(raw.signal_address), Some(host_address));
     assert!(matches!(raw.signal, Some(libc::SIGSEGV | libc::SIGBUS)));
     assert!(raw.signal_code.is_some_and(|code| code > 0));
@@ -439,7 +444,7 @@ fn case_mxcsr(kind: &str, region: bool, straddle: bool, mapped: bool, routed: bo
         unsafe {
             assert_eq!(
                 libc::mprotect(
-                    (jit.mem.host_base() as *mut u8).add(page * 4).cast(),
+                    (jit.memory().host_base() as *mut u8).add(page * 4).cast(),
                     page,
                     libc::PROT_READ | libc::PROT_WRITE
                 ),
@@ -466,11 +471,9 @@ fn case_mxcsr(kind: &str, region: bool, straddle: bool, mapped: bool, routed: bo
     let mut ab = [0; 32];
     for offset in [0usize, 16] {
         interp
-            .mem
             .read_bytes(guard - 16 + offset as u64, &mut eb[offset..offset + 16])
             .unwrap();
-        jit.mem
-            .read_bytes(guard - 16 + offset as u64, &mut ab[offset..offset + 16])
+        jit.read_bytes(guard - 16 + offset as u64, &mut ab[offset..offset + 16])
             .unwrap();
     }
     assert_eq!(ab, eb);
@@ -545,7 +548,7 @@ fn landing_unrelated_host_fault_keeps_default_signal_death() {
             let cpu = vm.new_vcpu();
             HANDLE.store(cpu.fault_handle().as_usize(), Ordering::Relaxed);
             install();
-            vm.mem.host_base().add(page * 4).read_volatile();
+            vm.memory().host_base().add(page * 4).read_volatile();
         }
     });
     assert!(libc::WIFSIGNALED(status));
@@ -568,14 +571,17 @@ fn landing_fault_inside_rust_helper_still_dies() {
             let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
             let vm = vm(Box::new(InterpreterBackend), 0, page);
             let mut cpu = CpuState::new();
-            let mut ctx = x86jit_core::jit_abi::MemCtx::for_memory(&vm.mem);
+            let mut ctx = x86jit_core::jit_abi::MemCtx::for_memory(vm.memory());
             let mut record = x86jit_core::jit_abi::fault::EntryRecord::default();
             record.activate(&mut cpu, &mut ctx);
-            ctx.next_entry = vm.mem.host_base() as u64 + (page * 4) as u64;
+            ctx.next_entry = vm.memory().host_base() as u64 + (page * 4) as u64;
             HANDLE.store(record.handle().as_usize(), Ordering::Relaxed);
             install();
             x86jit_core::jit_abi::call_block(
-                x86jit_core::CompiledPtr::new(helper as *const u8),
+                {
+                    // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+                    x86jit_core::CompiledPtr::new(helper as *const u8)
+                },
                 &mut cpu,
                 &mut ctx,
             );
@@ -693,11 +699,11 @@ fn landing_restores_host_fp_control_and_saved_registers_before_callers_resume() 
                 let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
                 let vm = vm(Box::new(InterpreterBackend), 0, page);
                 let mut cpu = CpuState::new();
-                let mut ctx = x86jit_core::jit_abi::MemCtx::for_memory(&vm.mem);
+                let mut ctx = x86jit_core::jit_abi::MemCtx::for_memory(vm.memory());
                 let mut record = x86jit_core::jit_abi::fault::EntryRecord::default();
                 let _host_fp = HostFpMode::nondefault();
                 record.activate(&mut cpu, &mut ctx);
-                ctx.next_entry = vm.mem.host_base() as u64 + (page * 4) as u64;
+                ctx.next_entry = vm.memory().host_base() as u64 + (page * 4) as u64;
                 let entry = fp_block as *const () as usize;
                 x86jit_core::codemap::register_with_recovery(
                     entry,
@@ -791,7 +797,7 @@ fn landing_restores_every_callee_saved_register_from_a_busy_region() {
             vm.write_bytes(0x1000, &a.assemble(0x1000).unwrap())
                 .unwrap();
             let region = x86jit_core::lift::lift_region(
-                &vm.mem,
+                vm.memory(),
                 0x1000,
                 x86jit_core::RegionCaps {
                     max_blocks: 16,
@@ -810,7 +816,7 @@ fn landing_restores_every_callee_saved_register_from_a_busy_region() {
             cpu.gpr[Reg::Rdi.gpr_index().unwrap()] = (page * 4) as u64;
             cpu.gpr[Reg::Rbp.gpr_index().unwrap()] = 2;
             cpu.rip = 0x1000;
-            let mut ctx = x86jit_core::jit_abi::MemCtx::for_memory(&vm.mem);
+            let mut ctx = x86jit_core::jit_abi::MemCtx::for_memory(vm.memory());
             let mut record = x86jit_core::jit_abi::fault::EntryRecord::default();
             let patterns = register_probe::patterns();
             let mut observed = [0; register_probe::REGISTER_COUNT + 2];
@@ -823,7 +829,7 @@ fn landing_restores_every_callee_saved_register_from_a_busy_region() {
                 let result = register_probe::probe_call(
                     (&mut cpu as *mut CpuState).cast(),
                     (&mut ctx as *mut x86jit_core::jit_abi::MemCtx).cast(),
-                    entry.0,
+                    entry.address(),
                     observed.as_mut_ptr(),
                     patterns.as_ptr(),
                 );
@@ -895,10 +901,10 @@ fn alignment_faults_complete_locked_operations_in_block_and_region_modes() {
                     same_cpu(&actual.cpu, &expected.cpu);
                     let mut eb = [0; 8];
                     let mut ab = [0; 8];
-                    interp.mem.read_bytes(data + 12, &mut eb).unwrap();
-                    jit.mem.read_bytes(data + 12, &mut ab).unwrap();
+                    interp.read_bytes(data + 12, &mut eb).unwrap();
+                    jit.read_bytes(data + 12, &mut ab).unwrap();
                     assert_eq!(ab, eb);
-                    assert_eq!(jit.cache.regions() > 0, region);
+                    assert_eq!(jit.cache_stats().regions > 0, region);
                     #[cfg(target_arch = "aarch64")]
                     assert!(ALIGNMENTS.load(Ordering::Relaxed) > 0);
                 }),
@@ -1064,19 +1070,22 @@ fn raw_host_fault_from_identity_mapped_rwx_ram() {
                     let ptr = map_below_canonical_top(len, libc::PROT_READ | libc::PROT_WRITE);
                     let base = ptr as u64;
                     let data = base + page as u64;
-                    let mut vm = Vm::with_backend_host_ram(
-                        VmConfig::flat(base + len as u64),
-                        Box::new(JitBackend::new()),
-                        HostRam {
-                            ptr: ptr.cast(),
-                            len,
-                            guest_base: base,
-                            protect: None,
-                            dtor: Box::new(|ptr, len| {
-                                libc::munmap(ptr.cast(), len);
-                            }),
-                        },
-                    )
+                    let mut vm = {
+                        // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+                        Vm::with_backend_host_ram(
+                            VmConfig::flat(base + len as u64),
+                            Box::new(JitBackend::new()),
+                            HostRam {
+                                ptr: ptr.cast(),
+                                len,
+                                guest_base: base,
+                                protect: None,
+                                dtor: Box::new(|ptr, len| {
+                                    libc::munmap(ptr.cast(), len);
+                                }),
+                            },
+                        )
+                    }
                     .unwrap();
                     vm.map(base, len, Prot::RWX, RegionKind::Ram).unwrap();
                     vm.write_bytes(
@@ -1153,22 +1162,25 @@ fn identity_mapped_helpers_keep_raw_fault_in_all_tiers() {
                         max_icount: 256,
                     })),
                 };
-                let mut vm = Vm::with_backend_host_ram(
-                    VmConfig::flat(base + len as u64),
-                    backend,
-                    HostRam {
-                        ptr: ptr.cast(),
-                        len,
-                        guest_base: base,
-                        protect: None,
-                        dtor: Box::new(|ptr, len| {
-                            libc::munmap(ptr.cast(), len);
-                        }),
-                    },
-                )
+                let mut vm = {
+                    // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+                    Vm::with_backend_host_ram(
+                        VmConfig::flat(base + len as u64),
+                        backend,
+                        HostRam {
+                            ptr: ptr.cast(),
+                            len,
+                            guest_base: base,
+                            protect: None,
+                            dtor: Box::new(|ptr, len| {
+                                libc::munmap(ptr.cast(), len);
+                            }),
+                        },
+                    )
+                }
                 .unwrap();
                 vm.set_tier_up_after(None);
-                vm.mem.set_host_fault_recovery(true);
+                vm.set_host_fault_recovery(true);
                 vm.map(base, len, Prot::RWX, RegionKind::Ram).unwrap();
                 let mut bytes = if tier == 2 {
                     vec![
@@ -1201,7 +1213,7 @@ fn identity_mapped_helpers_keep_raw_fault_in_all_tiers() {
                     cpu.run(&vm, Some(100))
                 };
                 if tier == 2 {
-                    assert!(vm.cache.regions() > 0);
+                    assert!(vm.cache_stats().regions > 0);
                 }
                 let m = exit.fault_metadata().unwrap();
 
@@ -1218,7 +1230,7 @@ fn identity_mapped_helpers_keep_raw_fault_in_all_tiers() {
                     0
                 );
                 if kind == "fxrstor" {
-                    vm.mem.write(data + 24, 0x1f80, 4).unwrap();
+                    vm.memory().write(data + 24, 0x1f80, 4).unwrap();
                 }
                 assert!(matches!(cpu.run(&vm, Some(100)), Exit::Hlt));
                 cpu.set_reg(Reg::Rip, base + if tier == 2 { 13 } else { 0 });
@@ -1231,9 +1243,9 @@ fn identity_mapped_helpers_keep_raw_fault_in_all_tiers() {
                 // A live inactive record accepts fixups without CPU/context pointers.
                 assert_eq!(libc::mprotect(data as *mut _, page, libc::PROT_NONE), 0);
                 HANDLE.store(0, Ordering::Relaxed);
-                assert!(vm.mem.read(data, 8).is_err());
+                assert!(vm.memory().read(data, 8).is_err());
                 HANDLE.store(cpu.fault_handle().as_usize(), Ordering::Relaxed);
-                assert!(vm.mem.read(data, 8).is_err());
+                assert!(vm.memory().read(data, 8).is_err());
                 // Legacy classification must overwrite that pending raw evidence
                 // with explicit absence, even at the same protected address.
                 LEGACY_CLASSIFIER.store(true, Ordering::Relaxed);
@@ -1283,21 +1295,24 @@ fn transfer_fetch_fault_keeps_raw_evidence_in_run_and_step() {
                                 max_icount: 256,
                             })),
                         };
-                        let mut vm = Vm::with_backend_host_ram(
-                            VmConfig::flat(len as u64),
-                            backend,
-                            HostRam {
-                                ptr: ptr.cast(),
-                                len,
-                                guest_base: 0,
-                                protect: None,
-                                dtor: Box::new(|ptr, len| {
-                                    libc::munmap(ptr.cast(), len);
-                                }),
-                            },
-                        )
+                        let mut vm = {
+                            // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+                            Vm::with_backend_host_ram(
+                                VmConfig::flat(len as u64),
+                                backend,
+                                HostRam {
+                                    ptr: ptr.cast(),
+                                    len,
+                                    guest_base: 0,
+                                    protect: None,
+                                    dtor: Box::new(|ptr, len| {
+                                        libc::munmap(ptr.cast(), len);
+                                    }),
+                                },
+                            )
+                        }
                         .unwrap();
-                        vm.mem.set_host_fault_recovery(true);
+                        vm.set_host_fault_recovery(true);
                         vm.map(0, len, Prot::RWX, RegionKind::Ram).unwrap();
                         let rip = page as u64 - 2;
                         vm.write_bytes(rip, &[0x48, 0xb8]).unwrap(); // MOV imm64, incomplete before guard.
@@ -1369,22 +1384,25 @@ fn split_store_case(
                 region: tier == 2,
             }),
         };
-        let mut vm = Vm::with_backend_host_ram(
-            VmConfig::flat(base + (len - shift) as u64),
-            backend,
-            HostRam {
-                ptr: ptr.cast::<u8>().add(shift),
-                len: len - shift,
-                guest_base: base,
-                protect: None,
-                dtor: Box::new(move |p, n| {
-                    libc::munmap(p.sub(shift).cast(), n + shift);
-                }),
-            },
-        )
+        let mut vm = {
+            // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+            Vm::with_backend_host_ram(
+                VmConfig::flat(base + (len - shift) as u64),
+                backend,
+                HostRam {
+                    ptr: ptr.cast::<u8>().add(shift),
+                    len: len - shift,
+                    guest_base: base,
+                    protect: None,
+                    dtor: Box::new(move |p, n| {
+                        libc::munmap(p.sub(shift).cast(), n + shift);
+                    }),
+                },
+            )
+        }
         .unwrap();
         vm.set_tier_up_after(None);
-        vm.mem.set_host_fault_recovery(routed);
+        vm.set_host_fault_recovery(routed);
         vm.map(base, len - shift, Prot::RWX, RegionKind::Ram)
             .unwrap();
         let mut a = CodeAssembler::new(64).unwrap();
@@ -1505,7 +1523,7 @@ fn split_store_case(
         assert!(matches!(exit, Exit::UnmappedMemory { .. }), "{exit:?}");
         assert_eq!(cpu.reg(Reg::Rip), base + offset as u64);
         if tier == 2 {
-            assert!(vm.cache.regions() > 0);
+            assert!(vm.cache_stats().regions > 0);
         }
         if precise && tier != 0 && !matches!(kind, "masked64" | "narrow16" | "stos") {
             let metadata = exit.fault_metadata().unwrap();

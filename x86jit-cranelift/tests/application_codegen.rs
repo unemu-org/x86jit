@@ -262,7 +262,7 @@ fn application_codegen_covers_blocks_regions_and_linked_execution() {
         let mut cpu = vm.new_vcpu();
         cpu.cpu.rip = 0x1000;
         assert!(matches!(cpu.run(&vm, Some(20)), Exit::BudgetExhausted));
-        assert!(vm.cache.chained() > 0);
+        assert!(vm.cache_stats().chained > 0);
         assert_eq!(cpu.cpu.rip, 0x1000);
         // A real region must execute its internal branches as well.
         let mut vm = Vm::with_backend(
@@ -292,6 +292,6 @@ fn application_codegen_covers_blocks_regions_and_linked_execution() {
             assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
             assert_eq!(cpu.cpu.gpr[0], if eax == 0 { 0 } else { 2 });
         }
-        assert!(vm.cache.regions() > 0);
+        assert!(vm.cache_stats().regions > 0);
     }
 }

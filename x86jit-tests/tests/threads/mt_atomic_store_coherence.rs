@@ -20,7 +20,7 @@ const ITERS: u64 = 50_000;
 
 fn vm_with(backend: Box<dyn Backend>, code: &[u8], routed: bool) -> Arc<Vm> {
     let mut vm = Vm::with_backend(VmConfig::flat(FLAT), backend);
-    vm.mem.set_host_fault_recovery(routed);
+    vm.set_host_fault_recovery(routed);
     vm.map(0, FLAT as usize, Prot::RW, RegionKind::Ram).unwrap();
     vm.write_bytes(CODE, code).unwrap();
     Arc::new(vm)

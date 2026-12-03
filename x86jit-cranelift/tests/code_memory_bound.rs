@@ -187,7 +187,10 @@ fn relaxed_cross_thread_publication_executes_each_new_unit() {
                 // the pointer is published only after cache/metadata completion.
                 unsafe {
                     run_compiled(
-                        CompiledPtr::new(pointer as *const u8),
+                        {
+                            // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+                            CompiledPtr::new(pointer as *const u8)
+                        },
                         &mut cpu,
                         memory,
                         CpuMode::Long64,
@@ -209,7 +212,7 @@ fn relaxed_cross_thread_publication_executes_each_new_unit() {
             else {
                 panic!("expected compilation");
             };
-            slot.store(entry.0 as usize, Ordering::Relaxed);
+            slot.store(entry.address() as usize, Ordering::Relaxed);
             while consumed.load(Ordering::Acquire) != value as usize {
                 assert!(std::time::Instant::now() < deadline, "execution timed out");
                 std::thread::yield_now();

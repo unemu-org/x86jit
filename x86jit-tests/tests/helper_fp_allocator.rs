@@ -155,7 +155,7 @@ fn witness(kind: &str, mode: u32) {
         assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
         if !matches!(kind, "cas_mmio" | "cas_align" | "cas_unmapped") && !kind.starts_with("xsave")
         {
-            vm.mem.mark_code(0x18000, 512);
+            vm.memory().mark_code(0x18000, 512);
         }
         seed(
             &mut cpu,
@@ -167,7 +167,7 @@ fn witness(kind: &str, mode: u32) {
             },
         );
         let count = || {
-            vm.backend
+            vm.backend()
                 .helper_calls()
                 .iter()
                 .find(|(name, _)| *name == helper)
@@ -252,14 +252,16 @@ fn permission_witness(kind: &str, mode: u32) {
             unsafe { std::alloc::dealloc(ptr, layout) };
         }),
     };
-    let mut vm =
+    let mut vm = unsafe {
+        // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
         Vm::with_backend_host_ram(VmConfig::flat(len as u64), Box::new(JitBackend::new()), ram)
-            .unwrap();
+    }
+    .unwrap();
     vm.set_guest_cpu_features(GuestCpuFeatures::v4());
     // codegen::preflight_split_store calls directly, without call_helper's
     // per-helper counter. Its account_helper timer still counts execution.
     vm.set_time_accounting(kind == "preflight");
-    vm.mem.set_host_fault_recovery(true);
+    vm.set_host_fault_recovery(true);
     vm.map(0, len, Prot::RWX, RegionKind::Ram).unwrap();
     let mut a = CodeAssembler::new(64).unwrap();
     let helper = match kind {
@@ -318,7 +320,7 @@ fn permission_witness(kind: &str, mode: u32) {
     seed(&mut cpu);
     assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
     seed(&mut cpu);
-    let before = vm.backend.helper_calls();
+    let before = vm.backend().helper_calls();
     let helpers_before = vm.time_stats().helpers.calls;
     CALLS.store(0, Ordering::Relaxed);
     BAD_CONTROL.store(0, Ordering::Relaxed);
@@ -328,7 +330,7 @@ fn permission_witness(kind: &str, mode: u32) {
     let exit =
         x86jit_core::with_copy_out_fault(denied..denied + page, usize::MAX, || cpu.run(&vm, None));
     ARMED.store(false, Ordering::Relaxed);
-    let after = vm.backend.helper_calls();
+    let after = vm.backend().helper_calls();
     let count = |rows: &[(&str, u64)], helper: &str| {
         rows.iter()
             .find(|(name, _)| *name == helper)

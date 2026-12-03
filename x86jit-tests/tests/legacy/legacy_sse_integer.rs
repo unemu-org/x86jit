@@ -262,7 +262,7 @@ fn legacy_sse_integer_witnesses_all_tiers() {
                                 "{case:?} bits={bits} tier={tier}: {exit:?}"
                             );
                             if tier == 2 {
-                                assert!(vm.cache.regions() > 0, "region did not compile");
+                                assert!(vm.cache_stats().regions > 0, "region did not compile");
                             }
                             assert_eq!(cpu.cpu.ymm_hi, i.cpu_init.ymm_hi);
                             assert_eq!(cpu.cpu.zmm_hi, [[0x1234, 0x5678]; 32]);
@@ -360,7 +360,7 @@ fn legacy_sse_integer_exact_width_alignment_and_atomicity() {
                         assert!(matches!(exit, Exit::Hlt), "{case:?}: {exit:?}");
                     }
                     if tier == 2 {
-                        assert!(vm.cache.regions() > 0);
+                        assert!(vm.cache_stats().regions > 0);
                     }
                 }
             }

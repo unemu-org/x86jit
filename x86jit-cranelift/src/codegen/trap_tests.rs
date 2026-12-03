@@ -451,7 +451,7 @@ fn guest_trap_sites_are_registered_for_blocks_and_regions() {
         let CachedBlock::Compiled { entry } = block else {
             panic!("must compile")
         };
-        let start = entry.0 as usize;
+        let start = entry.address() as usize;
         let sites: Vec<_> = (0..4096)
             .filter_map(|off| {
                 let s = x86jit_core::codemap::lookup_trap(start + off)?;
@@ -537,15 +537,13 @@ fn guest_trap_sites_synthetic_ir_uses_block_rip() {
         let CachedBlock::Compiled { entry } = block else {
             panic!("must compile")
         };
-        assert!((0..4096).any(
-            |off| x86jit_core::codemap::lookup_trap(entry.0 as usize + off).is_some_and(|s| s
-                .host_offset
-                as usize
-                == off
-                && s.guest_rip == HIGH_BASE
-                && s.access == GuestAccessKind::Read
-                && s.width == 8)
-        ));
+        assert!((0..4096).any(|off| x86jit_core::codemap::lookup_trap(
+            entry.address() as usize + off
+        )
+        .is_some_and(|s| s.host_offset as usize == off
+            && s.guest_rip == HIGH_BASE
+            && s.access == GuestAccessKind::Read
+            && s.width == 8)));
     }
 }
 

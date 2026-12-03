@@ -19,7 +19,8 @@ const MODEL: LegacyCpuModel = LegacyCpuModel {
     model_semantics_id: 0x286,
 };
 struct NoBackend;
-impl Backend for NoBackend {
+// SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+unsafe impl Backend for NoBackend {
     fn materialize(
         &self,
         _: &IrBlock,
@@ -692,7 +693,7 @@ fn application_profiles_keep_syscall() {
         vm.write_bytes(0x1000, b"\x0f\x05").unwrap();
         real_table(0x2000).write(&vm);
         let block = lift_block(
-            &vm.mem,
+            vm.memory(),
             FetchAddr {
                 pa: 0x1000,
                 ip: 0x1000,

@@ -534,7 +534,11 @@ fn run(path: Path, programs: &[Vec<u8>], image: &[u8; 32], seeds: &[u64]) -> Out
         // The tiers: vCPU 1's entry is the forced region, every other vCPU's
         // entry an interpreted block, and nothing else was compiled.
         for (i, &compiled) in compiled.iter().enumerate() {
-            let entry = vm.cache.get(BlockKey::new(entry(i), CpuMode::Long64));
+            let entry = unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .get(BlockKey::new(entry(i), CpuMode::Long64));
             assert_eq!(
                 matches!(entry, Some(CachedBlock::Compiled { .. })),
                 compiled,
@@ -552,7 +556,7 @@ fn run(path: Path, programs: &[Vec<u8>], image: &[u8; 32], seeds: &[u64]) -> Out
     }
     let width = (path.bits() / 8) as u8;
     let word = |i: usize, at: i32| {
-        vm.mem
+        vm.memory()
             .read(SLOTS + SLOT * i as u64 + at as u64, width)
             .unwrap()
     };
@@ -783,7 +787,7 @@ fn check_row(tag: &str, out: &Outcome, form: Form, (offset, size): (u64, u8), vc
         }
     }
     let value = field(&out.after, offset, size);
-    let slot = |i: usize| out.vm.mem.read(SLOTS + SLOT * i as u64, size).unwrap();
+    let slot = |i: usize| out.vm.memory().read(SLOTS + SLOT * i as u64, size).unwrap();
     match form {
         Form::Xchg => {
             // A torn exchange duplicates or drops a token.

@@ -174,7 +174,10 @@ mod tests {
             write.insert(
                 key,
                 CachedBlock::Compiled {
-                    entry: crate::CompiledPtr::new(std::ptr::dangling()),
+                    entry: unsafe {
+                        // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+                        crate::CompiledPtr::new(std::ptr::dangling())
+                    },
                 },
             );
         }

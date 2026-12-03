@@ -33,10 +33,9 @@ fn execute(block: CachedBlock, mem: &Memory) -> usize {
     // SAFETY: tests retain the backend and supply valid CPU and memory objects.
     let _ = unsafe { run_compiled(entry, &mut cpu, mem, CpuMode::Long64, MemConsistency::Fast) };
     assert_eq!(cpu.gpr[0], 7);
-    assert!(
-        (0..128).any(|offset| x86jit_core::codemap::lookup(entry.0 as usize + offset).is_some())
-    );
-    entry.0 as usize
+    assert!((0..128)
+        .any(|offset| x86jit_core::codemap::lookup(entry.address() as usize + offset).is_some()));
+    entry.address() as usize
 }
 
 /// Whether retirement has settled: no retired unit left AND no collection pass
@@ -78,9 +77,9 @@ fn metadata_collection_waits_for_execution_and_preserves_live_ranges() {
     let old_len = domain
         .live_units()
         .into_iter()
-        .find(|u| u.host_start == old_start)
+        .find(|u| u.host_start() == old_start)
         .unwrap()
-        .host_len;
+        .host_len();
     let mut participant = domain.participant();
     let guard = participant.enter();
     domain.discard(&old);
@@ -196,7 +195,11 @@ fn storage_reuse_waits_for_execution_and_rejects_stale_generations() {
     let CachedBlock::Compiled { entry: other } = during_grace.clone() else {
         panic!("compiled unit")
     };
-    assert_ne!(other.0, stale.0, "held execution pins its physical extent");
+    assert_ne!(
+        other.address(),
+        stale.address(),
+        "held execution pins its physical extent"
+    );
     drop(held);
     collect_one(&jit);
     let reused = jit.materialize(&ir, MemConsistency::Fast, None, 0);
@@ -204,7 +207,8 @@ fn storage_reuse_waits_for_execution_and_rejects_stale_generations() {
         panic!("compiled unit")
     };
     assert_eq!(
-        fresh.0, stale.0,
+        fresh.address(),
+        stale.address(),
         "the exact quiescent extent must be reused"
     );
     assert_ne!(fresh.generation(), stale.generation());
@@ -229,7 +233,7 @@ fn storage_reuse_waits_for_execution_and_rejects_stale_generations() {
         let CachedBlock::Compiled { entry } = block.clone() else {
             panic!("compiled unit")
         };
-        assert_eq!(entry.0, stale.0);
+        assert_eq!(entry.address(), stale.address());
         assert_ne!(entry.generation(), stale.generation());
         assert!(!participant.enter().admits(stale));
         execute(block.clone(), &mem);
@@ -307,9 +311,9 @@ fn legacy_observer_keeps_backend_lifetime_ranges_after_metadata_collection() {
     let CachedBlock::Compiled { entry } = block.clone() else {
         panic!("compiled unit")
     };
-    let len = jit.shared.lifetime.live_units()[0].host_len as usize;
+    let len = jit.shared.lifetime.live_units()[0].host_len() as usize;
     // SAFETY: the backend retains this observed range through its lifetime.
-    let bytes = unsafe { std::slice::from_raw_parts(entry.0, len) }.to_vec();
+    let bytes = unsafe { std::slice::from_raw_parts(entry.address(), len) }.to_vec();
     let before = jit.memory_stats();
     jit.shared.lifetime.discard(&block);
     collect_one(&jit);
@@ -320,12 +324,15 @@ fn legacy_observer_keeps_backend_lifetime_ranges_after_metadata_collection() {
     );
     assert!(jit.shared.jit(0).functions.is_empty());
     // SAFETY: collecting metadata cannot revoke the legacy observer's contract.
-    assert_eq!(unsafe { std::slice::from_raw_parts(entry.0, len) }, bytes);
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(entry.address(), len) },
+        bytes
+    );
     let next = jit.materialize(&ir, MemConsistency::Fast, None, 0);
     let CachedBlock::Compiled { entry: next } = next else {
         panic!("compiled unit")
     };
-    assert_ne!(next.0, entry.0);
+    assert_ne!(next.address(), entry.address());
 }
 
 #[test]
@@ -563,19 +570,34 @@ fn jit_replacement_adopts_the_new_domain_once_and_recompiles_each_block_once() {
     let held = participant.enter();
     let next = JitBackend::new();
     let next_shared = next.shared.clone();
-    vm.backend = Box::new(next);
+    vm.set_backend(Box::new(next));
     assert!(!old_shared.lifetime.is_open());
-    let generation = vm.cache.publication_generation();
+    let generation = unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .publication_generation();
     for run in 0..3 {
         let vcpu = if run == 1 { &mut second_cpu } else { &mut cpu };
         vcpu.set_reg(Reg::Rip, 0x1000);
         assert!(matches!(vcpu.run(&vm, Some(2)), Exit::Hlt));
         assert_eq!(vcpu.reg(Reg::Rax), 8);
         assert!(Arc::ptr_eq(
-            &vm.cache.code_lifetime(),
+            &unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .code_lifetime(),
             &next_shared.lifetime
         ));
-        assert_eq!(vm.cache.publication_generation(), generation + 1);
+        assert_eq!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .publication_generation(),
+            generation
+        );
         assert_eq!(next_shared.compile_attempts.load(Ordering::Relaxed), 2);
         assert_eq!(vm.memory_stats().cache.compiled_entries, 2);
     }
@@ -609,7 +631,9 @@ fn rejected_foreground_allocations_are_reclaimed_and_respect_budget_and_exit() {
             .unwrap();
         // Keep a different open domain to force publication rejection even
         // though the current backend can allocate executable storage.
-        vm.cache = x86jit_core::TranslationCache::new();
+        // SAFETY: no vCPU or worker exists yet; a deliberately mismatched domain
+        // makes the following publication-rejection witness interpret instead.
+        unsafe { vm.test_support_replace_cache(x86jit_core::TranslationCache::new()) };
         let mut cpu = vm.new_vcpu();
         *request.lock().unwrap() = Some(cpu.exit_request());
         cpu.set_reg(Reg::Rip, 0x1000);
@@ -668,19 +692,27 @@ fn automatic_reclamation_covers_invalidation_replacement_and_rejected_completion
                 old
             }
             1 => {
-                let ir = lift_block(&vm.mem, FetchAddr::flat(0x1000), CpuMode::Long64).unwrap();
-                let new = vm.backend.materialize(&ir, MemConsistency::Fast, None, 0);
-                assert!(vm.cache.upgrade(
+                let ir = lift_block(vm.memory(), FetchAddr::flat(0x1000), CpuMode::Long64).unwrap();
+                let new = vm.backend().materialize(&ir, MemConsistency::Fast, None, 0);
+                assert!(unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .upgrade(
                     key,
                     new,
                     (0x1000, ir.guest_len),
-                    vm.cache.publication_generation()
+                    unsafe {
+                        // SAFETY: the witness controls publications and invalidation before executing cached code.
+                        vm.test_support_cache()
+                    }
+                    .publication_generation()
                 ));
                 old
             }
             _ => {
                 let (_, request) = fixture();
-                assert_eq!(vm.backend.tier_up_async(request), TierUpSubmit::Queued);
+                assert_eq!(vm.backend().tier_up_async(request), TierUpSubmit::Queued);
                 let deadline = Instant::now() + std::time::Duration::from_secs(5);
                 let unit = loop {
                     let done = shared.done.lock().unwrap();
@@ -688,7 +720,7 @@ fn automatic_reclamation_covers_invalidation_replacement_and_rejected_completion
                         let CachedBlock::Compiled { entry } = &finished.block else {
                             panic!("compiled completion")
                         };
-                        break shared.lifetime.unit_at(entry.0 as usize).unwrap();
+                        break shared.lifetime.unit_at(entry.address() as usize).unwrap();
                     }
                     drop(done);
                     assert!(Instant::now() < deadline);
@@ -700,14 +732,22 @@ fn automatic_reclamation_covers_invalidation_replacement_and_rejected_completion
                 let mut dispatcher = vm.new_vcpu();
                 dispatcher.set_reg(Reg::Rip, 0x1000);
                 assert!(matches!(dispatcher.run(&vm, None), Exit::Hlt));
-                assert_eq!(vm.cache.memory_stats().tier_bg_superseded, 1);
+                assert_eq!(
+                    unsafe {
+                        // SAFETY: the witness controls publications and invalidation before executing cached code.
+                        vm.test_support_cache()
+                    }
+                    .memory_stats()
+                    .tier_bg_superseded,
+                    1
+                );
                 unit
             }
         };
         assert_eq!(vm.memory_stats().backend.code_units_retired, 1);
         assert_eq!(
             vm.memory_stats().backend.code_bytes_retired,
-            u64::from(target.host_len)
+            u64::from(target.host_len())
         );
         assert_eq!(shared.lifetime.retired_units()[0].unit(), target);
         std::thread::sleep(std::time::Duration::from_millis(25));
@@ -726,8 +766,8 @@ fn automatic_reclamation_covers_invalidation_replacement_and_rejected_completion
         {
             assert_eq!(event.code.guest_rip, 0x1000);
             assert_eq!(event.code.kind, CompiledCodeKind::Block);
-            assert_eq!(event.code.host_start, event.unit.host_start);
-            assert_eq!(event.code.host_len, event.unit.host_len);
+            assert_eq!(event.code.host_start, event.unit.host_start());
+            assert_eq!(event.code.host_len, event.unit.host_len());
         }
         let phases: Vec<_> = events
             .lock()
@@ -745,9 +785,9 @@ fn automatic_reclamation_covers_invalidation_replacement_and_rejected_completion
             ]
         );
         assert_eq!(vm.memory_stats().backend.code_units_retired, 0);
-        assert!((0..target.host_len as usize)
-            .all(|off| x86jit_core::codemap::lookup(target.host_start + off).is_none()));
-        assert!(!shared.jit(0).functions.contains_key(&target.generation));
+        assert!((0..target.host_len() as usize)
+            .all(|off| x86jit_core::codemap::lookup(target.host_start() + off).is_none()));
+        assert!(!shared.jit(0).functions.contains_key(&target.generation()));
         if trigger == 0 {
             assert_eq!(shared.memory.snapshot().code_bytes_used, 0);
         }
@@ -847,7 +887,7 @@ fn repeated_automatic_reclamation_bounds_all_metadata_including_ibtc() {
                 // SAFETY: the held participant pins the immutable descriptor after unlinking.
                 assert_eq!(
                     unsafe { *(descriptor as *const [u64; 2]) },
-                    [0x1000, entry.0 as u64]
+                    [0x1000, entry.address() as u64]
                 );
                 drop(held);
                 wait_reclaimed(&jit.shared);
@@ -930,7 +970,8 @@ fn release_observer_finishes_before_reuse_and_can_reenter_compilation() {
                 .compile(&nested_ir, MemConsistency::Fast, None, 0, 0, false)
                 .unwrap();
             assert_ne!(
-                entry.0 as usize, event.unit.host_start,
+                entry.address() as usize,
+                event.unit.host_start(),
                 "release callback still owns its range"
             );
             shared.lifetime.discard(&CachedBlock::Compiled { entry });
@@ -1245,13 +1286,24 @@ fn a_permit_that_goes_stale_during_generation_defines_no_code() {
         cpu.set_reg(Reg::Rip, 0x1000);
         assert!(matches!(cpu.run(&vm, Some(100)), Exit::Hlt));
     }
-    assert!(vm.cache.tier_pending_len() > 0, "no request was submitted");
+    assert!(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .tier_pending_len()
+            > 0,
+        "no request was submitted"
+    );
     let deadline = Instant::now() + std::time::Duration::from_secs(10);
     while shared.codegen_peak.load(Ordering::Acquire) == 0 {
         assert!(Instant::now() < deadline, "generation never started");
         std::thread::yield_now();
     }
-    vm.mem.clear_code_page(1);
+    unsafe {
+        // SAFETY: this bookkeeping witness invalidates affected code before resuming execution.
+        vm.memory().test_support_clear_code_page(1)
+    };
     shared.codegen_hold.store(false, Ordering::Release);
     handle.wait_idle();
     assert_eq!(shared.jit(0).module.defined_function_count(), 0);

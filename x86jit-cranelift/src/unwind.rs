@@ -410,18 +410,21 @@ mod tests {
                     )
                 };
                 assert_ne!(ptr, libc::MAP_FAILED);
-                let mut mem = x86jit_core::Memory::from_host_ram(
-                    MemoryModel::Flat { size: len as u64 },
-                    x86jit_core::memory::HostRam {
-                        ptr: ptr.cast(),
-                        len,
-                        guest_base: 0,
-                        protect: None,
-                        dtor: Box::new(|ptr, len| unsafe {
-                            libc::munmap(ptr.cast(), len);
-                        }),
-                    },
-                )
+                let mut mem = unsafe {
+                    // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+                    x86jit_core::Memory::from_host_ram(
+                        MemoryModel::Flat { size: len as u64 },
+                        x86jit_core::memory::HostRam {
+                            ptr: ptr.cast(),
+                            len,
+                            guest_base: 0,
+                            protect: None,
+                            dtor: Box::new(|ptr, len| {
+                                libc::munmap(ptr.cast(), len);
+                            }),
+                        },
+                    )
+                }
                 .unwrap();
                 mem.map(0, page * 4, Prot::RWX, RegionKind::Ram).unwrap();
                 // mov ebp,2; top: cpuid; mov rax,[rdi]; dec ebp; jnz top; hlt.
@@ -546,7 +549,7 @@ mod tests {
                     let result = register_probe::probe_call(
                         (&mut cpu as *mut CpuState).cast(),
                         (&mut ctx as *mut MemCtx).cast(),
-                        entry.0,
+                        entry.address(),
                         out.as_mut_ptr(),
                         patterns.as_ptr(),
                     );

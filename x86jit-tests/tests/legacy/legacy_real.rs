@@ -17,7 +17,8 @@ const MODEL: LegacyCpuModel = LegacyCpuModel {
     model_semantics_id: 0x386,
 };
 struct NoBackend;
-impl Backend for NoBackend {
+// SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+unsafe impl Backend for NoBackend {
     fn materialize(
         &self,
         _: &IrBlock,
@@ -1468,7 +1469,7 @@ fn application_real16_ir_matches_frozen_parent_snapshots() {
         vm.map(0, 0x100000, Prot::RWX, RegionKind::Ram).unwrap();
         vm.write_bytes(0x1000, code).unwrap();
         let mut ir = x86jit_core::lift::lift_block(
-            &vm.mem,
+            vm.memory(),
             x86jit_core::lift::FetchAddr {
                 pa: 0x1000,
                 ip: 0x1000,

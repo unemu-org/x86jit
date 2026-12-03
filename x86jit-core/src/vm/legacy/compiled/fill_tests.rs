@@ -74,9 +74,11 @@ fn a_missing_source_defers_a_suspect_until_a_fresh_proof() {
         )
         .unwrap();
     let lifetime = vm.cache.code_lifetime();
-    let entry = lifetime
-        .register(CompiledPtr::new(0x100000 as *const u8), 64)
-        .entry();
+    let entry = unsafe {
+        // SAFETY: the fixture retains these extents as opaque identities, never executed.
+        lifetime.register(CompiledPtr::new(0x100000 as *const u8), 64)
+    }
+    .entry();
     assert!(vm
         .cache
         .publish_machine(key, CachedBlock::Compiled { entry }, None, id, |_| {}));

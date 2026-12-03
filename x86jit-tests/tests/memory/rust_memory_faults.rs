@@ -21,7 +21,8 @@ struct Compiled {
     jit: JitBackend,
     region: bool,
 }
-impl Backend for Compiled {
+// SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+unsafe impl Backend for Compiled {
     fn code_lifetime(&self) -> Option<std::sync::Arc<x86jit_core::code_lifetime::CodeLifetime>> {
         self.jit.code_lifetime()
     }
@@ -122,21 +123,24 @@ fn vm(tier: u8) -> Vm {
             0,
         );
         assert_ne!(ptr, libc::MAP_FAILED);
-        let mut vm = Vm::with_backend_host_ram(
-            VmConfig::flat(BASE + len as u64),
-            backend,
-            HostRam {
-                ptr: ptr.cast(),
-                len,
-                guest_base: BASE,
-                protect: None,
-                dtor: Box::new(|p, len| {
-                    libc::munmap(p.cast(), len);
-                }),
-            },
-        )
+        let mut vm = {
+            // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+            Vm::with_backend_host_ram(
+                VmConfig::flat(BASE + len as u64),
+                backend,
+                HostRam {
+                    ptr: ptr.cast(),
+                    len,
+                    guest_base: BASE,
+                    protect: None,
+                    dtor: Box::new(|p, len| {
+                        libc::munmap(p.cast(), len);
+                    }),
+                },
+            )
+        }
         .unwrap();
-        vm.mem.set_host_fault_recovery(true);
+        vm.set_host_fault_recovery(true);
         vm.map(BASE, len, Prot::RWX, RegionKind::Ram).unwrap();
         vm
     }
@@ -146,7 +150,7 @@ fn protect(vm: &Vm, enabled: bool) {
     unsafe {
         assert_eq!(
             libc::mprotect(
-                vm.mem.host_base().add(page() * 4).cast_mut().cast(),
+                vm.memory().host_base().add(page() * 4).cast_mut().cast(),
                 page(),
                 if enabled {
                     libc::PROT_NONE
@@ -178,7 +182,7 @@ fn transfer_case(kind: &str, tier: u8, straddle: bool, readonly: bool) {
 fn transfer_mode_case(kind: &str, tier: u8, straddle: bool, readonly: bool, routed: bool) {
     let mut vm = vm(tier);
     vm.set_precise_split_stores(true);
-    vm.mem.set_host_fault_recovery(routed);
+    vm.set_host_fault_recovery(routed);
     let reference = self::vm(0);
     let code_addr = BASE + 0x1000;
     let guard = BASE + (page() * 4) as u64;
@@ -321,7 +325,7 @@ fn transfer_mode_case(kind: &str, tier: u8, straddle: bool, readonly: bool, rout
         unsafe {
             assert_eq!(
                 libc::mprotect(
-                    vm.mem.host_base().add(page() * 4).cast_mut().cast(),
+                    vm.memory().host_base().add(page() * 4).cast_mut().cast(),
                     page(),
                     libc::PROT_READ
                 ),
@@ -374,16 +378,20 @@ fn transfer_mode_case(kind: &str, tier: u8, straddle: bool, readonly: bool, rout
         if kind == "fxrstor" {
             // FXRSTOR writes MXCSR, ending its block and cutting this loop's
             // static back edge. The faulting instruction still runs in a block.
-            assert_eq!(vm.cache.regions(), 0);
+            assert_eq!(vm.cache_stats().regions, 0);
             assert!(matches!(
-                vm.cache.get(x86jit_core::BlockKey::new(
+                unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .get(x86jit_core::BlockKey::new(
                     code_addr,
                     x86jit_core::CpuMode::Long64
                 )),
                 Some(CachedBlock::Compiled { .. })
             ));
         } else {
-            assert!(vm.cache.regions() > 0, "{kind} must form a region");
+            assert!(vm.cache_stats().regions > 0, "{kind} must form a region");
         }
     }
 }
@@ -497,10 +505,10 @@ fn direct_memory_without_active_vcpu_runs_drops_and_rejects_unrelated_pc() {
             // A wide copy starting at each byte offset retries the faulting word
             // bytewise, preserving exactly the readable prefix.
             for prefix in 1..16 {
-                let snapshot = vm.mem.code_slice(guard - prefix, 32).unwrap();
+                let snapshot = vm.memory().code_slice(guard - prefix, 32).unwrap();
                 assert_eq!(snapshot, seed[32 - prefix as usize..]);
                 let mut copied = [0x55; 32];
-                assert!(vm.mem.read_bytes(guard - prefix, &mut copied).is_err());
+                assert!(vm.read_bytes(guard - prefix, &mut copied).is_err());
                 assert_eq!(&copied[..prefix as usize], &seed[32 - prefix as usize..]);
             }
             struct Dropped<'a>(&'a std::cell::Cell<bool>);
@@ -512,7 +520,7 @@ fn direct_memory_without_active_vcpu_runs_drops_and_rejects_unrelated_pc() {
             let dropped = std::cell::Cell::new(false);
             let result = {
                 let _guard = Dropped(&dropped);
-                vm.mem.read(guard, 8)
+                vm.memory().read(guard, 8)
             };
             assert!(
                 matches!(result,Err(x86jit_core::memory::MemTrap::HostFault) if x86jit_core::MemTrap::HostFault.fault_addr(0) == guard)
@@ -520,7 +528,7 @@ fn direct_memory_without_active_vcpu_runs_drops_and_rejects_unrelated_pc() {
             assert!(dropped.get());
             let inactive = vm.new_vcpu();
             signal::HANDLE.store(inactive.fault_handle().as_usize(), Ordering::Relaxed);
-            assert!(vm.mem.write(guard, 1, 8).is_err());
+            assert!(vm.memory().write(guard, 1, 8).is_err());
         }),
         0
     );
@@ -532,7 +540,7 @@ fn direct_memory_without_active_vcpu_runs_drops_and_rejects_unrelated_pc() {
         protect(&vm, true);
         // SAFETY: deliberate fault outside the fixup table in a disposable child.
         unsafe {
-            core::ptr::read_volatile(vm.mem.host_base().add(page() * 4));
+            core::ptr::read_volatile(vm.memory().host_base().add(page() * 4));
         }
     });
     assert!(libc::WIFSIGNALED(status));
@@ -555,10 +563,10 @@ fn routed_scalars_recover_and_remain_single_copy_atomic() {
             signal::HANDLE.store(0, Ordering::Relaxed);
             for size in [1, 2, 4, 8] {
                 assert!(
-                    matches!(vm.mem.read(guard,size),Err(x86jit_core::memory::MemTrap::HostFault) if x86jit_core::MemTrap::HostFault.fault_addr(0) == guard)
+                    matches!(vm.memory().read(guard,size),Err(x86jit_core::memory::MemTrap::HostFault) if x86jit_core::MemTrap::HostFault.fault_addr(0) == guard)
                 );
                 assert!(
-                    matches!(vm.mem.write(guard,1,size),Err(x86jit_core::memory::MemTrap::HostFault) if x86jit_core::MemTrap::HostFault.fault_addr(0) == guard)
+                    matches!(vm.memory().write(guard,1,size),Err(x86jit_core::memory::MemTrap::HostFault) if x86jit_core::MemTrap::HostFault.fault_addr(0) == guard)
                 );
             }
             protect(&vm, false);
@@ -566,27 +574,30 @@ fn routed_scalars_recover_and_remain_single_copy_atomic() {
                 let mask = u64::MAX >> (64 - size * 8);
                 let first = 0x5555_5555_5555_5555 & mask;
                 let second = 0xaaaa_aaaa_aaaa_aaaa & mask;
-                vm.mem.write(guard, first, size).unwrap();
+                vm.memory().write(guard, first, size).unwrap();
                 assert_eq!(
-                    vm.mem.atomic_cas(guard, first, second, size).unwrap(),
+                    vm.memory().atomic_cas(guard, first, second, size).unwrap(),
                     first
                 );
-                assert_eq!(vm.mem.atomic_cas(guard, first, 0, size).unwrap(), second);
-                assert_eq!(vm.mem.read(guard, size).unwrap(), second);
                 assert_eq!(
-                    vm.mem
+                    vm.memory().atomic_cas(guard, first, 0, size).unwrap(),
+                    second
+                );
+                assert_eq!(vm.memory().read(guard, size).unwrap(), second);
+                assert_eq!(
+                    vm.memory()
                         .atomic_rmw(guard, first, size, x86jit_core::RmwOp::Xor)
                         .unwrap(),
                     second
                 );
-                assert_eq!(vm.mem.read(guard, size).unwrap(), mask);
+                assert_eq!(vm.memory().read(guard, size).unwrap(), mask);
                 // SDM Vol 2A, CMPXCHG, Operation: a failed compare still requires
                 // write access, even though the current value remains unchanged.
                 // SAFETY: this page belongs to the child's mapping and stays readable.
                 unsafe {
                     assert_eq!(
                         libc::mprotect(
-                            vm.mem.host_base().add(page() * 4).cast_mut().cast(),
+                            vm.memory().host_base().add(page() * 4).cast_mut().cast(),
                             page(),
                             libc::PROT_READ
                         ),
@@ -594,9 +605,9 @@ fn routed_scalars_recover_and_remain_single_copy_atomic() {
                     );
                 }
                 assert!(
-                    matches!(vm.mem.atomic_cas(guard, 0, first, size), Err(x86jit_core::memory::MemTrap::HostFault) if x86jit_core::MemTrap::HostFault.fault_addr(0) == guard)
+                    matches!(vm.memory().atomic_cas(guard, 0, first, size), Err(x86jit_core::memory::MemTrap::HostFault) if x86jit_core::MemTrap::HostFault.fault_addr(0) == guard)
                 );
-                assert_eq!(vm.mem.read(guard, size).unwrap(), mask);
+                assert_eq!(vm.memory().read(guard, size).unwrap(), mask);
                 protect(&vm, false);
             }
             // xj-0w3.8: a misaligned operand inside a 16-byte granule swaps its
@@ -609,7 +620,7 @@ fn routed_scalars_recover_and_remain_single_copy_atomic() {
                 unsafe {
                     assert_eq!(
                         libc::mprotect(
-                            vm.mem.host_base().add(page() * 4).cast_mut().cast(),
+                            vm.memory().host_base().add(page() * 4).cast_mut().cast(),
                             page(),
                             if readable {
                                 libc::PROT_READ
@@ -623,11 +634,11 @@ fn routed_scalars_recover_and_remain_single_copy_atomic() {
                 for (offset, size) in [(1u64, 2u8), (7, 2), (6, 4), (4, 8)] {
                     let at = guard + offset;
                     assert!(
-                        matches!(vm.mem.atomic_rmw(at, 1, size, x86jit_core::RmwOp::Add), Err(x86jit_core::memory::MemTrap::HostFault) if x86jit_core::MemTrap::HostFault.fault_addr(0) == at),
+                        matches!(vm.memory().atomic_rmw(at, 1, size, x86jit_core::RmwOp::Add), Err(x86jit_core::memory::MemTrap::HostFault) if x86jit_core::MemTrap::HostFault.fault_addr(0) == at),
                         "readable={readable} +{offset}"
                     );
                     assert!(
-                        matches!(vm.mem.atomic_cas(at, 0, 1, size), Err(x86jit_core::memory::MemTrap::HostFault) if x86jit_core::MemTrap::HostFault.fault_addr(0) == at),
+                        matches!(vm.memory().atomic_cas(at, 0, 1, size), Err(x86jit_core::memory::MemTrap::HostFault) if x86jit_core::MemTrap::HostFault.fault_addr(0) == at),
                         "readable={readable} +{offset}"
                     );
                 }
@@ -644,20 +655,20 @@ fn routed_scalars_recover_and_remain_single_copy_atomic() {
         let mask = u64::MAX >> (64 - size * 8);
         let first = 0x5555_5555_5555_5555 & mask;
         let second = 0xaaaa_aaaa_aaaa_aaaa & mask;
-        vm.mem.write(guard, first, size).unwrap();
+        vm.memory().write(guard, first, size).unwrap();
         let writer = std::sync::Arc::clone(&vm);
         let start = std::sync::Arc::new(std::sync::Barrier::new(2));
         let start_writer = std::sync::Arc::clone(&start);
         let thread = std::thread::spawn(move || {
             start_writer.wait();
             for _ in 0..100_000 {
-                writer.mem.write(guard, second, size).unwrap();
-                writer.mem.write(guard, first, size).unwrap();
+                writer.memory().write(guard, second, size).unwrap();
+                writer.memory().write(guard, first, size).unwrap();
             }
         });
         start.wait();
         for _ in 0..100_000 {
-            let value = vm.mem.read(guard, size).unwrap();
+            let value = vm.memory().read(guard, size).unwrap();
             assert!(
                 value == first || value == second,
                 "torn {size}-byte scalar: {value:x}"
@@ -744,7 +755,7 @@ fn default_fetch_stops_before_an_unneeded_protected_page() {
         assert_eq!(
             signal::child(|| {
                 let mut vm = vm(tier);
-                vm.mem.set_host_fault_recovery(false);
+                vm.set_host_fault_recovery(false);
                 let guard = BASE + (page() * 4) as u64;
                 vm.write_bytes(guard - 1, &[0xf4]).unwrap();
                 protect(&vm, true);
@@ -821,26 +832,29 @@ fn masked_store_region_gap_case(kind: &str, offset: u64, routed: bool, sparse: b
             0,
         );
         assert_ne!(base, libc::MAP_FAILED);
-        Vm::with_backend_host_ram(
-            VmConfig::flat(len as u64),
-            Box::new(InterpreterBackend),
-            HostRam {
-                ptr: base.cast::<u8>().add(16),
-                len,
-                guest_base: 0,
-                protect: None,
-                dtor: Box::new(move |p, _| {
-                    libc::munmap(p.sub(16).cast(), allocation);
-                }),
-            },
-        )
+        {
+            // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+            Vm::with_backend_host_ram(
+                VmConfig::flat(len as u64),
+                Box::new(InterpreterBackend),
+                HostRam {
+                    ptr: base.cast::<u8>().add(16),
+                    len,
+                    guest_base: 0,
+                    protect: None,
+                    dtor: Box::new(move |p, _| {
+                        libc::munmap(p.sub(16).cast(), allocation);
+                    }),
+                },
+            )
+        }
         .unwrap()
     };
-    vm.mem.set_host_fault_recovery(routed);
+    vm.set_host_fault_recovery(routed);
     vm.map(0, 0x2000, Prot::RWX, RegionKind::Ram).unwrap();
     vm.map(0x3000, 0x1000, Prot::RWX, RegionKind::Ram).unwrap();
     let address = 0x2000 - offset;
-    let host = vm.mem.host_base() as usize;
+    let host = vm.memory().host_base() as usize;
     assert_eq!((host + address as usize) / page(), (host + 0x2000) / page());
     let mut a = CodeAssembler::new(64).unwrap();
     match kind {
@@ -954,7 +968,7 @@ fn routed_region_preflight_faults_before_selected_mmio_writes() {
     for routed in [false, true] {
         for kind in ["kstore", "kstore8", "narrow_store"] {
             let mut vm = Vm::with_backend(VmConfig::flat(0x4000), Box::new(InterpreterBackend));
-            vm.mem.set_host_fault_recovery(routed);
+            vm.set_host_fault_recovery(routed);
             vm.map(0, 0x1ff8, Prot::RWX, RegionKind::Ram).unwrap();
             vm.map(0x1ff8, 8, Prot::RW, RegionKind::Trap).unwrap();
             vm.map(0x3000, 0x1000, Prot::RW, RegionKind::Ram).unwrap();

@@ -37,10 +37,10 @@ fn step(vm: &Vm, cpu: &mut Vcpu, count: u64) {
     );
 }
 fn word(vm: &Vm, addr: u64) -> u64 {
-    vm.mem.read(addr, 2).unwrap()
+    vm.memory().read(addr, 2).unwrap()
 }
 fn vector(vm: &Vm, n: u8, ip: u16, cs: u16) {
-    vm.mem
+    vm.memory()
         .write(u64::from(n) * 4, u64::from(ip) | (u64::from(cs) << 16), 4)
         .unwrap();
 }
@@ -145,7 +145,7 @@ fn push_and_pop_register_sets() {
         );
         // Change every slot; POP R reloads all but the SP slot.
         for i in 0..8u64 {
-            vm.mem.write(0x7ff0 + 2 * i, 0xa000 + i, 2).unwrap();
+            vm.memory().write(0x7ff0 + 2 * i, 0xa000 + i, 2).unwrap();
         }
         step(&vm, &mut cpu, 1);
         assert_eq!(cpu.cpu.gpr[4], 0x8000);
@@ -171,10 +171,13 @@ fn push_register_set_wraps_inside_the_stack_segment() {
         step(&vm, &mut cpu, 1);
         assert_eq!(cpu.cpu.gpr[4], 0xfff4);
         assert_eq!(word(&vm, 0x30002), 0xabcd);
-        assert_eq!(vm.mem.read(0x30000, 2).unwrap(), cpu.cpu.gpr[1] & 0xffff);
+        assert_eq!(
+            vm.memory().read(0x30000, 2).unwrap(),
+            cpu.cpu.gpr[1] & 0xffff
+        );
         // AW CW at 0002h/0000h, then DW BW temp... from FFFEh down.
         assert_eq!(word(&vm, 0x3fffa), 0x0004);
-        assert_eq!(vm.mem.read(0x40000, 1).unwrap(), 0);
+        assert_eq!(vm.memory().read(0x40000, 1).unwrap(), 0);
     }
 }
 
@@ -232,7 +235,7 @@ fn port_strings_transfer_one_element_per_handoff() {
         cpu.cpu.gpr[2] = 0x3f8;
         cpu.cpu.gpr[6] = 0x10;
         cpu.cpu.gpr[7] = 0xffff;
-        vm.mem.write(0x1010, 0x55aa_4433, 4).unwrap();
+        vm.memory().write(0x1010, 0x55aa_4433, 4).unwrap();
         for value in [0x4433, 0x55aa] {
             let r = run(&vm, &mut cpu, 10);
             let StepStop::Exit(Exit::PortIo {
@@ -268,7 +271,7 @@ fn port_strings_transfer_one_element_per_handoff() {
             "{:?}",
             r.stop()
         );
-        assert_eq!(vm.mem.read(0x2000 + 0xffff, 1).unwrap(), 0xab);
+        assert_eq!(vm.memory().read(0x2000 + 0xffff, 1).unwrap(), 0xab);
         assert_eq!(cpu.cpu.gpr[7] & 0xffff, 0);
     }
 }
@@ -291,8 +294,8 @@ fn input_word_wraps_inside_its_segment() {
         cpu.complete_port_in(0x1234);
         let r = run(&vm, &mut cpu, 10);
         assert!(matches!(r.stop(), StepStop::Exit(Exit::Hlt)));
-        assert_eq!(vm.mem.read(0x2000 + 0xffff, 1).unwrap(), 0x34);
-        assert_eq!(vm.mem.read(0x2000, 1).unwrap(), 0x12);
+        assert_eq!(vm.memory().read(0x2000 + 0xffff, 1).unwrap(), 0x34);
+        assert_eq!(vm.memory().read(0x2000, 1).unwrap(), 0x12);
     }
 }
 
@@ -310,7 +313,7 @@ fn check_index_raises_break_5_with_the_next_pc() {
             let (vm, mut cpu) = setup(model, b"\x62\x06\x00\x20\xf4");
             vector(&vm, 5, 0x400, 0);
             vm.write_bytes(0x400, b"\xf4").unwrap();
-            vm.mem.write(0x2000, 0x0025_0005, 4).unwrap();
+            vm.memory().write(0x2000, 0x0025_0005, 4).unwrap();
             cpu.cpu.gpr[0] = index;
             let r = run(&vm, &mut cpu, 2);
             assert!(
@@ -334,7 +337,7 @@ fn check_index_refuses_a_sign_dependent_outcome() {
     // UM p. 12-170 does not say whether the comparison is signed.
     for model in MODELS {
         let (vm, mut cpu) = setup(model, b"\x62\x06\x00\x20");
-        vm.mem.write(0x2000, 0x0010_fff0, 4).unwrap();
+        vm.memory().write(0x2000, 0x0010_fff0, 4).unwrap();
         cpu.cpu.gpr[0] = 5;
         let r = run(&vm, &mut cpu, 1);
         assert_eq!(r.steps(), 0);
@@ -360,8 +363,8 @@ fn prepare_and_dispose_follow_the_listed_operations() {
 
         let (vm, mut cpu) = setup(model, b"\xc8\x02\x00\x03");
         cpu.cpu.gpr[5] = 0x9000;
-        vm.mem.write(0x8ffe, 0x1111, 2).unwrap();
-        vm.mem.write(0x8ffc, 0x2222, 2).unwrap();
+        vm.memory().write(0x8ffe, 0x1111, 2).unwrap();
+        vm.memory().write(0x8ffc, 0x2222, 2).unwrap();
         step(&vm, &mut cpu, 1);
         // BP, two copied frame pointers, then the new frame pointer.
         assert_eq!(word(&vm, 0x7ffe), 0x9000);
@@ -465,8 +468,8 @@ fn psw_image_divide_and_wrap_rows() {
         cpu.cpu.rip = 0xffff;
         vm.write_bytes(0x1ffff, b"\x90").unwrap();
         vm.write_bytes(0x10000, b"\xa1\xff\xff").unwrap();
-        vm.mem.write(0xffff + 0x2000 * 16, 0x34, 1).unwrap();
-        vm.mem.write(0x2000 * 16, 0x12, 1).unwrap();
+        vm.memory().write(0xffff + 0x2000 * 16, 0x34, 1).unwrap();
+        vm.memory().write(0x2000 * 16, 0x12, 1).unwrap();
         cpu.cpu.ds = 0x2000;
         step(&vm, &mut cpu, 2);
         assert_eq!(cpu.cpu.gpr[0] & 0xffff, 0x1234);
@@ -494,9 +497,9 @@ fn segment_store_holds_int_and_reti_does_not() {
         vector(&vm, 0x20, 0x400, 0);
         vm.write_bytes(0x400, b"\xf4").unwrap();
         vm.write_bytes(0x500, b"\x40\xf4").unwrap();
-        vm.mem.write(0x8000, 0x0500, 2).unwrap();
-        vm.mem.write(0x8002, 0, 2).unwrap();
-        vm.mem.write(0x8004, 0xf202, 2).unwrap();
+        vm.memory().write(0x8000, 0x0500, 2).unwrap();
+        vm.memory().write(0x8002, 0, 2).unwrap();
+        vm.memory().write(0x8004, 0xf202, 2).unwrap();
         step(&vm, &mut cpu, 1);
         assert!(cpu.irq_ready());
         cpu.inject_irq(0x20);
@@ -734,9 +737,9 @@ fn retem_restores_the_brkem_frame_and_write_disables_md() {
         ));
         // MD is write-disabled again: RETI with MD = 0 stays native.
         vm.write_bytes(BRKEM_AT + 3, b"\xcf").unwrap();
-        vm.mem.write(0x8000, 0x1300, 2).unwrap();
-        vm.mem.write(0x8002, 0, 2).unwrap();
-        vm.mem.write(0x8004, 0x0002, 2).unwrap();
+        vm.memory().write(0x8000, 0x1300, 2).unwrap();
+        vm.memory().write(0x8002, 0, 2).unwrap();
+        vm.memory().write(0x8004, 0x0002, 2).unwrap();
         vm.write_bytes(0x1300, b"\xf4").unwrap();
         let r = run(&vm, &mut cpu, 2);
         assert!(
@@ -952,7 +955,7 @@ fn refusals_at_the_mode_switch() {
         let (vm, mut cpu) = emulation_setup(model);
         let view = enter(&vm, &mut cpu);
         vm.write_bytes(0x20100, b"\xed\xfd").unwrap();
-        vm.mem.write(0x7ffe, 0x7002, 2).unwrap();
+        vm.memory().write(0x7ffe, 0x7002, 2).unwrap();
         cpu.hand_back_i8080(&view, I8080Handback::EdEscape).unwrap();
         let r = run(&vm, &mut cpu, 10);
         assert_eq!(
@@ -994,9 +997,9 @@ fn psw_restores_keep_md_outside_emulation() {
         vm.write_bytes(0x500, b"\xf4").unwrap();
         step(&vm, &mut cpu, 3);
         assert_eq!(word(&vm, 0x7ffe), 0xf002);
-        vm.mem.write(0x7ffe, 0x0500, 2).unwrap();
-        vm.mem.write(0x8000, 0, 2).unwrap();
-        vm.mem.write(0x8002, 0x0002, 2).unwrap();
+        vm.memory().write(0x7ffe, 0x0500, 2).unwrap();
+        vm.memory().write(0x8000, 0, 2).unwrap();
+        vm.memory().write(0x8002, 0x0002, 2).unwrap();
         let r = run(&vm, &mut cpu, 2);
         assert!(
             matches!(r.stop(), StepStop::Exit(Exit::Hlt)),
@@ -1806,7 +1809,7 @@ impl Port {
     }
     fn read(&mut self, segment: u16, offset: u16, slot: usize) -> u8 {
         self.counts[slot] += 1;
-        self.vm.mem.read(physical(segment, offset), 1).unwrap() as u8
+        self.vm.memory().read(physical(segment, offset), 1).unwrap() as u8
     }
     fn write(&mut self, offset: u16, value: u8, slot: usize) {
         self.counts[slot] += 1;
@@ -1897,7 +1900,7 @@ impl Port {
         let (ss, sp) = (c.ss, c.gpr[4] as u16);
         let words = [0, 2, 4].map(|d| {
             self.vm
-                .mem
+                .memory()
                 .read(physical(ss, sp.wrapping_add(d)), 2)
                 .unwrap() as u16
         });
@@ -2688,7 +2691,7 @@ fn ins_completion_then_nmi_then_irq_v20() {
             "{:?}",
             r.stop()
         );
-        assert_eq!(vm.mem.read(0x3000, 1).unwrap(), 0x5a);
+        assert_eq!(vm.memory().read(0x3000, 1).unwrap(), 0x5a);
         assert_eq!(
             (cpu.cpu.cs, cpu.cpu.rip),
             (NMI_CS, u64::from(NMI_IP) + 1),

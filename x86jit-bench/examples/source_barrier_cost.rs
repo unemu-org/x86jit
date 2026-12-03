@@ -86,7 +86,7 @@ fn real16_cold() {
     println!(
         "real16-cold,steps={count},ns={},lifts={}",
         start.elapsed().as_nanos(),
-        vm.cache.misses()
+        vm.cache_stats().misses
     );
     print_mode(&vm);
 }
@@ -119,7 +119,7 @@ fn jit_stores() {
     let start = Instant::now();
     assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
     for offset in (0..64).step_by(8) {
-        assert_eq!(vm.mem.read(0x40000 + offset, 8).unwrap(), 42);
+        assert_eq!(vm.memory().read(0x40000 + offset, 8).unwrap(), 42);
     }
     assert!(vm.memory_stats().backend.compiled_units_total > 0);
     println!(

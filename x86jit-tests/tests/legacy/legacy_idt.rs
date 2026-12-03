@@ -774,12 +774,12 @@ fn nmi_machine(
         cpu.cpu.legacy.idtr.limit = 0x7ff;
         gate(&vm, 2, 0x86, HANDLER as u32);
     } else {
-        vm.mem.write(8, HANDLER, 4).unwrap();
+        vm.memory().write(8, HANDLER, 4).unwrap();
     }
     (vm, cpu)
 }
 fn ivt(vm: &Vm, vector: u8, target: u64) {
-    vm.mem.write(u64::from(vector) * 4, target, 4).unwrap();
+    vm.memory().write(u64::from(vector) * 4, target, 4).unwrap();
 }
 fn stop(cpu: &mut Vcpu, vm: &Vm, budget: u64) -> (u64, StepStop) {
     let r = cpu.run_steps(vm, budget, StepOptions::default()).unwrap();
@@ -981,7 +981,7 @@ fn ss_loads_hold_nmi_at_each_boundary_and_lss_holds_nothing() {
         for code in forms {
             let (vm, mut cpu) =
                 nmi_machine(model, false, code, b"\xf4", ExceptionDelivery::InGuest);
-            vm.mem.write(0x100, 0x8000, 4).unwrap();
+            vm.memory().write(0x100, 0x8000, 4).unwrap();
             steps(&mut cpu, &vm, 1);
             cpu.raise_nmi().unwrap();
             assert!(cpu.nmi_ready(), "{code:x?}");
@@ -1112,7 +1112,7 @@ fn iret_through_a_device_unblocks_at_completion_and_a_faulting_iret_unblocks() {
         vm.map(0x5000, 0x3b000, Prot::RWX, RegionKind::Ram).unwrap();
         vm.write_bytes(0x1000, b"\x90\x90").unwrap();
         vm.write_bytes(HANDLER, b"\xbc\x00\x40\xcf").unwrap();
-        vm.mem.write(8, HANDLER, 4).unwrap();
+        vm.memory().write(8, HANDLER, 4).unwrap();
         let mut cpu = vm.new_vcpu();
         cpu.cpu.rip = 0x1000;
         cpu.cpu.gpr[4] = 0x8000;
@@ -1198,9 +1198,9 @@ fn iretd_into_v86_ends_nmi_blocking() {
     step_to(&mut cpu, &vm, 1, (8, HANDLER + 1));
     // Replace the frame with a 32-bit one whose EFLAGS sets VM.
     let sp = cpu.cpu.gpr[4];
-    vm.mem.write(sp, 0x1000, 4).unwrap();
-    vm.mem.write(sp + 4, 8, 4).unwrap();
-    vm.mem.write(sp + 8, 0x2_0002, 4).unwrap();
+    vm.memory().write(sp, 0x1000, 4).unwrap();
+    vm.memory().write(sp + 4, 8, 4).unwrap();
+    vm.memory().write(sp + 8, 0x2_0002, 4).unwrap();
     let (n, s) = stop(&mut cpu, &vm, 1);
     assert!(matches!(s, StepStop::Exit(Exit::BudgetExhausted)), "{s:?}");
     assert_eq!(n, 1);
@@ -1416,7 +1416,9 @@ fn reserved_bit21_during_nmi_delivery_is_ignored() {
     cpu.cpu.legacy.gdtr.limit = 31;
     vm.write_bytes(0x2018, &[0xff, 0xff, 0, 0, 0, 0x9b, 0x20, 0])
         .unwrap();
-    vm.mem.write(0x3010, (0x18 << 16) | HANDLER, 4).unwrap();
+    vm.memory()
+        .write(0x3010, (0x18 << 16) | HANDLER, 4)
+        .unwrap();
     cpu.raise_nmi().unwrap();
     assert_eq!(halted(&mut cpu, &vm, 4), 1);
     assert_eq!((cpu.cpu.cs, cpu.cpu.rip), (0x18, HANDLER + 1));
@@ -1643,7 +1645,7 @@ fn ins_completion_then_nmi_then_irq() {
         cpu.inject_irq(0x20);
         cpu.raise_nmi().unwrap();
         let _ = halted(&mut cpu, &vm, 8);
-        assert_eq!(vm.mem.read(0x3000, 1).unwrap(), 0x5a);
+        assert_eq!(vm.memory().read(0x3000, 1).unwrap(), 0x5a);
         assert_eq!(cpu.cpu.rip, HANDLER + 1, "{model:?}");
         assert_eq!(cpu.cpu.gpr[4], 0x7ffa, "{model:?}: the NMI frame only");
         assert_eq!(word(&vm, 0x7ffa, 2), 0x1001, "{model:?}");
@@ -1700,7 +1702,7 @@ fn one_step_host_request_waits_for_an_answered_ins() {
             cpu.exit_request().request_exit();
             let (n, s) = stop(&mut cpu, &vm, budget);
             assert_eq!(
-                vm.mem.read(0x3000, 1).unwrap(),
+                vm.memory().read(0x3000, 1).unwrap(),
                 0x5a,
                 "{model:?} budget {budget}: {n} {s:?}"
             );

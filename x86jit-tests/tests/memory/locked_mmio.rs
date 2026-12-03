@@ -126,7 +126,10 @@ fn rejects_at(tier: usize, instruction: &[u8], target: u64, reverse: bool) {
         assert!(vm.take_dirty_ranges().is_empty());
     }
     if tier == 2 {
-        assert!(vm.cache.regions() > 0, "fixture must compile a region");
+        assert!(
+            vm.cache_stats().regions > 0,
+            "fixture must compile a region"
+        );
     }
     // UnknownInstruction delegates emulation to the embedder. It advances RIP
     // after emulating; there is no MMIO transfer to acknowledge or replay.

@@ -80,7 +80,11 @@ fn vm_at_47bit_top(backend: Box<dyn Backend>) -> Vm {
         }),
         protect: None,
     };
-    let mut vm = Vm::with_backend_host_ram(VmConfig::reserved(TOP), backend, ram).unwrap();
+    let mut vm = unsafe {
+        // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+        Vm::with_backend_host_ram(VmConfig::reserved(TOP), backend, ram)
+    }
+    .unwrap();
     vm.map(base, LEN, Prot::RWX, RegionKind::Ram).unwrap();
     vm
 }
@@ -88,12 +92,12 @@ fn vm_at_47bit_top(backend: Box<dyn Backend>) -> Vm {
 fn smc_at_47bit_top(backend: Box<dyn Backend>) {
     const TOP: u64 = 1 << 47;
     let vm = vm_at_47bit_top(backend);
-    let base = vm.mem.guest_base();
+    let base = vm.memory().guest_base();
     let main_addr = TOP - 0x20000;
     let target = TOP - 0x1000;
     let stack = TOP - 0x4000;
     let data = base + 0x10000;
-    vm.mem.watch_range(data, 0x1000);
+    vm.watch_range(data, 0x1000);
     vm.write_bytes(
         target,
         &assemble(target, |a| {
@@ -130,7 +134,7 @@ fn smc_at_47bit_top(backend: Box<dyn Backend>) {
         2,
         "guest patch must invalidate high code"
     );
-    assert_eq!(vm.mem.take_dirty_ranges(), vec![(data, 0x1000)]);
+    assert_eq!(vm.take_dirty_ranges(), vec![(data, 0x1000)]);
     vm.write_bytes(target + 1, &42u32.to_le_bytes()).unwrap();
     let call_only = assemble(main_addr, |a| {
         a.mov(r15, target).unwrap();
@@ -174,12 +178,12 @@ fn smc_47bit_top_trap_mapping_stays_sparse() {
     let mut vm = vm_at_47bit_top(Box::new(InterpreterBackend));
     let fresh = peak_rss();
     let code = (1 << 47) - 0x1000;
-    vm.unmap(vm.mem.guest_base(), 2 << 20).unwrap();
-    vm.mem.mark_code(code, 1);
+    vm.unmap(vm.memory().guest_base(), 2 << 20).unwrap();
+    vm.memory().mark_code(code, 1);
     vm.map(code - 0x10000, 0x1000, Prot::RW, RegionKind::Trap)
         .unwrap();
     let after = peak_rss();
-    assert!(!vm.mem.is_code_page(code >> 12));
+    assert!(!vm.memory().is_code_page(code >> 12));
     println!("47-bit span peak RSS bytes: before={before}, fresh={fresh}, after Trap={after}");
     assert!(fresh.saturating_sub(before) < 16 << 20);
     assert!(after.saturating_sub(fresh) < 4 << 20);
@@ -196,12 +200,12 @@ fn smc_47bit_concurrent_marks_reach_compiled_store_gate() {
     let vm = vm_at_47bit_top(Box::new(JitBackend::new()));
     let entry_addr = TOP - 0x1000;
     vm.write_bytes(entry_addr, &[0x89, 0x07, 0xf4]).unwrap(); // mov [rdi],eax; hlt
-    let ir = lift_block(&vm.mem, FetchAddr::flat(entry_addr), CpuMode::Long64).unwrap();
-    let CachedBlock::Compiled { entry } = vm.backend.materialize(
+    let ir = lift_block(vm.memory(), FetchAddr::flat(entry_addr), CpuMode::Long64).unwrap();
+    let CachedBlock::Compiled { entry } = vm.backend().materialize(
         &ir,
         vm.consistency,
-        vm.mem.trap_window(),
-        vm.mem.guest_base(),
+        vm.memory().trap_window(),
+        vm.memory().guest_base(),
     ) else {
         panic!("JIT backend must compile the store");
     };
@@ -209,7 +213,7 @@ fn smc_47bit_concurrent_marks_reach_compiled_store_gate() {
     let barrier = std::sync::Barrier::new(3);
     std::thread::scope(|scope| {
         for parity in 0..2 {
-            let (mem, published, barrier) = (&vm.mem, &published, &barrier);
+            let (mem, published, barrier) = (vm.memory(), &published, &barrier);
             scope.spawn(move || {
                 barrier.wait();
                 for i in (parity..32).step_by(2) {
@@ -235,13 +239,19 @@ fn smc_47bit_concurrent_marks_reach_compiled_store_gate() {
                         run_compiled(
                             entry,
                             &mut cpu.cpu,
-                            &vm.mem,
+                            vm.memory(),
                             CpuMode::Long64,
                             vm.consistency,
                         )
                     };
                     assert!(matches!(result, StepResult::Exit(Exit::Hlt)));
-                    assert_eq!(vm.mem.take_dirty_code(), vec![addr >> 12]);
+                    assert_eq!(
+                        unsafe {
+                            // SAFETY: this bookkeeping witness invalidates affected code before resuming execution.
+                            vm.memory().test_support_take_dirty_code()
+                        },
+                        vec![addr >> 12]
+                    );
                 }
             }
             if marked == u32::MAX as u64 {
@@ -262,16 +272,16 @@ fn smc_47bit_store_outside_watermark_follows_source_protocol() {
     let entry_addr = TOP - 0x1000;
     let code = TOP - 0x10000;
     vm.write_bytes(entry_addr, &[0x89, 0x07, 0xf4]).unwrap(); // mov [rdi],eax; hlt
-    let ir = lift_block(&vm.mem, FetchAddr::flat(entry_addr), CpuMode::Long64).unwrap();
-    let CachedBlock::Compiled { entry } = vm.backend.materialize(
+    let ir = lift_block(vm.memory(), FetchAddr::flat(entry_addr), CpuMode::Long64).unwrap();
+    let CachedBlock::Compiled { entry } = vm.backend().materialize(
         &ir,
         vm.consistency,
-        vm.mem.trap_window(),
-        vm.mem.guest_base(),
+        vm.memory().trap_window(),
+        vm.memory().guest_base(),
     ) else {
         panic!("JIT backend must compile the store");
     };
-    vm.mem.mark_code(code, 1);
+    vm.memory().mark_code(code, 1);
     let mut cpu = vm.new_vcpu();
     let degraded =
         vm.memory_stats().source_barrier_mode == x86jit_core::SourceBarrierMode::Degraded;
@@ -291,22 +301,28 @@ fn smc_47bit_store_outside_watermark_follows_source_protocol() {
             run_compiled(
                 entry,
                 &mut cpu.cpu,
-                &vm.mem,
+                vm.memory(),
                 CpuMode::Long64,
                 vm.consistency,
             )
         };
         assert!(matches!(result, StepResult::Exit(Exit::Hlt)));
         let count: u64 = vm
-            .backend
+            .backend()
             .helper_calls()
             .iter()
             .map(|(_, count)| count)
             .sum();
         assert_eq!(count, calls, "helper count at {addr:#x}");
-        assert_eq!(vm.mem.has_dirty_code(), dirty);
+        assert_eq!(vm.memory().has_dirty_code(), dirty);
     }
-    assert_eq!(vm.mem.take_dirty_code(), vec![code >> 12]);
+    assert_eq!(
+        unsafe {
+            // SAFETY: this bookkeeping witness invalidates affected code before resuming execution.
+            vm.memory().test_support_take_dirty_code()
+        },
+        vec![code >> 12]
+    );
 }
 
 /// The guest overwrites its own code: it calls `target` (caching that block),
@@ -345,7 +361,7 @@ fn guest_self_modification(backend: Box<dyn Backend>) {
         "second call must run the patched code"
     );
     assert!(
-        vm.cache.misses() >= 2,
+        vm.cache_stats().misses >= 2,
         "target must have been lifted twice (initial + re-lift)"
     );
 }
@@ -437,7 +453,7 @@ fn stale_link_slot_cleared_on_invalidation() {
         a.hlt().unwrap();
     });
     vm.write_bytes(TARGET, &v2).unwrap();
-    let misses_before = vm.cache.misses();
+    let misses_before = vm.cache_stats().misses;
 
     // Second run from MAIN: the stale slot must not be followed — SMC clears it,
     // MAIN re-links, TARGET is re-lifted → eax = 42.
@@ -450,7 +466,7 @@ fn stale_link_slot_cleared_on_invalidation() {
         "chained edge must re-resolve the rewritten TARGET, not run stale code"
     );
     assert!(
-        vm.cache.misses() > misses_before,
+        vm.cache_stats().misses > misses_before,
         "TARGET must have been re-lifted after invalidation"
     );
 }
@@ -480,7 +496,7 @@ fn fast_resolve_cache_flushes_on_invalidation() {
         a.hlt().unwrap();
     });
     vm.write_bytes(TARGET, &v2).unwrap();
-    let misses_before = vm.cache.misses();
+    let misses_before = vm.cache_stats().misses;
 
     cpu.set_reg(Reg::Rip, TARGET);
     run_to_hlt(&vm, &mut cpu);
@@ -490,7 +506,7 @@ fn fast_resolve_cache_flushes_on_invalidation() {
         "same vcpu must re-lift the rewritten block, not serve its stale fast entry"
     );
     assert!(
-        vm.cache.misses() > misses_before,
+        vm.cache_stats().misses > misses_before,
         "the rewritten block must have been re-lifted"
     );
 }
@@ -522,7 +538,7 @@ fn stale_ibtc_descriptor_cleared_on_invalidation() {
     cpu.set_reg(Reg::Rip, MAIN);
     run_to_hlt(&vm, &mut cpu);
     assert_eq!(cpu.reg(Reg::Rax) as u32, 1, "first run");
-    assert!(vm.cache.ibtc_filled() >= 1, "IBTC must have fired");
+    assert!(vm.cache_stats().ibtc_filled >= 1, "IBTC must have fired");
 
     // Rewrite ONLY TARGET; MAIN (and its filled IBTC slot) survive.
     let v2 = assemble(TARGET, |a| {
@@ -582,7 +598,7 @@ fn self_modification_via_rep_stos(backend: Box<dyn Backend>) {
         "second call must run the rep-stos-patched code"
     );
     assert!(
-        vm.cache.misses() >= 2,
+        vm.cache_stats().misses >= 2,
         "target must have been lifted twice (initial + re-lift after rep stos)"
     );
 }
@@ -631,7 +647,7 @@ fn self_modification_via_x87_store(backend: Box<dyn Backend>) {
         "second call must run the x87-patched code"
     );
     assert!(
-        vm.cache.misses() >= 2,
+        vm.cache_stats().misses >= 2,
         "target must have been lifted twice (initial + re-lift after x87 store)"
     );
 }
@@ -884,17 +900,20 @@ fn write_to_data_page_does_not_invalidate() {
     let mut cpu = vm.new_vcpu();
     cpu.set_reg(Reg::Rip, TARGET);
     run_to_hlt(&vm, &mut cpu);
-    let misses_after_first = vm.cache.misses();
+    let misses_after_first = vm.cache_stats().misses;
 
     let mut cpu = vm.new_vcpu();
     cpu.set_reg(Reg::Rip, TARGET);
     run_to_hlt(&vm, &mut cpu);
     assert_eq!(
-        vm.cache.misses(),
+        vm.cache_stats().misses,
         misses_after_first,
         "data-page write must not re-lift code"
     );
-    assert!(vm.cache.hits() >= 1, "second run should hit the cache");
+    assert!(
+        vm.cache_stats().hits >= 1,
+        "second run should hit the cache"
+    );
 }
 
 /// The two page-boundary cases the JIT's inline SMC gate can get wrong.
@@ -1089,7 +1108,11 @@ fn alias_vm(backend: Box<dyn Backend>) -> Vm {
         }),
         protect: None,
     };
-    let mut vm = Vm::with_backend_host_ram(VmConfig::reserved(LEN as u64), backend, ram).unwrap();
+    let mut vm = unsafe {
+        // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+        Vm::with_backend_host_ram(VmConfig::reserved(LEN as u64), backend, ram)
+    }
+    .unwrap();
     vm.map(0, 0x4000, Prot::RWX, RegionKind::Ram).unwrap();
     vm.map(0x4000, 0x4000, Prot::RX, RegionKind::Ram).unwrap();
     vm.map(0x18000, 0x4000, Prot::RW, RegionKind::Ram).unwrap();
@@ -1113,7 +1136,9 @@ fn child_store_invalidates_an_alias_removed_before_dispatch() {
         vm.write_bytes(0x1000, &[0x89, 0x18]).unwrap();
         vm.write_bytes(0x4000, &[0xb8, 1, 0, 0, 0, 0xf4]).unwrap();
         let view = vm.child_view(CpuMode::Long64);
-        vm.mem.declare_code_alias(0x4000, 0x18000, 0x4000).unwrap();
+        vm.memory()
+            .declare_code_alias(0x4000, 0x18000, 0x4000)
+            .unwrap();
         let mut parent = vm.new_vcpu();
         parent.cpu.rip = 0x4000;
         assert!(matches!(parent.run(&vm, Some(100)), Exit::Hlt));
@@ -1129,13 +1154,13 @@ fn child_store_invalidates_an_alias_removed_before_dispatch() {
             child::step(&view, &mut cpu, &mut arena),
             ChildStep::Continue
         ));
-        assert!(vm.mem.has_dirty_code());
-        assert!(vm.mem.remove_code_alias(0x4000, 0x18000, 0x4000));
-        assert!(vm.mem.is_code_page(0x18));
+        assert!(vm.memory().has_dirty_code());
+        assert!(vm.memory().remove_code_alias(0x4000, 0x18000, 0x4000));
+        assert!(vm.memory().is_code_page(0x18));
         parent.cpu.rip = 0x4000;
         assert!(matches!(parent.run(&vm, Some(100)), Exit::Hlt));
         assert_eq!(parent.cpu.gpr[0], 2, "jit={jit}");
-        assert!(!vm.mem.has_dirty_code());
+        assert!(!vm.memory().has_dirty_code());
     }
 }
 
@@ -1163,7 +1188,9 @@ fn tempfile_shared_page() -> std::fs::File {
 #[cfg(unix)]
 fn declared_alias_patches(backend: Box<dyn Backend>) {
     let vm = alias_vm(backend);
-    vm.mem.declare_code_alias(0x4000, 0x18000, 0x4000).unwrap();
+    vm.memory()
+        .declare_code_alias(0x4000, 0x18000, 0x4000)
+        .unwrap();
     vm.write_bytes(0x4000, &[0xb8, 1, 0, 0, 0, 0xf4]).unwrap();
     let mut cpu = vm.new_vcpu();
     cpu.set_reg(Reg::Rip, 0x4000);
@@ -1198,11 +1225,11 @@ fn declared_alias_patches(backend: Box<dyn Backend>) {
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     value.to_le_bytes().as_ptr(),
-                    vm.mem.host_base().add(0x18001).cast_mut(),
+                    vm.memory().host_base().add(0x18001).cast_mut(),
                     4,
                 );
             }
-            vm.mem.note_write(0x18001, 4);
+            vm.memory().note_write(0x18001, 4);
         }
         cpu.set_reg(Reg::Rip, MAIN);
         run_to_hlt(&vm, &mut cpu);
@@ -1210,7 +1237,7 @@ fn declared_alias_patches(backend: Box<dyn Backend>) {
         run_to_hlt(&vm, &mut cpu);
         assert_eq!(cpu.reg(Reg::Rax), value as u64, "patch path {patch}");
         assert!(
-            vm.mem.is_code_page(0x18),
+            vm.memory().is_code_page(0x18),
             "alias must be re-tagged after invalidation"
         );
     }
@@ -1283,13 +1310,15 @@ fn declared_alias_invalidation_every_tier() {
                 vm.test_support_force_region(0x4000, caps, 0x1f80).unwrap();
             }
             if tier >= 4 {
-                assert!(vm.cache.tier_bg_published() > 0);
+                assert!(vm.cache_stats().tier_bg_published > 0);
             }
             if tier == 2 || tier == 5 {
-                assert!(vm.cache.regions() > 0);
+                assert!(vm.cache_stats().regions > 0);
             }
             // Registration after translation must tag the existing code's other view.
-            vm.mem.declare_code_alias(0x18000, 0x4000, 0x4000).unwrap();
+            vm.memory()
+                .declare_code_alias(0x18000, 0x4000, 0x4000)
+                .unwrap();
             let approved = approvals.load(Ordering::Relaxed);
             vm.write_bytes(
                 MAIN,
@@ -1332,7 +1361,9 @@ fn declared_alias_rejects_pending_background_translation() {
         let mut vm = alias_vm(Box::new(jit));
         vm.set_tier_up_after(Some(1));
         vm.set_tier_up_background(true);
-        vm.mem.declare_code_alias(0x4000, 0x18000, 0x4000).unwrap();
+        vm.memory()
+            .declare_code_alias(0x4000, 0x18000, 0x4000)
+            .unwrap();
         vm.write_bytes(
             0x4000,
             &[
@@ -1353,7 +1384,7 @@ fn declared_alias_rejects_pending_background_translation() {
         handle.wait_idle();
         cpu.set_reg(Reg::Rip, MAIN);
         run_to_hlt(&vm, &mut cpu);
-        assert!(vm.cache.tier_bg_rejected() > 0);
+        assert!(vm.cache_stats().tier_bg_rejected > 0);
         cpu.set_reg(Reg::Rip, 0x4000);
         run_to_hlt(&vm, &mut cpu);
         assert_eq!(cpu.reg(Reg::Rax), 7);
@@ -1363,32 +1394,53 @@ fn declared_alias_rejects_pending_background_translation() {
 #[test]
 fn code_alias_lifecycle_preserves_other_views() {
     let mut vm = new_vm(Box::new(InterpreterBackend));
-    let mem = &vm.mem;
+    let mem = vm.memory();
     mem.mark_code(0x4000, 1);
     mem.mark_code(0x9000, 1);
     mem.declare_code_alias(0x8000, 0x4000, 0x1000).unwrap();
     mem.declare_code_alias(0x9000, 0x8000, 0x1000).unwrap();
     mem.declare_code_alias(0x4000, 0x8000, 0x1000).unwrap(); // idempotent
     mem.note_write(0x8000, 1);
-    assert_eq!(mem.take_dirty_code(), vec![4, 9]);
-    mem.clear_code_page(4);
+    assert_eq!(
+        unsafe {
+            // SAFETY: this bookkeeping witness has no runnable stale translation; invalidation precedes resumed execution.
+            mem.test_support_take_dirty_code()
+        },
+        vec![4, 9]
+    );
+    unsafe {
+        // SAFETY: this bookkeeping witness has no runnable stale translation; invalidation precedes resumed execution.
+        mem.test_support_clear_code_page(4)
+    };
     assert!(
         mem.is_code_page(8),
         "the other translation still needs the alias tag"
     );
     mem.note_write(0x4000, 1);
-    assert_eq!(mem.take_dirty_code(), vec![9]);
+    assert_eq!(
+        unsafe {
+            // SAFETY: this bookkeeping witness has no runnable stale translation; invalidation precedes resumed execution.
+            mem.test_support_take_dirty_code()
+        },
+        vec![9]
+    );
     assert!(mem.remove_code_alias(0x8000, 0x4000, 0x1000));
     assert!(!mem.is_code_page(4));
     assert!(mem.is_code_page(8));
     assert!(!mem.remove_code_alias(0x8000, 0x4000, 0x1000));
     // A declared view keeps its tag once code ran on it, through every
     // clear, until its last declaration goes (spec.md §10).
-    mem.clear_code_page(9);
+    unsafe {
+        // SAFETY: this bookkeeping witness has no runnable stale translation; invalidation precedes resumed execution.
+        mem.test_support_clear_code_page(9)
+    };
     assert!(mem.is_code_page(8));
     mem.mark_code(0x9000, 1);
     assert!(mem.is_code_page(8));
-    mem.clear_all_code_pages();
+    unsafe {
+        // SAFETY: this bookkeeping witness has no runnable stale translation; invalidation precedes resumed execution.
+        mem.test_support_clear_all_code_pages()
+    };
     assert!(mem.is_code_page(8));
     mem.mark_code(0x9000, 1);
     assert!(mem.remove_code_alias(0x9000, 0x8000, 0x1000));
@@ -1399,13 +1451,13 @@ fn code_alias_lifecycle_preserves_other_views() {
     // Unmap removes declarations, including pairs whose other view survives.
     mem.declare_code_alias(0x8000, 0x4000, 0x1000).unwrap();
     vm.unmap(0, FLAT as usize).unwrap();
-    assert!(!vm.mem.remove_code_alias(0x8000, 0x4000, 0x1000));
+    assert!(!vm.memory().remove_code_alias(0x8000, 0x4000, 0x1000));
 }
 
 #[test]
 fn code_alias_subpage_overlap_and_split_write() {
     let vm = new_vm(Box::new(InterpreterBackend));
-    let mem = &vm.mem;
+    let mem = vm.memory();
     mem.declare_code_alias(0x4001, 0x8fff, 4).unwrap();
     mem.declare_code_alias(0x4002, 0x8fff, 2).unwrap();
     mem.mark_code(0x4000, 1);
@@ -1415,7 +1467,10 @@ fn code_alias_subpage_overlap_and_split_write() {
     assert!(mem.is_code_page(8));
     assert!(mem.is_code_page(9));
     mem.note_write(0x8fff, 2);
-    let mut dirty = mem.take_dirty_code();
+    let mut dirty = unsafe {
+        // SAFETY: this bookkeeping witness has no runnable stale translation; invalidation precedes resumed execution.
+        mem.test_support_take_dirty_code()
+    };
     dirty.sort_unstable();
     dirty.dedup();
     assert_eq!(dirty, vec![4]);
@@ -1431,11 +1486,15 @@ fn code_alias_unmap_preserves_unrelated_subpage_declaration() {
     let mut vm = Vm::with_backend(VmConfig::flat(FLAT), Box::new(InterpreterBackend));
     vm.map(0x1000, 0x400, Prot::RW, RegionKind::Ram).unwrap();
     vm.map(0x1400, 0x400, Prot::RW, RegionKind::Ram).unwrap();
-    vm.mem.declare_code_alias(0x1400, 0x4000, 0x400).unwrap();
-    vm.mem.declare_code_alias(0x1000, 0x8000, 0x400).unwrap();
+    vm.memory()
+        .declare_code_alias(0x1400, 0x4000, 0x400)
+        .unwrap();
+    vm.memory()
+        .declare_code_alias(0x1000, 0x8000, 0x400)
+        .unwrap();
     vm.unmap(0x1000, 0x400).unwrap();
-    assert!(!vm.mem.remove_code_alias(0x1000, 0x8000, 0x400));
-    assert!(vm.mem.remove_code_alias(0x1400, 0x4000, 0x400));
+    assert!(!vm.memory().remove_code_alias(0x1000, 0x8000, 0x400));
+    assert!(vm.memory().remove_code_alias(0x1400, 0x4000, 0x400));
 }
 
 #[cfg(unix)]
@@ -1446,14 +1505,14 @@ fn declared_alias_concurrent_registration_reaches_next_compiled_store() {
     use x86jit_core::lift::{lift_block, CpuMode, FetchAddr};
     use x86jit_core::{CachedBlock, StepResult};
     let vm = alias_vm(Box::new(JitBackend::new()));
-    vm.mem.mark_code(0x4000, 1);
+    vm.memory().mark_code(0x4000, 1);
     vm.write_bytes(MAIN, &[0x89, 0x07, 0xf4]).unwrap(); // mov [rdi],eax; hlt
-    let ir = lift_block(&vm.mem, FetchAddr::flat(MAIN), CpuMode::Long64).unwrap();
-    let CachedBlock::Compiled { entry } = vm.backend.materialize(
+    let ir = lift_block(vm.memory(), FetchAddr::flat(MAIN), CpuMode::Long64).unwrap();
+    let CachedBlock::Compiled { entry } = vm.backend().materialize(
         &ir,
         vm.consistency,
-        vm.mem.trap_window(),
-        vm.mem.guest_base(),
+        vm.memory().trap_window(),
+        vm.memory().guest_base(),
     ) else {
         panic!("compiled store required")
     };
@@ -1465,7 +1524,9 @@ fn declared_alias_concurrent_registration_reaches_next_compiled_store() {
             while !started.load(Ordering::Acquire) {
                 std::hint::spin_loop();
             }
-            vm.mem.declare_code_alias(0x4000, 0x18000, 0x4000).unwrap();
+            vm.memory()
+                .declare_code_alias(0x4000, 0x18000, 0x4000)
+                .unwrap();
             published.store(true, Ordering::Release);
         });
         let mut cpu = vm.new_vcpu();
@@ -1478,7 +1539,7 @@ fn declared_alias_concurrent_registration_reaches_next_compiled_store() {
                     run_compiled(
                         entry,
                         &mut cpu.cpu,
-                        &vm.mem,
+                        vm.memory(),
                         CpuMode::Long64,
                         vm.consistency,
                     )
@@ -1504,14 +1565,20 @@ fn declared_alias_concurrent_registration_reaches_next_compiled_store() {
                 run_compiled(
                     entry,
                     &mut cpu.cpu,
-                    &vm.mem,
+                    vm.memory(),
                     CpuMode::Long64,
                     vm.consistency,
                 )
             },
             StepResult::Exit(Exit::Hlt)
         ));
-        assert_eq!(vm.mem.take_dirty_code(), vec![4]);
+        assert_eq!(
+            unsafe {
+                // SAFETY: this bookkeeping witness invalidates affected code before resuming execution.
+                vm.memory().test_support_take_dirty_code()
+            },
+            vec![4]
+        );
     });
 }
 
@@ -1519,7 +1586,9 @@ fn declared_alias_concurrent_registration_reaches_next_compiled_store() {
 fn declared_alias_split_store(backend: Box<dyn Backend>) {
     let mut vm = alias_vm(backend);
     vm.set_precise_split_stores(true);
-    vm.mem.declare_code_alias(0x4000, 0x18000, 0x4000).unwrap();
+    vm.memory()
+        .declare_code_alias(0x4000, 0x18000, 0x4000)
+        .unwrap();
     // The immediate crosses a guest code-page boundary in both views.
     vm.write_bytes(0x4ffc, &[0xb8, 1, 0, 0, 0, 0xf4]).unwrap();
     vm.write_bytes(
@@ -1554,7 +1623,7 @@ both_backends!(
 fn alias_watermark(vm: &Vm) -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     // SAFETY: Memory owns the live, aligned atomic exposed by this ABI pointer.
-    unsafe { (&*(vm.mem.code_range_ptr() as *const AtomicU64)).load(Ordering::Acquire) }
+    unsafe { (&*(vm.memory().code_range_ptr() as *const AtomicU64)).load(Ordering::Acquire) }
 }
 
 #[cfg(unix)]
@@ -1578,16 +1647,16 @@ fn alias_registration_widens_precompiled_store_gate(early: bool) {
         let vm = alias_vm(Box::new(JitBackend::new()));
         vm.write_bytes(0x4000, &[0xb8, 1, 0, 0, 0, 0xf4]).unwrap();
         vm.write_bytes(MAIN, &[0x89, 0x07, 0xf4]).unwrap();
-        let ir = lift_block(&vm.mem, FetchAddr::flat(MAIN), CpuMode::Long64).unwrap();
-        let CachedBlock::Compiled { entry } = vm.backend.materialize(
+        let ir = lift_block(vm.memory(), FetchAddr::flat(MAIN), CpuMode::Long64).unwrap();
+        let CachedBlock::Compiled { entry } = vm.backend().materialize(
             &ir,
             vm.consistency,
-            vm.mem.trap_window(),
-            vm.mem.guest_base(),
+            vm.memory().trap_window(),
+            vm.memory().guest_base(),
         ) else {
             panic!("compiled store required")
         };
-        vm.mem.mark_code(MAIN, 1);
+        vm.memory().mark_code(MAIN, 1);
         let before = alias_watermark(&vm);
         assert_eq!(
             (0x18000u64 >> 16).wrapping_sub(before >> 32) < (before & 0xffff_ffff),
@@ -1595,14 +1664,18 @@ fn alias_registration_widens_precompiled_store_gate(early: bool) {
             "only degraded mode starts with an always-open store gate"
         );
         if early {
-            vm.mem.declare_code_alias(0x4000, 0x18000, 0x4000).unwrap();
+            vm.memory()
+                .declare_code_alias(0x4000, 0x18000, 0x4000)
+                .unwrap();
         }
         let mut cpu = vm.new_vcpu();
         cpu.set_reg(Reg::Rip, 0x4000);
         run_to_hlt(&vm, &mut cpu);
         if !early {
             assert_eq!(before, alias_watermark(&vm));
-            vm.mem.declare_code_alias(0x4000, 0x18000, 0x4000).unwrap();
+            vm.memory()
+                .declare_code_alias(0x4000, 0x18000, 0x4000)
+                .unwrap();
         }
         let after = alias_watermark(&vm);
         if vm.memory_stats().source_barrier_mode == x86jit_core::SourceBarrierMode::Process {
@@ -1619,14 +1692,14 @@ fn alias_registration_widens_precompiled_store_gate(early: bool) {
                 run_compiled(
                     entry,
                     &mut cpu.cpu,
-                    &vm.mem,
+                    vm.memory(),
                     CpuMode::Long64,
                     vm.consistency,
                 )
             },
             StepResult::Exit(Exit::Hlt)
         ));
-        assert!(vm.mem.has_dirty_code());
+        assert!(vm.memory().has_dirty_code());
         cpu.set_reg(Reg::Rip, 0x4000);
         run_to_hlt(&vm, &mut cpu);
         assert_eq!(cpu.reg(Reg::Rax), 2, "early={early}");
@@ -1683,7 +1756,7 @@ fn faulting_split_store_invalidates_code_every_tier() {
                         };
                         let mut vm = alias_vm(backend);
                         vm.set_precise_split_stores(precise);
-                        vm.mem.set_host_fault_recovery(true);
+                        vm.set_host_fault_recovery(true);
                         if tier >= 3 {
                             vm.set_tier_up_after(Some(1));
                         }
@@ -1691,7 +1764,9 @@ fn faulting_split_store_invalidates_code_every_tier() {
                             vm.set_tier_up_background(true);
                         }
                         if alias {
-                            vm.mem.declare_code_alias(0x4000, 0x18000, 0x4000).unwrap();
+                            vm.memory()
+                                .declare_code_alias(0x4000, 0x18000, 0x4000)
+                                .unwrap();
                         }
                         let target = if alias { 0x7ff0 } else { 0x1bff0 };
                         vm.write_bytes(target, &[0xb8, 1, 0, 0, 0, 0xf4]).unwrap();
@@ -1727,10 +1802,10 @@ fn faulting_split_store_invalidates_code_every_tier() {
                             run_to_hlt(&vm, &mut cpu);
                         }
                         if tier >= 4 {
-                            assert!(vm.cache.tier_bg_published() > 0);
+                            assert!(vm.cache_stats().tier_bg_published > 0);
                         }
                         if tier == 2 || tier == 5 {
-                            assert!(vm.cache.regions() > 0);
+                            assert!(vm.cache_stats().regions > 0);
                         }
                         let mut payload = [0u8; 16];
                         payload[..6].copy_from_slice(&[0xb8, 2, 0, 0, 0, 0xf4]);
@@ -1750,7 +1825,7 @@ fn faulting_split_store_invalidates_code_every_tier() {
                             smc_signal::install();
                             assert_eq!(
                                 libc::mprotect(
-                                    vm.mem.host_base().add(0x1c000).cast_mut().cast(),
+                                    vm.memory().host_base().add(0x1c000).cast_mut().cast(),
                                     0x4000,
                                     libc::PROT_NONE
                                 ),
@@ -1810,8 +1885,12 @@ fn byte_precise_code_page(backend: Box<dyn Backend>) {
         cpu.set_reg(Reg::Rdi, TARGET + 0xf00);
         run_to_hlt(&vm, &mut cpu);
     }
-    let before = vm.cache.misses();
-    let epoch = vm.cache.epoch();
+    let before = vm.cache_stats().misses;
+    let epoch = unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .epoch();
     for offset in [6, 0xf00] {
         cpu.set_reg(Reg::Rdi, TARGET + offset);
         for _ in 0..10 {
@@ -1822,32 +1901,43 @@ fn byte_precise_code_page(backend: Box<dyn Backend>) {
         }
     }
     assert_eq!(
-        vm.cache.misses(),
+        vm.cache_stats().misses,
         before,
         "data writes must not re-lift code"
     );
-    assert_eq!(vm.cache.epoch(), epoch);
-    assert!(vm.mem.is_code_page(TARGET >> 12));
+    assert_eq!(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .epoch(),
+        epoch
+    );
+    assert!(vm.memory().is_code_page(TARGET >> 12));
     cpu.set_reg(Reg::Rdi, TARGET + 1);
     cpu.set_reg(Reg::Rip, MAIN);
     run_to_hlt(&vm, &mut cpu);
-    assert!(vm
-        .cache
-        .get(BlockKey::new(TARGET, CpuMode::Long64))
-        .is_none());
-    assert!(vm
-        .cache
-        .get(BlockKey::new(TARGET + 0x100, CpuMode::Long64))
-        .is_some());
-    assert!(vm.mem.is_code_page(TARGET >> 12));
-    let before = vm.cache.misses();
+    assert!(unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .get(BlockKey::new(TARGET, CpuMode::Long64))
+    .is_none());
+    assert!(unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .get(BlockKey::new(TARGET + 0x100, CpuMode::Long64))
+    .is_some());
+    assert!(vm.memory().is_code_page(TARGET >> 12));
+    let before = vm.cache_stats().misses;
     cpu.set_reg(Reg::Rip, TARGET + 0x100);
     run_to_hlt(&vm, &mut cpu);
-    assert_eq!(vm.cache.misses(), before);
+    assert_eq!(vm.cache_stats().misses, before);
     cpu.set_reg(Reg::Rip, TARGET);
     run_to_hlt(&vm, &mut cpu);
     assert_eq!(cpu.reg(Reg::Rax), 2);
-    assert_eq!(vm.cache.misses(), before + 1);
+    assert_eq!(vm.cache_stats().misses, before + 1);
 }
 both_backends!(
     byte_precise_code_page,
@@ -1895,20 +1985,22 @@ fn concurrent_data_store_and_same_page_publication_preserve_code() {
             assert_eq!(cpu.reg(Reg::Rax), i);
         }
     });
-    assert!(vm.mem.is_code_page(TARGET >> 12));
+    assert!(vm.memory().is_code_page(TARGET >> 12));
     for i in 0..100u64 {
-        assert!(vm
-            .cache
-            .get(BlockKey::new(TARGET + i * 16, CpuMode::Long64))
-            .is_some());
+        assert!(unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .get(BlockKey::new(TARGET + i * 16, CpuMode::Long64))
+        .is_some());
     }
-    let before = vm.cache.misses();
+    let before = vm.cache_stats().misses;
     for i in 0..100u64 {
         cpu.set_reg(Reg::Rip, TARGET + i * 16);
         run_to_hlt(&vm, &mut cpu);
         assert_eq!(cpu.reg(Reg::Rax), i);
     }
-    assert_eq!(vm.cache.misses(), before);
+    assert_eq!(vm.cache_stats().misses, before);
 }
 
 #[cfg(unix)]
@@ -1922,7 +2014,9 @@ fn alias_data_offsets_preserve_neighboring_translations() {
             Box::new(InterpreterBackend)
         };
         let vm = alias_vm(backend);
-        vm.mem.declare_code_alias(0x4000, 0x18000, 0x4000).unwrap();
+        vm.memory()
+            .declare_code_alias(0x4000, 0x18000, 0x4000)
+            .unwrap();
         for pc in [0x4000, 0x4100] {
             vm.write_bytes(pc, &[0xb8, 1, 0, 0, 0, 0xf4]).unwrap();
         }
@@ -1932,25 +2026,29 @@ fn alias_data_offsets_preserve_neighboring_translations() {
             cpu.set_reg(Reg::Rip, pc);
             run_to_hlt(&vm, &mut cpu);
         }
-        let before = vm.cache.misses();
+        let before = vm.cache_stats().misses;
         vm.write_bytes(0x18f00, &[42]).unwrap();
         for pc in [MAIN, 0x4000, 0x4100] {
             cpu.set_reg(Reg::Rip, pc);
             run_to_hlt(&vm, &mut cpu);
         }
-        assert_eq!(vm.cache.misses(), before);
+        assert_eq!(vm.cache_stats().misses, before);
         vm.write_bytes(0x18001, &[2]).unwrap();
         cpu.set_reg(Reg::Rip, MAIN);
         run_to_hlt(&vm, &mut cpu);
-        assert!(vm
-            .cache
-            .get(BlockKey::new(0x4000, CpuMode::Long64))
-            .is_none());
-        assert!(vm
-            .cache
-            .get(BlockKey::new(0x4100, CpuMode::Long64))
-            .is_some());
-        assert!(vm.mem.is_code_page(4) && vm.mem.is_code_page(0x18));
+        assert!(unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .get(BlockKey::new(0x4000, CpuMode::Long64))
+        .is_none());
+        assert!(unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .get(BlockKey::new(0x4100, CpuMode::Long64))
+        .is_some());
+        assert!(vm.memory().is_code_page(4) & vm.memory().is_code_page(0x18));
         cpu.set_reg(Reg::Rip, 0x4000);
         run_to_hlt(&vm, &mut cpu);
         assert_eq!(cpu.reg(Reg::Rax), 2);
@@ -1971,15 +2069,19 @@ fn crossing_block_byte_precision(backend: Box<dyn Backend>) {
     vm.write_bytes(0x2fff, &[2, 0]).unwrap();
     cpu.set_reg(Reg::Rip, MAIN);
     run_to_hlt(&vm, &mut cpu);
-    assert!(vm
-        .cache
-        .get(BlockKey::new(0x2ffd, CpuMode::Long64))
-        .is_none());
-    assert!(vm
-        .cache
-        .get(BlockKey::new(0x3100, CpuMode::Long64))
-        .is_some());
-    assert!(vm.mem.is_code_page(3));
+    assert!(unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .get(BlockKey::new(0x2ffd, CpuMode::Long64))
+    .is_none());
+    assert!(unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .get(BlockKey::new(0x3100, CpuMode::Long64))
+    .is_some());
+    assert!(vm.memory().is_code_page(3));
     cpu.set_reg(Reg::Rip, 0x2ffd);
     run_to_hlt(&vm, &mut cpu);
     assert_eq!(cpu.reg(Reg::Rax), 0x201);
@@ -2011,7 +2113,8 @@ impl PausedPublicationBackend {
         }
     }
 }
-impl Backend for PausedPublicationBackend {
+// SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+unsafe impl Backend for PausedPublicationBackend {
     fn code_lifetime(&self) -> Option<std::sync::Arc<x86jit_core::code_lifetime::CodeLifetime>> {
         self.jit.code_lifetime()
     }
@@ -2097,35 +2200,49 @@ fn victim_free_drain_rejects_first_publication(regions: bool) {
         (exit, cpu.reg(Reg::Rax))
     });
     entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    assert!(vm
-        .cache
-        .get(BlockKey::new(entry, CpuMode::Long64))
-        .is_none());
-    assert!(vm
-        .cache
-        .get(BlockKey::new(successor, CpuMode::Long64))
-        .is_none());
-    let epoch = vm.cache.epoch();
+    assert!(unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .get(BlockKey::new(entry, CpuMode::Long64))
+    .is_none());
+    assert!(unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .get(BlockKey::new(successor, CpuMode::Long64))
+    .is_none());
+    let epoch = unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .epoch();
     vm.write_bytes(if regions { successor + 1 } else { entry + 1 }, &[2])
         .unwrap();
     drain.set_reg(Reg::Rip, MAIN);
     run_to_hlt(&vm, &mut drain);
-    assert!(!vm.mem.has_dirty_code());
+    assert!(!vm.memory().has_dirty_code());
     assert_eq!(
-        vm.cache.epoch(),
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .epoch(),
         epoch,
         "surviving code keeps dispatch predictors"
     );
-    assert!(vm
-        .cache
-        .get(BlockKey::new(TARGET, CpuMode::Long64))
-        .is_some());
+    assert!(unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .get(BlockKey::new(TARGET, CpuMode::Long64))
+    .is_some());
     resume_tx.send(()).unwrap();
     let (exit, value) = worker.join().unwrap();
     assert!(matches!(exit, Exit::Hlt), "{exit:?}");
     assert_eq!(value, 2, "stale first publication must be retried");
     if regions {
-        assert!(vm.cache.regions() > 0, "exercise region publication");
+        assert!(vm.cache_stats().regions > 0, "exercise region publication");
     }
 }
 #[test]
@@ -2156,13 +2273,20 @@ fn accumulated_code_writes(backend: Box<dyn Backend>) {
     cpu.set_reg(Reg::Rip, MAIN);
     run_to_hlt(&vm, &mut cpu);
     for pc in &entries[..2] {
-        assert!(vm.cache.get(BlockKey::new(*pc, CpuMode::Long64)).is_none());
+        assert!(unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .get(BlockKey::new(*pc, CpuMode::Long64))
+        .is_none());
     }
-    assert!(vm
-        .cache
-        .get(BlockKey::new(entries[2], CpuMode::Long64))
-        .is_some());
-    assert!(vm.mem.is_code_page(TARGET >> 12));
+    assert!(unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .get(BlockKey::new(entries[2], CpuMode::Long64))
+    .is_some());
+    assert!(vm.memory().is_code_page(TARGET >> 12));
     for (pc, expected) in entries.into_iter().zip([2, 3, 1]) {
         cpu.set_reg(Reg::Rip, pc);
         run_to_hlt(&vm, &mut cpu);
@@ -2193,7 +2317,7 @@ fn compiled_writer_races_first_source_tag() {
     for page in 0..PAGES {
         let target = 0x2_0000 + page * 0x1000;
         vm.write_bytes(target, &[0xb8, 1, 0, 0, 0, 0xf4]).unwrap();
-        assert!(!vm.mem.is_code_page(target >> 12));
+        assert!(!vm.memory().is_code_page(target >> 12));
         writer.set_reg(Reg::Rdi, target + 1);
         writer.set_reg(Reg::Rip, MAIN);
         std::thread::scope(|scope| {

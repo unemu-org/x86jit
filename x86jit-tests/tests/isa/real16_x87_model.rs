@@ -127,8 +127,8 @@ fn em_vectors_all_esc_groups_without_retiring_or_modifying_the_fpu() {
             assert_eq!(result.steps(), 1); // Only the handler's HLT retired.
             assert_eq!(cpu.reg(Reg::Rip), 0x701);
             assert_eq!(cpu.reg(Reg::Cs), 0);
-            assert_eq!(vm.mem.read(0x7fa, 2).unwrap(), 0); // Faulting IP.
-            assert_eq!(vm.mem.read(0x7fc, 2).unwrap(), 0x100);
+            assert_eq!(vm.memory().read(0x7fa, 2).unwrap(), 0); // Faulting IP.
+            assert_eq!(vm.memory().read(0x7fc, 2).unwrap(), 0x100);
             assert_eq!(image(&cpu.cpu), before);
         }
     }
@@ -461,8 +461,8 @@ fn em_precedes_ud_for_reserved_esc_encodings_on_every_dispatch_path() {
                     }
                 }
                 assert_eq!(cpu.reg(Reg::Rip), if path == 2 { 0x700 } else { 0x701 });
-                assert_eq!(vm.mem.read(0x7fa, 2).unwrap(), 0);
-                assert_eq!(vm.mem.read(0x7fc, 2).unwrap(), 0x100);
+                assert_eq!(vm.memory().read(0x7fa, 2).unwrap(), 0);
+                assert_eq!(vm.memory().read(0x7fc, 2).unwrap(), 0x100);
                 assert_eq!(image(&cpu.cpu), before);
             }
         }
@@ -540,7 +540,7 @@ fn ss_wide_operand_keeps_the_scalar_real16_gp_policy() {
             let before = image(&cpu.cpu);
             assert!(matches!(cpu.run(&vm, Some(10)), Exit::Hlt));
             assert_eq!(cpu.reg(Reg::Rip), 0xd01);
-            assert_eq!(vm.mem.read(0x27fa, 2).unwrap(), 0);
+            assert_eq!(vm.memory().read(0x27fa, 2).unwrap(), 0);
             assert_eq!(image(&cpu.cpu), before);
         }
     }
@@ -564,7 +564,7 @@ fn present_wait_ignores_em_but_still_reports_pending_x87_exceptions() {
         if pending {
             assert!(matches!(exit, Exit::Hlt), "{exit:?}");
             assert_eq!(cpu.reg(Reg::Rip), 0xe01);
-            assert_eq!(vm.mem.read(0x7fa, 2).unwrap(), 0);
+            assert_eq!(vm.memory().read(0x7fa, 2).unwrap(), 0);
         } else {
             assert!(matches!(exit, Exit::Hlt));
             assert_eq!(cpu.reg(Reg::Rip), 2);

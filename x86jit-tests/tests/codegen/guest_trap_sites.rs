@@ -14,7 +14,9 @@ struct CompiledBackend {
     region: bool,
 }
 
-impl Backend for CompiledBackend {
+// SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+
+unsafe impl Backend for CompiledBackend {
     fn code_lifetime(&self) -> Option<std::sync::Arc<x86jit_core::code_lifetime::CodeLifetime>> {
         self.jit.code_lifetime()
     }
@@ -47,7 +49,7 @@ impl Backend for CompiledBackend {
         // on hosts where the selected instruction tolerates a misaligned address.
         assert!(
             (0..4096).any(
-                |off| x86jit_core::codemap::lookup_trap(entry.0 as usize + off)
+                |off| x86jit_core::codemap::lookup_trap(entry.address() as usize + off)
                     .is_some_and(|s| s.host_offset as usize == off)
             ),
             "guest access needs a trap site"
@@ -280,7 +282,7 @@ fn descriptor_overflow_case(shape: usize) {
             vm.write_bytes(DATA, &program.mem_init[1].bytes).unwrap();
             let snapshot = budget_snapshot(&vm, budget);
             let mut data = vec![0; 8192];
-            vm.mem.read_bytes(DATA, &mut data).unwrap();
+            vm.read_bytes(DATA, &mut data).unwrap();
             (snapshot, data)
         };
         let mut expected = snapshot(Box::new(InterpreterBackend));
@@ -327,7 +329,9 @@ struct RegionOverflowBackend {
     regions: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
-impl Backend for RegionOverflowBackend {
+// SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+
+unsafe impl Backend for RegionOverflowBackend {
     fn code_lifetime(&self) -> Option<std::sync::Arc<x86jit_core::code_lifetime::CodeLifetime>> {
         self.jit.code_lifetime()
     }
@@ -469,7 +473,7 @@ fn budget_snapshot(vm: &x86jit_core::Vm, budget: u64) -> (String, CpuSnapshot, u
             ymm_hi: std::array::from_fn(|i| cpu.ymm_hi(i)),
             ..Default::default()
         },
-        vm.mem.read(DATA, 8).unwrap(),
+        vm.memory().read(DATA, 8).unwrap(),
         executed,
         retired,
     )
@@ -532,7 +536,7 @@ fn descriptor_capped_region_records_region() {
         &code,
     );
     budget_snapshot(&vm, 1);
-    assert_eq!(vm.cache.regions(), 1);
+    assert_eq!(vm.cache_stats().regions, 1);
 }
 
 #[test]
@@ -554,9 +558,9 @@ fn descriptor_background_capped_region_records_region() {
         budget_snapshot(&vm, 1);
         handle.wait_idle();
         budget_snapshot(&vm, 1);
-        assert_eq!(vm.cache.tier_bg_published(), 1);
+        assert_eq!(vm.cache_stats().tier_bg_published, 1);
         assert_eq!(
-            vm.cache.regions(),
+            vm.cache_stats().regions,
             1,
             "background publication retains the capped region"
         );
@@ -598,7 +602,7 @@ fn descriptor_boundary_smc_and_finite_budget_parity() {
     for budget in 1..=3 {
         let vm = budget_vm(Box::new(InterpreterBackend), &code);
         let mut expected = budget_snapshot(&vm, budget);
-        assert_eq!(vm.mem.read(u64::from(patch), 1).unwrap(), 9);
+        assert_eq!(vm.memory().read(u64::from(patch), 1).unwrap(), 9);
         if budget == 1 {
             assert_eq!(expected.1.rip, suffix);
             assert_eq!(expected.3, 249);
@@ -615,7 +619,7 @@ fn descriptor_boundary_smc_and_finite_budget_parity() {
                 expected,
                 "budget={budget}, {opt:?}"
             );
-            assert_eq!(vm.mem.read(u64::from(patch), 1).unwrap(), 9);
+            assert_eq!(vm.memory().read(u64::from(patch), 1).unwrap(), 9);
         }
     }
 }

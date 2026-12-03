@@ -27,7 +27,7 @@ fn vm(bytes: &[u8]) -> Vm {
 #[test]
 fn embedder_flag_elision_is_an_explicit_lift_option() {
     let vm = vm(&[0x83, 0xc0, 1, 0x83, 0xc0, 2, 0xf4]);
-    let ir = lift_block(&vm.mem, FetchAddr::flat(0x1000), CpuMode::Long64).unwrap();
+    let ir = lift_block(vm.memory(), FetchAddr::flat(0x1000), CpuMode::Long64).unwrap();
     let original = format!("{:?}", ir.ops);
     let mut disabled = ir.ops.clone();
     let mut enabled = ir.ops.clone();

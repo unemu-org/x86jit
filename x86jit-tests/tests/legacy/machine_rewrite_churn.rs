@@ -23,7 +23,11 @@ fn machine(
 ) -> (Vm, Vcpu) {
     let (vm, cpu) = first_generation_machine(backend, model, code, subject, setup, seed);
     for page in 0..128 {
-        vm.cache.remember_machine_rewrite_for_test(page * 4096);
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .remember_machine_rewrite_for_test(page * 4096);
     }
     (vm, cpu)
 }
@@ -975,15 +979,18 @@ fn suspect_capacity_and_teardown_account_for_real_code() {
         assert!(before.backend.code_bytes_live > 0);
         match release {
             "flush" => {
-                vm.cache.invalidate_overlapping(0, u64::MAX, || {});
+                unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .invalidate_overlapping(0, u64::MAX, || {});
             }
             "unmap" => {
                 vm.unmap(0xb000, (super::machine_j1_lockstep::SIZE - 0xb000) as usize)
                     .unwrap();
             }
             "reset" => {
-                vm.backend.shutdown().unwrap();
-                vm.backend = Box::new(JitBackend::new());
+                vm.set_backend(Box::new(JitBackend::new()));
                 cpu.cpu.rip = 0x6000;
                 cpu.run_steps(&vm, 16, StepOptions::default()).unwrap();
             }
@@ -1000,7 +1007,11 @@ fn suspect_capacity_and_teardown_account_for_real_code() {
             "{release}: {after:?}"
         );
         assert!(after.backend.code_bytes_live < before.backend.code_bytes_live);
-        vm.cache.invalidate_overlapping(0, u64::MAX, || {});
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .invalidate_overlapping(0, u64::MAX, || {});
         assert_eq!(vm.memory_stats().backend.code_bytes_live, 0);
     }
 }
@@ -1080,7 +1091,7 @@ fn code_tag_survives(release: &str) {
             }
             _ => unreachable!(),
         }
-        let tagged = vm.mem.is_code_page(1);
+        let tagged = vm.memory().is_code_page(1);
         vm.write_bytes(0x1001, &2u32.to_le_bytes()).unwrap();
         reference.write_bytes(0x1001, &2u32.to_le_bytes()).unwrap();
         cpu.cpu.rip = 0x1000;
@@ -1322,7 +1333,11 @@ fn first_time_paged_lifts_skip_images_until_a_compiled_rewrite() {
         hot.units[0], hot.suspected, hot.revalidated
     );
     cpu.disable_churn_census_for_test();
-    vm.cache.invalidate_overlapping(0, u64::MAX, || {});
+    unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .invalidate_overlapping(0, u64::MAX, || {});
     assert_eq!(vm.memory_stats().cache.compiled_entries, 0);
     assert_eq!(vm.memory_stats().backend.code_bytes_live, 0);
 }
@@ -1382,13 +1397,24 @@ fn a_demoted_proof_probes_for_a_unit_only_once() {
         cpu.cpu.rip = 0x1000;
         cpu.run_steps(&vm, 2, StepOptions::default()).unwrap();
     }
-    let before = vm.cache.machine_revalidation_lookups_for_test();
+    let before = unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .machine_revalidation_lookups_for_test();
     assert!(before > 0, "the census must observe the initial probes");
     for _ in 0..1000 {
         cpu.cpu.rip = 0x1000;
         cpu.run_steps(&vm, 2, StepOptions::default()).unwrap();
     }
-    assert_eq!(vm.cache.machine_revalidation_lookups_for_test(), before);
+    assert_eq!(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .machine_revalidation_lookups_for_test(),
+        before
+    );
 }
 
 #[test]
@@ -1410,9 +1436,20 @@ fn a_partial_turn_can_publish_a_second_entry_key() {
     assert_eq!(cpu.cpu.rip, 0x1005);
     cpu.cpu.rip = 0x1000;
     cpu.run_steps(&vm, 2, StepOptions::default()).unwrap();
-    assert_eq!(vm.cache.assert_machine_publications_for_test(), (2, 0));
+    assert_eq!(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .assert_machine_publications_for_test(),
+        (2, 0)
+    );
     assert_eq!(vm.memory_stats().cache.compiled_entries, 2);
-    vm.cache.invalidate_overlapping(0, u64::MAX, || {});
+    unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .invalidate_overlapping(0, u64::MAX, || {});
     assert_eq!(vm.memory_stats().cache.compiled_entries, 0);
     assert_eq!(vm.memory_stats().backend.code_bytes_live, 0);
 }
@@ -1494,12 +1531,20 @@ fn two_vcpus_revalidate_and_retire_with_four_compile_workers() {
                 reference.write_bytes(0x1001, &immediate).unwrap();
                 phases.wait();
                 if round % 7 == 6 {
-                    vm.cache.invalidate_overlapping(0x1000, 0x1007, || {});
+                    unsafe {
+                        // SAFETY: the witness controls publications and invalidation before executing cached code.
+                        vm.test_support_cache()
+                    }
+                    .invalidate_overlapping(0x1000, 0x1007, || {});
                 }
                 rewrite_step(&vm, &mut cpu, &reference, &mut other, 2);
                 // Concurrent invalidation may stop after MOV, creating a
                 // second complete key at the branch. Count states per key.
-                vm.cache.assert_machine_publications_for_test();
+                unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .assert_machine_publications_for_test();
                 if round % 16 == 0 {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
@@ -1530,7 +1575,11 @@ fn two_vcpus_revalidate_and_retire_with_four_compile_workers() {
     drain.cpu = drain_state;
     drain.cpu.rflags_system |= 1 << 16;
     drain.run_steps(&vm, 1, StepOptions::default()).unwrap();
-    vm.cache.invalidate_overlapping(0, u64::MAX, || {});
+    unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .invalidate_overlapping(0, u64::MAX, || {});
     assert_eq!(vm.memory_stats().cache.compiled_entries, 0);
     assert_eq!(vm.memory_stats().backend.code_bytes_live, 0);
 }
@@ -1565,7 +1614,11 @@ fn lift_images_leave_with_proof_turnover_and_flush() {
                     cpu.cpu.rip = 0x6000 + block * 16;
                     cpu.run_steps(&vm, 2, StepOptions::default()).unwrap();
                 }
-                let live = vm.cache.live_machine_images_for_test();
+                let live = unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .live_machine_images_for_test();
                 assert!(live > 0);
                 if paged {
                     assert!(
@@ -1574,21 +1627,47 @@ fn lift_images_leave_with_proof_turnover_and_flush() {
                     );
                 }
                 assert_eq!(cpu.churn_census_for_test().unwrap().units[0], 0);
-                vm.cache.invalidate_overlapping(0, u64::MAX, || {});
+                unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .invalidate_overlapping(0, u64::MAX, || {});
                 assert_eq!(
-                    vm.cache.live_machine_images_for_test(),
+                    unsafe {
+                        // SAFETY: the witness controls publications and invalidation before executing cached code.
+                        vm.test_support_cache()
+                    }
+                    .live_machine_images_for_test(),
                     live,
                     "a flush leaves private IR alive until its map reconciles"
                 );
                 // Flush also clears rewrite history. Isolate a fresh owned
                 // image after the previous private proof images have left.
-                vm.cache.remember_machine_rewrite_for_test(0x1000);
+                unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .remember_machine_rewrite_for_test(0x1000);
                 cpu.cpu.rip = 0x1000;
                 cpu.run_steps(&vm, 2, StepOptions::default()).unwrap();
-                assert_eq!(vm.cache.live_machine_images_for_test(), 1);
+                assert_eq!(
+                    unsafe {
+                        // SAFETY: the witness controls publications and invalidation before executing cached code.
+                        vm.test_support_cache()
+                    }
+                    .live_machine_images_for_test(),
+                    1
+                );
                 cpu.disable_churn_census_for_test();
                 drop(cpu);
-                assert_eq!(vm.cache.live_machine_images_for_test(), 0);
+                assert_eq!(
+                    unsafe {
+                        // SAFETY: the witness controls publications and invalidation before executing cached code.
+                        vm.test_support_cache()
+                    }
+                    .live_machine_images_for_test(),
+                    0
+                );
             }
             let (vm, mut cpu) = external_pair(
                 Subject::Mode(MachineJitMode::Forced),
@@ -1598,15 +1677,37 @@ fn lift_images_leave_with_proof_turnover_and_flush() {
             );
             cpu.enable_churn_census_for_test();
             cpu.run_steps(&vm, 3, StepOptions::default()).unwrap();
-            assert_eq!(vm.cache.live_machine_images_for_test(), 1);
-            vm.cache.invalidate_overlapping(0, u64::MAX, || {});
             assert_eq!(
-                vm.cache.live_machine_images_for_test(),
+                unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .live_machine_images_for_test(),
+                1
+            );
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .invalidate_overlapping(0, u64::MAX, || {});
+            assert_eq!(
+                unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .live_machine_images_for_test(),
                 1,
                 "the Direct memo owns both the IR and its image after a flush"
             );
             cpu.reset_execution_state(x86jit_core::ResetOptions::default());
-            assert_eq!(vm.cache.live_machine_images_for_test(), 0);
+            assert_eq!(
+                unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .live_machine_images_for_test(),
+                0
+            );
             cpu.disable_churn_census_for_test();
         };
         if let Some(identity) = identity {
@@ -1637,7 +1738,14 @@ fn a_precompilation_lift_is_replaced_by_an_exact_compiling_lift() {
             real,
         );
         cpu.run_steps(&vm, 3, StepOptions::default()).unwrap();
-        assert_eq!(vm.cache.live_machine_images_for_test(), 0);
+        assert_eq!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .live_machine_images_for_test(),
+            0
+        );
         vm.set_machine_jit_for_test(MachineJitMode::Forced);
         cpu.enable_churn_census_for_test();
         cpu.run_steps(&vm, 3, StepOptions::default()).unwrap();
@@ -1670,7 +1778,14 @@ fn unpublished_lifts_never_request_machine_units() {
         let census = cpu.churn_census_for_test().unwrap();
         assert_eq!(census.units[0], 0);
         assert_eq!(cpu.machine_jit_counters_for_test().entries, 0);
-        assert_eq!(vm.cache.live_machine_images_for_test(), 0);
+        assert_eq!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .live_machine_images_for_test(),
+            0
+        );
         assert!(vm.memory_stats().source_barrier_failures > 0);
     }
 }
@@ -2021,7 +2136,7 @@ mod burst_shape {
         // 256-word table, the 650 data stores and the dword before the entry
         // queue no notice (`CodeCover`).
         assert_eq!(census.stores.iter().sum::<u64>(), FRAMES as u64 * 156);
-        assert!(vm.mem.filtered_code_stores_for_test() >= FRAMES as u64 * 907);
+        assert!(vm.memory().filtered_code_stores_for_test() >= FRAMES as u64 * 907);
         assert!(census.pages.get(&0x10).is_some_and(|p| p.published >= 6));
         assert_eq!(census.suspected, 18);
         assert_eq!(census.revalidated, 12);

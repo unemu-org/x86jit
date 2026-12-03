@@ -49,7 +49,10 @@ fn clearing_abandoned_unaliased_code_tags_allocates_nothing() {
     cache.end_tier_up(key);
     assert!(mem.is_code_page(3));
     ALLOCATIONS.with(|count| count.set(Some(0)));
-    let victims = cache.invalidate_overlapping(0x3000, 0x3001, || mem.clear_code_page(3));
+    let victims = cache.invalidate_overlapping(0x3000, 0x3001, || unsafe {
+        // SAFETY: this bookkeeping witness has no runnable stale translation; invalidation precedes resumed execution.
+        mem.test_support_clear_code_page(3)
+    });
     let allocations = ALLOCATIONS.with(|count| count.replace(None).unwrap());
     assert!(victims.is_empty());
     assert!(!mem.is_code_page(3));
@@ -86,13 +89,13 @@ fn steady_real16_alias_smc_windows_allocate_nothing() {
             }
         };
         run(&mut cpu, 64);
-        let misses = vm.cache.misses();
+        let misses = vm.cache_stats().misses;
         ALLOCATIONS.with(|count| count.set(Some(0)));
         run(&mut cpu, 256);
         let allocations = ALLOCATIONS.with(|count| count.replace(None).unwrap());
         // Each iteration relifts the block at 0x7c00 and the one at the patch.
         assert!(
-            vm.cache.misses() >= misses + 2 * 256,
+            vm.cache_stats().misses >= misses + 2 * 256,
             "every window relifts"
         );
         assert_eq!(allocations, 0, "code {code:02x?}, {slice} steps per call");

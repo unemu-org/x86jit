@@ -28,7 +28,7 @@ fn assert_exhausted(cpu: &mut Vcpu, vm: &Vm, addr: u64) {
         matches!(cpu.run(vm, Some(100)), Exit::CodeSpaceExhausted { addr: at, .. } if at == addr)
     );
     assert_eq!(cpu.reg(Reg::Rip), addr);
-    assert!(vm.backend.code_space_exhausted());
+    assert!(vm.backend().code_space_exhausted());
 }
 
 fn assert_hlt(cpu: &mut Vcpu, vm: &Vm, result: u64) {
@@ -60,11 +60,19 @@ fn eager_exhaustion_preserves_state_and_falls_back_after_compiled_edge() {
         "failed compilation executes no guest code"
     );
     assert!(matches!(
-        vm.cache.get(BlockKey::new(ENTRY, CpuMode::Long64)),
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .get(BlockKey::new(ENTRY, CpuMode::Long64)),
         Some(CachedBlock::Compiled { .. })
     ));
     assert!(matches!(
-        vm.cache.get(BlockKey::new(TARGET, CpuMode::Long64)),
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .get(BlockKey::new(TARGET, CpuMode::Long64)),
         Some(CachedBlock::Interpreted(_))
     ));
     assert_hlt(&mut cpu, &vm, 42);
@@ -107,7 +115,7 @@ fn zero_compile_limit_matches_interpreter_after_resume() {
         assert_hlt(&mut cpu, &vm, 42);
         cpu.set_reg(Reg::Rip, ENTRY);
         assert_hlt(&mut cpu, &vm, 42);
-        assert_eq!(vm.backend.code_space_exhausted(), use_jit);
+        assert_eq!(vm.backend().code_space_exhausted(), use_jit);
     }
 }
 
@@ -148,13 +156,21 @@ fn background_exhaustion_notifies_and_drains_without_retry() {
     cpu.set_reg(Reg::Rip, ENTRY);
     assert_exhausted(&mut cpu, &vm, ENTRY);
     assert_hlt(&mut cpu, &vm, 42);
-    assert_eq!(vm.cache.tier_bg_published(), 0);
+    assert_eq!(vm.cache_stats().tier_bg_published, 0);
     let key = BlockKey::new(ENTRY, CpuMode::Long64);
     assert!(
-        vm.cache.try_begin_tier_up(key),
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .try_begin_tier_up(key),
         "failed completion cleared its in-flight marker"
     );
-    vm.cache.end_tier_up(key);
+    unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .end_tier_up(key);
     for _ in 0..3 {
         cpu.set_reg(Reg::Rip, ENTRY);
         assert_hlt(&mut cpu, &vm, 42);
@@ -181,9 +197,9 @@ fn region_exhaustion_interprets_entry_then_remaining_blocks() {
     a.hlt().unwrap();
     vm.write_bytes(ENTRY, &a.assemble(ENTRY).unwrap()).unwrap();
     let region = x86jit_core::lift::lift_region(
-        &vm.mem,
+        vm.memory(),
         ENTRY,
-        vm.backend.region_caps().unwrap(),
+        vm.backend().region_caps().unwrap(),
         CpuMode::Long64,
     )
     .unwrap();
@@ -195,9 +211,13 @@ fn region_exhaustion_interprets_entry_then_remaining_blocks() {
     cpu.set_reg(Reg::Rip, ENTRY);
     assert_exhausted(&mut cpu, &vm, ENTRY);
     assert_hlt(&mut cpu, &vm, 28);
-    assert_eq!(vm.cache.regions(), 0);
+    assert_eq!(vm.cache_stats().regions, 0);
     assert!(matches!(
-        vm.cache.get(BlockKey::new(ENTRY, CpuMode::Long64)),
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .get(BlockKey::new(ENTRY, CpuMode::Long64)),
         Some(CachedBlock::Interpreted(_))
     ));
 }

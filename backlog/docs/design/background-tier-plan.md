@@ -87,7 +87,9 @@ The `TranslationCache` stays a private field of `Vm` — no `Arc` restructure,
 no backend→cache handle, no self-referential `Vm`. Completions queue up inside
 the backend; **any vcpu drains them at the top of `resolve`** (gated on the
 background flag) and publishes each via the existing
-`upgrade(pc, block, span, epoch)`:
+`upgrade(pc, block, span, epoch)`. The snippets below run inside the VM implementation,
+where private backend and cache fields are accessible; embedders use the sealed VM
+API ([migration](../sealed-vm-api-migration.md)):
 
 ```rust
 // top of resolve (vm.rs:673), before the lookup loop:

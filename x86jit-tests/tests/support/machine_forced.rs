@@ -39,7 +39,9 @@ struct MachineOnly {
     compiled: AtomicU64,
 }
 
-impl Backend for MachineOnly {
+// SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+
+unsafe impl Backend for MachineOnly {
     fn materialize(
         &self,
         ir: &IrBlock,

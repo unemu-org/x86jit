@@ -1279,8 +1279,8 @@ fn host_request_mid_rep_attempt() -> bool {
     cpu.set_reg(Reg::Rdi, 0);
     cpu.set_reg(Reg::Rcx, count);
     cpu.set_reg(Reg::Rax, 0x6a);
-    vm.mem.watch_range(0x10000, count);
-    assert!(vm.mem.take_dirty_ranges().is_empty());
+    vm.watch_range(0x10000, count);
+    assert!(vm.take_dirty_ranges().is_empty());
     let request = cpu.exit_request();
     let ready = Barrier::new(2);
     let finished = AtomicBool::new(false);
@@ -1289,7 +1289,7 @@ fn host_request_mid_rep_attempt() -> bool {
             ready.wait();
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                if !vm.mem.take_dirty_ranges().is_empty() {
+                if !vm.take_dirty_ranges().is_empty() {
                     request.request_exit();
                     return;
                 }
@@ -1549,7 +1549,7 @@ fn stepped_walk_specializations_keep_identical_budget_behavior() {
                 vm.set_cpu_mode(CpuMode::Real16);
                 vm.map(0, 0x4000, Prot::RWX, RegionKind::Ram).unwrap();
                 vm.write_bytes(0x1000, &[0x40, 0xf3, 0xaa, 0xf4]).unwrap();
-                vm.mem.set_host_fault_recovery(routed);
+                vm.set_host_fault_recovery(routed);
                 let mut cpu = vm.new_vcpu_with_mxcsr(mxcsr);
                 cpu.set_reg(Reg::Cs, 0x100);
                 cpu.set_reg(Reg::Rdi, 0x2000);
@@ -1969,7 +1969,7 @@ fn ready_stop_specializations_and_mode_scope() {
                 vm.map(0, 0x4000, Prot::RWX, RegionKind::Ram).unwrap();
                 vm.write_bytes(0x1000, &[0xfb, 0xf3, 0xaa, 0x40, 0xf4])
                     .unwrap();
-                vm.mem.set_host_fault_recovery(routed);
+                vm.set_host_fault_recovery(routed);
                 let mut cpu = vm.new_vcpu_with_mxcsr(mxcsr);
                 cpu.set_reg(Reg::Cs, 0x100);
                 cpu.set_reg(Reg::Rdi, 0x2000);

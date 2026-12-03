@@ -55,7 +55,8 @@ mod fetch {
     const GATED: u64 = 0xffef_0000;
 
     struct NoBackend;
-    impl Backend for NoBackend {
+    // SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+    unsafe impl Backend for NoBackend {
         fn materialize(
             &self,
             _: &IrBlock,
@@ -91,9 +92,11 @@ mod fetch {
                 protect: None,
             }
         };
-        let mut vm =
+        let mut vm = unsafe {
+            // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
             Vm::with_backend_host_ram(VmConfig::reserved(len as u64), Box::new(NoBackend), ram)
-                .unwrap();
+        }
+        .unwrap();
         vm.set_cpu_model(CpuModel::I80386);
         // Only 192 KiB of mapped guest RAM: IVT/stack, low firmware and high copy.
         for addr in [0, 0xf0000, HIGH] {

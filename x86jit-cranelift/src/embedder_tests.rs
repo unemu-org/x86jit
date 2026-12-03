@@ -172,7 +172,7 @@ fn embedder_observer_sees_blocks_and_background_regions() {
     handle.wait_idle();
     let observed = observed.lock().unwrap();
     assert_eq!(observed.len(), 2);
-    assert_eq!(observed[0].0.host_start, entry.0 as usize);
+    assert_eq!(observed[0].0.host_start, entry.address() as usize);
     assert_eq!(observed[0].0.kind, CompiledCodeKind::Block);
     assert_eq!(observed[0].1, std::thread::current().id());
     assert_eq!(observed[1].0.kind, CompiledCodeKind::Region);
@@ -281,7 +281,7 @@ fn embedder_legacy_jit_environment_requires_api_opt_in() {
         .compile(&ir, MemConsistency::Fast, None, 0, 0, false)
         .unwrap();
     let map = std::fs::read_to_string(&path).unwrap();
-    assert!(map.starts_with(&format!("{:x} ", entry.0 as usize)));
+    assert!(map.starts_with(&format!("{:x} ", entry.address() as usize)));
     assert!(map.ends_with(" jit_0x1000\n"));
     drop(jit);
     std::fs::remove_file(path).unwrap();
@@ -488,10 +488,10 @@ fn review_legacy_perfmap_multiple_backends_preserve_ranges() {
     assert!(map.starts_with("1 1 retained\n"));
     assert!(map
         .lines()
-        .any(|line| line.starts_with(&format!("{:x} ", first.0 as usize))));
+        .any(|line| line.starts_with(&format!("{:x} ", first.address() as usize))));
     assert!(map
         .lines()
-        .any(|line| line.starts_with(&format!("{:x} ", second.0 as usize))));
+        .any(|line| line.starts_with(&format!("{:x} ", second.address() as usize))));
 }
 
 #[test]
@@ -1023,9 +1023,21 @@ fn split_store_policy_flushes_vcpu_predictions_and_forks() {
         let mut precise_size = None;
         for precise in [false, true, false] {
             vm.set_precise_split_stores(precise);
-            let epoch = vm.cache.epoch();
+            let epoch = unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .epoch();
             vm.set_precise_split_stores(precise);
-            assert_eq!(vm.cache.epoch(), epoch, "same policy retains translations");
+            assert_eq!(
+                unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .epoch(),
+                epoch,
+                "same policy retains translations"
+            );
             published.lock().unwrap().clear();
             for cpu in &mut cpus {
                 cpu.set_reg(Reg::Rip, 0x1000);
@@ -1133,8 +1145,8 @@ fn split_store_policy_rejects_pending_background_translations() {
             cpu.set_reg(Reg::Rip, 0x1000);
             cpu.set_reg(Reg::Rcx, 2);
             assert!(matches!(cpu.run(&vm, Some(20)), Exit::Hlt));
-            assert_eq!(vm.cache.tier_bg_published(), 0);
-            assert!(vm.cache.tier_bg_rejected() > 0);
+            assert_eq!(vm.cache_stats().tier_bg_published, 0);
+            assert!(vm.cache_stats().tier_bg_rejected > 0);
         }
     }
 }

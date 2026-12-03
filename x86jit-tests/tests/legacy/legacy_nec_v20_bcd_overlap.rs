@@ -147,7 +147,11 @@ fn bcd_string_overlap_refusal_is_exact() {
                         r.stop()
                     );
                     for &p in &d {
-                        assert_eq!(vm.mem.read(p as u64, 1).unwrap() as u8, base[p], "{tag}");
+                        assert_eq!(
+                            vm.memory().read(p as u64, 1).unwrap() as u8,
+                            base[p],
+                            "{tag}"
+                        );
                     }
                     refused += 1;
                     if order_shows {
@@ -158,7 +162,11 @@ fn bcd_string_overlap_refusal_is_exact() {
                     // Executed: the order must not show, and the engine matches it.
                     assert!(!order_shows, "{tag}: executed but order-dependent");
                     for &p in &d {
-                        assert_eq!(vm.mem.read(p as u64, 1).unwrap() as u8, serial[p], "{tag}");
+                        assert_eq!(
+                            vm.memory().read(p as u64, 1).unwrap() as u8,
+                            serial[p],
+                            "{tag}"
+                        );
                     }
                     assert_eq!((cpu.cpu.flags.zf, cpu.cpu.flags.cf), fs, "{tag}");
                     ran += 1;

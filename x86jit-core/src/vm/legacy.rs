@@ -4791,7 +4791,11 @@ impl Vcpu {
         initial_context: Option<(MachineContext, Option<u64>)>,
         devices: &mut super::device::Run<'_>,
     ) -> DispatchResult {
-        if KIND != APPLICATION_DISPATCH {
+        if KIND == super::DIRECT20_DISPATCH {
+            // This entry only admits the I8086-generation models; their mask
+            // is constant, so keep the general model lookup off run entry.
+            self.cpu.machine_flags_mask = crate::CpuModel::I8086.machine_flags_mask();
+        } else if KIND != APPLICATION_DISPATCH {
             self.cpu.machine_flags_mask =
                 vm.cpu_model.map_or(0, crate::CpuModel::machine_flags_mask);
         }
@@ -4804,6 +4808,7 @@ impl Vcpu {
                 self.execution_participant = lifetime.participant();
                 self.fast_epoch = lifetime.epoch();
                 self.fast_lifetime = lifetime;
+                self.code_space_reported = false;
             }
             Some(self.execution_participant.for_dispatch())
         } else {
@@ -6123,7 +6128,7 @@ impl Vcpu {
                         ),
                     });
                 }
-                if let Some(exit) = self.code_space_exit(vm) {
+                if let Some(exit) = self.alias_code_space_exit(vm) {
                     return DispatchResult::Stepped(StepRun {
                         steps,
                         stop: StepStop::Exit(exit),
@@ -6410,11 +6415,8 @@ impl Vcpu {
                 {
                     return DispatchResult::Application(Ok(Exit::Interrupted));
                 }
-                // The sticky flag can be observed before the backend finishes its
-                // broadcast. A late bit must not keep an already-notified vcpu in
-                // the outer loop forever.
-                if self.code_space_reported && dispatch & CODE_SPACE_EXHAUSTED != 0 {
-                    exit_word.fetch_and(!CODE_SPACE_EXHAUSTED, Ordering::Acquire);
+                if dispatch & CODE_SPACE_EXHAUSTED != 0 {
+                    self.clear_code_space_notification(vm, exit_word);
                 }
                 if let Some(exit) = self.code_space_exit(vm) {
                     return DispatchResult::Application(Ok(exit));
@@ -6722,7 +6724,10 @@ impl Vcpu {
                                     // ~1M times per frame in a real game, so a shared
                                     // atomic here is a locked RMW on the hottest path.
                                     self.chained = self.chained.saturating_add(1);
-                                    next = CompiledPtr::new(ctx.next_entry as *const u8);
+                                    next = unsafe {
+                                        // SAFETY: the active execution guard pins the backend-produced chain target and its compiled-block ABI.
+                                        CompiledPtr::new(ctx.next_entry as *const u8)
+                                    };
                                 }
                                 RET_LINK => {
                                     // Snapshot BEFORE resolving: the publish
@@ -6928,7 +6933,7 @@ impl Vcpu {
                                 }
                                 RET_SYSCALL => {
                                     let path = crate::codemap::fault_path(
-                                        cur.0 as usize,
+                                        cur.address() as usize,
                                         crate::Knowledge::Known(ctx.next_entry),
                                         false,
                                     );
@@ -6948,7 +6953,7 @@ impl Vcpu {
                                             &self.cpu,
                                             &vm.mem,
                                             self.mode,
-                                            cur.0 as usize,
+                                            cur.address() as usize,
                                         )))
                                 }
                                 RET_EXCEPTION_DETAIL => {
@@ -6956,13 +6961,13 @@ impl Vcpu {
                                         &self.cpu,
                                         &vm.mem,
                                         self.mode,
-                                        cur.0 as usize,
+                                        cur.address() as usize,
                                     );
                                     return DispatchResult::Application(Ok(
                                         crate::fault::qualify_lifted(
                                             exit,
                                             crate::codemap::lookup_fault_info(
-                                                cur.0 as usize,
+                                                cur.address() as usize,
                                                 ctx.next_entry,
                                             )
                                             .as_ref(),
@@ -6978,7 +6983,7 @@ impl Vcpu {
                                         let pc = if code == RET_HOST_FAULT_DETAIL {
                                             ctx.next_entry as usize
                                         } else {
-                                            cur.0 as usize
+                                            cur.address() as usize
                                         };
                                         if let Some(info) =
                                             crate::codemap::lookup_fault_info(pc, self.cpu.rip)

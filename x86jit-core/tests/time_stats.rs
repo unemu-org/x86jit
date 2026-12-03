@@ -255,8 +255,11 @@ fn vcpu_records_sum_across_host_threads() {
     });
     let stats = vm.time_stats();
     assert_eq!(stats.exits.hlt.count, 2);
-    assert_eq!(stats.block_lookups, vm.cache.hits() + vm.cache.misses());
-    assert_eq!(stats.block_misses, vm.cache.misses());
+    assert_eq!(
+        stats.block_lookups,
+        vm.cache_stats().hits + vm.cache_stats().misses
+    );
+    assert_eq!(stats.block_misses, vm.cache_stats().misses);
     assert!(stats.interpreter_ns > 0);
 }
 
@@ -290,8 +293,8 @@ fn fetch_panic(resume: bool, timing: bool, steps: bool) {
     assert_eq!(first.fetch_translate.samples, u64::from(timing));
     assert_eq!(first.fetch_misses, u64::from(timing));
     assert_eq!(first.fetch_hits.calls, 0);
-    assert_eq!(vm.cache.hits(), 0);
-    assert_eq!(vm.cache.misses(), 1);
+    assert_eq!(vm.cache_stats().hits, 0);
+    assert_eq!(vm.cache_stats().misses, 1);
     assert_eq!(first.exits.hlt.count, 0);
     if resume {
         if steps {
@@ -307,7 +310,7 @@ fn fetch_panic(resume: bool, timing: bool, steps: bool) {
     assert_eq!(totals.fetch_misses, if timing { calls } else { 0 });
     assert_eq!(totals.block_lookups, calls);
     assert_eq!(totals.block_misses, calls);
-    assert_eq!(vm.cache.misses(), calls);
+    assert_eq!(vm.cache_stats().misses, calls);
     assert_eq!(totals.exits.hlt.count, u64::from(resume));
 }
 

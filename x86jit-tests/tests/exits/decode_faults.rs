@@ -86,7 +86,10 @@ fn bad_instruction(tier: usize, bad: &[u8], vector: Option<u8>) {
                 }
             }
             if tier == 2 {
-                assert!(vm.cache.regions() > 0, "fixture must compile a region");
+                assert!(
+                    vm.cache_stats().regions > 0,
+                    "fixture must compile a region"
+                );
                 assert_eq!(cpu.reg(Reg::Rdx), 3);
             }
         }
@@ -156,7 +159,7 @@ fn overlength_lift_one_and_step_one() {
         // No byte 16 is mapped: exhausting the length limit still raises #GP.
         let addr = END - 15;
         vm.write_bytes(addr, &[0x66; 15]).unwrap();
-        let block = lift_one(&vm.mem, FetchAddr::flat(addr), mode).unwrap();
+        let block = lift_one(vm.memory(), FetchAddr::flat(addr), mode).unwrap();
         assert!(matches!(
             block.ops.last(),
             Some(x86jit_core::ir::IrOp::Trap {
@@ -169,7 +172,7 @@ fn overlength_lift_one_and_step_one() {
             ..CpuState::default()
         };
         assert!(matches!(
-            step_one(&vm.mem, &mut cpu, mode, &mut vec![], &mut RetireInfo::default()),
+            step_one(vm.memory(), &mut cpu, mode, &mut vec![], &mut RetireInfo::default()),
             StepResult::Exit(Exit::Exception { addr: fault, vector: 13, .. }) if fault == addr
         ));
         assert_eq!(cpu.rip, addr);
@@ -206,7 +209,7 @@ fn valid_instruction_at_length_limit_executes() {
             assert_eq!(cpu.reg(Reg::Rbx), 1);
             assert_eq!(cpu.reg(Reg::Rip), CODE + bytes.len() as u64);
             if tier == 2 {
-                assert!(vm.cache.regions() > 0);
+                assert!(vm.cache_stats().regions > 0);
             }
         }
     }
@@ -264,7 +267,7 @@ fn length_boundary(tier: usize) {
                 assert_eq!(cpu.reg(Reg::Rip), expected_rip);
                 assert_eq!(cpu.reg(Reg::Rbx), 1);
                 if tier == 2 {
-                    assert!(vm.cache.regions() > 0);
+                    assert!(vm.cache_stats().regions > 0);
                 }
             }
         }
@@ -328,7 +331,10 @@ fn fetch_boundary(tier: usize, adjacent: bool) {
             }
             assert_eq!(cpu.reg(Reg::Rbx), n as u64);
             if tier == 2 {
-                assert!(vm.cache.regions() > 0, "fixture must compile a region");
+                assert!(
+                    vm.cache_stats().regions > 0,
+                    "fixture must compile a region"
+                );
             }
         }
     }
@@ -354,11 +360,11 @@ fn lift_prefix_discards_partial_instruction_ops() {
         let mut bytes = prefix(1, false);
         bytes.extend_from_slice(GAPS[1]);
         vm.write_bytes(CODE, &bytes).unwrap();
-        let one = lift_one(&vm.mem, FetchAddr::flat(CODE), mode).unwrap();
-        let block = lift_block(&vm.mem, FetchAddr::flat(CODE), mode).unwrap();
+        let one = lift_one(vm.memory(), FetchAddr::flat(CODE), mode).unwrap();
+        let block = lift_block(vm.memory(), FetchAddr::flat(CODE), mode).unwrap();
         assert_eq!((block.guest_len, block.icount), (2, 1));
         assert_eq!(format!("{:?}", block.ops), format!("{:?}", one.ops));
-        let region = lift_region(&vm.mem, CODE, CAPS, mode).unwrap();
+        let region = lift_region(vm.memory(), CODE, CAPS, mode).unwrap();
         assert_eq!(region.blocks[0].guest_len, 2);
     }
 }
@@ -371,11 +377,11 @@ fn lift_one_and_step_one_classify_decode_failures() {
         vm.write_bytes(CODE + 16, GAPS[0]).unwrap();
         vm.write_bytes(END - 2, &[0xb8, 0x78]).unwrap();
         assert!(matches!(
-            lift_one(&vm.mem, FetchAddr::flat(CODE + 16), mode),
+            lift_one(vm.memory(), FetchAddr::flat(CODE + 16), mode),
             Err(LiftError::Unsupported { .. })
         ));
         assert!(matches!(
-            lift_one(&vm.mem, FetchAddr::flat(END - 2), mode),
+            lift_one(vm.memory(), FetchAddr::flat(END - 2), mode),
             Err(LiftError::DecodeFault { addr: END })
         ));
         for addr in [CODE, CODE + 16, END - 2] {
@@ -384,7 +390,7 @@ fn lift_one_and_step_one_classify_decode_failures() {
                 ..CpuState::default()
             };
             let result = step_one(
-                &vm.mem,
+                vm.memory(),
                 &mut cpu,
                 mode,
                 &mut vec![],

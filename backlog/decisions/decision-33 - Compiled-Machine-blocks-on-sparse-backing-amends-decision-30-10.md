@@ -16,6 +16,11 @@ MEASURED.
 
 # Compiled Machine blocks on sparse backing (amends decision-30 §10)
 
+The later [sealed VM API](../docs/sealed-vm-api-migration.md) makes `vm.mem` private
+outside the core. References below to public backing replacement describe the API
+at this decision's acceptance; replacement witnesses now use unsafe test hooks.
+Embedders map and unmap through `Vm`, and inspect memory through `Vm::memory()`.
+
 ## Context
 
 `Vm::sparse` and `Vm::with_backend_sparse` reserve a guest span with `PROT_NONE` (Windows:

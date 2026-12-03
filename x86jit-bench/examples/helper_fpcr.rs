@@ -88,7 +88,7 @@ fn setup(kind: &str, mxcsr: u32) -> (Vm, x86jit_core::Vcpu, u64, &'static str) {
     vm.write_bytes(0x1000, &a.assemble(0x1000).unwrap())
         .unwrap();
     vm.write_bytes(0x8000, &[0x5a; 16]).unwrap();
-    vm.mem.mark_code(0x18000, 8);
+    vm.memory().mark_code(0x18000, 8);
     let mut cpu = vm.new_vcpu_with_mxcsr(mxcsr);
     cpu.set_reg(Reg::Rax, if kind == "xsave" { 3 } else { 0x1234 });
     if kind == "xsave" {
@@ -144,7 +144,7 @@ fn main() {
                 let i = (round + offset) % 2;
                 let (vm, cpu, steps, helper) = &mut cases[i];
                 let count = || {
-                    vm.backend
+                    vm.backend()
                         .helper_calls()
                         .iter()
                         .find(|(name, _)| name == helper)

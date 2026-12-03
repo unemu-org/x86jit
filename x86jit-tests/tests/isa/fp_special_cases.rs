@@ -659,7 +659,7 @@ fn fp_default_randomized_tiers() {
             }
         }
         assert!(
-            machines[2].cache.regions() > 0,
+            machines[2].cache_stats().regions > 0,
             "{name}: region must execute"
         );
     }

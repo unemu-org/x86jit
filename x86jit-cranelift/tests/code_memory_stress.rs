@@ -55,11 +55,11 @@ impl Lifecycle {
             CodeLifecycleKind::Retire => 1,
             CodeLifecycleKind::Release => 2,
         };
-        let phase = self.phases.entry(event.unit.generation).or_default();
+        let phase = self.phases.entry(event.unit.generation()).or_default();
         assert_eq!(*phase, expected);
         *phase += 1;
         if event.kind == CodeLifecycleKind::Release {
-            self.phases.remove(&event.unit.generation);
+            self.phases.remove(&event.unit.generation());
         }
         assert!(
             self.phases.len() <= 16,
@@ -67,11 +67,11 @@ impl Lifecycle {
         );
         if event.kind == CodeLifecycleKind::Publish {
             self.published += 1;
-            self.reused += usize::from(self.addresses.contains(&event.unit.host_start));
+            self.reused += usize::from(self.addresses.contains(&event.unit.host_start()));
             if self.addresses.len() == 16 {
                 self.addresses.pop_front();
             }
-            self.addresses.push_back(event.unit.host_start);
+            self.addresses.push_back(event.unit.host_start());
         }
     }
 }
@@ -113,7 +113,11 @@ fn campaign(deadline: Instant, anonymous: bool, cycles: u32) {
     }
     cpu.set_reg(Reg::Rip, PC);
     assert!(matches!(cpu.run(&vm, Some(8)), Exit::Hlt));
-    let domain = vm.cache.code_lifetime();
+    let domain = unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .code_lifetime();
     let key = BlockKey::new(PC, CpuMode::Long64);
     let proceed = AtomicBool::new(false);
     let (tx, rx) = mpsc::channel::<Option<(CompiledPtr, u32)>>();
@@ -144,7 +148,7 @@ fn campaign(deadline: Instant, anonymous: bool, cycles: u32) {
                 assert!(domain
                     .retired_units()
                     .iter()
-                    .any(|t| t.unit().host_start == pointer.0 as usize));
+                    .any(|t| t.unit().host_start() == pointer.address() as usize));
                 let mut cpu = CpuState::new();
                 // SAFETY: held pins the admitted allocation through execution
                 // after retirement, including its metadata and provider storage.
@@ -152,7 +156,7 @@ fn campaign(deadline: Instant, anonymous: bool, cycles: u32) {
                     run_compiled(
                         pointer,
                         &mut cpu,
-                        &vm.mem,
+                        vm.memory(),
                         CpuMode::Long64,
                         MemConsistency::Fast,
                     );
@@ -172,17 +176,32 @@ fn campaign(deadline: Instant, anonymous: bool, cycles: u32) {
             cpu.set_reg(Reg::Rip, PC);
             assert!(matches!(cpu.run(vm, Some(8)), Exit::Hlt));
             assert_eq!(cpu.reg(Reg::Rax), u64::from(cycle));
-            let stale = entry(vm.cache.get(key).unwrap());
+            let stale = entry(
+                unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .get(key)
+                .unwrap(),
+            );
             proceed.store(false, Ordering::Release);
             tx.send(Some((stale, cycle))).unwrap();
             acknowledgments
                 .recv_timeout(stress::remaining(deadline))
                 .unwrap();
-            let generation = vm.cache.publication_generation();
-            let ir = lift_block(&vm.mem, FetchAddr::flat(PC), CpuMode::Long64).unwrap();
-            let replacement = vm.backend.materialize(&ir, MemConsistency::Fast, None, 0);
+            let generation = unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .publication_generation();
+            let ir = lift_block(vm.memory(), FetchAddr::flat(PC), CpuMode::Long64).unwrap();
+            let replacement = vm.backend().materialize(&ir, MemConsistency::Fast, None, 0);
             assert!(matches!(replacement, CachedBlock::Compiled { .. }));
-            assert!(vm.cache.upgrade(key, replacement, (PC, 6), generation));
+            assert!(unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .upgrade(key, replacement, (PC, 6), generation));
             assert!(!domain.retired_units().is_empty());
             // The embedder write path queues SMC; the dispatcher drains it before
             // resolving its old fast entry. Its replacement returns fresh bytes.
@@ -208,7 +227,7 @@ fn campaign(deadline: Instant, anonymous: bool, cycles: u32) {
                 let ranges: Vec<_> = domain
                     .live_units()
                     .iter()
-                    .map(|u| (u.host_start, u.host_len))
+                    .map(|u| (u.host_start(), u.host_len()))
                     .collect();
                 let sample = probe::snapshot(&format!("churn-{anonymous}-{cycle}"), &ranges);
                 assert!(
@@ -237,7 +256,11 @@ fn campaign(deadline: Instant, anonymous: bool, cycles: u32) {
             if anonymous {
                 // Immutable anonymous batches cannot recycle individual holes.
                 // Quiesce the last unit so the complete reservation can release.
-                vm.cache.invalidate_overlapping(PC, PC + 6, || {});
+                unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .invalidate_overlapping(PC, PC + 6, || {});
                 stress::until(deadline, || {
                     vm.memory_stats().backend.code_units_retired == 0
                 });
@@ -248,7 +271,11 @@ fn campaign(deadline: Instant, anonymous: bool, cycles: u32) {
         }
         tx.send(None).unwrap();
     });
-    vm.cache.invalidate_overlapping(0, u64::MAX, || {});
+    unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .invalidate_overlapping(0, u64::MAX, || {});
     stress::until(deadline, || {
         vm.memory_stats().backend.code_units_retired == 0
     });
@@ -321,7 +348,7 @@ fn relaxed_republication_at_same_address_is_visible() {
             memory.write_bytes(PC, &program(1)).unwrap();
             let first_ir = lift_block(&memory, FetchAddr::flat(PC), CpuMode::Long64).unwrap();
             let first = jit.materialize(&first_ir, MemConsistency::Fast, None, 0);
-            let address = entry(first.clone()).0 as usize;
+            let address = entry(first.clone()).address() as usize;
             let version = AtomicUsize::new(0);
             let consumed = AtomicUsize::new(0);
             std::thread::scope(|scope| {
@@ -354,7 +381,10 @@ fn relaxed_republication_at_same_address_is_visible() {
                         // matching generated link loads. Entry synchronizes the ISA.
                         unsafe {
                             run_compiled(
-                                CompiledPtr::new(pointer as *const u8),
+                                {
+                                    // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+                                    CompiledPtr::new(pointer as *const u8)
+                                },
                                 &mut cpu,
                                 memory,
                                 CpuMode::Long64,
@@ -373,7 +403,7 @@ fn relaxed_republication_at_same_address_is_visible() {
                     } else {
                         jit.materialize(&ir, MemConsistency::Fast, None, 0)
                     };
-                    assert_eq!(entry(block.clone()).0 as usize, address);
+                    assert_eq!(entry(block.clone()).address() as usize, address);
                     version.store(value, Ordering::Relaxed);
                     stress::until(deadline, || {
                         if consumed.load(Ordering::Acquire) == value {
@@ -475,10 +505,14 @@ fn background_completion_rejection_during_smc() {
             cpu.set_reg(Reg::Rip, PC);
             assert!(matches!(cpu.run(&vm, Some(8)), Exit::Hlt));
             assert_eq!(cpu.reg(Reg::Rax), cycle);
-            let generation = vm.cache.publication_generation();
-            let ir = lift_block(&vm.mem, FetchAddr::flat(PC), CpuMode::Long64).unwrap();
+            let generation = unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .publication_generation();
+            let ir = lift_block(vm.memory(), FetchAddr::flat(PC), CpuMode::Long64).unwrap();
             assert_eq!(
-                vm.backend.tier_up_async(TierUpRequest {
+                vm.backend().tier_up_async(TierUpRequest {
                     machine_config: None,
                     guest: x86jit_core::GuestUnit::block(&ir),
                     pc: PC,
@@ -488,7 +522,11 @@ fn background_completion_rejection_during_smc() {
                     consistency: MemConsistency::Fast,
                     mmio: None,
                     guest_base: 0,
-                    epoch: vm.cache.epoch(),
+                    epoch: unsafe {
+                        // SAFETY: the witness controls publications and invalidation before executing cached code.
+                        vm.test_support_cache()
+                    }
+                    .epoch(),
                     precise_split_stores: false,
                 }),
                 TierUpSubmit::Queued
@@ -496,16 +534,24 @@ fn background_completion_rejection_during_smc() {
             vm.write_bytes(PC, &program(cycle as u32 + 1)).unwrap();
             // Advance the publication generation before admitting the old
             // completion, regardless of how quickly the worker finishes.
-            vm.cache.invalidate_overlapping(PC, PC + 6, || {});
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .invalidate_overlapping(PC, PC + 6, || {});
             let mut finished = Vec::new();
             stress::until(deadline, || {
-                finished.extend(vm.backend.tier_up_finished());
+                finished.extend(vm.backend().tier_up_finished());
                 !finished.is_empty()
             });
             assert_eq!(finished.len(), 1);
             let block = finished.pop().unwrap().block;
             assert!(matches!(block, CachedBlock::Compiled { .. }));
-            assert!(!vm.cache.upgrade(key, block, (PC, 6), generation));
+            assert!(!unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .upgrade(key, block, (PC, 6), generation));
             stress::until(deadline, || {
                 vm.memory_stats().backend.code_units_retired == 0
             });

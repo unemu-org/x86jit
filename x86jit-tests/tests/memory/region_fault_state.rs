@@ -619,18 +619,21 @@ fn memory(code: &[u8], span: usize, guard: u64, page: usize, host: bool) -> Memo
                 0,
             );
             assert_ne!(ptr, libc::MAP_FAILED);
-            Memory::from_host_ram(
-                model,
-                HostRam {
-                    ptr: ptr.cast(),
-                    len: span,
-                    guest_base: 0,
-                    protect: None,
-                    dtor: Box::new(|ptr, len| {
-                        libc::munmap(ptr.cast(), len);
-                    }),
-                },
-            )
+            {
+                // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+                Memory::from_host_ram(
+                    model,
+                    HostRam {
+                        ptr: ptr.cast(),
+                        len: span,
+                        guest_base: 0,
+                        protect: None,
+                        dtor: Box::new(|ptr, len| {
+                            libc::munmap(ptr.cast(), len);
+                        }),
+                    },
+                )
+            }
             .unwrap()
         }
     } else {

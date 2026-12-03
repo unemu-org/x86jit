@@ -61,10 +61,17 @@ fn held_compile(backend: Box<dyn Backend>, tier_up: bool, region: bool) {
     assert!(evidence.contains(CriticalSectionKind::Publish), "{exit:?}");
     assert!(evidence.deferral_count() >= 1);
     if region {
-        assert!(vm.cache.regions() > 0, "must materialize a compiled region");
+        assert!(
+            vm.cache_stats().regions > 0,
+            "must materialize a compiled region"
+        );
     }
     // These acquire cache locks after run returns; no engine lock may escape.
-    vm.cache.invalidate_overlapping(ENTRY, 4, || {});
+    unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .invalidate_overlapping(ENTRY, 4, || {});
     request.request_exit();
     let immediate = cpu.run(&vm, Some(0));
     assert!(matches!(immediate, Exit::Interrupted));
@@ -150,7 +157,8 @@ struct LockedBackend {
 
 // Receiver is protected by the backend's outer mutex below.
 struct BlockingBackend(Mutex<LockedBackend>);
-impl Backend for BlockingBackend {
+// SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+unsafe impl Backend for BlockingBackend {
     fn code_lifetime(&self) -> Option<Arc<x86jit_core::code_lifetime::CodeLifetime>> {
         InterpreterBackend.code_lifetime()
     }
@@ -240,7 +248,9 @@ fn deferred_exit_survives_another_exit_without_stale_metadata() {
 
 struct SubmitBackend(Arc<Mutex<Option<x86jit_core::ExitRequest>>>);
 
-impl Backend for SubmitBackend {
+// SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+
+unsafe impl Backend for SubmitBackend {
     fn code_lifetime(&self) -> Option<Arc<x86jit_core::code_lifetime::CodeLifetime>> {
         InterpreterBackend.code_lifetime()
     }

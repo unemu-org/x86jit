@@ -141,7 +141,15 @@ impl std::error::Error for StepRunError {}
 /// `materialize` takes `&self` (not `&mut self`) so a `Vm` can be shared across
 /// vcpus behind `Arc`. A JIT impl that needs a mutable compiler context wraps it
 /// in interior mutability (e.g. `Mutex`).
-pub trait Backend: Send + Sync {
+///
+/// # Safety
+/// Every returned compiled entry must implement the compiled-block ABI (§8.2.1)
+/// for the supplied IR, memory configuration and execution class. Code and its
+/// metadata must remain valid until all publications, executions and signal
+/// readers have released them. Reclaiming backends must forward their lifetime
+/// domain and honor its retirement protocol; shutdown must stop owned workers
+/// before their code or guest-memory references can be destroyed.
+pub unsafe trait Backend: Send + Sync {
     /// Worker timing snapshot; must not acquire a compiler lock. Wrappers forward it.
     fn time_stats(&self) -> crate::BackendTimeStats {
         crate::BackendTimeStats::default()
@@ -548,7 +556,8 @@ pub enum TierUpSubmit {
 /// Default backend: wrap the IR in an `Arc` and interpret it (§8.1).
 pub struct InterpreterBackend;
 
-impl Backend for InterpreterBackend {
+// SAFETY: this backend returns owned IR only and has no code storage or workers.
+unsafe impl Backend for InterpreterBackend {
     fn materialize(
         &self,
         ir: &IrBlock,
@@ -742,9 +751,9 @@ pub struct Vm {
     source_read_hook: Mutex<Option<fn(&Vm)>>,
     lockstep_trace: Option<Arc<crate::lockstep::Trace>>,
     // Fields drop in declaration order, after Drop has joined backend workers.
-    pub backend: Box<dyn Backend>,
-    pub cache: TranslationCache,
-    pub mem: Memory,
+    pub(crate) backend: Box<dyn Backend>,
+    pub(crate) cache: TranslationCache,
+    pub(crate) mem: Memory,
     /// Live instruction fields of Machine proofs (xj-to9.46).
     live_fields: legacy::live::LiveFields,
     /// Cached policy byte (0 = ordinary, 1 = sparse); the mutex serializes a switch.
@@ -1049,6 +1058,115 @@ impl Vm {
     /// Construct with the default interpreter backend (lives in the core).
     pub fn new(config: VmConfig) -> Self {
         Self::with_backend(config, Box::new(InterpreterBackend))
+    }
+
+    /// Inspect guest memory. Mapping changes go through [`Self::map`] and
+    /// [`Self::unmap`]; code tags and pending invalidations cannot be cleared here.
+    /// Memory stores still record self-modifying-code notifications (§10).
+    ///
+    /// ```compile_fail,E0596
+    /// use x86jit_core::{Vm, VmConfig, Prot, RegionKind};
+    /// let vm = Vm::new(VmConfig::flat(4096));
+    /// vm.memory().map(0, 4096, Prot::RW, RegionKind::Trap).unwrap();
+    /// ```
+    ///
+    /// ```compile_fail,E0616
+    /// use x86jit_core::{Vm, VmConfig};
+    /// let vm = Vm::new(VmConfig::flat(4096));
+    /// let _ = &vm.mem;
+    /// ```
+    pub fn memory(&self) -> &Memory {
+        &self.mem
+    }
+
+    /// Inspect the installed backend and its capabilities.
+    pub fn backend(&self) -> &dyn Backend {
+        &*self.backend
+    }
+
+    /// Replace the backend while no vCPU is running (`&mut self`). Stops and
+    /// joins the old backend's workers, discards all translations and pending
+    /// compilations, clears code tags and links, and rebinds the emptied cache to
+    /// the replacement's lifetime domain. Existing idle vCPUs can be reused;
+    /// their compiled predictions are refused on the next run. Cache counters
+    /// remain cumulative; tiering and time-accounting settings are forwarded.
+    /// Deferred reclamation domains stay attached so [`Self::shutdown`] joins
+    /// their teardown workers too. Shutdown diagnostics do not prevent replacement;
+    /// the Backend contract requires owned compile workers to stop even on error.
+    pub fn set_backend(&mut self, backend: Box<dyn Backend>) {
+        let _ = self.backend.shutdown();
+        self.cache
+            .invalidate_overlapping(0, u64::MAX, || self.mem.clear_all_code_pages());
+        self.backend.invalidate_links();
+        let lifetime = self.cache.code_lifetime();
+        // SAFETY: exclusive VM access prevents runs; shutdown stopped compile
+        // workers. Outstanding direct ABI readers remain protected by their guards.
+        unsafe { lifetime.retire_all() };
+        let next = backend.code_lifetime().unwrap_or_default();
+        self.cache
+            .reconcile_code_lifetime(next, |page| self.mem.clear_code_page(page));
+        self.backend = backend;
+        self.backend.set_tiering(self.tier_up_after.is_some());
+        self.backend.set_time_accounting(self.time_enabled);
+        self.mem.for_each_dispatch_word(|word| {
+            word.fetch_and(!CODE_SPACE_EXHAUSTED, Ordering::AcqRel);
+            self.backend.register_dispatch_word(word);
+        });
+    }
+
+    /// A snapshot of translation-cache counters, with no mutation capability.
+    pub fn cache_stats(&self) -> crate::CacheMemoryStats {
+        self.cache.memory_stats()
+    }
+
+    /// Direct cache access for invariant and publication witnesses.
+    ///
+    /// # Safety
+    /// The caller must preserve VM source, mapping and code-lifetime invariants:
+    /// inserted entries must match this VM's memory and backend; removals must
+    /// invalidate backend links and private vCPU predictions before reuse.
+    #[doc(hidden)]
+    pub unsafe fn test_support_cache(&self) -> &TranslationCache {
+        &self.cache
+    }
+
+    /// Install a deliberately mismatched cache for publication-rejection witnesses.
+    ///
+    /// # Safety
+    /// No vCPU, cached translation or pending compiler work may exist.
+    #[doc(hidden)]
+    pub unsafe fn test_support_replace_cache(&mut self, cache: TranslationCache) {
+        self.cache = cache;
+    }
+
+    /// Replace backing for run-entry invalidation witnesses.
+    ///
+    /// # Safety
+    /// No vCPU may be running. The caller must retain old backing until all
+    /// backend workers using it have stopped, and force run-entry reconciliation
+    /// before executing any cached code against the new backing.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub unsafe fn test_support_replace_memory(&mut self, memory: Memory) {
+        self.mem = memory;
+    }
+
+    /// Exchange backings for memory-identity witnesses.
+    ///
+    /// # Safety
+    /// Neither VM may have running vCPUs or backend work using the backing.
+    /// Reconcile both VMs' cached views before resuming execution.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub unsafe fn test_support_swap_memory(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.mem, &mut other.mem);
+    }
+
+    /// Select host fault routing, invalidating code built with earlier settings.
+    pub fn set_host_fault_recovery(&mut self, enabled: bool) {
+        self.cache
+            .invalidate_overlapping(0, u64::MAX, || self.mem.clear_all_code_pages());
+        self.backend.invalidate_links();
+        self.mem.set_host_fault_recovery(enabled);
     }
 
     /// Supply a lockstep trace writer for interpreted execution, including tier-up
@@ -1643,8 +1761,8 @@ impl Vm {
         })
     }
 
-    // `mem` is public: a replacement must not inherit translations or pending
-    // publications compiled for the other backing policy (§4.1).
+    // A backing-policy change must not inherit translations or pending
+    // publications compiled for the earlier policy (§4.1).
     #[inline(always)]
     fn sync_backing_policy(&self) {
         let current = u8::from(self.mem.is_sparse());
@@ -1777,13 +1895,19 @@ impl Vm {
     /// for misaligned backing, a backing that cannot contain the guest extent, or a
     /// span above `1 << 47`. An identity mapping therefore needs a host mapping below
     /// `1 << 47` (see [`HostRam::guest_base`](crate::memory::HostRam::guest_base)).
-    pub fn with_backend_host_ram(
+    ///
+    /// # Safety
+    /// The caller must uphold [`Memory::from_host_ram`]'s allocation, lifetime,
+    /// size, alignment, protection-hook and exclusive-write requirements for
+    /// `ram` throughout this VM's lifetime (including destruction on error).
+    pub unsafe fn with_backend_host_ram(
         config: VmConfig,
         backend: Box<dyn Backend>,
         ram: HostRam,
     ) -> Result<Self, crate::memory::HostRamError> {
         Ok(Self::from_mem(
-            Memory::from_host_ram(config.memory_model, ram)?,
+            // SAFETY: the caller guarantees the complete host-backing contract.
+            unsafe { Memory::from_host_ram(config.memory_model, ram)? },
             backend,
             config.consistency,
         ))
@@ -2207,7 +2331,7 @@ impl Vm {
             fast: Box::new(
                 [FastEntry {
                     rip: 0,
-                    entry: CompiledPtr::new(std::ptr::null()),
+                    entry: CompiledPtr::EMPTY,
                 }; FAST_N],
             ),
             #[cfg(test)]
@@ -3152,11 +3276,11 @@ impl Vcpu {
     fn fast_get(&mut self, rip: u64) -> Option<CompiledPtr> {
         let index = Self::fast_index(rip);
         let first = self.fast[index];
-        if !first.entry.0.is_null() && first.rip == rip {
+        if !first.entry.address().is_null() && first.rip == rip {
             return Some(first.entry);
         }
         let second = self.fast[index + 1];
-        if !second.entry.0.is_null() && second.rip == rip {
+        if !second.entry.address().is_null() && second.rip == rip {
             self.fast.swap(index, index + 1);
             return Some(second.entry);
         }
@@ -3166,12 +3290,13 @@ impl Vcpu {
     // A set is cold only while it has an empty way; a full-set miss is a collision.
     fn record_shared_resolve(&self, reason: SharedReason, rip: u64) {
         let index = Self::fast_index(rip);
-        let private =
-            if self.fast[index].entry.0.is_null() || self.fast[index + 1].entry.0.is_null() {
-                self.fast_empty_reason
-            } else {
-                PrivateMiss::Collision
-            };
+        let private = if self.fast[index].entry.address().is_null()
+            || self.fast[index + 1].entry.address().is_null()
+        {
+            self.fast_empty_reason
+        } else {
+            PrivateMiss::Collision
+        };
         crate::time_stats::shared_resolve(reason, private);
     }
 
@@ -3180,11 +3305,11 @@ impl Vcpu {
     #[inline]
     fn fast_put(&mut self, rip: u64, entry: CompiledPtr) {
         let index = Self::fast_index(rip);
-        if self.fast[index].rip == rip && !self.fast[index].entry.0.is_null() {
+        if self.fast[index].rip == rip && !self.fast[index].entry.address().is_null() {
             self.fast[index].entry = entry;
             return;
         }
-        if self.fast[index + 1].rip == rip && !self.fast[index + 1].entry.0.is_null() {
+        if self.fast[index + 1].rip == rip && !self.fast[index + 1].entry.address().is_null() {
             self.fast.swap(index, index + 1);
         } else {
             self.fast[index + 1] = self.fast[index];
@@ -3199,7 +3324,7 @@ impl Vcpu {
     fn fast_clear(&mut self) {
         self.fast_empty_reason = PrivateMiss::Cold;
         for e in self.fast.iter_mut() {
-            e.entry = CompiledPtr::new(std::ptr::null());
+            e.entry = CompiledPtr::EMPTY;
         }
         self.ibtc_refills.clear();
         // Return predictions carry continuation-slot pointers. They must be
@@ -3794,7 +3919,7 @@ impl Vcpu {
         }
     }
 
-    /// Register the dispatch word with `vm.mem` when the embedder replaced it
+    /// Register the dispatch word with guest memory when a witness replaced it
     /// since the word was registered: one compare at run entry. No vCPU runs
     /// during a replacement, which needs `&mut Vm`.
     #[inline(always)]
@@ -4238,11 +4363,41 @@ impl Vcpu {
             return self.interrupted(crate::FaultPath::Interpreter, false);
         }
         let path = crate::codemap::fault_path(
-            entry.0 as usize,
+            entry.address() as usize,
             crate::Knowledge::Known(self.cpu.rip),
             code == RET_INTERRUPTED,
         );
         self.interrupted(path, code == RET_CHAIN)
+    }
+
+    // Real16 never uses compiled predictions. It only needs the domain identity
+    // when an exhaustion notification is present or has already been reported.
+    fn alias_code_space_exit(&mut self, vm: &Vm) -> Option<Exit> {
+        if !self.code_space_reported && !vm.backend.code_space_exhausted() {
+            return None;
+        }
+        self.alias_code_space_notification(vm)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alias_code_space_notification(&mut self, vm: &Vm) -> Option<Exit> {
+        let lifetime = vm.cache.code_lifetime();
+        if !Arc::ptr_eq(&self.fast_lifetime, &lifetime) {
+            self.fast_lifetime = lifetime;
+            self.code_space_reported = false;
+        }
+        self.code_space_exit(vm)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_code_space_notification(&self, vm: &Vm, word: &AtomicU64) {
+        // A late broadcast or a registration retained by another VM must not
+        // keep the dispatcher in its outer loop.
+        if self.code_space_reported || !vm.backend.code_space_exhausted() {
+            word.fetch_and(!CODE_SPACE_EXHAUSTED, Ordering::Acquire);
+        }
     }
 
     fn code_space_exit(&mut self, vm: &Vm) -> Option<Exit> {

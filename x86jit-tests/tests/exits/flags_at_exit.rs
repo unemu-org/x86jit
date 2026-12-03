@@ -143,7 +143,10 @@ fn fault_flags(kind: &str, tier: usize) {
             _ => assert!(matches!(exit, Exit::UnmappedMemory { .. }), "{exit:?}"),
         }
         if tier == 2 {
-            assert!(vm.cache.regions() > 0, "must exercise a compiled region");
+            assert!(
+                vm.cache_stats().regions > 0,
+                "must exercise a compiled region"
+            );
         }
         assert_eq!(
             cpu.flags().to_rflags() & ARITH,
@@ -372,7 +375,7 @@ fn flags_read_real16_pushf() {
     cpu.set_reg(Reg::Rbx, 1);
     cpu.set_reg(Reg::Rsp, 0x8000);
     assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
-    assert_eq!(vm.mem.read(0x7ffe, 2).unwrap() & ARITH, 0x55);
+    assert_eq!(vm.memory().read(0x7ffe, 2).unwrap() & ARITH, 0x55);
 }
 
 #[test]
@@ -414,7 +417,7 @@ fn flags_fault_partial_writers() {
         cpu.set_reg(Reg::Rsi, SPAN);
         assert!(matches!(cpu.run(&vm, None), Exit::UnmappedMemory { .. }));
         if tier == 2 {
-            assert!(vm.cache.regions() > 0);
+            assert!(vm.cache_stats().regions > 0);
         }
         assert_eq!(cpu.flags().to_rflags() & ARITH, 0x895, "tier {tier}");
     }
@@ -454,7 +457,7 @@ fn writer_fault(kind: &str) {
         cpu.set_reg(Reg::Rsi, SPAN);
         assert!(matches!(cpu.run(&vm, None), Exit::UnmappedMemory { .. }));
         if tier == 2 {
-            assert!(vm.cache.regions() > 0);
+            assert!(vm.cache_stats().regions > 0);
         }
         assert_eq!(
             cpu.flags().to_rflags() & compared,
@@ -523,7 +526,7 @@ fn helper_flags(kind: &str) {
         cpu.set_reg(Reg::R8, SPAN);
         assert!(matches!(cpu.run(&vm, None), Exit::UnmappedMemory { .. }));
         if tier == 2 {
-            assert!(vm.cache.regions() > 0);
+            assert!(vm.cache_stats().regions > 0);
         }
         if partial {
             assert_eq!(cpu.reg(Reg::Rcx), 1, "one comparison retired");
@@ -623,7 +626,7 @@ fn shift_fault(count: Option<u32>, runtime_count: u64) {
             cpu.set_reg(Reg::Rsi, SPAN);
             assert!(matches!(cpu.run(&vm, None), Exit::UnmappedMemory { .. }));
             if tier == 2 {
-                assert!(vm.cache.regions() > 0);
+                assert!(vm.cache_stats().regions > 0);
             }
             let expected = if count == Some(1) || (count.is_none() && runtime_count == 1) {
                 shifted
@@ -671,7 +674,7 @@ fn flags_shift_immediate_narrows() {
             a.cmp(rdx, 0).unwrap();
             a.hlt().unwrap();
             let vm = vm(&a.assemble(CODE).unwrap(), CpuMode::Long64, 0);
-            let mut ir = lift_block(&vm.mem, FetchAddr::flat(CODE), CpuMode::Long64).unwrap();
+            let mut ir = lift_block(vm.memory(), FetchAddr::flat(CODE), CpuMode::Long64).unwrap();
             let original = elide_dead_flags(&mut ir.ops);
             for (op, full) in ir.ops.iter_mut().zip(original) {
                 let mask = match op {
@@ -743,7 +746,7 @@ fn flags_recovery_multiple_fault_sites() {
                 assert!(matches!(exit, Exit::UnmappedMemory { addr: SPAN, .. }));
             }
             if tier == 2 {
-                assert!(vm.cache.regions() > 0);
+                assert!(vm.cache_stats().regions > 0);
             }
             assert_eq!(cpu.reg(Reg::Rax), 1 << 63);
             assert_eq!(cpu.reg(Reg::R12), if fault == 0 { 0x1234 } else { fault });
@@ -781,7 +784,7 @@ fn flags_recovery_distinct_epochs() {
             cpu.set_reg(Reg::R8, SPAN);
             assert!(matches!(cpu.run(&vm, None), Exit::UnmappedMemory { .. }));
             if tier == 2 {
-                assert!(vm.cache.regions() > 0);
+                assert!(vm.cache_stats().regions > 0);
             }
             assert_eq!(
                 cpu.flags().to_rflags() & ARITH,
@@ -820,7 +823,7 @@ fn flags_recovery_helper_and_explicit_tails() {
                 Exit::UnmappedMemory { addr: SPAN, .. }
             ));
             if tier == 2 {
-                assert!(vm.cache.regions() > 0);
+                assert!(vm.cache_stats().regions > 0);
             }
             assert_eq!(cpu.reg(Reg::Rax), 1 << 63);
             assert_eq!(

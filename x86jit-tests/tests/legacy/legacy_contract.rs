@@ -14,7 +14,8 @@ const MODEL: LegacyCpuModel = LegacyCpuModel {
 };
 
 struct NoBackend;
-impl Backend for NoBackend {
+// SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+unsafe impl Backend for NoBackend {
     fn materialize(
         &self,
         _: &IrBlock,
@@ -284,7 +285,7 @@ fn legacy_ir_is_never_compiled_even_in_a_mixed_region() {
         IrRegion,
     };
     let vm = setup(Box::new(NoBackend));
-    let application = lift_block(&vm.mem, FetchAddr::flat(0x1000), CpuMode::Long64).unwrap();
+    let application = lift_block(vm.memory(), FetchAddr::flat(0x1000), CpuMode::Long64).unwrap();
     assert!(application.legacy_context.is_none());
     let mut legacy = application.clone();
     legacy.legacy_context =
@@ -334,7 +335,7 @@ fn public_interpreter_refuses_legacy_ir_including_backend_fallbacks() {
         // A store and register write would expose an accidental application walk.
         vm.write_bytes(0x1000, &[0x89, 0x03, 0xb8, 0x78, 0x56, 0, 0, 0xf4])
             .unwrap();
-        let mut ir = lift_block(&vm.mem, FetchAddr::flat(0x1000), mode).unwrap();
+        let mut ir = lift_block(vm.memory(), FetchAddr::flat(0x1000), mode).unwrap();
         ir.legacy_context =
             Some(derive_legacy_context(MODEL, &CpuState::legacy_real_entry([0; 6])).unwrap());
         let backend = JitBackend::new();
@@ -366,7 +367,7 @@ fn public_interpreter_refuses_legacy_ir_including_backend_fallbacks() {
                 };
                 let bookkeeping = format!("{info:?}");
                 assert!(matches!(
-                    interpret_block(block, &mut cpu, &vm.mem, &mut scratch, &mut info),
+                    interpret_block(block, &mut cpu, vm.memory(), &mut scratch, &mut info),
                     StepResult::Exit(Exit::UnsupportedSystemContext {
                         addr: 0x1000,
                         operation: UnsupportedSystemOperation::LegacyExecution,

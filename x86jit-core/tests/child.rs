@@ -223,11 +223,11 @@ fn child_inline_corpus_matches_step_one_without_allocation() {
             let mut vm = vm(code);
             vm.consistency = tier;
             let data = [0x12; 0x3000];
-            vm.mem.write_bytes(0x3000, &data).unwrap();
+            vm.write_bytes(0x3000, &data).unwrap();
             let mut normal = initial_cpu();
             let mut child_cpu = normal.clone();
             let normal_result = interp::step_one(
-                &vm.mem,
+                vm.memory(),
                 &mut normal,
                 mode,
                 &mut Vec::new(),
@@ -237,8 +237,8 @@ fn child_inline_corpus_matches_step_one_without_allocation() {
                 },
             );
             let mut normal_data = [0; 0x3000];
-            vm.mem.read_bytes(0x3000, &mut normal_data).unwrap();
-            vm.mem.write_bytes(0x3000, &data).unwrap();
+            vm.read_bytes(0x3000, &mut normal_data).unwrap();
+            vm.write_bytes(0x3000, &data).unwrap();
             let view = vm.child_view(mode);
             assert_eq!(view.mem_consistency(), tier);
             let mut arena = ChildArena::new(16);
@@ -264,7 +264,7 @@ fn child_inline_corpus_matches_step_one_without_allocation() {
                 assert!(arena.written_pages().is_empty());
             }
             let mut child_data = [0; 0x3000];
-            vm.mem.read_bytes(0x3000, &mut child_data).unwrap();
+            vm.read_bytes(0x3000, &mut child_data).unwrap();
             assert_eq!(
                 format!("{normal:?}"),
                 format!("{child_cpu:?}"),
@@ -321,7 +321,7 @@ fn child_refusals_preserve_cpu_and_memory() {
         (&[0xf3, 0xaa], 0x3100, 1, ChildRefusal::CodeStore),
     ] {
         let vm = vm(code);
-        vm.mem.mark_code(0x1000, 1);
+        vm.memory().mark_code(0x1000, 1);
         let mut cpu = initial_cpu();
         cpu.gpr[0] = addr;
         if code == [0xf3, 0xaa] {
@@ -330,7 +330,7 @@ fn child_refusals_preserve_cpu_and_memory() {
         }
         let before = format!("{cpu:?}");
         let mut before_data = [0; 0x3000];
-        vm.mem.read_bytes(0x3000, &mut before_data).unwrap();
+        vm.read_bytes(0x3000, &mut before_data).unwrap();
         let view = vm.child_view(CpuMode::Long64);
         let mut arena = ChildArena::new(capacity);
         assert!(
@@ -338,7 +338,7 @@ fn child_refusals_preserve_cpu_and_memory() {
             "{code:x?}"
         );
         let mut after_data = [0; 0x3000];
-        vm.mem.read_bytes(0x3000, &mut after_data).unwrap();
+        vm.read_bytes(0x3000, &mut after_data).unwrap();
         assert_eq!(before, format!("{cpu:?}"));
         assert_eq!(before_data, after_data);
         assert!(arena.written_pages().is_empty());
@@ -348,7 +348,7 @@ fn child_refusals_preserve_cpu_and_memory() {
 #[test]
 fn child_locked_unaligned_operand_within_one_cache_line() {
     let vm = vm(&[0xf0, 0x01, 0x18]);
-    vm.mem.write_bytes(0x3100, &[0xa5; 16]).unwrap();
+    vm.write_bytes(0x3100, &[0xa5; 16]).unwrap();
     let view = vm.child_view(CpuMode::Long64);
     let mut cpu = initial_cpu();
     cpu.gpr[0] = 0x3101;
@@ -356,7 +356,7 @@ fn child_locked_unaligned_operand_within_one_cache_line() {
     let mut arena = ChildArena::new(1);
     let result = no_alloc(|| child::step(&view, &mut cpu, &mut arena));
     let mut bytes = [0; 16];
-    vm.mem.read_bytes(0x3100, &mut bytes).unwrap();
+    vm.read_bytes(0x3100, &mut bytes).unwrap();
     #[cfg(target_arch = "aarch64")]
     {
         assert!(matches!(
@@ -370,11 +370,11 @@ fn child_locked_unaligned_operand_within_one_cache_line() {
     #[cfg(target_arch = "x86_64")]
     {
         assert!(matches!(result, ChildStep::Continue));
-        vm.mem.write_bytes(0x3100, &[0xa5; 16]).unwrap();
+        vm.write_bytes(0x3100, &[0xa5; 16]).unwrap();
         let mut expected = before;
         assert!(matches!(
             interp::step_one(
-                &vm.mem,
+                vm.memory(),
                 &mut expected,
                 CpuMode::Long64,
                 &mut Vec::new(),
@@ -383,7 +383,7 @@ fn child_locked_unaligned_operand_within_one_cache_line() {
             x86jit_core::StepResult::Continue
         ));
         let mut expected_bytes = [0; 16];
-        vm.mem.read_bytes(0x3100, &mut expected_bytes).unwrap();
+        vm.read_bytes(0x3100, &mut expected_bytes).unwrap();
         assert_eq!(format!("{cpu:?}"), format!("{expected:?}"));
         assert_eq!(bytes, expected_bytes);
         assert_eq!(&*arena.written_pages(), &[3]);
@@ -404,7 +404,7 @@ fn child_fault_before_store_commit_discards_reservations() {
         ChildStep::Fault(_)
     ));
     assert_eq!(format!("{cpu:?}"), before);
-    assert_eq!(vm.mem.read(0x5ff0, 8).unwrap(), 0);
+    assert_eq!(vm.memory().read(0x5ff0, 8).unwrap(), 0);
     assert!(arena.written_pages().is_empty());
     cpu.gpr[0] = 0x3100;
     assert!(matches!(
@@ -429,7 +429,7 @@ fn child_rep_source_fault_discards_unwritten_destination_pages() {
         ChildStep::Fault(_)
     ));
     assert_eq!(format!("{cpu:?}"), before);
-    assert_eq!(vm.mem.read(0x3fff, 2).unwrap(), 0);
+    assert_eq!(vm.memory().read(0x3fff, 2).unwrap(), 0);
     assert!(arena.written_pages().is_empty());
     cpu.gpr[6] = 0x3100;
     cpu.gpr[7] = 0x5100;
@@ -466,13 +466,13 @@ fn child_gathers_refuse_without_allocation_or_state_changes() {
                             cpu.set_vec(2, [mask; 4], 64);
                             let before = format!("{cpu:?}");
                             let mut before_data = [0; 0x3000];
-                            vm.mem.read_bytes(0x3000, &mut before_data).unwrap();
+                            vm.read_bytes(0x3000, &mut before_data).unwrap();
                             assert!(matches!(
                                 no_alloc(|| child::step(&view, &mut cpu, &mut arena)),
                                 ChildStep::Refused(ChildRefusal::Gather)
                             ));
                             let mut after_data = [0; 0x3000];
-                            vm.mem.read_bytes(0x3000, &mut after_data).unwrap();
+                            vm.read_bytes(0x3000, &mut after_data).unwrap();
                             assert_eq!(before, format!("{cpu:?}"));
                             assert_eq!(before_data, after_data);
                             assert!(arena.written_pages().is_empty());
@@ -547,7 +547,7 @@ fn child_rep_restart_overlap_and_late_refusal() {
     // SDM Vol 2B §4.3 REP: restart registers describe the next unfinished element.
     let vm = vm(&[0xf3, 0xa4]);
     let view = vm.child_view(CpuMode::Long64);
-    vm.mem.write_bytes(0x3100, &[0x57, 1, 2, 3, 4, 5]).unwrap();
+    vm.write_bytes(0x3100, &[0x57, 1, 2, 3, 4, 5]).unwrap();
     let mut cpu = initial_cpu();
     cpu.gpr[7] = 0x3101;
     let mut arena = ChildArena::new(8);
@@ -556,7 +556,7 @@ fn child_rep_restart_overlap_and_late_refusal() {
         ChildStep::Continue
     ));
     let mut bytes = [0; 6];
-    vm.mem.read_bytes(0x3100, &mut bytes).unwrap();
+    vm.read_bytes(0x3100, &mut bytes).unwrap();
     assert_eq!(bytes, [0x57; 6]);
     cpu = initial_cpu();
     cpu.gpr[7] = 0x5ffe;
@@ -571,19 +571,19 @@ fn child_rep_restart_overlap_and_late_refusal() {
     assert_eq!(f.registers, RegisterProgress::RepRestart);
     assert_eq!(f.rep.unwrap().remaining(), 3);
 
-    vm.mem.mark_code(0x5000, 1);
+    vm.memory().mark_code(0x5000, 1);
     let view = vm.child_view(CpuMode::Long64);
     cpu = initial_cpu();
     cpu.gpr[7] = 0x4ffe;
     let before = format!("{cpu:?}");
     let mut before_data = [0; 5];
-    vm.mem.read_bytes(0x4ffe, &mut before_data).unwrap();
+    vm.read_bytes(0x4ffe, &mut before_data).unwrap();
     assert!(matches!(
         no_alloc(|| child::step(&view, &mut cpu, &mut arena)),
         ChildStep::Refused(ChildRefusal::CodeStore)
     ));
     let mut after_data = [0; 5];
-    vm.mem.read_bytes(0x4ffe, &mut after_data).unwrap();
+    vm.read_bytes(0x4ffe, &mut after_data).unwrap();
     assert_eq!(before, format!("{cpu:?}"));
     assert_eq!(before_data, after_data);
     assert_eq!(&*arena.written_pages(), &[3, 5]);
@@ -646,7 +646,7 @@ fn child_sparse_metadata_preserves_holes_traps_fetch_and_store_refusals() {
     vm.write_bytes(0x1100, &[0x48, 0x8b, 0x18]).unwrap();
     vm.write_bytes(0x3ffc, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
     vm.set_fetch_policy(Box::new(|_| panic!("caller froze child fetch permissions")));
-    vm.mem.mark_code(0x6000, 1);
+    vm.memory().mark_code(0x6000, 1);
     let ram = |range: std::ops::Range<u64>, fetch| ChildRegion::Ram {
         backing_offset: range.start as usize,
         range,
@@ -693,7 +693,7 @@ fn child_sparse_metadata_preserves_holes_traps_fetch_and_store_refusals() {
             )),
         }
         assert_eq!(before, format!("{cpu:?}"));
-        assert_eq!(vm.mem.read(addr, 8), Ok(0));
+        assert_eq!(vm.memory().read(addr, 8), Ok(0));
     }
     for (rip, present) in [(0x3000, 1), (0x4000, 0), (0x2000, 0)] {
         cpu.rip = rip;
@@ -722,7 +722,7 @@ fn child_sparse_metadata_preserves_holes_traps_fetch_and_store_refusals() {
         no_alloc(|| child::step(&view, &mut cpu, &mut arena)),
         ChildStep::Continue
     ));
-    assert_eq!(vm.mem.read(0x3000, 8), Ok(42));
+    assert_eq!(vm.memory().read(0x3000, 8), Ok(42));
     vm.invalidate_written_pages(&arena);
 }
 
@@ -783,7 +783,7 @@ fn child_nondefault_mxcsr_and_saved_identity_survive() {
         );
         let mut expected = cpu.clone();
         interp::step_one(
-            &vm.mem,
+            vm.memory(),
             &mut expected,
             CpuMode::Long64,
             &mut Vec::new(),
@@ -802,7 +802,7 @@ fn child_nondefault_mxcsr_and_saved_identity_survive() {
     }
     for (image, valid) in [(0x5f80u32, true), (0x10000, false)] {
         let vm = vm(&[0x0f, 0xae, 0x10]);
-        vm.mem.write_bytes(0x3100, &image.to_le_bytes()).unwrap();
+        vm.write_bytes(0x3100, &image.to_le_bytes()).unwrap();
         let view = vm.child_view(CpuMode::Long64);
         let mut cpu = initial_cpu();
         let mut arena = ChildArena::new(4);
@@ -873,7 +873,7 @@ fn child_locked_forms_match_step_one_without_allocation() {
         for code in locked_code_forms(mode) {
             for value in [0u64, 1, 0x7f, 0x80, 0x7fff_ffff, u64::MAX] {
                 let vm = vm(&code);
-                vm.mem.write(0x3100, value, 8).unwrap();
+                vm.memory().write(0x3100, value, 8).unwrap();
                 let mut normal = initial_cpu();
                 normal.gpr[0] = value;
                 normal.gpr[3] = 1;
@@ -883,7 +883,7 @@ fn child_locked_forms_match_step_one_without_allocation() {
                 assert!(
                     matches!(
                         interp::step_one(
-                            &vm.mem,
+                            vm.memory(),
                             &mut normal,
                             mode,
                             &mut Vec::new(),
@@ -893,8 +893,8 @@ fn child_locked_forms_match_step_one_without_allocation() {
                     ),
                     "{mode:?} {code:x?}"
                 );
-                let expected = vm.mem.read(0x3100, 8).unwrap();
-                vm.mem.write(0x3100, value, 8).unwrap();
+                let expected = vm.memory().read(0x3100, 8).unwrap();
+                vm.memory().write(0x3100, value, 8).unwrap();
                 let view = vm.child_view(mode);
                 let mut arena = ChildArena::new(4);
                 let result = no_alloc(|| child::step(&view, &mut actual, &mut arena));
@@ -903,7 +903,7 @@ fn child_locked_forms_match_step_one_without_allocation() {
                     "{mode:?} {code:x?}: {result:?}"
                 );
                 assert_eq!(format!("{normal:?}"), format!("{actual:?}"), "{code:x?}");
-                assert_eq!(expected, vm.mem.read(0x3100, 8).unwrap(), "{code:x?}");
+                assert_eq!(expected, vm.memory().read(0x3100, 8).unwrap(), "{code:x?}");
                 assert_eq!(&*arena.written_pages(), &[3]);
             }
         }
@@ -918,8 +918,8 @@ fn child_locked_forms_match_step_one_without_allocation() {
             };
             for success in [false, true] {
                 let vm = vm(code);
-                vm.mem.write(0x3100, 0x1234, 8).unwrap();
-                vm.mem.write(0x3108, 0x5678, 8).unwrap();
+                vm.memory().write(0x3100, 0x1234, 8).unwrap();
+                vm.memory().write(0x3108, 0x5678, 8).unwrap();
                 let mut normal = initial_cpu();
                 normal.gpr[0] = if success { 0x1234 } else { 0xabcd };
                 normal.gpr[2] = if size == 16 { 0x5678 } else { 0 };
@@ -928,7 +928,7 @@ fn child_locked_forms_match_step_one_without_allocation() {
                 let mut actual = normal.clone();
                 assert!(matches!(
                     interp::step_one(
-                        &vm.mem,
+                        vm.memory(),
                         &mut normal,
                         mode,
                         &mut Vec::new(),
@@ -937,9 +937,9 @@ fn child_locked_forms_match_step_one_without_allocation() {
                     x86jit_core::StepResult::Continue
                 ));
                 let mut expected = [0; 16];
-                vm.mem.read_bytes(0x3100, &mut expected).unwrap();
-                vm.mem.write(0x3100, 0x1234, 8).unwrap();
-                vm.mem.write(0x3108, 0x5678, 8).unwrap();
+                vm.read_bytes(0x3100, &mut expected).unwrap();
+                vm.memory().write(0x3100, 0x1234, 8).unwrap();
+                vm.memory().write(0x3108, 0x5678, 8).unwrap();
                 let view = vm.child_view(mode);
                 let mut arena = ChildArena::new(4);
                 let result = no_alloc(|| child::step(&view, &mut actual, &mut arena));
@@ -949,7 +949,7 @@ fn child_locked_forms_match_step_one_without_allocation() {
                 );
                 assert_eq!(format!("{normal:?}"), format!("{actual:?}"));
                 let mut bytes = [0; 16];
-                vm.mem.read_bytes(0x3100, &mut bytes).unwrap();
+                vm.read_bytes(0x3100, &mut bytes).unwrap();
                 assert_eq!(expected, bytes);
             }
         }
@@ -977,7 +977,7 @@ fn child_locked_counters_are_atomic_against_host_threads() {
             // use atomics (host u32, or the child's host atomic instructions).
             let word = unsafe {
                 std::sync::atomic::AtomicU32::from_ptr(
-                    vm.mem.host_base().add(0x3100).cast_mut().cast(),
+                    vm.memory().host_base().add(0x3100).cast_mut().cast(),
                 )
             };
             let barrier = Barrier::new(THREADS);
@@ -1033,7 +1033,8 @@ fn child_locked_operations_are_full_barriers() {
     let view = vm.child_view(CpuMode::Long64);
     // SAFETY: live, aligned RAM; only atomic accesses until both threads join.
     let words = unsafe {
-        [0x3100, 0x3180].map(|at| AtomicU64::from_ptr(vm.mem.host_base().add(at).cast_mut().cast()))
+        [0x3100, 0x3180]
+            .map(|at| AtomicU64::from_ptr(vm.memory().host_base().add(at).cast_mut().cast()))
     };
     let barrier = Barrier::new(2);
     let results = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -1076,7 +1077,7 @@ fn child_locked_architectural_witnesses() {
         (&[0xf0, 0xfe, 0x0e], 0x80, 0x7f, false),
     ] {
         let vm = vm(code);
-        vm.mem.write(0x3100, input, 1).unwrap();
+        vm.memory().write(0x3100, input, 1).unwrap();
         let view = vm.child_view(CpuMode::Long64);
         let mut arena = ChildArena::new(4);
         let mut cpu = initial_cpu();
@@ -1085,7 +1086,7 @@ fn child_locked_architectural_witnesses() {
             no_alloc(|| child::step(&view, &mut cpu, &mut arena)),
             ChildStep::Continue
         ));
-        assert_eq!(vm.mem.read(0x3100, 1).unwrap(), output);
+        assert_eq!(vm.memory().read(0x3100, 1).unwrap(), output);
         assert!(cpu.flags.cf);
         assert!(cpu.flags.of);
         assert!(cpu.flags.af());
@@ -1097,7 +1098,7 @@ fn child_locked_architectural_witnesses() {
     // success preserves RAX, failure writes and zero-extends EAX.
     for success in [false, true] {
         let vm = vm(&[0xf0, 0x0f, 0xb1, 0x1e]);
-        vm.mem.write(0x3100, 0x1122_3344, 4).unwrap();
+        vm.memory().write(0x3100, 0x1122_3344, 4).unwrap();
         let view = vm.child_view(CpuMode::Long64);
         let mut arena = ChildArena::new(4);
         let mut cpu = initial_cpu();
@@ -1120,7 +1121,7 @@ fn child_locked_architectural_witnesses() {
         );
         assert_eq!(cpu.flags.zf, success);
         assert_eq!(
-            vm.mem.read(0x3100, 4).unwrap(),
+            vm.memory().read(0x3100, 4).unwrap(),
             if success { 7 } else { 0x1122_3344 }
         );
     }

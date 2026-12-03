@@ -52,7 +52,7 @@ fn run(watch: Option<(u64, u64)>) -> (u128, u64) {
 
     once(&vm, 1_000); // warm up + compile
     let base = vm
-        .backend
+        .backend()
         .helper_calls()
         .iter()
         .map(|(_, n)| n)
@@ -61,7 +61,7 @@ fn run(watch: Option<(u64, u64)>) -> (u128, u64) {
     once(&vm, ITERS);
     let ns = t.elapsed().as_nanos();
     let calls = vm
-        .backend
+        .backend()
         .helper_calls()
         .iter()
         .map(|(_, n)| n)

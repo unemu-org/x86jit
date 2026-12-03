@@ -38,7 +38,7 @@ fn vm_with(backend: Box<dyn Backend>) -> Vm {
     vm.map(0, FLAT as usize, Prot::RW, RegionKind::Ram).unwrap();
     let code = program();
     for (i, b) in code.iter().enumerate() {
-        vm.mem.write(CODE + i as u64, *b as u64, 1).unwrap();
+        vm.memory().write(CODE + i as u64, *b as u64, 1).unwrap();
     }
     vm
 }
@@ -87,7 +87,7 @@ fn region_xgetbv_and_cpuid_preserve_pending_gpr_writes() {
             Reg::R10,
         ]
         .map(|r| cpu.reg(r));
-        (regs, vm.cache.regions())
+        (regs, vm.cache_stats().regions)
     };
     let interp = run(Box::new(InterpreterBackend));
     assert_eq!(&interp.0[4..], &[3, 0x1234, 7, 0x5678]);
@@ -106,7 +106,7 @@ fn run_to_hlt(vm: &Vm, mut cpu: x86jit_core::Vcpu) -> (u64, u64) {
             o => panic!("unexpected exit at {:#x}: {o:?}", cpu.reg(Reg::Rip)),
         }
     }
-    (cpu.reg(Reg::Rax), vm.mem.read(OUT, 8).unwrap())
+    (cpu.reg(Reg::Rax), vm.memory().read(OUT, 8).unwrap())
 }
 
 /// A loop-free chain runs identically to the interpreter and stays single-block:
@@ -124,7 +124,7 @@ fn straight_line_chain_matches_interpreter_and_stays_single_block() {
     assert_eq!(interp, (35, 35), "reference: rax and [OUT] are both 35");
     assert_eq!(jit, interp, "superblock JIT must match the interpreter");
     assert_eq!(
-        jvm.cache.regions(),
+        jvm.cache_stats().regions,
         0,
         "loop-free code must not form a region"
     );
@@ -163,14 +163,14 @@ fn writing_into_a_regions_second_subblock_invalidates_it() {
     );
     vm.map(0, FLAT as usize, Prot::RW, RegionKind::Ram).unwrap();
     for (i, b) in v42.iter().enumerate() {
-        vm.mem.write(CODE + i as u64, *b as u64, 1).unwrap();
+        vm.memory().write(CODE + i as u64, *b as u64, 1).unwrap();
     }
     let first = run_to_hlt(&vm, vm.new_vcpu());
     assert_eq!(first, (42, 42), "first run decodes IMM=42");
 
     // Overwrite the second sub-block (from l1) with the IMM=99 variant — SMC.
     for (i, b) in v99[l1_off..].iter().enumerate() {
-        vm.mem
+        vm.memory()
             .write(CODE + (l1_off + i) as u64, *b as u64, 1)
             .unwrap();
     }
@@ -219,9 +219,9 @@ fn loop_with_diamond_merge_matches_interpreter() {
         let mut vm = Vm::with_backend(VmConfig::flat(FLAT), backend);
         vm.map(0, FLAT as usize, Prot::RW, RegionKind::Ram).unwrap();
         for (i, b) in prog().iter().enumerate() {
-            vm.mem.write(CODE + i as u64, *b as u64, 1).unwrap();
+            vm.memory().write(CODE + i as u64, *b as u64, 1).unwrap();
         }
-        (run_to_hlt(&vm, vm.new_vcpu()).0, vm.cache.regions())
+        (run_to_hlt(&vm, vm.new_vcpu()).0, vm.cache_stats().regions)
     };
 
     let interp = run(Box::new(InterpreterBackend));
@@ -260,7 +260,7 @@ fn loop_region_matches_interpreter_and_stays_preemptible() {
         let mut vm = Vm::with_backend(VmConfig::flat(FLAT), backend);
         vm.map(0, FLAT as usize, Prot::RW, RegionKind::Ram).unwrap();
         for (i, b) in loop_prog().iter().enumerate() {
-            vm.mem.write(CODE + i as u64, *b as u64, 1).unwrap();
+            vm.memory().write(CODE + i as u64, *b as u64, 1).unwrap();
         }
         let mut cpu = vm.new_vcpu();
         cpu.set_reg(Reg::Rip, CODE);
@@ -270,7 +270,7 @@ fn loop_region_matches_interpreter_and_stays_preemptible() {
             Exit::BudgetExhausted => false,
             o => panic!("exit at {:#x}: {o:?}", cpu.reg(Reg::Rip)),
         };
-        (cpu.reg(Reg::Rcx), hit_hlt, vm.cache.regions())
+        (cpu.reg(Reg::Rcx), hit_hlt, vm.cache_stats().regions)
     };
 
     // Full run: same result, and the loop formed a region.

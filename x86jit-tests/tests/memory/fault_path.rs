@@ -52,22 +52,25 @@ impl Fixture {
             } else {
                 Box::new(JitBackend::new())
             };
-            let mut vm = Vm::with_backend_host_ram(
-                VmConfig::flat(base + len as u64),
-                backend,
-                HostRam {
-                    ptr: ptr.cast(),
-                    len,
-                    guest_base: base,
-                    protect: None,
-                    dtor: Box::new(|p, n| {
-                        libc::munmap(p.cast(), n);
-                    }),
-                },
-            )
+            let mut vm = {
+                // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+                Vm::with_backend_host_ram(
+                    VmConfig::flat(base + len as u64),
+                    backend,
+                    HostRam {
+                        ptr: ptr.cast(),
+                        len,
+                        guest_base: base,
+                        protect: None,
+                        dtor: Box::new(|p, n| {
+                            libc::munmap(p.cast(), n);
+                        }),
+                    },
+                )
+            }
             .unwrap();
             vm.map(base, len, Prot::RWX, RegionKind::Ram).unwrap();
-            vm.mem.set_host_fault_recovery(true);
+            vm.set_host_fault_recovery(true);
             Self {
                 vm,
                 page,

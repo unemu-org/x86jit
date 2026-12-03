@@ -1524,7 +1524,7 @@ fn the_reference_mode_turns_the_interpreter_caches_off() {
             assert_eq!(cpu.cpu.rip, 0x1000 + code.len() as u64, "paged={paged}");
             let [_, _, _, proofs, _, links] = Vcpu::take_machine_counters_for_test();
             let views = x86jit_core::jit_abi::machine::operand_view_hits_for_test() - views;
-            let filtered = vm.mem.filtered_code_stores_for_test();
+            let filtered = vm.memory().filtered_code_stores_for_test();
             (proofs, links, views, filtered)
         };
         let cached = measure(false);

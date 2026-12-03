@@ -257,7 +257,7 @@ fn near_call_at_fffd_pushes_wrapped_return_ip_and_ret_uses_it() {
         vm.write_bytes(0x10010, &[0x42, 0xc3]).unwrap(); // inc dx; ret
         vm.write_bytes(0x10000, &[0xf4]).unwrap();
         assert!(matches!(execute(&vm, &mut cpu, execution), Exit::Hlt));
-        assert_eq!(vm.mem.read((SS << 4) + 0xfe, 2).unwrap(), 0);
+        assert_eq!(vm.memory().read((SS << 4) + 0xfe, 2).unwrap(), 0);
         assert_eq!(cpu.reg(Reg::Rsp), 0x100);
         assert_eq!(cpu.reg(Reg::Rdx), 1);
         assert_eq!(cpu.reg(Reg::Rip), 1);
@@ -287,7 +287,7 @@ fn string_completion_wraps() {
             assert!(matches!(execute(&vm, &mut cpu, execution), Exit::Hlt));
             let count = if rep { 3 } else { 1 };
             assert_eq!(
-                vm.mem.read(0x60040, count).unwrap(),
+                vm.memory().read(0x60040, count).unwrap(),
                 if rep { 0x563412 } else { 0x12 }
             );
             assert_eq!(cpu.reg(Reg::Rsi), 0x20 + u64::from(count));
@@ -399,8 +399,8 @@ fn check_gp(vm: &Vm, cpu: &Vcpu, fault_ip: u64) {
     assert_eq!(cpu.reg(Reg::Cs), HANDLER_CS);
     assert_eq!(cpu.reg(Reg::Rip), 1);
     assert_eq!(cpu.reg(Reg::Rsp), 0xfa);
-    assert_eq!(vm.mem.read((SS << 4) + 0xfa, 2).unwrap(), fault_ip);
-    assert_eq!(vm.mem.read((SS << 4) + 0xfc, 2).unwrap(), CS);
+    assert_eq!(vm.memory().read((SS << 4) + 0xfa, 2).unwrap(), fault_ip);
+    assert_eq!(vm.memory().read((SS << 4) + 0xfc, 2).unwrap(), CS);
 }
 
 #[test]
@@ -435,7 +435,7 @@ fn straddling_instruction_faults_through_ivt() {
     assert_eq!(cpu.reg(Reg::Cs), HANDLER_CS);
     assert_eq!(cpu.reg(Reg::Rip), 0);
     assert_eq!(cpu.retired_instructions(), 0);
-    assert_eq!(vm.mem.read((SS << 4) + 0xfa, 2).unwrap(), 0xffff);
+    assert_eq!(vm.memory().read((SS << 4) + 0xfa, 2).unwrap(), 0xffff);
 }
 
 #[test]
@@ -456,9 +456,9 @@ fn operand_straddles_fault_before_read_or_write_for_every_budget() {
             halt(&vm, &mut cpu, budget, 2);
             check_gp(&vm, &cpu, 1);
             assert_eq!(cpu.reg(Reg::Rax), 0xbeef);
-            assert_eq!(vm.mem.read(0x5ffff, 1).unwrap(), 0x34);
-            assert_eq!(vm.mem.read(0x60000, 1).unwrap(), 0x12);
-            assert_eq!(vm.mem.read(0x50000, 1).unwrap(), 0x78);
+            assert_eq!(vm.memory().read(0x5ffff, 1).unwrap(), 0x34);
+            assert_eq!(vm.memory().read(0x60000, 1).unwrap(), 0x12);
+            assert_eq!(vm.memory().read(0x50000, 1).unwrap(), 0x78);
         }
     }
 }

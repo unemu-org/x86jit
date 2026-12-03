@@ -58,7 +58,10 @@ fn key(i: u64) -> BlockKey {
 
 fn block() -> CachedBlock {
     CachedBlock::Compiled {
-        entry: CompiledPtr::new(std::ptr::null()),
+        entry: unsafe {
+            // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+            CompiledPtr::new(std::ptr::null())
+        },
     }
 }
 

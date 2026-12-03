@@ -350,7 +350,7 @@ fn every_path_fuses_the_register_pushes_and_pops() {
         let count = match path {
             None => headers(
                 &x86jit_core::lift::lift_block(
-                    &vm.mem,
+                    vm.memory(),
                     x86jit_core::lift::FetchAddr::real16(0, CODE as u16),
                     CpuMode::Real16,
                 )
@@ -359,12 +359,17 @@ fn every_path_fuses_the_register_pushes_and_pops() {
             ),
             Some(_) => [true, false]
                 .into_iter()
-                .find_map(
-                    |a20| match vm.cache.get(BlockKey::machine_direct(CODE, 0, a20)) {
+                .find_map(|a20| {
+                    match unsafe {
+                        // SAFETY: the witness controls publications and invalidation before executing cached code.
+                        vm.test_support_cache()
+                    }
+                    .get(BlockKey::machine_direct(CODE, 0, a20))
+                    {
                         Some(CachedBlock::Interpreted(ir)) => Some(headers(&ir.ops)),
                         _ => None,
-                    },
-                )
+                    }
+                })
                 .expect("Machine block cached"),
         };
         assert_eq!(count, 4, "{path:?}");

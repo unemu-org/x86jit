@@ -18,7 +18,8 @@ mod signal;
 const BASE: u64 = 0x2_0000_0000;
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 struct Compiled(JitBackend);
-impl Backend for Compiled {
+// SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+unsafe impl Backend for Compiled {
     fn code_lifetime(&self) -> Option<std::sync::Arc<x86jit_core::code_lifetime::CodeLifetime>> {
         self.0.code_lifetime()
     }
@@ -77,22 +78,25 @@ fn vm(tier: MemConsistency, compiled: bool) -> Vm {
             0,
         );
         assert_ne!(ptr, libc::MAP_FAILED);
-        let mut vm = Vm::with_backend_host_ram(
-            config,
-            backend,
-            HostRam {
-                ptr: ptr.cast(),
-                len,
-                guest_base: BASE,
-                protect: None,
-                dtor: Box::new(|p, len| {
-                    libc::munmap(p.cast(), len);
-                }),
-            },
-        )
+        let mut vm = {
+            // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+            Vm::with_backend_host_ram(
+                config,
+                backend,
+                HostRam {
+                    ptr: ptr.cast(),
+                    len,
+                    guest_base: BASE,
+                    protect: None,
+                    dtor: Box::new(|p, len| {
+                        libc::munmap(p.cast(), len);
+                    }),
+                },
+            )
+        }
         .unwrap();
         vm.map(BASE, len, Prot::RWX, RegionKind::Ram).unwrap();
-        vm.mem.set_host_fault_recovery(true);
+        vm.set_host_fault_recovery(true);
         vm.set_tier_up_after(None);
         vm
     }
@@ -163,7 +167,7 @@ fn protect(vm: &Vm, prot: i32) {
     unsafe {
         assert_eq!(
             libc::mprotect(
-                vm.mem.host_base().add(page() * 4).cast_mut().cast(),
+                vm.memory().host_base().add(page() * 4).cast_mut().cast(),
                 page() * 2,
                 prot
             ),
@@ -200,7 +204,7 @@ fn accepted_probe_then_compiled_write_fault_keeps_latest_raw_evidence() {
                 vm.write_bytes(BASE + 0x1000, &program("movups")).unwrap();
                 let file = libc::tmpfile();
                 assert!(!file.is_null());
-                let host = vm.mem.host_base().add(page() * 5).cast_mut();
+                let host = vm.memory().host_base().add(page() * 5).cast_mut();
                 assert_eq!(
                     libc::mmap(
                         host.cast(),
@@ -244,8 +248,8 @@ fn host_write_only_mapping_capability() {
             let vm = vm(MemConsistency::Fast, false);
             let address = BASE + (page() * 4) as u64;
             protect(&vm, libc::PROT_WRITE);
-            vm.mem.write(address, 0x5a, 1).unwrap();
-            let read = vm.mem.read(address, 1);
+            vm.memory().write(address, 0x5a, 1).unwrap();
+            let read = vm.memory().read(address, 1);
             eprintln!(
                 "MEASURED: PROT_WRITE permits native read = {}",
                 read.is_ok()
@@ -368,7 +372,7 @@ fn crossing_store_unmapped_second_page_preserves_original_fault_and_prefix() {
                         unsafe {
                             assert_eq!(
                                 libc::munmap(
-                                    vm.mem.host_base().add(page() * 5).cast_mut().cast(),
+                                    vm.memory().host_base().add(page() * 5).cast_mut().cast(),
                                     page()
                                 ),
                                 0
@@ -426,7 +430,7 @@ fn compiled_conversion_store_respects_both_policies() {
                             // SDM Vol 1 §14.4: F16C packs single-precision lanes into half precision.
                             let code = [0xc4, 0xe3, 0x7d, 0x1d, 0x07, 0, 0xf4];
                             let mut vm = vm(tier, true);
-                            vm.mem.set_host_fault_recovery(recovery);
+                            vm.set_host_fault_recovery(recovery);
                             vm.set_precise_split_stores(precise);
                             vm.write_bytes(BASE + 0x1000, &code).unwrap();
                             let reference = self::vm(tier, false);
@@ -474,7 +478,7 @@ fn interpreted_crossing_store_sigbus_preserves_prefix() {
                     vm.write_bytes(address, &vec![0x55; prefix]).unwrap();
                     let file = libc::tmpfile();
                     assert!(!file.is_null());
-                    let host = vm.mem.host_base().add(page() * 5).cast_mut();
+                    let host = vm.memory().host_base().add(page() * 5).cast_mut();
                     assert_eq!(
                         libc::mmap(
                             host.cast(),
@@ -529,7 +533,7 @@ fn compiled_conversion_fault_preserves_destination_without_precise_split_stores(
                 unsafe {
                     assert_eq!(
                         libc::mprotect(
-                            vm.mem.host_base().add(page() * 5).cast_mut().cast(),
+                            vm.memory().host_base().add(page() * 5).cast_mut().cast(),
                             page(),
                             libc::PROT_NONE
                         ),
@@ -545,7 +549,7 @@ fn compiled_conversion_fault_preserves_destination_without_precise_split_stores(
                 unsafe {
                     assert_eq!(
                         libc::mprotect(
-                            vm.mem.host_base().add(page() * 5).cast_mut().cast(),
+                            vm.memory().host_base().add(page() * 5).cast_mut().cast(),
                             page(),
                             libc::PROT_READ | libc::PROT_WRITE
                         ),
@@ -600,7 +604,7 @@ fn mixed_rom_ram_crossing_store_fault_preserves_destination() {
                             .unwrap();
                             vm.write_bytes(BASE + 0x1000, &program(name)).unwrap();
                             // SAFETY: one complete page within the live allocation.
-                            let host = unsafe { vm.mem.host_base().add(page() * 5) };
+                            let host = unsafe { vm.memory().host_base().add(page() * 5) };
                             unsafe {
                                 assert_eq!(
                                     libc::mprotect(host.cast_mut().cast(), page(), libc::PROT_NONE),
@@ -610,7 +614,7 @@ fn mixed_rom_ram_crossing_store_fault_preserves_destination() {
                             let exit = execute(&vm, address);
                             signal::HANDLE.store(0, Ordering::Relaxed);
                             let preflight = x86jit_core::interp::StrMem::preflight_store(
-                                &vm.mem,
+                                vm.memory(),
                                 address,
                                 u64::MAX,
                                 8,
@@ -648,7 +652,7 @@ fn mixed_rom_ram_crossing_store_fault_preserves_destination() {
                             }
                             let mut actual = [0; 64];
                             for (i, byte) in actual.iter_mut().enumerate() {
-                                *byte = vm.mem.read(address + i as u64, 1).unwrap() as u8;
+                                *byte = vm.memory().read(address + i as u64, 1).unwrap() as u8;
                             }
                             assert_eq!(
                                 actual, [0x55; 64],
@@ -696,7 +700,7 @@ fn interpreted_single_page_store_respects_rom_ram_splits() {
             assert!(matches!(execute(&vm, address), Exit::Hlt));
             let mut actual = [0; 32];
             for (i, byte) in actual.iter_mut().enumerate() {
-                *byte = vm.mem.read(address + i as u64, 1).unwrap() as u8;
+                *byte = vm.memory().read(address + i as u64, 1).unwrap() as u8;
             }
             let stored = 0x1234_5678_9abc_def0_fedc_ba98_7654_3210u128.to_le_bytes();
             let (first, second) = actual.split_at(16);
@@ -735,7 +739,7 @@ fn xsave_rom_representative_cannot_hide_protected_ram_on_same_page() {
                     unsafe {
                         assert_eq!(
                             libc::mprotect(
-                                vm.mem.host_base().add(page() * 5).cast_mut().cast(),
+                                vm.memory().host_base().add(page() * 5).cast_mut().cast(),
                                 page(),
                                 libc::PROT_NONE
                             ),

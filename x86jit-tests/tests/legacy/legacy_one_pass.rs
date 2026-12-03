@@ -349,7 +349,7 @@ fn mid_block_faults_exits_budgets_and_single_steps_equal_the_reference() {
 }
 
 /// The guest memory `make` built, copied into a new `Memory` that replaces
-/// `vm.mem` while the vCPU that ran on the old one stays live.
+/// `vm.memory()` while the vCPU that ran on the old one stays live.
 fn replace_memory(world: World, vm: &mut Vm) {
     let size = if world.wide() { 0x240000 } else { 0x20000 };
     let mut bytes = vec![0; size];
@@ -357,7 +357,8 @@ fn replace_memory(world: World, vm: &mut Vm) {
     let mut memory = Memory::new(MemoryModel::Flat { size: size as u64 });
     memory.map(0, size, Prot::RWX, RegionKind::Ram).unwrap();
     memory.write_bytes(0, &bytes).unwrap();
-    vm.mem = memory;
+    // SAFETY: no run or compiler worker is active; the witness reconciles at run entry.
+    unsafe { vm.test_support_replace_memory(memory) };
 }
 
 /// INC; a store of HLT over the INC that follows it; INC; HLT. Flat32 stores

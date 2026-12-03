@@ -2,7 +2,7 @@ use super::*;
 
 fn compiled() -> CachedBlock {
     CachedBlock::Compiled {
-        entry: CompiledPtr::new(std::ptr::null()),
+        entry: CompiledPtr::EMPTY,
     }
 }
 
@@ -982,13 +982,14 @@ fn machine_publication(
             |_| {},
         )
         .unwrap();
-    let entry = cache
-        .code_lifetime()
-        .register(
+    let entry = unsafe {
+        // SAFETY: the fixture retains these extents as opaque identities, never executed.
+        cache.code_lifetime().register(
             CompiledPtr::new((key.physical_pc + 0x100000) as *const u8),
             64,
         )
-        .entry();
+    }
+    .entry();
     assert!(cache.publish_machine(key, CachedBlock::Compiled { entry }, None, id, |_| {}));
     cache.machine_request(id);
     entry
@@ -1045,10 +1046,13 @@ fn differing_live_field_sets_keep_the_units_original_baked_coverage() {
                         |_| {},
                     )
                     .unwrap();
-                let entry = cache
-                    .code_lifetime()
-                    .register(CompiledPtr::new(0x200000 as *const u8), 64)
-                    .entry();
+                let entry = unsafe {
+                    // SAFETY: the fixture retains these extents as opaque identities, never executed.
+                    cache
+                        .code_lifetime()
+                        .register(CompiledPtr::new(0x200000 as *const u8), 64)
+                }
+                .entry();
                 assert!(cache.publish_machine(
                     key,
                     CachedBlock::Compiled { entry },
@@ -1154,9 +1158,11 @@ fn a_live_field_unit_gives_its_targets_its_own_block_until_it_retires() {
     let start = std::cell::Cell::new(0x300000usize);
     let publish = |cache: &TranslationCache, id| {
         start.set(start.get() + 64);
-        let entry = lifetime
-            .register(CompiledPtr::new(start.get() as *const u8), 64)
-            .entry();
+        let entry = unsafe {
+            // SAFETY: the fixture retains these extents as opaque identities, never executed.
+            lifetime.register(CompiledPtr::new(start.get() as *const u8), 64)
+        }
+        .entry();
         let block = CachedBlock::Compiled { entry };
         let published = cache.publish_machine(key, block, None, id, |_| {});
         cache.machine_request(id);
@@ -1351,7 +1357,7 @@ fn a_suspended_or_retired_unit_visits_only_its_own_slots() {
         if !(3..=7).contains(&index) {
             assert!(slots
                 .iter()
-                .all(|slot| slot.load(Ordering::SeqCst) == entry.0 as u64));
+                .all(|slot| slot.load(Ordering::SeqCst) == entry.address() as u64));
         }
     }
     lifetime.check_slots_for_test();
@@ -1454,9 +1460,11 @@ fn absorbed_fields_retire_many_model_variants_with_one_epoch_advance() {
                 |_| {},
             )
             .unwrap();
-        let entry = lifetime
-            .register(CompiledPtr::new((0x100000 + variant * 64) as *const u8), 64)
-            .entry();
+        let entry = unsafe {
+            // SAFETY: the fixture retains these extents as opaque identities, never executed.
+            lifetime.register(CompiledPtr::new((0x100000 + variant * 64) as *const u8), 64)
+        }
+        .entry();
         assert!(cache.publish_machine(key, CachedBlock::Compiled { entry }, None, id, |_| {}));
         cache.machine_request(id);
         let slot = Arc::new(AtomicU64::new(0));
@@ -1550,9 +1558,11 @@ fn publication_replaces_a_suspect_atomically() {
     let cache = TranslationCache::with_code_lifetime(Some(lifetime.clone()));
     let key = machine_key_for_test(0x1000);
     let (old, _, id) = suspended_request(&cache, key);
-    let next = lifetime
-        .register(CompiledPtr::new(0x200000 as *const u8), 64)
-        .entry();
+    let next = unsafe {
+        // SAFETY: the fixture retains these extents as opaque identities, never executed.
+        lifetime.register(CompiledPtr::new(0x200000 as *const u8), 64)
+    }
+    .entry();
     assert!(cache.publish_machine(key, CachedBlock::Compiled { entry: next }, None, id, |_| {}));
     let mut participant = lifetime.participant();
     let guard = participant.enter();
@@ -1581,9 +1591,11 @@ fn reactivation_wins_over_an_inflight_replacement() {
     let cache = TranslationCache::with_code_lifetime(Some(lifetime.clone()));
     let key = machine_key_for_test(0x1000);
     let (old, image, id) = suspended_request(&cache, key);
-    let next = lifetime
-        .register(CompiledPtr::new(0x200000 as *const u8), 64)
-        .entry();
+    let next = unsafe {
+        // SAFETY: the fixture retains these extents as opaque identities, never executed.
+        lifetime.register(CompiledPtr::new(0x200000 as *const u8), 64)
+    }
+    .entry();
     assert_eq!(
         cache
             .revalidate_machine_unit(
@@ -1915,9 +1927,11 @@ fn simultaneous_lifts_keep_their_own_source_snapshots() {
             |_| {},
         )
         .unwrap();
-    let entry = lifetime
-        .register(CompiledPtr::new(0x100000 as *const u8), 64)
-        .entry();
+    let entry = unsafe {
+        // SAFETY: the fixture retains these extents as opaque identities, never executed.
+        lifetime.register(CompiledPtr::new(0x100000 as *const u8), 64)
+    }
+    .entry();
     assert!(cache.publish_machine(key, CachedBlock::Compiled { entry }, None, request, |_| {}));
     cache.machine_request(request);
     cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
@@ -1965,9 +1979,11 @@ fn a_reconciled_lift_keeps_its_bytes_across_disjoint_stores() {
             |_| {},
         )
         .unwrap();
-    let entry = lifetime
-        .register(CompiledPtr::new(0x100000 as *const u8), 64)
-        .entry();
+    let entry = unsafe {
+        // SAFETY: the fixture retains these extents as opaque identities, never executed.
+        lifetime.register(CompiledPtr::new(0x100000 as *const u8), 64)
+    }
+    .entry();
     assert!(cache.publish_machine(key, CachedBlock::Compiled { entry }, None, request, |_| {}));
     cache.machine_request(request);
     cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
@@ -2137,10 +2153,13 @@ fn a_busy_retry_keeps_the_original_lift_image() {
             |_| {},
         )
         .unwrap();
-    let entry = cache
-        .code_lifetime()
-        .register(CompiledPtr::new(0x100000 as *const u8), 64)
-        .entry();
+    let entry = unsafe {
+        // SAFETY: the fixture retains these extents as opaque identities, never executed.
+        cache
+            .code_lifetime()
+            .register(CompiledPtr::new(0x100000 as *const u8), 64)
+    }
+    .entry();
     assert!(cache.publish_machine(key, CachedBlock::Compiled { entry }, None, id, |_| {}));
     assert_eq!(&**machine_images(&cache).0[&key], bytes);
     cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});
@@ -2176,9 +2195,11 @@ fn publication_can_replace_a_suspect_missed_by_lookup() {
             |_| {},
         )
         .unwrap();
-    let entry = lifetime
-        .register(CompiledPtr::new(0x200000 as *const u8), 64)
-        .entry();
+    let entry = unsafe {
+        // SAFETY: the fixture retains these extents as opaque identities, never executed.
+        lifetime.register(CompiledPtr::new(0x200000 as *const u8), 64)
+    }
+    .entry();
     assert!(cache.publish_machine(key, CachedBlock::Compiled { entry }, None, id, |_| {}));
     assert_eq!(
         cache.registered_machine_unit(&key).unwrap().generation(),
@@ -2216,10 +2237,13 @@ fn churn_diagnostics_distinguish_missing_images_and_comparisons() {
             |_| {},
         )
         .unwrap();
-    let entry = cache
-        .code_lifetime()
-        .register(CompiledPtr::new(0x100000 as *const u8), 64)
-        .entry();
+    let entry = unsafe {
+        // SAFETY: the fixture retains these extents as opaque identities, never executed.
+        cache
+            .code_lifetime()
+            .register(CompiledPtr::new(0x100000 as *const u8), 64)
+    }
+    .entry();
     assert!(cache.publish_machine(key, CachedBlock::Compiled { entry }, None, id, |_| {}));
     cache.machine_request(id);
     cache.invalidate_written_recorded(0x1000, 0x1001, |_| {});

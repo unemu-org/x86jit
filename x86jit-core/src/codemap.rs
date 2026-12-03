@@ -2224,7 +2224,16 @@ mod tests {
         let map = CodeMap::new();
         map.register(0x1000, 16, Box::new([(0, 0)]), Box::new([7]))
             .unwrap();
-        let old = domain.register(CompiledPtr::new(0x1000 as *const u8), 16);
+        let old = unsafe {
+            // SAFETY: the fixture retains these extents as opaque identities, never executed.
+            domain.register(
+                {
+                    // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+                    CompiledPtr::new(0x1000 as *const u8)
+                },
+                16,
+            )
+        };
         let mut participant = domain.participant();
         let execution = participant.enter();
         let reader = map.read();
@@ -2234,7 +2243,7 @@ mod tests {
         drop(execution);
         assert!(domain.execution_complete(ticket));
         let removal = map
-            .unregister_with_completion(old.host_start, old.host_len)
+            .unregister_with_completion(old.host_start(), old.host_len())
             .unwrap();
         assert!(!removal.is_complete());
         assert_eq!(domain.retired_units().len(), 1);
@@ -2247,7 +2256,16 @@ mod tests {
         assert!(domain.retired_units().is_empty());
         map.register(0x1000, 16, Box::new([(0, 0)]), Box::new([99]))
             .unwrap();
-        let new = domain.register(CompiledPtr::new(0x1000 as *const u8), 16);
+        let new = unsafe {
+            // SAFETY: the fixture retains these extents as opaque identities, never executed.
+            domain.register(
+                {
+                    // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+                    CompiledPtr::new(0x1000 as *const u8)
+                },
+                16,
+            )
+        };
         let execution = participant.enter();
         assert!(!execution.admits(old.entry()));
         assert!(execution.admits(new.entry()));

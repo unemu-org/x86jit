@@ -28,7 +28,7 @@ fn run_countdown(n: i32) -> (u64, u64) {
     cpu.set_reg(Reg::Rip, CODE);
     assert!(matches!(cpu.run(&vm, Some(100_000)), Exit::Hlt));
 
-    (vm.cache.hits(), vm.cache.misses())
+    (vm.cache_stats().hits, vm.cache_stats().misses)
 }
 
 #[test]

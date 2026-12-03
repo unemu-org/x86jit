@@ -76,7 +76,7 @@ impl Shared {
 }
 
 fn read_u32(vm: &Vm, addr: u64) -> u32 {
-    vm.mem.read(addr, 4).unwrap_or(0) as u32
+    vm.memory().read(addr, 4).unwrap_or(0) as u32
 }
 
 /// What a syscall did to the calling thread.
@@ -113,7 +113,7 @@ fn run_vcpu(vm: Arc<Vm>, mut cpu: Vcpu, shared: Arc<Shared>, clear_tid: u64) {
     // pthread exit: the kernel writes 0 to the CLONE_CHILD_CLEARTID address and
     // wakes a futex on it — that's how the joiner learns this thread finished.
     if clear_tid != 0 {
-        let _ = vm.mem.write(clear_tid, 0, 4);
+        let _ = vm.memory().write(clear_tid, 0, 4);
         shared.futex_wake(clear_tid, 1);
     }
 }
@@ -163,10 +163,10 @@ fn handle(cpu: &mut Vcpu, vm: &Arc<Vm>, shared: &Arc<Shared>) -> Step {
                 child.fs_base = tls;
             }
             if flags & CLONE_PARENT_SETTID != 0 {
-                let _ = vm.mem.write(ptid, tid, 4);
+                let _ = vm.memory().write(ptid, tid, 4);
             }
             if flags & CLONE_CHILD_SETTID != 0 {
-                let _ = vm.mem.write(ctid, tid, 4);
+                let _ = vm.memory().write(ctid, tid, 4);
             }
             let clear = if flags & CLONE_CHILD_CLEARTID != 0 {
                 ctid

@@ -913,7 +913,7 @@ fn unknown_instruction_reports_real_bytes() {
     vm.map(CODE, 0x1000, Prot::RX, RegionKind::Ram).unwrap();
     vm.write_bytes(CODE, &code).unwrap();
 
-    match lift_block(&vm.mem, FetchAddr::flat(CODE), CpuMode::Long64) {
+    match lift_block(vm.memory(), FetchAddr::flat(CODE), CpuMode::Long64) {
         Err(LiftError::Unsupported { bytes, len, .. }) => {
             assert_ne!(bytes, [0u8; 15], "must not report 15 zero bytes");
             assert_eq!(
@@ -943,12 +943,13 @@ fn run_compiled_decodes_exception_not_panic() {
     vm.map(CODE, 0x1000, Prot::RX, RegionKind::Ram).unwrap();
     vm.write_bytes(CODE, &code).unwrap();
 
-    let ir = lift_block(&vm.mem, FetchAddr::flat(CODE), CpuMode::Long64).expect("lift the block");
-    let entry = match vm.backend.materialize(
+    let ir =
+        lift_block(vm.memory(), FetchAddr::flat(CODE), CpuMode::Long64).expect("lift the block");
+    let entry = match vm.backend().materialize(
         &ir,
         vm.consistency,
-        vm.mem.trap_window(),
-        vm.mem.guest_base(),
+        vm.memory().trap_window(),
+        vm.memory().guest_base(),
     ) {
         CachedBlock::Compiled { entry, .. } => entry,
         _ => panic!("JIT backend must compile the block"),
@@ -960,7 +961,7 @@ fn run_compiled_decodes_exception_not_panic() {
         run_compiled(
             entry,
             &mut cpu.cpu,
-            &vm.mem,
+            vm.memory(),
             CpuMode::Long64,
             vm.consistency,
         )
@@ -1800,9 +1801,9 @@ fn chaining_fires_on_a_loop() {
 
     // The loop back-edge chains every iteration after it's linked.
     assert!(
-        vm.cache.chained() > 500,
+        vm.cache_stats().chained > 500,
         "chaining didn't fire: {}",
-        vm.cache.chained()
+        vm.cache_stats().chained
     );
 }
 
@@ -1845,9 +1846,9 @@ fn direct_call_chains_the_callee_edge() {
     assert_eq!(cpu.reg(Reg::Rax) as u32, 500_500, "call/ret loop result");
     // Back-edge alone would give ~1000; the call edge chaining pushes it well past.
     assert!(
-        vm.cache.chained() > 1500,
+        vm.cache_stats().chained > 1500,
         "direct call edge didn't chain: {}",
-        vm.cache.chained()
+        vm.cache_stats().chained
     );
 }
 
@@ -1985,10 +1986,10 @@ fn fast_dispatch_call_bench() {
     );
     println!(
         "  counters: chained={} ibtc_filled={} fast_hits={} misses={}",
-        jv.cache.chained(),
-        jv.cache.ibtc_filled(),
+        jv.cache_stats().chained,
+        jv.cache_stats().ibtc_filled,
         jc.fast_hits(),
-        jv.cache.misses()
+        jv.cache_stats().misses
     );
 }
 
@@ -2016,19 +2017,19 @@ fn monomorphic_indirect_jump_fills_and_chains_via_ibtc() {
     // The single indirect site is monomorphic: fill the descriptor a handful of
     // times at most (ideally once), then chain every remaining iteration.
     assert!(
-        vm.cache.ibtc_filled() >= 1,
+        vm.cache_stats().ibtc_filled >= 1,
         "IBTC never fired: {}",
-        vm.cache.ibtc_filled()
+        vm.cache_stats().ibtc_filled
     );
     assert!(
-        vm.cache.ibtc_filled() <= 3,
+        vm.cache_stats().ibtc_filled <= 3,
         "monomorphic site refilled too often: {}",
-        vm.cache.ibtc_filled()
+        vm.cache_stats().ibtc_filled
     );
     assert!(
-        vm.cache.chained() > 500,
+        vm.cache_stats().chained > 500,
         "indirect back-edge didn't chain: {}",
-        vm.cache.chained()
+        vm.cache_stats().chained
     );
 }
 
@@ -2100,9 +2101,9 @@ fn return_prediction_chains_the_ret_edge() {
     assert_eq!(cpu.reg(Reg::Rax) as u32, 500_500, "call/ret loop result");
     // R2 alone (call + back-edge) would give ~2000; the predicted ret adds ~1000.
     assert!(
-        vm.cache.chained() > 2500,
+        vm.cache_stats().chained > 2500,
         "return edge didn't chain: {}",
-        vm.cache.chained()
+        vm.cache_stats().chained
     );
 }
 
@@ -2228,7 +2229,7 @@ fn tiering_matches_eager_and_tiers_up() {
         let mut cpu = vm.new_vcpu();
         cpu.set_reg(Reg::Rip, CODE);
         assert!(matches!(cpu.run(&vm, Some(1_000_000)), Exit::Hlt));
-        (cpu.reg(Reg::Rax), vm.cache.chained())
+        (cpu.reg(Reg::Rax), vm.cache_stats().chained)
     };
 
     let (eager_rax, _) = run(None);
@@ -5259,7 +5260,7 @@ fn extract_lane_mem_dst_straddle_fault_match_interp() {
         cpu.set_zmm_hi(0, 1, 0xCCCC_CCCC_CCCC_CCCC_DDDD_DDDD_DDDD_DDDD);
 
         let exit = cpu.run(&vm, Some(16));
-        let committed = vm.mem.read(DST, 8).unwrap();
+        let committed = vm.memory().read(DST, 8).unwrap();
         (exit, committed)
     };
 
@@ -7065,7 +7066,7 @@ fn wrong_lifts_trap_rather_than_computing_something_else() {
         // must report Unsupported rather than produce IR.
         let mut at = CODE;
         loop {
-            match lift_block(&vm.mem, FetchAddr::flat(at), CpuMode::Long64) {
+            match lift_block(vm.memory(), FetchAddr::flat(at), CpuMode::Long64) {
                 Err(LiftError::Unsupported { .. }) => break,
                 Ok(block) if block.guest_len > 0 && at < CODE + code.len() as u64 => {
                     at += block.guest_len as u64;
@@ -7106,7 +7107,7 @@ fn wrong_lifts_trap_rather_than_computing_something_else() {
         let mut vm = Vm::with_backend(VmConfig::flat(0x2000), Box::new(InterpreterBackend));
         vm.map(CODE, 0x1000, Prot::RX, RegionKind::Ram).unwrap();
         vm.write_bytes(CODE, bytes).unwrap();
-        match lift_block(&vm.mem, FetchAddr::flat(CODE), CpuMode::Long64) {
+        match lift_block(vm.memory(), FetchAddr::flat(CODE), CpuMode::Long64) {
             Err(LiftError::Unsupported { .. }) => {}
             other => panic!("{what} must trap, got {other:?}"),
         }
@@ -7138,7 +7139,7 @@ fn wrong_lifts_trap_rather_than_computing_something_else() {
         vm.map(CODE, 0x1000, Prot::RX, RegionKind::Ram).unwrap();
         vm.write_bytes(CODE, &code).unwrap();
         assert!(
-            lift_block(&vm.mem, FetchAddr::flat(CODE), CpuMode::Long64).is_ok(),
+            lift_block(vm.memory(), FetchAddr::flat(CODE), CpuMode::Long64).is_ok(),
             "vpblendw with a distinct dst must still lift"
         );
     }

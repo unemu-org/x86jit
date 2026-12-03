@@ -1703,20 +1703,23 @@ mod store_no_read_tests {
             std::alloc::handle_alloc_error(layout);
         }
         // SAFETY: the offset leaves len writable bytes and preserves 16-byte alignment.
-        unsafe {
-            Vm::with_backend_host_ram(
-                config,
-                Box::new(crate::InterpreterBackend),
-                crate::HostRam {
-                    ptr: backing.add(offset),
-                    len,
-                    guest_base: 0,
-                    protect: None,
-                    dtor: Box::new(move |ptr, _| {
-                        std::alloc::dealloc(ptr.sub(offset), layout);
-                    }),
-                },
-            )
+        {
+            unsafe {
+                // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+                Vm::with_backend_host_ram(
+                    config,
+                    Box::new(crate::InterpreterBackend),
+                    crate::HostRam {
+                        ptr: backing.add(offset),
+                        len,
+                        guest_base: 0,
+                        protect: None,
+                        dtor: Box::new(move |ptr, _| {
+                            std::alloc::dealloc(ptr.sub(offset), layout);
+                        }),
+                    },
+                )
+            }
             .unwrap()
         }
     }

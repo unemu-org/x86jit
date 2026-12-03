@@ -80,7 +80,7 @@ fn loop_mode(tier: usize, mode: u32) {
     }
     samples.sort_unstable();
     let helpers = vm
-        .backend
+        .backend()
         .helper_calls()
         .iter()
         .map(|(_, n)| n)
@@ -88,7 +88,7 @@ fn loop_mode(tier: usize, mode: u32) {
     println!(
         "mode,{mode:04x},{tier},{},{helpers},{}",
         samples[1],
-        vm.cache.regions()
+        vm.cache_stats().regions
     );
 }
 
@@ -119,7 +119,7 @@ fn helper_mode(mode: u32, op: usize) {
     cpu.set_xmm(0, 0x00800000_00800000_00800000_00800000);
     cpu.set_xmm(1, 0x3f7fffff_3f7fffff_3f7fffff_3f7fffff);
     assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
-    println!("helper,{mode:04x},{op},{:?}", vm.backend.helper_calls());
+    println!("helper,{mode:04x},{op},{:?}", vm.backend().helper_calls());
 }
 
 fn main() {

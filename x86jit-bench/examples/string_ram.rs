@@ -49,7 +49,7 @@ fn main() {
                 "rep-movsb-{}-vm,{copies},{:.6},helpers={:?}",
                 if ram_only { "ram" } else { "trap" },
                 start.elapsed().as_secs_f64() * 1e9 / (copies * BYTES) as f64,
-                vm.backend.helper_calls()
+                vm.backend().helper_calls()
             );
         }
     }

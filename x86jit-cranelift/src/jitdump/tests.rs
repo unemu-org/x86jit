@@ -131,11 +131,8 @@ fn ticking() -> impl Fn() -> u64 + Send + Sync + 'static {
 
 fn event(kind: CodeLifecycleKind) -> CodeLifecycleEvent {
     CodeLifecycleEvent {
-        unit: CodeUnit {
-            generation: 9,
-            host_start: 0x7000_1000,
-            host_len: 3,
-        },
+        // SAFETY: this opaque diagnostic event is never registered or entered as code.
+        unit: unsafe { CodeUnit::with_generation(0x7000_1000, 3, 9) },
         code: CompiledCode {
             host_start: 0x7000_1000,
             host_len: 3,
@@ -312,7 +309,7 @@ impl Write for Compiling {
 }
 
 fn block(vm: &Vm, at: u64) -> IrBlock {
-    lift_block(&vm.mem, FetchAddr::flat(at), CpuMode::Long64).unwrap()
+    lift_block(vm.memory(), FetchAddr::flat(at), CpuMode::Long64).unwrap()
 }
 
 fn guest(blocks: u64) -> Vm {
@@ -424,11 +421,16 @@ fn a_unit_discarded_in_its_publish_callback_keeps_its_bytes() {
         else {
             panic!("replacement");
         };
-        assert_ne!(entry.0 as usize, event.unit.host_start);
+        assert_ne!(entry.address() as usize, event.unit.host_start());
         // A changed event, and another thread, get no bytes.
-        let moved = CodeUnit {
-            host_start: entry.0 as usize,
-            ..event.unit
+        // SAFETY: this deliberately forged diagnostic identity is never registered
+        // or entered; published_code must reject it.
+        let moved = unsafe {
+            CodeUnit::with_generation(
+                entry.address() as usize,
+                event.unit.host_len(),
+                event.unit.generation(),
+            )
         };
         assert_eq!(published_code(moved), None);
         std::thread::spawn(move || assert_eq!(published_code(event.unit), None))
@@ -496,7 +498,7 @@ fn units_retired_by_other_threads_keep_their_bytes_while_published() {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let (observed, domain) = (seen.clone(), shared.lifetime.clone());
     jit.set_code_lifecycle_observer(move |event| {
-        let generation = event.unit.generation;
+        let generation = event.unit.generation();
         match event.kind {
             CodeLifecycleKind::Publish => {
                 observed.lock().unwrap().inside.insert(generation);
@@ -505,7 +507,7 @@ fn units_retired_by_other_threads_keep_their_bytes_while_published() {
                 let deadline = Instant::now() + Duration::from_millis(3);
                 let mut discarded = false;
                 while Instant::now() < deadline {
-                    discarded |= domain.unit_at(event.unit.host_start) != Some(event.unit);
+                    discarded |= domain.unit_at(event.unit.host_start()) != Some(event.unit);
                     assert_eq!(published_code(event.unit).unwrap(), before);
                     std::thread::yield_now();
                 }
@@ -640,8 +642,8 @@ fn churn(copy: bool) -> (Vec<u8>, Vec<CodeLifecycleEvent>, Vec<Vec<u8>>) {
             seen.1.push(
                 unsafe {
                     std::slice::from_raw_parts(
-                        event.unit.host_start as *const u8,
-                        event.unit.host_len as usize,
+                        event.unit.host_start() as *const u8,
+                        event.unit.host_len() as usize,
                     )
                 }
                 .to_vec(),
@@ -720,9 +722,9 @@ fn check_churn(copy: bool) {
         assert_eq!(
             (*vma, *address, *index),
             (
-                event.unit.host_start as u64,
-                event.unit.host_start as u64,
-                event.unit.generation
+                event.unit.host_start() as u64,
+                event.unit.host_start() as u64,
+                event.unit.generation()
             )
         );
         assert_eq!(*name, event.code.guest.symbol());
@@ -731,7 +733,7 @@ fn check_churn(copy: bool) {
             assert_eq!(body, code);
             assert!(body.iter().any(|&byte| byte != 0));
         } else {
-            assert_eq!(*body, vec![0; event.unit.host_len as usize]);
+            assert_eq!(*body, vec![0; event.unit.host_len() as usize]);
         }
     }
     // Released storage was used again, under another code index.
@@ -740,8 +742,8 @@ fn check_churn(copy: bool) {
         .enumerate()
         .any(|(i, a)| published[..i]
             .iter()
-            .any(|b| a.unit.host_start == b.unit.host_start
-                && a.unit.generation != b.unit.generation)));
+            .any(|b| a.unit.host_start() == b.unit.host_start()
+                && a.unit.generation() != b.unit.generation())));
 }
 
 #[test]

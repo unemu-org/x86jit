@@ -712,7 +712,7 @@ fn double_moves_mask_whole_qwords(selected_tier: usize) {
                     check_eq!(cpu.kmask(1), mask, "{context}");
                     if tier == 2 {
                         assert!(
-                            vm.cache.regions() > 0,
+                            vm.cache_stats().regions > 0,
                             "regions engine=0 expected=>0; {context}"
                         );
                     }
@@ -950,7 +950,7 @@ fn evex_fma_family_broadcast_masks_and_accumulators() {
                                 );
                                 if tier == 2 {
                                     assert!(
-                                        vm.cache.regions() > 0,
+                                        vm.cache_stats().regions > 0,
                                         "regions expected=>0 engine=0; {context}"
                                     );
                                 }
@@ -1048,7 +1048,7 @@ fn evex_fma_memory_faults_preserve_all_vector_inputs() {
                         }
                         if tier == 2 {
                             assert!(
-                                vm.cache.regions() > 0,
+                                vm.cache_stats().regions > 0,
                                 "regions expected=>0 engine=0; {context}"
                             );
                         }
@@ -1378,7 +1378,7 @@ fn evex_e4nf_broadcast_reads_with_an_empty_destination_mask() {
                 check_hlt(cpu.run(&vm, None), &instruction_context(&i, mask));
                 if tier == 2 {
                     assert!(
-                        vm.cache.regions() > 0,
+                        vm.cache_stats().regions > 0,
                         "regions engine=0 expected=>0; {}",
                         instruction_context(&i, mask)
                     );
@@ -1494,7 +1494,7 @@ fn evex_modifiers_execute_in_a_compiled_region() {
         "{context}"
     );
     assert!(
-        vm.cache.regions() > 0,
+        vm.cache_stats().regions > 0,
         "regions expected=>0 engine=0; {context}"
     );
 }

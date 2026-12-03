@@ -419,7 +419,7 @@ fn cpu_source_region_loop_samples_each_executed_instruction() {
     let mut cpu = vm.new_vcpu();
     cpu.set_reg(Reg::R8, 4);
     run(&vm, &mut cpu);
-    assert!(vm.cache.regions() > 0);
+    assert!(vm.cache_stats().regions > 0);
     assert_eq!(cpu.reg(Reg::R10), 0x8000_0000 | cpu.cpu.source_id);
     assert_eq!(cpu.reg(Reg::Rax), 1);
     assert_eq!(cpu.reg(Reg::Rdx), 0x1234_5679);

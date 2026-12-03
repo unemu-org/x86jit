@@ -82,7 +82,11 @@ fn witness(change: Change) {
                 c.cpu.legacy.cr0 |= 1 << 31;
             }
             Change::Flush => {
-                target.cache.invalidate_overlapping(0, u64::MAX, || {});
+                unsafe {
+                    // SAFETY: the witness flushes entries before another run and holds no live links.
+                    target.test_support_cache()
+                }
+                .invalidate_overlapping(0, u64::MAX, || {});
             }
         }
     }

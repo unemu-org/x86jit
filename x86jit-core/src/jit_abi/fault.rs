@@ -843,7 +843,8 @@ mod tests {
     #[test]
     fn panicking_run_deactivates_and_clears_its_record() {
         struct Panics;
-        impl crate::Backend for Panics {
+        // SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+        unsafe impl crate::Backend for Panics {
             fn materialize(
                 &self,
                 _: &crate::IrBlock,

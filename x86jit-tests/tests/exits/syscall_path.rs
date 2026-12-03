@@ -89,14 +89,16 @@ fn syscall_loop(tier: Tier, mode: CpuMode, gate: &[u8]) {
         };
         if let Some((entry_rip, host_pc)) = compiled_entry {
             assert!(x86jit_core::codemap::contains(host_pc));
-            let block = vm
-                .cache
-                .get(BlockKey::with_mxcsr(entry_rip, mode, cpu.cpu.mxcsr))
-                .unwrap();
+            let block = unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .get(BlockKey::with_mxcsr(entry_rip, mode, cpu.cpu.mxcsr))
+            .unwrap();
             let CachedBlock::Compiled { entry } = block else {
                 panic!("evidence must identify a compiled cache entry");
             };
-            assert_eq!(host_pc, entry.0 as usize);
+            assert_eq!(host_pc, entry.address() as usize);
         }
         if let Some(previous) = saved {
             assert_eq!(previous, evidence);

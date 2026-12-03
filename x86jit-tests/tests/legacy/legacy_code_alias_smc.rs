@@ -137,11 +137,14 @@ fn views_vm(path: Path, views: &[u32], pairs: &[(usize, usize)]) -> Vm {
         protect: None,
     };
     let mut vm = x86jit_core::with_barrier_success(|| {
-        Vm::with_backend_host_ram(
-            VmConfig::reserved(LEN as u64),
-            machine_compile::backend(Box::new(x86jit_core::InterpreterBackend)),
-            ram,
-        )
+        unsafe {
+            // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+            Vm::with_backend_host_ram(
+                VmConfig::reserved(LEN as u64),
+                machine_compile::backend(Box::new(x86jit_core::InterpreterBackend)),
+                ram,
+            )
+        }
     })
     .unwrap();
     machine_compile::configure(&mut vm);
@@ -151,7 +154,7 @@ fn views_vm(path: Path, views: &[u32], pairs: &[(usize, usize)]) -> Vm {
     }
     vm.map(0, LEN, Prot::RWX, RegionKind::Ram).unwrap();
     for &(i, j) in pairs {
-        vm.mem
+        vm.memory()
             .declare_code_alias(u64::from(views[i]), u64::from(views[j]), VIEW_LEN)
             .unwrap();
     }
@@ -449,7 +452,7 @@ fn one_shot_at(paths: &[Path], base: u16, code: &[u8], imm: u16, sp: u16, uncach
                 cpu.cpu.gpr[4] = u64::from(sp);
                 run_as(&vm, &mut cpu, slice, uncached);
                 let at = u64::from(code_view + u32::from(base + imm));
-                let stored = vm.mem.read(at, 2).unwrap();
+                let stored = vm.memory().read(at, 2).unwrap();
                 let got = cpu.cpu.gpr[2] as u16;
                 if u64::from(got) != stored || stored == 0x1234 {
                     failed.push(format!(
@@ -525,7 +528,9 @@ fn views_follow_the_memory_across_threads_and_vms() {
     let path = Path::Twenty(CpuModel::I8086);
     let two = views_vm(path, &VIEWS, &[(0, 1)]);
     // A second, unrelated declaration: both memories have made as many.
-    two.mem.declare_code_alias(0x1000, 0x2000, 0x100).unwrap();
+    two.memory()
+        .declare_code_alias(0x1000, 0x2000, 0x100)
+        .unwrap();
     let three = views_vm(path, &VIEWS3, &[(0, 1), (1, 2)]);
     let (_, body, dl) = cases().remove(0);
     let code = looped(&body);
@@ -582,12 +587,12 @@ fn uncached_block_tags_end_with_its_lift_without_aliases() {
                     run_as(vm, &mut cpu, u64::MAX, uncached);
                     assert_eq!(cpu.cpu.gpr[2] as u8, dl);
                 }
-                assert!(!first.mem.is_code_page(page));
+                assert!(!first.memory().is_code_page(page));
             })
             .join()
             .unwrap();
     });
-    assert!(!first.mem.is_code_page(page));
+    assert!(!first.memory().is_code_page(page));
 }
 
 /// A protected Flat32 vCPU at CPL 0 over flat 4 GiB segments.

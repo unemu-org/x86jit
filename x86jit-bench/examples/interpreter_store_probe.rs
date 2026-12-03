@@ -146,9 +146,9 @@ fn main() {
     assert!(iterations > 0);
     let mut vm = Vm::with_backend(VmConfig::flat(0x40000), Box::new(InterpreterBackend));
     vm.set_tier_up_after(None);
-    vm.mem.set_host_fault_recovery(routed);
+    vm.set_host_fault_recovery(routed);
     vm.map(0, 0x40000, Prot::RWX, RegionKind::Ram).unwrap();
-    let host = vm.mem.host_base() as usize;
+    let host = vm.memory().host_base() as usize;
     let page = host_page_size();
     let edge = (host + 0x20000).next_multiple_of(page) - host;
     let address = edge - if crossing { width / 2 } else { 64 };
@@ -184,11 +184,11 @@ fn main() {
     let elapsed = start.elapsed();
     let host_instructions = instructions() - before;
     assert_eq!(
-        vm.mem.read(address as u64, 8).unwrap(),
+        vm.memory().read(address as u64, 8).unwrap(),
         0x3535_3535_3535_3535
     );
     assert_eq!(
-        vm.mem.read((address + width - 8) as u64, 8).unwrap(),
+        vm.memory().read((address + width - 8) as u64, 8).unwrap(),
         0x3535_3535_3535_3535
     );
     let stores = u64::from(iterations) * 16;

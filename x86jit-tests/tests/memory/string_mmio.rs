@@ -292,7 +292,10 @@ fn exercise(jit: bool, c: Case) {
                 }
                 if c.op == Op::Movs && !c.dest_trap {
                     for i in 0..count {
-                        assert_eq!(vm.mem.read(address(dest, i), c.elem).unwrap(), value(i));
+                        assert_eq!(
+                            vm.memory().read(address(dest, i), c.elem).unwrap(),
+                            value(i)
+                        );
                     }
                 }
                 return;
@@ -545,7 +548,7 @@ fn ram_to_trap(jit: bool) {
                 if !stos {
                     for i in 0..3 {
                         assert_eq!(
-                            vm.mem
+                            vm.memory()
                                 .read(RAM.wrapping_add(delta.wrapping_mul(i)), 2)
                                 .unwrap(),
                             0x1234 + i
@@ -611,7 +614,7 @@ fn ram_between_devices_stays_compiled_and_device_writes_exit_per_element() {
                 // helper. The run counter would include a second call for slow replay.
                 expected_calls += 1;
                 assert_eq!(
-                    vm.backend.helper_calls(),
+                    vm.backend().helper_calls(),
                     vec![("string_helper::<true>", expected_calls)]
                 );
                 assert_eq!(
@@ -666,7 +669,7 @@ fn warmed_memory_remap(jit: bool) {
     assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
     if jit {
         assert_eq!(
-            vm.backend
+            vm.backend()
                 .helper_calls()
                 .iter()
                 .map(|(_, n)| n)
@@ -675,11 +678,9 @@ fn warmed_memory_remap(jit: bool) {
         );
     }
     vm.write_bytes(DEVICE, &[0xcc; 2]).unwrap();
-    let misses = vm.cache.misses();
-    vm.mem.unmap(DEVICE, 0x1000).unwrap();
-    vm.mem
-        .map(DEVICE, 0x1000, Prot::RW, RegionKind::Trap)
-        .unwrap();
+    let misses = vm.cache_stats().misses;
+    vm.unmap(DEVICE, 0x1000).unwrap();
+    vm.map(DEVICE, 0x1000, Prot::RW, RegionKind::Trap).unwrap();
     cpu.set_reg(Reg::Rip, CODE);
     cpu.set_reg(Reg::Rdi, DEVICE);
     cpu.set_reg(Reg::Rcx, 2);
@@ -688,7 +689,11 @@ fn warmed_memory_remap(jit: bool) {
             addr, size: 1, value: 0x5a, ..
         } if addr == DEVICE + i));
         assert_eq!(cpu.reg(Reg::Rcx), 2 - i);
-        assert_eq!(vm.cache.misses(), misses, "warmed translation was replaced");
+        assert_eq!(
+            vm.cache_stats().misses,
+            misses + 1,
+            "mapping a Trap must replace the warmed translation exactly once"
+        );
         cpu.complete_mmio_write();
     }
     assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
@@ -716,9 +721,7 @@ fn real16_addr32(jit: bool) {
             vm.map(0, 0x14000, Prot::RWX, RegionKind::Ram).unwrap();
             vm.map(0x15000, 0x1b000, Prot::RWX, RegionKind::Ram)
                 .unwrap();
-            vm.mem
-                .map(0x14000, 0x1000, Prot::RW, RegionKind::Trap)
-                .unwrap();
+            vm.map(0x14000, 0x1000, Prot::RW, RegionKind::Trap).unwrap();
             vm.write_bytes(CODE, &[0xf3, 0x67, if movs { 0xa4 } else { 0xaa }, 0xf4])
                 .unwrap();
             vm.write_bytes(0x18000, &[0x5a]).unwrap();
@@ -1221,7 +1224,7 @@ fn boundary_stops_between_string_transfers() {
         vm.map(DEVICE, 0x1000, Prot::RW, kind).unwrap();
         if !trap {
             for at in DEVICE..DEVICE + 0x1000 {
-                vm.mem.write(at, device_answer(at, 1), 1).unwrap();
+                vm.memory().write(at, device_answer(at, 1), 1).unwrap();
             }
         }
         // inc ebx ; <case> ; inc ebp ; hlt

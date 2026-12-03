@@ -45,7 +45,7 @@ fn setup(tier: usize, code: &[u8]) -> (Vm, x86jit_core::Vcpu, u64) {
 fn run(vm: &Vm, cpu: &mut x86jit_core::Vcpu, tier: usize) -> Exit {
     let exit = cpu.run(vm, Some(100));
     if tier == 2 {
-        assert!(vm.cache.regions() > 0, "region was not compiled");
+        assert!(vm.cache_stats().regions > 0, "region was not compiled");
     }
     exit
 }
@@ -401,7 +401,7 @@ fn helper_and_mask_widths(tier: usize) {
     for (bytes, width) in forms {
         for routed in [false, true] {
             let (mut vm, mut cpu, _) = setup(tier, &bytes);
-            vm.mem.set_host_fault_recovery(routed);
+            vm.set_host_fault_recovery(routed);
             cpu.cpu.kmask[1] = 0x8000;
             let exit = run(&vm, &mut cpu, tier);
             let m = exit.fault_metadata().unwrap();
@@ -842,7 +842,10 @@ fn layout_and_legacy_abi_validity() {
     // SAFETY: this leaf implements the documented legacy compiled-block ABI.
     let result = unsafe {
         x86jit_core::jit_abi::run_compiled(
-            x86jit_core::CompiledPtr::new(old_backend as *const u8),
+            {
+                // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+                x86jit_core::CompiledPtr::new(old_backend as *const u8)
+            },
             &mut cpu,
             &mem,
             CpuMode::Long64,
@@ -995,7 +998,7 @@ fn split_store_progress(tier: usize) {
     for (bytes, width) in forms {
         for (routed, precise) in [(false, false), (false, true), (true, false), (true, true)] {
             let (mut vm, mut cpu, rip) = setup(tier, &bytes);
-            vm.mem.set_host_fault_recovery(routed);
+            vm.set_host_fault_recovery(routed);
             vm.set_precise_split_stores(precise);
             cpu.set_reg(Reg::Rbx, HOLE - width / 2);
             let exit = run(&vm, &mut cpu, tier);

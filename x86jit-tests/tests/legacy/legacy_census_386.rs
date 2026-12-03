@@ -557,15 +557,16 @@ fn same_application_decode(p: &Probe) -> bool {
 }
 fn compare(p: &Probe, mode: Mode, cpu: &Vcpu, vm: &Vm) -> String {
     let (app, mut other) = setup(CpuModel::I80386, p, mode, true);
-    let ir = match x86jit_core::lift::lift_one(&app.mem, FetchAddr::flat(0x1000), CpuMode::Compat32)
-    {
-        Ok(ir) => ir,
-        Err(e) => return format!("unavailable:{e:?}"),
-    };
+    let ir =
+        match x86jit_core::lift::lift_one(app.memory(), FetchAddr::flat(0x1000), CpuMode::Compat32)
+        {
+            Ok(ir) => ir,
+            Err(e) => return format!("unavailable:{e:?}"),
+        };
     let result = x86jit_core::interp::interpret_block(
         &ir,
         &mut other.cpu,
-        &app.mem,
+        app.memory(),
         &mut Vec::new(),
         &mut Default::default(),
     );

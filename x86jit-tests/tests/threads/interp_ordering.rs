@@ -36,12 +36,12 @@ fn standalone_compiled_ram_store_replays_inside_mmio_window() {
         }
         // The generated window check defers this RAM store between Trap regions.
         vm.write_bytes(CODE, &[0x48, 0x89, 0x03, 0xf4]).unwrap();
-        let ir = lift_block(&vm.mem, FetchAddr::flat(CODE), CpuMode::Long64).unwrap();
-        let CachedBlock::Compiled { entry } = vm.backend.materialize(
+        let ir = lift_block(vm.memory(), FetchAddr::flat(CODE), CpuMode::Long64).unwrap();
+        let CachedBlock::Compiled { entry } = vm.backend().materialize(
             &ir,
             vm.consistency,
-            vm.mem.trap_window(),
-            vm.mem.guest_base(),
+            vm.memory().trap_window(),
+            vm.memory().guest_base(),
         ) else {
             panic!("expected a compiled block");
         };
@@ -49,27 +49,27 @@ fn standalone_compiled_ram_store_replays_inside_mmio_window() {
         cpu.set_reg(Reg::Rip, CODE);
         cpu.set_reg(Reg::Rbx, X);
         cpu.set_reg(Reg::Rax, 0x42);
-        let mut ctx = MemCtx::for_memory(&vm.mem);
+        let mut ctx = MemCtx::for_memory(vm.memory());
         // SAFETY: vm owns the entry and its matching live memory/context.
         assert_eq!(
             unsafe { call_block(entry, &mut cpu.cpu, &mut ctx) },
             RET_MMIO_DEFER
         );
         assert_eq!(cpu.reg(Reg::Rip), CODE);
-        assert_eq!(vm.mem.read(X, 8).unwrap(), 0);
+        assert_eq!(vm.memory().read(X, 8).unwrap(), 0);
         // SAFETY: the same live entry was compiled for this VM's ordering tier.
         let result = unsafe {
             run_compiled(
                 entry,
                 &mut cpu.cpu,
-                &vm.mem,
+                vm.memory(),
                 CpuMode::Long64,
                 vm.consistency,
             )
         };
         assert!(matches!(result, StepResult::Continue));
         assert_eq!(cpu.reg(Reg::Rip), CODE + 3);
-        assert_eq!(vm.mem.read(X, 8).unwrap(), 0x42);
+        assert_eq!(vm.memory().read(X, 8).unwrap(), 0x42);
     }
 }
 
@@ -157,8 +157,8 @@ fn race(tier: MemConsistency, helper_write: bool, sb: bool) -> usize {
         MIN_TRIALS,
         BUDGET,
         || {
-            vm.mem.write(X, 0, 8).unwrap();
-            vm.mem.write(Y, 0, 8).unwrap();
+            vm.memory().write(X, 0, 8).unwrap();
+            vm.memory().write(Y, 0, 8).unwrap();
         },
         |result| {
             relaxed += usize::from(if !sb {
@@ -269,8 +269,8 @@ fn child_and_interpreter_message_passing() {
                         MIN_TRIALS,
                         BUDGET,
                         || {
-                            vm.mem.write(X, 0, 8).unwrap();
-                            vm.mem.write(Y, 0, 8).unwrap();
+                            vm.memory().write(X, 0, 8).unwrap();
+                            vm.memory().write(Y, 0, 8).unwrap();
                         },
                         |result| forbidden += result[1],
                     );

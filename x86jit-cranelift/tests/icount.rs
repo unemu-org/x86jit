@@ -103,7 +103,7 @@ fn executed_and_chained_together_give_the_average_unit_length() {
     cpu.set_reg(Reg::Rcx, N);
     assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
 
-    let (exec, chained) = (cpu.executed_instructions(), vm.cache.chained());
+    let (exec, chained) = (cpu.executed_instructions(), vm.cache_stats().chained);
     assert!(chained > 0, "the loop must chain");
     // This block is `dec ecx; jnz L` — two guest instructions per chained transfer.
     let avg = exec as f64 / chained as f64;
@@ -137,8 +137,8 @@ fn accounting_is_opt_in() {
         "without enable_icount the compiled blocks must not be counted; got {exec}"
     );
     assert!(
-        vm.backend.codegen_description().contains("icount=false"),
+        vm.backend().codegen_description().contains("icount=false"),
         "the state must be visible: {}",
-        vm.backend.codegen_description()
+        vm.backend().codegen_description()
     );
 }

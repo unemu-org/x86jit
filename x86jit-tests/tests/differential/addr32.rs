@@ -88,14 +88,14 @@ fn diff32_bytes(code: &[u8], init: Init) {
         vcpu.cpu.fs_base = init.fs_base;
         vcpu.cpu.rip = CODE;
 
-        let ir = lift_block(&vm.mem, FetchAddr::flat(CODE), CpuMode::Compat32)
+        let ir = lift_block(vm.memory(), FetchAddr::flat(CODE), CpuMode::Compat32)
             .expect("lift 32-bit block");
         let result = if jit {
-            let entry = match vm.backend.materialize(
+            let entry = match vm.backend().materialize(
                 &ir,
                 vm.consistency,
-                vm.mem.trap_window(),
-                vm.mem.guest_base(),
+                vm.memory().trap_window(),
+                vm.memory().guest_base(),
             ) {
                 CachedBlock::Compiled { entry, .. } => entry,
                 _ => panic!("JIT backend must compile the block"),
@@ -105,7 +105,7 @@ fn diff32_bytes(code: &[u8], init: Init) {
                 run_compiled(
                     entry,
                     &mut vcpu.cpu,
-                    &vm.mem,
+                    vm.memory(),
                     CpuMode::Compat32,
                     vm.consistency,
                 )
@@ -115,7 +115,7 @@ fn diff32_bytes(code: &[u8], init: Init) {
             x86jit_core::interp::interpret_block(
                 &ir,
                 &mut vcpu.cpu,
-                &vm.mem,
+                vm.memory(),
                 &mut scratch,
                 &mut Default::default(),
             )

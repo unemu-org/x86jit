@@ -667,9 +667,9 @@ fn a_chunk_whose_settle_fails_counts_its_elements() {
         let mut runs = Vec::new();
         for bulk in [true, false] {
             let (mut vm, mut cpu) = build(&case, Subject::Mode(MachineJitMode::Off), false);
-            vm.mem.set_host_fault_recovery(true);
+            vm.set_host_fault_recovery(true);
             let guest = 0x10_0000;
-            let host = vm.mem.host_base() as usize + guest as usize;
+            let host = vm.memory().host_base() as usize + guest as usize;
             let host = (host & !(page() - 1)) as *mut libc::c_void;
             let mut disk = Disk::new(bulk, false);
             disk.failing_write = Some((guest, host));

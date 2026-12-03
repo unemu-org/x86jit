@@ -305,7 +305,7 @@ fn stores_into_every_position_of_a_block_are_fetched() {
                 assert_eq!(cpu.cpu.gpr[0] as u8, case.al, "{what}");
                 if let Some((at, value)) = case.memory {
                     assert_eq!(
-                        vm.mem.read(u64::from(at), 1).unwrap(),
+                        vm.memory().read(u64::from(at), 1).unwrap(),
                         u64::from(value),
                         "{what}"
                     );
@@ -454,15 +454,20 @@ fn twenty_bit_stores_through_a_code_alias_reach_the_next_block() {
             }),
             protect: None,
         };
-        let mut vm = Vm::with_backend_host_ram(
-            VmConfig::reserved(LEN as u64),
-            Box::new(x86jit_core::InterpreterBackend),
-            ram,
-        )
+        let mut vm = unsafe {
+            // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+            Vm::with_backend_host_ram(
+                VmConfig::reserved(LEN as u64),
+                Box::new(x86jit_core::InterpreterBackend),
+                ram,
+            )
+        }
         .unwrap();
         vm.set_cpu_model(model);
         vm.map(0, LEN, Prot::RWX, RegionKind::Ram).unwrap();
-        vm.mem.declare_code_alias(0x4000, 0x18000, 0x4000).unwrap();
+        vm.memory()
+            .declare_code_alias(0x4000, 0x18000, 0x4000)
+            .unwrap();
         // The "next" loop at 4000h, a JMP to the ADD ending the storing
         // block; DS 1400h makes each offset X address 14000h + X, the second
         // view of 4000h + (X - 4000h).

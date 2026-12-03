@@ -140,21 +140,21 @@ fn run_code(
         }
     }
     let counters = Counters {
-        chained: vm.cache.chained(),
-        ibtc_filled: vm.cache.ibtc_filled(),
+        chained: vm.cache_stats().chained,
+        ibtc_filled: vm.cache_stats().ibtc_filled,
         fast_hits: cpu.fast_hits(),
-        misses: vm.cache.misses(),
-        compile_ns: vm.backend.compile_ns(),
+        misses: vm.cache_stats().misses,
+        compile_ns: vm.backend().compile_ns(),
         executed: cpu.executed_instructions(),
-        helper_calls: vm.backend.helper_calls().iter().map(|(_, n)| n).sum(),
+        helper_calls: vm.backend().helper_calls().iter().map(|(_, n)| n).sum(),
         top_helper: vm
-            .backend
+            .backend()
             .helper_calls()
             .first()
             .map(|(name, _)| *name)
             .unwrap_or(""),
         top_helper_calls: vm
-            .backend
+            .backend()
             .helper_calls()
             .first()
             .map(|(_, n)| *n)

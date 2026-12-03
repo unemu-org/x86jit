@@ -44,13 +44,29 @@ fn app(tier: u8, sparse: bool, code: &[u8]) -> Vm {
 }
 
 fn assert_execution_tier(vm: &Vm, tier: u8) {
-    if vm.mem.is_sparse() {
-        assert_eq!(vm.cache.memory_stats().compiled_entries, 0);
-        assert_eq!(vm.cache.regions(), 0);
+    if vm.memory().is_sparse() {
+        assert_eq!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .memory_stats()
+            .compiled_entries,
+            0
+        );
+        assert_eq!(vm.cache_stats().regions, 0);
     } else if tier == 1 {
-        assert!(vm.cache.memory_stats().compiled_entries > 0);
+        assert!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .memory_stats()
+            .compiled_entries
+                > 0
+        );
     } else if tier == 2 {
-        assert!(vm.cache.regions() > 0);
+        assert!(vm.cache_stats().regions > 0);
     }
 }
 
@@ -95,11 +111,11 @@ fn reset_fetch_ram_rom_smc_device_and_reset_on_four_gib() {
         }
         let mut byte = [0];
         vm.read_bytes(0xffff_fff0, &mut byte).unwrap();
-        vm.mem.write(0xffff_fff0, 0, 1).unwrap();
+        vm.memory().write(0xffff_fff0, 0, 1).unwrap();
         let mut after = [0];
         vm.read_bytes(0xffff_fff0, &mut after).unwrap();
         assert_eq!(after, byte, "guest ROM stores are discarded");
-        assert!(vm.mem.deep_copy().is_none());
+        assert!(vm.memory().deep_copy().is_none());
         assert!(matches!(
             vm.try_fork_with_backend(backend(0)),
             Err(ForkError::SparseBacking)
@@ -267,7 +283,7 @@ fn mapped_helpers_smc_and_mmio_with_injected_backends() {
         cpu.complete_mmio_read(0x1234);
         assert!(matches!(cpu.run(&vm, Some(64)), Exit::Hlt));
         assert_eq!(cpu.cpu.gpr[0], 0x1234);
-        assert_eq!(vm.mem.read(0x3000, 4).unwrap(), 8);
+        assert_eq!(vm.memory().read(0x3000, 4).unwrap(), 8);
         assert_eq!(vm.take_dirty_ranges(), vec![(0x3000, 4096)]);
         assert_execution_tier(&vm, tier);
         vm.write_bytes(CODE, b"\xb8\x78\x56\x00\x00\xf4").unwrap();
@@ -388,7 +404,7 @@ fn reservation_resident_growth_is_far_below_the_span() {
     let before = rss();
     let vm = Vm::sparse(VmConfig::reserved(SPAN)).unwrap();
     assert!(rss().saturating_sub(before) < 256 << 20);
-    assert_eq!(vm.mem.size(), SPAN);
+    assert_eq!(vm.memory().size(), SPAN);
 }
 
 #[test]
@@ -413,8 +429,13 @@ fn replacing_public_memory_invalidates_both_backing_policies() {
             .map(CODE, 0x1000, Prot::RWX, RegionKind::Ram)
             .unwrap();
         sparse.write_bytes(CODE, code).unwrap();
-        vm.mem = sparse;
-        let generation = vm.cache.publication_generation();
+        // SAFETY: no run or compiler worker is active; the witness reconciles at run entry.
+        unsafe { vm.test_support_replace_memory(sparse) };
+        let generation = unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .publication_generation();
         for cpu in &mut cpus {
             cpu.cpu.rip = CODE;
             cpu.cpu.gpr[0] = 0x5678;
@@ -429,8 +450,23 @@ fn replacing_public_memory_invalidates_both_backing_policies() {
             assert_eq!(cpu.cpu.rip, CODE);
             assert_eq!(cpu.cpu.gpr[0], 0x5678);
         }
-        assert!(vm.cache.publication_generation() > generation);
-        assert_eq!(vm.cache.memory_stats().compiled_entries, 0);
+        assert!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .publication_generation()
+                > generation
+        );
+        assert_eq!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .memory_stats()
+            .compiled_entries,
+            0
+        );
 
         let mut ordinary = Memory::new(MemoryModel::Flat { size: 0x10000 });
         ordinary
@@ -439,15 +475,35 @@ fn replacing_public_memory_invalidates_both_backing_policies() {
         ordinary
             .write_bytes(CODE, b"\xb8\xbc\x9a\x00\x00\xf4")
             .unwrap();
-        vm.mem = ordinary;
-        let generation = vm.cache.publication_generation();
+        // SAFETY: no run or compiler worker is active; the witness reconciles at run entry.
+        unsafe { vm.test_support_replace_memory(ordinary) };
+        let generation = unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .publication_generation();
         for cpu in &mut cpus {
             cpu.cpu.rip = CODE;
             assert!(matches!(cpu.run(&vm, Some(64)), Exit::Hlt));
             assert_eq!(cpu.cpu.gpr[0], 0x9abc);
         }
-        assert!(vm.cache.publication_generation() > generation);
-        assert!(vm.cache.memory_stats().compiled_entries > 0);
+        assert!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .publication_generation()
+                > generation
+        );
+        assert!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .memory_stats()
+            .compiled_entries
+                > 0
+        );
     }
 }
 
@@ -485,7 +541,14 @@ fn sparse_icount_is_exact_with_block_and_region_backends() {
                 assert_eq!(cpu.cpu.gpr[0], 0x1234);
                 assert_eq!(cpu.cpu.gpr[3], 0x1234);
                 assert_execution_tier(&vm, 1);
-                assert_eq!(vm.cache.tier_pending_len(), 0);
+                assert_eq!(
+                    unsafe {
+                        // SAFETY: the witness controls publications and invalidation before executing cached code.
+                        vm.test_support_cache()
+                    }
+                    .tier_pending_len(),
+                    0
+                );
             }
         }
     }

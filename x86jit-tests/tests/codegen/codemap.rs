@@ -18,7 +18,7 @@ fn compiled_rips(block: CachedBlock) -> BTreeSet<u64> {
     // The entry can precede the first source location (the function prologue).
     // Stop at the end of this function's registered range once coverage starts.
     for off in 0..4096 {
-        match codemap::lookup(entry.0 as usize + off) {
+        match codemap::lookup(entry.address() as usize + off) {
             Some(rip) => {
                 rips.insert(rip);
             }
@@ -44,11 +44,14 @@ fn block_rips_round_trip(guest_base: u64, code_addr: u64) {
         }),
         protect: None,
     };
-    let mut vm = Vm::with_backend_host_ram(
-        VmConfig::reserved(guest_base + len as u64),
-        Box::new(JitBackend::new()),
-        ram,
-    )
+    let mut vm = unsafe {
+        // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+        Vm::with_backend_host_ram(
+            VmConfig::reserved(guest_base + len as u64),
+            Box::new(JitBackend::new()),
+            ram,
+        )
+    }
     .unwrap();
     vm.map(code_addr, 0x1000, Prot::RX, RegionKind::Ram)
         .unwrap();
@@ -58,7 +61,7 @@ fn block_rips_round_trip(guest_base: u64, code_addr: u64) {
     asm.hlt().unwrap();
     vm.write_bytes(code_addr, &asm.assemble(code_addr).unwrap())
         .unwrap();
-    let ir = lift_block(&vm.mem, FetchAddr::flat(code_addr), CpuMode::Long64).unwrap();
+    let ir = lift_block(vm.memory(), FetchAddr::flat(code_addr), CpuMode::Long64).unwrap();
     let expected = ir
         .ops
         .iter()
@@ -67,11 +70,11 @@ fn block_rips_round_trip(guest_base: u64, code_addr: u64) {
             _ => None,
         })
         .collect();
-    let compiled = vm.backend.materialize(
+    let compiled = vm.backend().materialize(
         &ir,
         vm.consistency,
-        vm.mem.trap_window(),
-        vm.mem.guest_base(),
+        vm.memory().trap_window(),
+        vm.memory().guest_base(),
     );
     assert_eq!(compiled_rips(compiled), expected);
 }

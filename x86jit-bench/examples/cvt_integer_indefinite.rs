@@ -98,7 +98,7 @@ fn main() {
         assert_eq!(cpu.reg(Reg::Rdx), 1);
         assert_eq!(cpu.xmm(0), 0x00000002_00000002_00000002_00000002);
         assert_eq!(cpu.xmm(2), 0x00000001_00000001_00000001_00000001);
-        let helpers: u64 = vm.backend.helper_calls().iter().map(|(_, n)| n).sum();
+        let helpers: u64 = vm.backend().helper_calls().iter().map(|(_, n)| n).sum();
         println!(
             "convert,{tier},ns={ns},guest={},helpers={helpers},host={}",
             cpu.executed_instructions(),

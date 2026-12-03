@@ -41,7 +41,7 @@ fn cmpxchg_pair_semantics() {
                     let old: u128 = if wide { (7 << 64) | 5 } else { (7 << 32) | 5 };
                     vm.write_bytes(addr, &old.to_le_bytes()[..size]).unwrap();
                     vm.watch_range(addr, size as u64);
-                    vm.mem.mark_code(addr, size as u32);
+                    vm.memory().mark_code(addr, size as u32);
                     let mut cpu = vm.new_vcpu();
                     cpu.set_reg(Reg::Rip, 0x1000);
                     cpu.set_reg(Reg::Rdi, addr);
@@ -67,7 +67,7 @@ fn cmpxchg_pair_semantics() {
                     let new: u128 = if wide { (11 << 64) | 9 } else { (11 << 32) | 9 };
                     assert_eq!(u128::from_le_bytes(got), if equal { new } else { old });
                     assert!(!vm.take_dirty_ranges().is_empty());
-                    assert!(vm.mem.has_dirty_code());
+                    assert!(vm.memory().has_dirty_code());
                 }
             }
         }
@@ -147,7 +147,7 @@ fn cmpxchg_pair_unmapped_operand_is_precise() {
         for addr in [0x2000, 0x3ff0, 0x4000] {
             for backend in backends() {
                 let mut vm = vm(backend, wide, true);
-                vm.mem.unmap(0, 0x4000).unwrap();
+                vm.unmap(0, 0x4000).unwrap();
                 vm.map(0x1000, 0x1000, Prot::RX, RegionKind::Ram).unwrap();
                 let mut cpu = vm.new_vcpu();
                 cpu.set_reg(Reg::Rip, 0x1000);
@@ -207,7 +207,7 @@ fn paired_contention(routed: bool) {
     ] {
         const ITERS: u64 = 4000;
         let mut vm = vm(Box::new(JitBackend::new()), true, true);
-        vm.mem.set_host_fault_recovery(routed);
+        vm.set_host_fault_recovery(routed);
         vm.consistency = consistency;
         vm.write_bytes(0x1000, &counter_code(ITERS)).unwrap();
         let initial = (3u128 << 64) | (u64::MAX - 100) as u128;
@@ -244,7 +244,11 @@ fn paired_contention(routed: bool) {
         vm.read_bytes(0x2000, &mut got).unwrap();
         assert_eq!(u128::from_le_bytes(got), initial + 2 * ITERS as u128);
         assert!(matches!(
-            vm.cache.get(x86jit_core::BlockKey::new(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .get(x86jit_core::BlockKey::new(
                 0x1000,
                 x86jit_core::CpuMode::Long64
             )),
@@ -287,12 +291,15 @@ fn cmpxchg_pair_host_backing_alignment() {
             }),
             protect: None,
         };
-        let result = Memory::from_host_ram(
-            MemoryModel::Reserved {
-                span: guest_base + 0x1000,
-            },
-            ram,
-        );
+        let result = unsafe {
+            // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+            Memory::from_host_ram(
+                MemoryModel::Reserved {
+                    span: guest_base + 0x1000,
+                },
+                ram,
+            )
+        };
         if kind == 2 {
             assert!(matches!(result, Err(HostRamError::Misaligned)));
         } else {
@@ -503,7 +510,7 @@ fn run_cas_loop(vm: &Vm, cpu: &mut x86jit_core::Vcpu, region: bool) {
     assert_eq!(cpu.reg(Reg::R8), 1);
     if region {
         assert!(
-            vm.cache.regions() > 0,
+            vm.cache_stats().regions > 0,
             "the CAS loop must compile as a region"
         );
     }
@@ -580,7 +587,7 @@ fn cmpxchg_pair_semantics_superblock() {
                     assert_eq!(u128::from_le_bytes(got), expected);
                     if region {
                         assert!(
-                            vm.cache.regions() > 0,
+                            vm.cache_stats().regions > 0,
                             "the paired CAS loop must compile as a region"
                         );
                     }
@@ -597,7 +604,7 @@ fn cmpxchg_pair_mmio_is_unsupported(backend: fn() -> Box<dyn Backend>, wide: boo
         let backend = backend();
         let region = backend.region_caps().is_some();
         let mut vm = vm(backend, wide, locked);
-        vm.mem.unmap(0, 0x4000).unwrap();
+        vm.unmap(0, 0x4000).unwrap();
         vm.map(0x1000, 0x1000, Prot::RX, RegionKind::Ram).unwrap();
         vm.map(0x2000, 0x1000, Prot::RW, RegionKind::Ram).unwrap();
         vm.map(0x3000, 0x1000, Prot::RW, RegionKind::Trap).unwrap();
@@ -658,7 +665,7 @@ fn cmpxchg_pair_mmio_is_unsupported(backend: fn() -> Box<dyn Backend>, wide: boo
             let exit = cpu.run(&vm, Some(4 * LOOP_ITERS));
             if region {
                 assert!(
-                    vm.cache.regions() > 0,
+                    vm.cache_stats().regions > 0,
                     "the MMIO CAS must be inside a compiled region"
                 );
             }
@@ -711,7 +718,7 @@ fn cmpxchg_pair_preserves_alu_flags_at_a_later_fault() {
     for wide in [false, true] {
         for backend in backends() {
             let mut vm = vm(backend, wide, true);
-            vm.mem.unmap(0, 0x4000).unwrap();
+            vm.unmap(0, 0x4000).unwrap();
             vm.map(0x1000, 0x1000, Prot::RX, RegionKind::Ram).unwrap();
             vm.map(0x2000, 0x1000, Prot::RW, RegionKind::Ram).unwrap();
             let mut a = CodeAssembler::new(64).unwrap();

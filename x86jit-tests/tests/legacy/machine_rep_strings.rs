@@ -806,14 +806,17 @@ fn alias_machine(code: &[u8], mode: MachineJitMode) -> (Vm, Vcpu) {
         }),
         protect: None,
     };
-    let mut vm = Vm::with_backend_host_ram(
-        VmConfig::reserved(ALIAS_LEN as u64),
-        Box::new(JitBackend::new()),
-        ram,
-    )
+    let mut vm = unsafe {
+        // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+        Vm::with_backend_host_ram(
+            VmConfig::reserved(ALIAS_LEN as u64),
+            Box::new(JitBackend::new()),
+            ram,
+        )
+    }
     .unwrap();
     vm.map(0, ALIAS_LEN, Prot::RWX, RegionKind::Ram).unwrap();
-    vm.mem
+    vm.memory()
         .declare_code_alias(ALIAS_VIEWS[0], ALIAS_VIEWS[1], 0x1000)
         .unwrap();
     vm.set_cpu_model(CpuModel::I80386);

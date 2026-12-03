@@ -461,13 +461,13 @@ fn witness(cases: &[Case]) {
             let addresses = device_addresses(c);
             let ram: BTreeMap<u64, u8> = addresses
                 .iter()
-                .map(|&a| (a, vm.mem.read(a, 1).unwrap() as u8))
+                .map(|&a| (a, vm.memory().read(a, 1).unwrap() as u8))
                 .collect();
             let stack: Vec<u8> = (0..0x100)
-                .map(|a| vm.mem.read(0x6f00 + a, 1).unwrap() as u8)
+                .map(|a| vm.memory().read(0x6f00 + a, 1).unwrap() as u8)
                 .collect();
             let strings: Vec<u8> = (0..0x100)
-                .map(|a| vm.mem.read(0x1_0000 + a, 1).unwrap() as u8)
+                .map(|a| vm.memory().read(0x1_0000 + a, 1).unwrap() as u8)
                 .collect();
             let want = expected(model, c, &|a| ram[&a], &outs);
             let before = failures.len();
@@ -501,10 +501,10 @@ fn witness(cases: &[Case]) {
                         continue;
                     }
                     let stack_now: Vec<u8> = (0..0x100)
-                        .map(|a| vm.mem.read(0x6f00 + a, 1).unwrap() as u8)
+                        .map(|a| vm.memory().read(0x6f00 + a, 1).unwrap() as u8)
                         .collect();
                     let strings_now: Vec<u8> = (0..0x100)
-                        .map(|a| vm.mem.read(0x1_0000 + a, 1).unwrap() as u8)
+                        .map(|a| vm.memory().read(0x1_0000 + a, 1).unwrap() as u8)
                         .collect();
                     if stack_now != stack || strings_now != strings {
                         failures.push(format!("{what}: RAM differs from the RAM run"));

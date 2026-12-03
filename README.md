@@ -20,6 +20,10 @@ separate repository that is to be published.
 > [Unicorn](https://www.unicorn-engine.org/). x86jit is for people who want an embeddable,
 > hackable CPU core in pure Rust and can live with gaps.
 
+`Vm::memory()` and `Vm::backend()` expose inspection; mapping and backend replacement
+use VM methods. Embedders upgrading should read the
+[sealed VM API migration note](backlog/docs/sealed-vm-api-migration.md).
+
 ## What it does
 
 - **One IR, two backends.** Guest code is decoded with `iced-x86` and lifted to a small IR. A

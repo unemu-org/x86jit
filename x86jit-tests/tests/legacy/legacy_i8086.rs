@@ -34,7 +34,7 @@ fn step(vm: &Vm, cpu: &mut Vcpu, count: u64) {
     );
 }
 fn vector(vm: &Vm, n: u8, ip: u16, cs: u16) {
-    vm.mem
+    vm.memory()
         .write(u64::from(n) * 4, u64::from(ip) | (u64::from(cs) << 16), 4)
         .unwrap();
     vm.write_bytes((u64::from(cs) << 4) + u64::from(ip), b"\xf4")
@@ -68,7 +68,7 @@ fn push_sp_stores_decremented_value() {
             let (vm, mut cpu) = setup(model, code);
             step(&vm, &mut cpu, 1);
             assert_eq!(cpu.cpu.gpr[4], 0x7ffe);
-            assert_eq!(vm.mem.read(0x7ffe, 2).unwrap(), 0x7ffe);
+            assert_eq!(vm.memory().read(0x7ffe, 2).unwrap(), 0x7ffe);
         }
     }
 }
@@ -77,11 +77,11 @@ fn stored_flags_are_ones_and_popf_cannot_change_them() {
     // SDM Vol 3B §25.17.2; UM §2.7 p. 2-33 defines only nine flag bits.
     for model in MODELS {
         let (vm, mut cpu) = setup(model, b"\x9d\x9c");
-        vm.mem.write(0x8000, 0xffff, 2).unwrap();
+        vm.memory().write(0x8000, 0xffff, 2).unwrap();
         // TF is tested separately; keep this witness outside single-step.
-        vm.mem.write(0x8000, 0xfeff, 2).unwrap();
+        vm.memory().write(0x8000, 0xfeff, 2).unwrap();
         step(&vm, &mut cpu, 2);
-        assert_eq!(vm.mem.read(0x8000, 2).unwrap(), 0xfed7);
+        assert_eq!(vm.memory().read(0x8000, 2).unwrap(), 0xfed7);
     }
 }
 #[test]
@@ -125,8 +125,8 @@ fn divide_error_saves_next_ip_and_signed_minimum_is_outside_range() {
                 "{:?}",
                 r.stop()
             );
-            assert_eq!(vm.mem.read(0x7ffa, 2).unwrap(), IP + code.len() as u64);
-            assert_eq!(vm.mem.read(0x7ffe, 2).unwrap() & 0xf000, 0xf000);
+            assert_eq!(vm.memory().read(0x7ffa, 2).unwrap(), IP + code.len() as u64);
+            assert_eq!(vm.memory().read(0x7ffe, 2).unwrap() & 0xf000, 0xf000);
             assert_eq!(cpu.cpu.gpr[0], ax);
             assert_eq!(cpu.cpu.gpr[2], dx);
         }
@@ -155,8 +155,8 @@ fn no_system_state_is_consulted_and_a20_cannot_change_the_bus() {
         cpu.cpu.legacy.idtr.limit = 0;
         cpu.cpu.legacy.segments[0].limit = 0;
         cpu.cpu.legacy.segments[3].attributes = 0;
-        vm.mem.write(0, 0x1234, 2).unwrap();
-        vm.mem.write(0x100000, 0x5678, 2).unwrap();
+        vm.memory().write(0, 0x1234, 2).unwrap();
+        vm.memory().write(0x100000, 0x5678, 2).unwrap();
         cpu.set_a20_enabled(true);
         step(&vm, &mut cpu, 1);
         assert_eq!(cpu.cpu.gpr[0], 0x1234);
@@ -173,17 +173,17 @@ fn word_and_far_pointer_bytes_wrap_inside_segment() {
         let (vm, mut cpu) = setup(model, b"\xa1\xff\xff\xa3\xff\xff\xc5\x1e\xfe\xff");
         cpu.cpu.ds = 0x1000;
         for (at, v) in [(0x1ffff, 0x34), (0x10000, 0x12), (0x20000, 0x99)] {
-            vm.mem.write(at, v, 1).unwrap();
+            vm.memory().write(at, v, 1).unwrap();
         }
         step(&vm, &mut cpu, 1);
         assert_eq!(cpu.cpu.gpr[0], 0x1234);
         cpu.cpu.gpr[0] = 0xabcd;
         step(&vm, &mut cpu, 1);
-        assert_eq!(vm.mem.read(0x1ffff, 1).unwrap(), 0xcd);
-        assert_eq!(vm.mem.read(0x10000, 1).unwrap(), 0xab);
-        assert_eq!(vm.mem.read(0x20000, 1).unwrap(), 0x99);
-        vm.mem.write(0x1fffe, 0x4321, 2).unwrap();
-        vm.mem.write(0x10000, 0x3456, 2).unwrap();
+        assert_eq!(vm.memory().read(0x1ffff, 1).unwrap(), 0xcd);
+        assert_eq!(vm.memory().read(0x10000, 1).unwrap(), 0xab);
+        assert_eq!(vm.memory().read(0x20000, 1).unwrap(), 0x99);
+        vm.memory().write(0x1fffe, 0x4321, 2).unwrap();
+        vm.memory().write(0x10000, 0x3456, 2).unwrap();
         step(&vm, &mut cpu, 1);
         assert_eq!(cpu.cpu.gpr[3], 0x4321);
         assert_eq!(cpu.cpu.ds, 0x3456);
@@ -199,8 +199,8 @@ fn stack_word_wraps_and_ip_wraps_at_ffff() {
         step(&vm, &mut cpu, 2);
         assert_eq!(cpu.cpu.gpr[3], 0x1234);
         assert_eq!(cpu.cpu.gpr[4], 1);
-        assert_eq!(vm.mem.read(0x3ffff, 1).unwrap(), 0x34);
-        assert_eq!(vm.mem.read(0x30000, 1).unwrap(), 0x12);
+        assert_eq!(vm.memory().read(0x3ffff, 1).unwrap(), 0x34);
+        assert_eq!(vm.memory().read(0x30000, 1).unwrap(), 0x12);
         cpu.cpu.cs = 0x1000;
         cpu.cpu.rip = 0xffff;
         vm.write_bytes(0x1ffff, b"\xb0").unwrap();
@@ -378,13 +378,13 @@ fn repeated_word_moves_wrap_both_segments() {
         cpu.cpu.gpr[6] = 0xffff;
         cpu.cpu.gpr[7] = 0xffff;
         cpu.cpu.gpr[1] = 2;
-        vm.mem.write(0x1ffff, 0x12, 1).unwrap();
-        vm.mem.write(0x10000, 0x34, 1).unwrap();
-        vm.mem.write(0x10001, 0x5678, 2).unwrap();
+        vm.memory().write(0x1ffff, 0x12, 1).unwrap();
+        vm.memory().write(0x10000, 0x34, 1).unwrap();
+        vm.memory().write(0x10001, 0x5678, 2).unwrap();
         step(&vm, &mut cpu, 2);
-        assert_eq!(vm.mem.read(0x3ffff, 1).unwrap(), 0x12);
-        assert_eq!(vm.mem.read(0x30000, 1).unwrap(), 0x34);
-        assert_eq!(vm.mem.read(0x30001, 2).unwrap(), 0x5678);
+        assert_eq!(vm.memory().read(0x3ffff, 1).unwrap(), 0x12);
+        assert_eq!(vm.memory().read(0x30000, 1).unwrap(), 0x34);
+        assert_eq!(vm.memory().read(0x30001, 2).unwrap(), 0x5678);
         assert_eq!(cpu.cpu.gpr[1], 0);
         assert_eq!(cpu.cpu.gpr[6], 3);
         assert_eq!(cpu.cpu.gpr[7], 3);
@@ -398,7 +398,7 @@ fn lods_can_repeat_and_retains_the_final_element() {
         let (vm, mut cpu) = setup(model, b"\xf3\xad");
         cpu.cpu.gpr[1] = 2;
         cpu.cpu.gpr[6] = 0x3000;
-        vm.mem.write(0x3000, 0x12345678, 4).unwrap();
+        vm.memory().write(0x3000, 0x12345678, 4).unwrap();
         step(&vm, &mut cpu, 2);
         assert_eq!(cpu.cpu.gpr[0], 0x1234);
         assert_eq!(cpu.cpu.gpr[1], 0);
@@ -424,11 +424,11 @@ fn external_interrupt_precedes_single_step_and_handler_is_steppable() {
         );
         assert_eq!(cpu.cpu.cs, 0);
         assert_eq!(cpu.cpu.rip, 0x501);
-        assert_eq!(vm.mem.read(0x7ff4, 2).unwrap(), 0x400);
-        assert_eq!(vm.mem.read(0x7ff6, 2).unwrap(), 0x1000);
-        assert_eq!(vm.mem.read(0x7ffa, 2).unwrap(), IP);
-        assert_eq!(vm.mem.read(0x7ffe, 2).unwrap() & 0xf000, 0xf000);
-        assert_eq!(vm.mem.read(0x7ff8, 2).unwrap() & 0xf000, 0xf000);
+        assert_eq!(vm.memory().read(0x7ff4, 2).unwrap(), 0x400);
+        assert_eq!(vm.memory().read(0x7ff6, 2).unwrap(), 0x1000);
+        assert_eq!(vm.memory().read(0x7ffa, 2).unwrap(), IP);
+        assert_eq!(vm.memory().read(0x7ffe, 2).unwrap() & 0xf000, 0xf000);
+        assert_eq!(vm.memory().read(0x7ff8, 2).unwrap() & 0xf000, 0xf000);
         assert!(!cpu.has_pending_irq());
     }
 }
@@ -444,7 +444,7 @@ fn interrupted_rep_resumes_at_last_prefix_in_both_orders() {
             cpu.cpu.gpr[1] = 3;
             cpu.cpu.gpr[6] = 0x100;
             cpu.cpu.gpr[7] = 0x200;
-            vm.mem.write(0x10100, 0x332211, 4).unwrap();
+            vm.memory().write(0x10100, 0x332211, 4).unwrap();
             step(&vm, &mut cpu, 1);
             assert_eq!(cpu.cpu.gpr[1], 2);
             assert_eq!(cpu.cpu.gpr[6], 0x101);
@@ -456,7 +456,7 @@ fn interrupted_rep_resumes_at_last_prefix_in_both_orders() {
                 "{:?}",
                 r.stop()
             );
-            assert_eq!(vm.mem.read(0x7ffa, 2).unwrap(), saved);
+            assert_eq!(vm.memory().read(0x7ffa, 2).unwrap(), saved);
             assert_eq!(cpu.cpu.gpr[1], 2);
         }
     }
@@ -468,10 +468,10 @@ fn empty_socket_and_emulation_are_per_vcpu_engine_policies() {
         let (vm, mut cpu) = setup(model, b"\xd9\x3e\x00\x10\xdf\xe0\x9b\xd9\xe8");
         cpu.set_fpu_model(FpuModel::None);
         cpu.cpu.gpr[0] = 0x1234;
-        vm.mem.write(0x1000, 0x5678, 2).unwrap();
+        vm.memory().write(0x1000, 0x5678, 2).unwrap();
         let cw = cpu.cpu.fpu_cw;
         step(&vm, &mut cpu, 3);
-        assert_eq!(vm.mem.read(0x1000, 2).unwrap(), 0x5678);
+        assert_eq!(vm.memory().read(0x1000, 2).unwrap(), 0x5678);
         assert_eq!(cpu.cpu.gpr[0], 0x1234);
         assert_eq!(cpu.cpu.fpu_cw, cw);
         cpu.set_fpu_model(FpuModel::Present);
@@ -509,9 +509,9 @@ fn memory_shift_uses_unmasked_count_before_the_store() {
     for model in MODELS {
         let (vm, mut cpu) = setup(model, b"\xd3\x26\x00\x10");
         cpu.cpu.gpr[1] = 32;
-        vm.mem.write(0x1000, 0x1234, 2).unwrap();
+        vm.memory().write(0x1000, 0x1234, 2).unwrap();
         step(&vm, &mut cpu, 1);
-        assert_eq!(vm.mem.read(0x1000, 2).unwrap(), 0);
+        assert_eq!(vm.memory().read(0x1000, 2).unwrap(), 0);
     }
 }
 #[test]
@@ -604,8 +604,8 @@ fn software_interrupts_keep_all_eight_vector_bits() {
         vector(&vm, 0x80, 0x600, 0x1000);
         step(&vm, &mut cpu, 1);
         assert_eq!((cpu.cpu.cs, cpu.cpu.rip), (0x1000, 0x600));
-        assert_eq!(vm.mem.read(0x7ffa, 2).unwrap(), IP + 2);
-        assert_eq!(vm.mem.read(0x7ffe, 2).unwrap() & 0xf000, 0xf000);
+        assert_eq!(vm.memory().read(0x7ffa, 2).unwrap(), IP + 2);
+        assert_eq!(vm.memory().read(0x7ffe, 2).unwrap() & 0xf000, 0xf000);
     }
 }
 #[test]
@@ -642,16 +642,16 @@ fn resumed_multi_prefix_string_loses_the_other_prefix() {
             cpu.cpu.gpr[1] = 3;
             cpu.cpu.gpr[6] = 0x100;
             cpu.cpu.gpr[7] = 0x200;
-            vm.mem.write(0x10100, 0x332211, 4).unwrap();
-            vm.mem.write(0x101, 0xbbaa, 2).unwrap();
+            vm.memory().write(0x10100, 0x332211, 4).unwrap();
+            vm.memory().write(0x101, 0xbbaa, 2).unwrap();
             step(&vm, &mut cpu, 1);
             cpu.inject_irq(0x20);
             step(&vm, &mut cpu, 1); // IRET
             assert_eq!(cpu.cpu.rip, IP + 1);
             step(&vm, &mut cpu, if repeat_last { 2 } else { 1 });
-            assert_eq!(vm.mem.read(0x10200, 1).unwrap(), 0x11);
+            assert_eq!(vm.memory().read(0x10200, 1).unwrap(), 0x11);
             assert_eq!(
-                vm.mem.read(0x10201, 1).unwrap(),
+                vm.memory().read(0x10201, 1).unwrap(),
                 if repeat_last { 0xaa } else { 0x22 }
             );
             assert_eq!(cpu.cpu.gpr[1], if repeat_last { 0 } else { 2 });
@@ -673,7 +673,7 @@ fn rep_restart_distinguishes_a_budget_before_the_instruction_from_an_iteration()
             let r = cpu.run_steps(&vm, 1, StepOptions::default()).unwrap();
             assert!(matches!(r.stop(), StepStop::Exit(Exit::Hlt)));
             assert_eq!(
-                vm.mem.read(0x7ffa, 2).unwrap(),
+                vm.memory().read(0x7ffa, 2).unwrap(),
                 IP + if budget == 1 { 1 } else { 2 }
             );
             assert_eq!(cpu.cpu.gpr[1], if budget == 1 { 3 } else { 2 });
@@ -698,7 +698,7 @@ fn execution_reset_abandons_the_repeat_prefix_owner() {
         cpu.inject_irq(0x20);
         let r = cpu.run_steps(&vm, 1, StepOptions::default()).unwrap();
         assert!(matches!(r.stop(), StepStop::Exit(Exit::Hlt)));
-        assert_eq!(vm.mem.read(0x7ffa, 2).unwrap(), IP);
+        assert_eq!(vm.memory().read(0x7ffa, 2).unwrap(), IP);
     }
 }
 
@@ -717,7 +717,7 @@ fn a_full_ip_wrap_inside_one_instruction_ends_the_shared_block() {
         cpu.cpu.rip = 0xf000;
         cpu.cpu.gpr[0] = 0x90;
         step(&vm, &mut cpu, 2);
-        assert_eq!(vm.mem.read(0x12626, 1).unwrap(), 0x90);
+        assert_eq!(vm.memory().read(0x12626, 1).unwrap(), 0x90);
         assert_eq!(cpu.cpu.rip, 0x2627);
     }
 }
@@ -751,13 +751,13 @@ fn compatibility_aliases_follow_the_accepted_model_policy() {
                 let (vm, mut cpu) = setup(model, bytes);
                 cpu.cpu.gpr[0] = 0x9235;
                 cpu.cpu.flags.set_flags16(0x8d5);
-                vm.mem.write(0x4000, 0xa55a, 2).unwrap();
+                vm.memory().write(0x4000, 0xa55a, 2).unwrap();
                 step(&vm, &mut cpu, 1);
                 assert_eq!(cpu.cpu.rip, IP + bytes.len() as u64);
                 results.push((
                     cpu.cpu.gpr,
                     cpu.cpu.flags.to_flags16(),
-                    vm.mem.read(0x4000, 2).unwrap(),
+                    vm.memory().read(0x4000, 2).unwrap(),
                 ));
             }
             assert_eq!(results[0], results[1], "{alias:x?}");
@@ -796,18 +796,18 @@ fn iret_defers_irq_through_following_instruction() {
     // only after the end of the following instruction (page image checked).
     for model in [CpuModel::I8088, CpuModel::I8086] {
         let (vm, mut cpu) = setup_review(model, b"\xcf", false);
-        vm.mem.write(0x8000, 0x2000, 2).unwrap();
-        vm.mem.write(0x8002, 0, 2).unwrap();
-        vm.mem.write(0x8004, 0x202, 2).unwrap();
+        vm.memory().write(0x8000, 0x2000, 2).unwrap();
+        vm.memory().write(0x8002, 0, 2).unwrap();
+        vm.memory().write(0x8004, 0x202, 2).unwrap();
         vm.write_bytes(0x2000, b"\x40\x90").unwrap(); // INC AX; NOP
-        vm.mem.write(0x80, 0x3000, 4).unwrap();
+        vm.memory().write(0x80, 0x3000, 4).unwrap();
         vm.write_bytes(0x3000, b"\xf4").unwrap();
         cpu.inject_irq(0x20);
         step(&vm, &mut cpu, 1); // IRET, IF was clear on entry.
         let r = cpu.run_steps(&vm, 2, StepOptions::default()).unwrap();
         assert!(matches!(r.stop(), StepStop::Exit(Exit::Hlt)));
         assert_eq!(cpu.cpu.gpr[0], 1, "IRQ must wait for INC AX");
-        assert_eq!(vm.mem.read(0x8000, 2).unwrap(), 0x2001);
+        assert_eq!(vm.memory().read(0x8000, 2).unwrap(), 0x2001);
     }
 }
 
@@ -966,7 +966,7 @@ fn completed_rep_iterations_are_in_fault_progress() {
         };
         assert_eq!(r.steps(), 1);
         assert_eq!(cpu.retired_instructions(), 0);
-        assert_eq!(vm.mem.read(0x6000, 1).unwrap(), 0x11);
+        assert_eq!(vm.memory().read(0x6000, 1).unwrap(), 0x11);
         assert_eq!(
             (cpu.cpu.gpr[6], cpu.cpu.gpr[7], cpu.cpu.gpr[1]),
             (0x2001, 0x6001, 1)
@@ -1006,11 +1006,11 @@ fn logical_83_forms_sign_extend_the_immediate() {
                 for code in [short, wide] {
                     let (vm, mut cpu) = setup(model, &code);
                     cpu.cpu.gpr[0] = 0x1234;
-                    vm.mem.write(0x4000, 0x1234, 2).unwrap();
+                    vm.memory().write(0x4000, 0x1234, 2).unwrap();
                     step(&vm, &mut cpu, 1);
                     assert_eq!(cpu.cpu.rip, IP + code.len() as u64);
                     let value = if memory {
-                        vm.mem.read(0x4000, 2).unwrap()
+                        vm.memory().read(0x4000, 2).unwrap()
                     } else {
                         cpu.cpu.gpr[0]
                     };
@@ -1182,9 +1182,9 @@ fn budget_yield_with_pending_irq_keeps_the_prefix_owner() {
             r.stop()
         );
         let copied = [
-            vm.mem.read(0x10200, 1).unwrap(),
-            vm.mem.read(0x10201, 1).unwrap(),
-            vm.mem.read(0x10202, 1).unwrap(),
+            vm.memory().read(0x10200, 1).unwrap(),
+            vm.memory().read(0x10201, 1).unwrap(),
+            vm.memory().read(0x10202, 1).unwrap(),
         ];
         assert_eq!(
             (rip_at_yield, copied),
@@ -1220,7 +1220,7 @@ fn budget_yield_with_pending_irq_rep_first_order() {
             (
                 rip_at_yield,
                 cpu.cpu.gpr[1],
-                vm.mem.read(0x10202, 1).unwrap()
+                vm.memory().read(0x10202, 1).unwrap()
             ),
             (IP + 1, 0, 0x33),
             "{model:?}: yield IP, final CX, third byte"
@@ -1249,7 +1249,7 @@ fn budget_yield_with_pending_irq_then_delivery_names_the_last_prefix() {
                 r.stop()
             );
             assert_eq!(
-                vm.mem.read(0x7ffa, 2).unwrap(),
+                vm.memory().read(0x7ffa, 2).unwrap(),
                 IP + 2,
                 "{model:?} {code:x?}"
             );
@@ -1324,9 +1324,9 @@ fn sti_and_iret_delay_only_when_they_reenable_interrupts() {
     for model in MODELS {
         for code in [&b"\xcf"[..], &b"\xfb\x40\x43\xf4"[..]] {
             let (vm, mut cpu) = setup_review(model, code, false);
-            vm.mem.write(0x8000, 0x2000, 2).unwrap();
-            vm.mem.write(0x8002, 0, 2).unwrap();
-            vm.mem.write(0x8004, 0x202, 2).unwrap();
+            vm.memory().write(0x8000, 0x2000, 2).unwrap();
+            vm.memory().write(0x8002, 0, 2).unwrap();
+            vm.memory().write(0x8004, 0x202, 2).unwrap();
             vm.write_bytes(0x2000, b"\x40\x43\x90\x90\xf4").unwrap();
             vector(&vm, 0x20, 0x3000, 0);
             cpu.cpu.flags.if_ = true;
@@ -1389,7 +1389,7 @@ fn deprecated_selector_keeps_refusing_the_8086_generation() {
         );
     }
     assert_eq!(format!("{:?}", cpu.cpu), before);
-    assert_eq!(vm.mem.read(0x7ffe, 2).unwrap(), 0);
+    assert_eq!(vm.memory().read(0x7ffe, 2).unwrap(), 0);
 }
 
 #[test]
@@ -1402,12 +1402,12 @@ fn flag_restores_loading_tf_trap_after_the_following_instruction() {
             let code: &[u8] = if iret { b"\xcf" } else { b"\x9d\x40\x43\xf4" };
             let (vm, mut cpu) = setup_review(model, code, false);
             if iret {
-                vm.mem.write(0x8000, 0x2000, 2).unwrap();
-                vm.mem.write(0x8002, 0, 2).unwrap();
-                vm.mem.write(0x8004, 0x102, 2).unwrap();
+                vm.memory().write(0x8000, 0x2000, 2).unwrap();
+                vm.memory().write(0x8002, 0, 2).unwrap();
+                vm.memory().write(0x8004, 0x102, 2).unwrap();
                 vm.write_bytes(0x2000, b"\x40\x43\x90\x90\xf4").unwrap();
             } else {
-                vm.mem.write(0x8000, 0x102, 2).unwrap();
+                vm.memory().write(0x8000, 0x102, 2).unwrap();
             }
             vector(&vm, 1, 0x500, 0);
             let r = cpu.run_steps(&vm, 10, StepOptions::default()).unwrap();
@@ -1427,7 +1427,11 @@ fn flag_restores_loading_tf_trap_after_the_following_instruction() {
             } else {
                 (0x7ffc, IP + 2)
             };
-            assert_eq!(vm.mem.read(frame, 2).unwrap(), ip, "{model:?} iret={iret}");
+            assert_eq!(
+                vm.memory().read(frame, 2).unwrap(),
+                ip,
+                "{model:?} iret={iret}"
+            );
         }
     }
 }
@@ -1476,7 +1480,7 @@ fn irq_after_a_string_fault_names_the_last_prefix_only_after_an_element() {
                 r.stop()
             );
             assert_eq!(
-                vm.mem.read(0x7ffa, 2).unwrap(),
+                vm.memory().read(0x7ffa, 2).unwrap(),
                 if case == 0 { IP } else { IP + 1 },
                 "{model:?} case {case}"
             );
@@ -1526,7 +1530,7 @@ fn host_edit_of_a_string_input_abandons_the_restart_pair() {
                 r.stop()
             );
             assert_eq!(
-                (vm.mem.read(0x7ffa, 2).unwrap(), cpu.cpu.gpr[1]),
+                (vm.memory().read(0x7ffa, 2).unwrap(), cpu.cpu.gpr[1]),
                 (frame, cx),
                 "{model:?} {name}"
             );
@@ -1595,7 +1599,7 @@ fn host_edit_of_a_string_input_abandons_the_restart_pair() {
                 r.stop()
             );
             let sp = (u64::from(cpu.cpu.ss) << 4) + 0x7ffa;
-            assert_eq!(vm.mem.read(sp, 2).unwrap(), frame, "{model:?} {name}");
+            assert_eq!(vm.memory().read(sp, 2).unwrap(), frame, "{model:?} {name}");
         }
     }
 }
@@ -1644,7 +1648,7 @@ fn a_fault_after_a_host_edit_does_not_keep_the_old_restart_pair() {
             r.stop()
         );
         assert_eq!(
-            (vm.mem.read(0x7ffa, 2).unwrap(), cpu.cpu.gpr[1]),
+            (vm.memory().read(0x7ffa, 2).unwrap(), cpu.cpu.gpr[1]),
             (IP, 3),
             "{model:?}"
         );
@@ -1673,7 +1677,7 @@ fn stos_restart_pair_is_keyed_on_its_value_register() {
             let r = cpu.run_steps(&vm, 1, StepOptions::default()).unwrap();
             assert!(matches!(r.stop(), StepStop::Exit(Exit::Hlt)));
             assert_eq!(
-                vm.mem.read(0x7ffa, 2).unwrap(),
+                vm.memory().read(0x7ffa, 2).unwrap(),
                 frame,
                 "{model:?} edit AX {edit_ax}"
             );
@@ -1742,11 +1746,11 @@ fn lock_case(model: CpuModel, code: &[u8], prepare: impl Fn(&Vm, &mut Vcpu)) -> 
         flags: cpu.cpu.flags.to_flags16(),
         segments: [cpu.cpu.cs, cpu.cpu.ds, cpu.cpu.es, cpu.cpu.ss],
         operand: [
-            vm.mem.read(0x1010, 4).unwrap(),
-            vm.mem.read(0x2010, 4).unwrap(),
-            vm.mem.read(0x2020, 4).unwrap(),
-            vm.mem.read(0x7ff0, 8).unwrap(),
-            vm.mem.read(0x7ff8, 8).unwrap(),
+            vm.memory().read(0x1010, 4).unwrap(),
+            vm.memory().read(0x2010, 4).unwrap(),
+            vm.memory().read(0x2020, 4).unwrap(),
+            vm.memory().read(0x7ff0, 8).unwrap(),
+            vm.memory().read(0x7ff8, 8).unwrap(),
         ],
     }
 }
@@ -1827,7 +1831,7 @@ fn locked_read_modify_write_forms_match_their_unlocked_results() {
                 b"\x29\x07",
             ] {
                 assert_lock_matches_unlocked(model, code, |vm, _| {
-                    vm.mem.write(0x1010, u64::from(value), 2).unwrap()
+                    vm.memory().write(0x1010, u64::from(value), 2).unwrap()
                 });
             }
         }
@@ -2032,11 +2036,11 @@ fn locked_forms_without_an_atomic_path_are_typed_refusals() {
             assert_eq!(r.steps(), 0, "{model:?} {locked:02x?}");
             assert_eq!(cpu.cpu.rip, IP);
             assert_eq!((cpu.cpu.gpr, cpu.cpu.flags.to_flags16()), before);
-            assert_eq!(vm.mem.read(0x1010, 4).unwrap(), 0x1000_a55a);
+            assert_eq!(vm.memory().read(0x1010, 4).unwrap(), 0x1000_a55a);
             assert_eq!(
                 (
-                    vm.mem.read(0x7ff0, 8).unwrap(),
-                    vm.mem.read(0x7ff8, 8).unwrap()
+                    vm.memory().read(0x7ff0, 8).unwrap(),
+                    vm.memory().read(0x7ff8, 8).unwrap()
                 ),
                 (0, 0),
                 "{model:?} {locked:02x?}"
@@ -2070,7 +2074,7 @@ fn locked_increments_from_two_vcpus_lose_no_update() {
     for model in LOCK_MODELS {
         // LOCK INC word [2000h]; LOOP back; HLT.
         let (vm, _) = setup(model, b"\xf0\xff\x06\x00\x20\xe2\xf9\xf4");
-        vm.mem.write(0x2000, 0, 2).unwrap();
+        vm.memory().write(0x2000, 0, 2).unwrap();
         std::thread::scope(|scope| {
             for _ in 0..2 {
                 scope.spawn(|| {
@@ -2088,7 +2092,7 @@ fn locked_increments_from_two_vcpus_lose_no_update() {
             }
         });
         assert_eq!(
-            vm.mem.read(0x2000, 2).unwrap(),
+            vm.memory().read(0x2000, 2).unwrap(),
             2 * N % 0x10000,
             "{model:?}"
         );
@@ -2264,7 +2268,7 @@ fn a_locked_word_over_two_regions_keeps_the_single_region_rule() {
                     }) if *addr == word
                 ),
                 r.steps(),
-                vm.mem.read(word, 1).unwrap() | vm.mem.read(word + 1, 1).unwrap() << 8,
+                vm.memory().read(word, 1).unwrap() | vm.memory().read(word + 1, 1).unwrap() << 8,
                 format!("{word:#x}: {:?}", r.stop()),
             )
         };
@@ -2359,7 +2363,7 @@ fn a_locked_word_that_wraps_half_into_a_device_is_performed() {
             );
             assert_eq!((steps, cpu.cpu.rip), (1, IP + 3), "{model:?} {trap:#x}");
             assert_eq!(
-                vm.mem.read(ram, 1).unwrap(),
+                vm.memory().read(ram, 1).unwrap(),
                 ram_byte,
                 "{model:?} {trap:#x}"
             );
@@ -2389,16 +2393,16 @@ fn a_locked_word_that_wraps_matches_the_unlocked_form() {
                     cpu.cpu.ds = ds;
                     cpu.cpu.gpr[3] = bx;
                     cpu.cpu.gpr[0] = 0x5566;
-                    vm.mem.write(low, 0xff, 1).unwrap();
-                    vm.mem.write(high, 0x12, 1).unwrap();
+                    vm.memory().write(low, 0xff, 1).unwrap();
+                    vm.memory().write(high, 0x12, 1).unwrap();
                     let r = cpu.run_steps(&vm, 1, StepOptions::default()).unwrap();
                     (
                         format!("{:?}", r.stop()),
                         r.steps(),
                         cpu.cpu.rip,
                         cpu.cpu.gpr[0],
-                        vm.mem.read(low, 1).unwrap(),
-                        vm.mem.read(high, 1).unwrap(),
+                        vm.memory().read(low, 1).unwrap(),
+                        vm.memory().read(high, 1).unwrap(),
                     )
                 };
                 let what = format!("{model:?} {ds:x}:{bx:x} {code:02x?}");
@@ -2440,7 +2444,7 @@ fn a_locked_rom_operand_matches_the_unlocked_form() {
                 (
                     cpu.cpu.gpr,
                     cpu.cpu.flags.to_flags16(),
-                    vm.mem.read(0x4000, 2).unwrap(),
+                    vm.memory().read(0x4000, 2).unwrap(),
                 )
             };
             let locked = state(true);
@@ -2474,8 +2478,8 @@ fn a_locked_instruction_is_one_instruction_to_interrupts_and_traps() {
             "{:?}",
             r.stop()
         );
-        assert_eq!(vm.mem.read(0x7ffa, 2).unwrap(), IP + 5, "{model:?}");
-        assert_eq!(vm.mem.read(0x1010, 2).unwrap(), 1, "{model:?}");
+        assert_eq!(vm.memory().read(0x7ffa, 2).unwrap(), IP + 5, "{model:?}");
+        assert_eq!(vm.memory().read(0x1010, 2).unwrap(), 1, "{model:?}");
 
         let (vm, mut cpu) = setup(model, b"\xf0\x26\xff\x07\xf4");
         vector(&vm, 1, 0x3000, 0);
@@ -2488,8 +2492,8 @@ fn a_locked_instruction_is_one_instruction_to_interrupts_and_traps() {
             "{:?}",
             r.stop()
         );
-        assert_eq!(vm.mem.read(0x7ffa, 2).unwrap(), IP + 4, "{model:?}");
-        assert_eq!(vm.mem.read(0x1010, 2).unwrap(), 1, "{model:?}");
+        assert_eq!(vm.memory().read(0x7ffa, 2).unwrap(), IP + 4, "{model:?}");
+        assert_eq!(vm.memory().read(0x1010, 2).unwrap(), 1, "{model:?}");
     }
 }
 
@@ -2550,7 +2554,7 @@ fn irq_frame(vm: &Vm, cpu: &mut Vcpu) -> u64 {
         "{:?}",
         r.stop()
     );
-    vm.mem.read(0x7ffa, 2).unwrap()
+    vm.memory().read(0x7ffa, 2).unwrap()
 }
 
 // xj-50w.15: the pair is keyed on the instruction too. A host write that
@@ -2621,9 +2625,22 @@ fn a_rewrite_of_the_string_is_compared_by_its_bytes() {
     ] {
         let (vm, mut cpu) = pending(CpuModel::I8088, b"\x26\xf3\xa4\xf4");
         let key = x86jit_core::BlockKey::machine_direct(IP, cpu.cpu.mxcsr, false);
-        assert!(vm.cache.get(key).is_some());
+        assert!(unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .get(key)
+        .is_some());
         vm.write_bytes(IP, bytes).unwrap();
-        assert!(vm.cache.get(key).is_some(), "the write is not applied yet");
+        assert!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .get(key)
+            .is_some(),
+            "the write is not applied yet"
+        );
         cpu.cpu.gpr[0] = 0x55;
         assert_eq!(irq_frame(&vm, &mut cpu), frame, "{bytes:02x?}");
     }
@@ -2659,7 +2676,12 @@ fn a_string_rewritten_and_relifted_by_another_vcpu_drops_the_pair() {
         );
         let key = x86jit_core::BlockKey::machine_direct(IP, a.cpu.mxcsr, false);
         assert!(
-            vm.cache.get(key).is_some(),
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .get(key)
+            .is_some(),
             "{model:?}: the new string is cached"
         );
         assert_eq!(irq_frame(&vm, &mut a), IP, "{model:?}");
@@ -2696,11 +2718,21 @@ fn a_cache_flush_with_nothing_changed_keeps_the_pair() {
         step(&vm, &mut cpu, 1);
         assert_eq!((cpu.cpu.rip, cpu.cpu.gpr[1]), (IP, 2));
         let key = x86jit_core::BlockKey::machine_direct(IP, cpu.cpu.mxcsr, false);
-        assert!(vm.cache.get(key).is_some());
+        assert!(unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .get(key)
+        .is_some());
         vm.map(0x60000, 0x1000, Prot::RWX, RegionKind::Trap)
             .unwrap();
         assert!(
-            vm.cache.get(key).is_none(),
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .get(key)
+            .is_none(),
             "{model:?}: the map flushed the cache"
         );
         assert_eq!(irq_frame(&vm, &mut cpu), IP + 1, "{model:?}");
@@ -2738,13 +2770,18 @@ fn a_write_reported_after_the_run_returns_drops_the_pair() {
         unsafe {
             std::ptr::copy_nonoverlapping(
                 new.as_ptr(),
-                vm.mem.host_base().add(IP as usize).cast_mut(),
+                vm.memory().host_base().add(IP as usize).cast_mut(),
                 new.len(),
             );
         }
         let key = x86jit_core::BlockKey::machine_direct(IP, cpu.cpu.mxcsr, false);
         assert!(
-            vm.cache.get(key).is_some(),
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .get(key)
+            .is_some(),
             "{model:?}: the write is not reported yet"
         );
         step(&vm, &mut cpu, 1);
@@ -2753,7 +2790,7 @@ fn a_write_reported_after_the_run_returns_drops_the_pair() {
             (IP, 2),
             "{model:?}: the old MOVSB ran"
         );
-        vm.mem.note_write(IP, new.len());
+        vm.memory().note_write(IP, new.len());
         assert_eq!(irq_frame(&vm, &mut cpu), IP, "{model:?}");
     }
 }
@@ -2792,7 +2829,7 @@ fn a_locked_odd_word_inside_a_granule_is_atomic() {
             let code = [0xf0, 0xff, 0x06, lo, hi, 0xe2, 0xf9, 0xf4];
             let (vm, _) = setup(model, &code);
             for byte in bytes {
-                vm.mem.write(byte, 0, 1).unwrap();
+                vm.memory().write(byte, 0, 1).unwrap();
             }
             std::thread::scope(|scope| {
                 for _ in 0..vcpus {
@@ -2814,7 +2851,8 @@ fn a_locked_odd_word_inside_a_granule_is_atomic() {
                     });
                 }
             });
-            let got = vm.mem.read(bytes[0], 1).unwrap() | vm.mem.read(bytes[1], 1).unwrap() << 8;
+            let got = vm.memory().read(bytes[0], 1).unwrap()
+                | vm.memory().read(bytes[1], 1).unwrap() << 8;
             assert_eq!(got, vcpus * N, "{model:?} {ds:#x}:{addr:#x}");
         }
     }
@@ -2851,7 +2889,7 @@ fn scan_run_in(model: CpuModel, code: &[u8], data: RegionKind) -> ScanOutcome {
     vm.map(0x3000, 0x1000, Prot::RWX, RegionKind::Ram).unwrap();
     vm.write_bytes(0x500, code).unwrap();
     for v in 0..256u64 {
-        vm.mem.write(v * 4, 0x0300_0000, 4).unwrap();
+        vm.memory().write(v * 4, 0x0300_0000, 4).unwrap();
     }
     vm.write_bytes(0x3000, b"\xf4").unwrap();
     let mut cpu = vm.new_vcpu();
@@ -2990,7 +3028,7 @@ fn entered(c: &CpuState, cs: u16, ip: u16) -> CpuState {
     e
 }
 fn frame_at(vm: &Vm, sp: u64) -> [u64; 3] {
-    [0, 2, 4].map(|d| vm.mem.read(sp + d, 2).unwrap())
+    [0, 2, 4].map(|d| vm.memory().read(sp + d, 2).unwrap())
 }
 fn to_hlt(vm: &Vm, cpu: &mut Vcpu, budget: u64) -> u64 {
     let r = cpu.run_steps(vm, budget, StepOptions::default()).unwrap();
@@ -3219,9 +3257,9 @@ fn sti_and_iret_delays_do_not_hold_nmi() {
         ] {
             let (vm, mut cpu) = nmi_setup(model, code);
             if let Some(flags) = frame {
-                vm.mem.write(0x8000, IP + 1, 2).unwrap();
-                vm.mem.write(0x8002, 0, 2).unwrap();
-                vm.mem.write(0x8004, flags, 2).unwrap();
+                vm.memory().write(0x8000, IP + 1, 2).unwrap();
+                vm.memory().write(0x8002, 0, 2).unwrap();
+                vm.memory().write(0x8004, flags, 2).unwrap();
             }
             step(&vm, &mut cpu, 1);
             assert!(cpu.cpu.flags.if_);
@@ -3511,15 +3549,15 @@ fn ram_words_at_segment_and_bus_edges_equal_their_bytes() {
             let (lo, hi) = edge_bytes(segment, offset);
             let what = format!("{model:?} {segment:04x}:{offset:04x}");
             let seed = |vm: &Vm| {
-                vm.mem.write(lo, 0x34, 1).unwrap();
-                vm.mem.write(hi, 0x12, 1).unwrap();
-                vm.mem.write(past, 0x99, 1).unwrap();
+                vm.memory().write(lo, 0x34, 1).unwrap();
+                vm.memory().write(hi, 0x12, 1).unwrap();
+                vm.memory().write(past, 0x99, 1).unwrap();
             };
             let bytes = |vm: &Vm| {
                 (
-                    vm.mem.read(lo, 1).unwrap(),
-                    vm.mem.read(hi, 1).unwrap(),
-                    vm.mem.read(past, 1).unwrap(),
+                    vm.memory().read(lo, 1).unwrap(),
+                    vm.memory().read(hi, 1).unwrap(),
+                    vm.memory().read(past, 1).unwrap(),
                 )
             };
             // MOV AX,[DI]; LODSW: the word reads the two bytes.
@@ -3554,14 +3592,14 @@ fn ram_words_at_segment_and_bus_edges_equal_their_bytes() {
             // MOVSW from the edge, then to it.
             let (vm, mut cpu) = setup(model, b"\xa5\xa5");
             seed(&vm);
-            vm.mem.write(0x5_0100, 0x5678, 2).unwrap();
+            vm.memory().write(0x5_0100, 0x5678, 2).unwrap();
             cpu.cpu.ds = segment;
             cpu.cpu.gpr[6] = u64::from(offset);
             cpu.cpu.es = 0x5000;
             cpu.cpu.gpr[7] = 0x80;
             step(&vm, &mut cpu, 1);
             assert_eq!(
-                vm.mem.read(0x5_0080, 2).unwrap(),
+                vm.memory().read(0x5_0080, 2).unwrap(),
                 0x1234,
                 "{what} movsw from"
             );
@@ -3613,7 +3651,11 @@ fn a_word_store_over_a_page_boundary_marks_both_watched_pages() {
             cpu.cpu.gpr[1] = 1;
             cpu.cpu.gpr[7] = 0x2fff;
             step(&vm, &mut cpu, 1);
-            assert_eq!(vm.mem.read(0x2fff, 2).unwrap(), 0xabcd, "{model:?} {rep}");
+            assert_eq!(
+                vm.memory().read(0x2fff, 2).unwrap(),
+                0xabcd,
+                "{model:?} {rep}"
+            );
             assert_eq!(
                 vm.take_dirty_ranges(),
                 vec![(0x2000, 0x2000)],

@@ -60,12 +60,12 @@ fn mxcsr_modes_ibtc_allocator_uses_default_fp() {
         "the indirect target must hit the fast cache"
     );
     assert_eq!(
-        vm.cache.ibtc_filled(),
+        vm.cache_stats().ibtc_filled,
         1,
         "the miss must refill a descriptor"
     );
     let observed = OBSERVED.load(Ordering::Relaxed);
     let result = FLOAT_RESULT.load(Ordering::Relaxed);
-    eprintln!("allocator control={observed:#x}, float result={result:#x}, expected=0x3ff0000000000000, IBTC fills={}",vm.cache.ibtc_filled());
+    eprintln!("allocator control={observed:#x}, float result={result:#x}, expected=0x3ff0000000000000, IBTC fills={}",vm.cache_stats().ibtc_filled);
     assert_eq!(observed, 0, "global allocator entered under guest FP mode");
 }

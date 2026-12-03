@@ -291,7 +291,7 @@ mod tests {
         use crate::{child, ChildArena, ChildStep, CpuMode, CpuState};
         for tier in [MemConsistency::AcqRel, MemConsistency::FullTso] {
             let mut vm = fixture(tier, &[0x48, 0x89, 0x03]);
-            vm.mem.unmap(0x9000, 0x1000).unwrap();
+            vm.unmap(0x9000, 0x1000).unwrap();
             let view = vm.child_view(CpuMode::Long64);
             let mut arena = ChildArena::new(4);
             let mut cpu = CpuState {
@@ -464,11 +464,14 @@ mod tests {
                                         munmap(p.cast(), n);
                                     }),
                                 };
-                                let mut vm = Vm::with_backend_host_ram(
-                                    config,
-                                    Box::new(crate::InterpreterBackend),
-                                    ram,
-                                )
+                                let mut vm = {
+                                    // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+                                    Vm::with_backend_host_ram(
+                                        config,
+                                        Box::new(crate::InterpreterBackend),
+                                        ram,
+                                    )
+                                }
                                 .unwrap();
                                 vm.map(base, 2 * page, Prot::RWX, RegionKind::Ram).unwrap();
                                 vm.mem.set_host_fault_recovery(true);
@@ -544,7 +547,7 @@ mod tests {
         use crate::{child, ChildArena, ChildStep, CpuMode, CpuState};
         for tier in [MemConsistency::AcqRel, MemConsistency::FullTso] {
             let mut vm = fixture(tier, &[0xf3, 0xa4]);
-            vm.mem.unmap(0x9000, 0x1000).unwrap();
+            vm.unmap(0x9000, 0x1000).unwrap();
             let view = vm.child_view(CpuMode::Long64);
             let mut arena = ChildArena::new(4);
             let mut cpu = CpuState {
@@ -619,7 +622,7 @@ mod tests {
         use crate::lift::{lift_one, CpuMode, FetchAddr};
         // MOVSB commits one element, then faults on its next source load.
         let mut vm = fixture(MemConsistency::Fast, &[0xf3, 0xa4]);
-        vm.mem.unmap(0x9000, 0x1000).unwrap();
+        vm.unmap(0x9000, 0x1000).unwrap();
         let ir = lift_one(&vm.mem, FetchAddr::flat(0x1000), CpuMode::Long64).unwrap();
         for tier in [1, 2] {
             let mut cpu = crate::CpuState::new();
@@ -656,7 +659,7 @@ mod tests {
     fn vm_mmio_replay_retains_ordering() {
         for tier in [MemConsistency::AcqRel, MemConsistency::FullTso] {
             let mut vm = fixture(tier, &[0x48, 0x8b, 0x03, 0x48, 0x89, 0x07, 0xf4]);
-            vm.mem.unmap(0x8000, 0x1000).unwrap();
+            vm.unmap(0x8000, 0x1000).unwrap();
             vm.map(0x8000, 0x1000, Prot::RW, RegionKind::Trap).unwrap();
             let mut cpu = vm.new_vcpu();
             cpu.set_reg(Reg::Rip, 0x1000);
@@ -709,7 +712,7 @@ mod tests {
         }
         if partial {
             // The first push succeeds at 0x8000, the second faults at 0x7ffe.
-            vm.mem.unmap(0x7000, 0x1000).unwrap();
+            vm.unmap(0x7000, 0x1000).unwrap();
         }
         vm
     }
@@ -865,14 +868,17 @@ mod tests {
                     };
                     let mut vm = fixture(tier, code);
                     for addr in [0x7000, 0x9000] {
-                        vm.mem.unmap(addr, 0x1000).unwrap();
+                        vm.unmap(addr, 0x1000).unwrap();
                         vm.map(addr, 0x1000, Prot::RW, RegionKind::Trap).unwrap();
                     }
                     vm.mem
                         .write(0x8000, if load { 0x42 } else { 0 }, 8)
                         .unwrap();
                     let mut cpu = crate::CpuState::new();
-                    let entry = crate::CompiledPtr::new(entry);
+                    let entry = unsafe {
+                        // SAFETY: these static ABI-compatible probe functions remain executable for the entire test.
+                        crate::CompiledPtr::new(entry)
+                    };
                     let ordered = cfg!(target_arch = "aarch64");
                     let before = ordered && !load && tier == MemConsistency::AcqRel;
                     let after = ordered && (load || tier == MemConsistency::FullTso);

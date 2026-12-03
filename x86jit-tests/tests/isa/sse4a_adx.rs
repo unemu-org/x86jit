@@ -88,7 +88,7 @@ fn engines(input: &VectorInput, mode: CpuMode, check: impl Fn(&x86jit_core::Vcpu
         let exit = cpu.run(&vm, None);
         check(&cpu, &vm, &exit);
         if tier == 2 {
-            assert!(vm.cache.regions() > 0, "region was not compiled");
+            assert!(vm.cache_stats().regions > 0, "region was not compiled");
         }
     }
 }

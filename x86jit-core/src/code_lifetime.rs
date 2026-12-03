@@ -14,17 +14,29 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Identity of one allocated unit. Generations never wrap or repeat, even
 /// across backends. Addresses alone cannot identify a unit after reuse.
+///
+/// ```compile_fail,E0451
+/// use x86jit_core::code_lifetime::CodeUnit;
+/// let _ = CodeUnit { generation: 1, host_start: 1, host_len: 1 };
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CodeUnit {
-    pub generation: u64,
-    pub host_start: usize,
-    pub host_len: u32,
+    generation: u64,
+    host_start: usize,
+    host_len: u32,
 }
 
 impl CodeUnit {
     /// Reserve an identity before an allocation can be published. Failed and
     /// unpublished allocations also consume identities; generations never repeat.
-    pub fn new(host_start: usize, host_len: u32) -> Self {
+    ///
+    /// # Safety
+    /// The provider must own the complete, non-wrapping `host_len`-byte extent at
+    /// `host_start`, with the alignment its generated code requires. Before
+    /// exposing an entry it must finalize executable code there, and retain the extent
+    /// through execution and signal-reader grace and removal of compiler references.
+    /// Non-executable test extents must never be resolved or entered as code.
+    pub unsafe fn new(host_start: usize, host_len: u32) -> Self {
         let generation = NEXT_GENERATION
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
                 old.checked_add(1)
@@ -37,6 +49,32 @@ impl CodeUnit {
         }
     }
 
+    /// Reconstruct an identity reserved by the same provider before finalization.
+    ///
+    /// # Safety
+    /// In addition to [`Self::new`]'s allocation contract, `generation` must be
+    /// the unique identity already reserved for this exact extent. Do not expose
+    /// its entry before the executable code has been finalized. Opaque diagnostic
+    /// test descriptors may spoof an identity only if never registered or entered.
+    pub unsafe fn with_generation(host_start: usize, host_len: u32, generation: u64) -> Self {
+        Self {
+            host_start,
+            host_len,
+            generation,
+        }
+    }
+
+    pub fn generation(self) -> u64 {
+        self.generation
+    }
+    pub fn host_start(self) -> usize {
+        self.host_start
+    }
+    pub fn host_len(self) -> u32 {
+        self.host_len
+    }
+
+    /// Entry identity; execution still requires the domain's execution guard.
     pub fn entry(self) -> CompiledPtr {
         CompiledPtr::with_generation(self.host_start as *const u8, self.generation)
     }
@@ -586,7 +624,7 @@ impl<'a> MachineDropBatch<'a> {
             if !self.domain.is_open() {
                 diagnostic("suspend/observed", "domain-closed");
             }
-            match self.state().live.get(&(entry.0 as usize)) {
+            match self.state().live.get(&(entry.address() as usize)) {
                 None => diagnostic("suspend/refused", "unregistered"),
                 Some(unit) if unit.unit.generation != entry.generation() => {
                     diagnostic("suspend/refused", "allocation-generation")
@@ -595,7 +633,7 @@ impl<'a> MachineDropBatch<'a> {
             }
         }
 
-        let start = entry.0 as usize;
+        let start = entry.address() as usize;
         let Some(unit) = self
             .state()
             .live
@@ -628,7 +666,7 @@ impl<'a> MachineDropBatch<'a> {
             let CachedBlock::Compiled { entry } = block else {
                 continue;
             };
-            let start = entry.0 as usize;
+            let start = entry.address() as usize;
             let Some(unit) = self
                 .state()
                 .live
@@ -729,14 +767,23 @@ impl CodeLifetime {
 
     /// Called after finalization and code-map registration, before exposing the
     /// pointer. Physical extents and compiler records remain provider-owned.
-    pub fn register(&self, entry: CompiledPtr, host_len: u32) -> CodeUnit {
+    ///
+    /// # Safety
+    /// The caller must own the finalized `host_len`-byte executable extent at
+    /// `entry.address()`, aligned for its code, and retain it through execution
+    /// and signal-reader grace and removal of compiler references. The entry
+    /// must satisfy [`CompiledPtr::new`]'s contract and be registered only once.
+    /// Non-executable test extents must never be resolved or entered as code.
+    pub unsafe fn register(&self, entry: CompiledPtr, host_len: u32) -> CodeUnit {
         assert_eq!(
             entry.generation(),
             0,
             "entry already has an allocation identity"
         );
-        let unit = CodeUnit::new(entry.0 as usize, host_len);
-        // SAFETY: new reserves a process-wide identity which has never been used.
+        // SAFETY: the caller owns and retains this extent through both grace periods.
+        let unit = unsafe { CodeUnit::new(entry.address() as usize, host_len) };
+        // SAFETY: new reserves a fresh identity; the caller guarantees finalized
+        // code, ownership and retention through both grace periods.
         unsafe { self.register_unit(unit) };
         unit
     }
@@ -745,8 +792,11 @@ impl CodeLifetime {
     ///
     /// # Safety
     /// The identity must be freshly reserved, never previously registered, and
-    /// owned by this backend. Its extent must remain allocated through execution
-    /// and signal-reader grace and removal of compiler references.
+    /// owned by this backend. Its non-wrapping extent must contain finalized
+    /// executable code, aligned for and obeying the compiled-block ABI (§8.2.1).
+    /// It must remain allocated and unmodified through execution and signal-reader
+    /// grace and removal of compiler references. Opaque test extents must never
+    /// be resolved or entered as code.
     pub unsafe fn register_unit(&self, unit: CodeUnit) {
         assert_ne!(unit.generation, 0);
         let previous = self.state.lock().unwrap().live.insert(
@@ -782,7 +832,7 @@ impl CodeLifetime {
         if !self.is_open() {
             return false;
         }
-        match state.live.get(&(entry.0 as usize)) {
+        match state.live.get(&(entry.address() as usize)) {
             Some(live) => entry.generation() == live.unit.generation && !live.suspended,
             None => !self.require_generation && entry.generation() == 0,
         }
@@ -853,7 +903,7 @@ impl CodeLifetime {
                         assert_eq!(descriptor.address(), value);
                         match descriptor {
                             Descriptor::Ibtc(d) => d[1] as usize,
-                            Descriptor::Machine(d) => d.entry.0 as usize,
+                            Descriptor::Machine(d) => d.entry.address() as usize,
                         }
                     }
                 };
@@ -873,7 +923,7 @@ impl CodeLifetime {
             if !self.is_open() {
                 diagnostic("reactivate/refused", "domain-closed");
             }
-            match state.live.get(&(entry.0 as usize)) {
+            match state.live.get(&(entry.address() as usize)) {
                 None => diagnostic("reactivate/refused", "unregistered"),
                 Some(unit) if unit.unit.generation != entry.generation() => {
                     diagnostic("reactivate/refused", "allocation-generation")
@@ -887,7 +937,7 @@ impl CodeLifetime {
         }
         let Some(unit) = state
             .live
-            .get_mut(&(entry.0 as usize))
+            .get_mut(&(entry.address() as usize))
             .filter(|u| u.unit.generation == entry.generation())
         else {
             return false;
@@ -935,7 +985,7 @@ impl CodeLifetime {
         }
         let mut cleared = false;
         for entry in entries {
-            let start = entry.0 as usize;
+            let start = entry.address() as usize;
             // A later unit at the address is not this one's.
             if state
                 .live
@@ -986,7 +1036,7 @@ impl CodeLifetime {
         if self.epoch() != epoch || !self.matches(&state, entry) {
             return false;
         }
-        let start = entry.0 as usize;
+        let start = entry.address() as usize;
         let at = state.slots.by_address.get(&(slot as usize)).copied();
         let descriptor = descriptor();
         if at.is_none() && (descriptor.is_some() || state.live.contains_key(&start)) {
@@ -1042,7 +1092,7 @@ impl CodeLifetime {
         // SAFETY: the caller's.
         unsafe {
             self.fill(epoch, entry, slot, || {
-                Some(Descriptor::Ibtc(Box::new([target, entry.0 as u64])))
+                Some(Descriptor::Ibtc(Box::new([target, entry.address() as u64])))
             })
         }
     }
@@ -1065,7 +1115,7 @@ impl CodeLifetime {
         self.clear_targets(state, &entries);
         let units: Vec<_> = entries
             .iter()
-            .filter_map(|entry| state.live.remove(&(entry.0 as usize)))
+            .filter_map(|entry| state.live.remove(&(entry.address() as usize)))
             .collect();
         self.retire_descriptors(state);
         let epoch = self.advance();
@@ -1087,7 +1137,7 @@ impl CodeLifetime {
         let mut retiring = Vec::new();
         for block in blocks {
             if let CachedBlock::Compiled { entry } = block {
-                let start = entry.0 as usize;
+                let start = entry.address() as usize;
                 if let Some(unit) = state
                     .live
                     .get_mut(&start)
@@ -1117,14 +1167,15 @@ impl CodeLifetime {
         if new.is_some_and(|entry| !self.matches(&state, entry)) {
             return false;
         }
-        if old.map(|e| (e.0, e.generation())) == new.map(|e| (e.0, e.generation())) {
+        if old.map(|e| (e.address(), e.generation())) == new.map(|e| (e.address(), e.generation()))
+        {
             return true;
         }
-        if let Some(unit) = new.and_then(|entry| state.live.get_mut(&(entry.0 as usize))) {
+        if let Some(unit) = new.and_then(|entry| state.live.get_mut(&(entry.address() as usize))) {
             unit.publications += 1;
         }
         if let Some(entry) = old {
-            let start = entry.0 as usize;
+            let start = entry.address() as usize;
             if let Some(unit) = state
                 .live
                 .get_mut(&start)
@@ -1145,7 +1196,7 @@ impl CodeLifetime {
     pub fn discard(&self, block: &CachedBlock) {
         if let CachedBlock::Compiled { entry } = block {
             let mut state = self.state.lock().unwrap();
-            let start = entry.0 as usize;
+            let start = entry.address() as usize;
             if state
                 .live
                 .get(&start)
@@ -1488,8 +1539,15 @@ mod tests {
     use crate::CpuMode;
 
     fn compiled(domain: &CodeLifetime, start: usize) -> CachedBlock {
-        let entry = CompiledPtr::new(start as *const u8);
-        let entry = domain.register(entry, 16).entry();
+        let entry = unsafe {
+            // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+            CompiledPtr::new(start as *const u8)
+        };
+        let entry = unsafe {
+            // SAFETY: the fixture retains these extents as opaque identities, never executed.
+            domain.register(entry, 16)
+        }
+        .entry();
         CachedBlock::Compiled { entry }
     }
 
@@ -1716,7 +1774,10 @@ mod tests {
         let cache = TranslationCache::with_code_lifetime(Some(domain.clone()));
         let block = compiled(&domain, 0x1000);
         let raw = CachedBlock::Compiled {
-            entry: CompiledPtr::new(0x1000 as *const u8),
+            entry: unsafe {
+                // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+                CompiledPtr::new(0x1000 as *const u8)
+            },
         };
         assert!(!cache.upgrade(key(0x2000), raw, (0x2000, 16), 0));
         let wrong_domain = compiled(&foreign, 0x1000);
@@ -1737,7 +1798,10 @@ mod tests {
         let mut participant = domain.participant();
         let guard = participant.enter();
         assert!(guard.admits(entry));
-        assert!(!guard.admits(CompiledPtr::new(entry.0)));
+        assert!(!guard.admits(unsafe {
+            // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+            CompiledPtr::new(entry.address())
+        }));
         domain.discard(&block);
         assert!(!guard.admits(entry));
         assert!(!domain.execution_complete(domain.retired_units()[0]));
@@ -2060,7 +2124,10 @@ mod tests {
         let domain = Arc::new(CodeLifetime::default());
         let unit = entry_of(&compiled(&domain, 0x1000));
         let slot = Arc::new(AtomicU64::new(0));
-        let raw = CompiledPtr::new(0x2000 as *const u8);
+        let raw = unsafe {
+            // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+            CompiledPtr::new(0x2000 as *const u8)
+        };
         let epoch = domain.epoch();
         // SAFETY: `slot` is live.
         unsafe {
@@ -2178,9 +2245,9 @@ mod tests {
                             let mut unit = units[i].lock().unwrap();
                             let entry = entry_of(&unit);
                             let holds = || {
-                                shared
-                                    .iter()
-                                    .any(|slot| slot.load(Ordering::SeqCst) == entry.0 as u64)
+                                shared.iter().any(|slot| {
+                                    slot.load(Ordering::SeqCst) == entry.address() as u64
+                                })
                             };
                             match draw(&mut seed) % 4 {
                                 0 => {

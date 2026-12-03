@@ -60,7 +60,7 @@ fn run(vm: &Vm) -> ([u64; 12], u64, u64, u64) {
         .map(|r| cpu.reg(r)),
         cpu.reg(Reg::Rip),
         cpu.flags().to_rflags(),
-        vm.mem.read(OUT, 2).unwrap(),
+        vm.memory().read(OUT, 2).unwrap(),
     )
 }
 
@@ -80,14 +80,22 @@ fn check(superblocks: bool, tier: Option<u32>, background: bool) {
     let pause = handle.pause_compiler();
     for _ in 0..2 {
         assert_eq!(run(&vm), expected);
-        assert_eq!(vm.cache.tier_pending_len(), 0, "no background requests");
-        assert_eq!(vm.backend.compile_ns(), 0, "no inline compilation");
-        assert_eq!(vm.cache.regions(), 0, "no compiled regions");
+        assert_eq!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .tier_pending_len(),
+            0,
+            "no background requests"
+        );
+        assert_eq!(vm.backend().compile_ns(), 0, "no inline compilation");
+        assert_eq!(vm.cache_stats().regions, 0, "no compiled regions");
     }
     drop(pause);
     handle.wait_idle();
-    assert_eq!(vm.cache.tier_bg_published(), 0);
-    assert_eq!(vm.cache.tier_bg_rejected(), 0);
+    assert_eq!(vm.cache_stats().tier_bg_published, 0);
+    assert_eq!(vm.cache_stats().tier_bg_rejected, 0);
 }
 
 #[test]

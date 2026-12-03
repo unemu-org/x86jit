@@ -21,12 +21,19 @@ fn setup(model: CpuModel, code: &[u8]) -> (Vm, Vcpu) {
 }
 
 fn block(vm: &Vm, ip: u64) -> Arc<x86jit_core::IrBlock> {
-    let CachedBlock::Interpreted(ir) = vm
-        .cache
-        .get(BlockKey::machine_direct(ip, 0, true))
-        .or_else(|| vm.cache.get(BlockKey::machine_direct(ip, 0, false)))
-        .unwrap()
-    else {
+    let CachedBlock::Interpreted(ir) = unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .get(BlockKey::machine_direct(ip, 0, true))
+    .or_else(|| {
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .get(BlockKey::machine_direct(ip, 0, false))
+    })
+    .unwrap() else {
         panic!("Machine block must remain interpreted")
     };
     ir
@@ -98,10 +105,12 @@ fn direct_blocks_are_multi_instruction_shared_and_keyed_by_a20() {
         cpu.cpu.legacy.segments[1].limit = 0xfffe;
         let first = cpu.run_steps(&vm, 1, StepOptions::default()).unwrap();
         assert_eq!(first.steps(), 1);
-        assert!(vm
-            .cache
-            .get(BlockKey::new(0x1000, CpuMode::Real16))
-            .is_none());
+        assert!(unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .get(BlockKey::new(0x1000, CpuMode::Real16))
+        .is_none());
         cpu.cpu.legacy.segments[1].limit = 0xffff;
         cpu.cpu.rip = 0x1000;
         let first = cpu.run_steps(&vm, 1, StepOptions::default()).unwrap();
@@ -129,7 +138,12 @@ fn direct_blocks_are_multi_instruction_shared_and_keyed_by_a20() {
                 1
             );
             let key = BlockKey::machine_direct(0x1000, 0, enabled);
-            assert!(vm.cache.get(key).is_some());
+            assert!(unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .get(key)
+            .is_some());
         }
         let mut second = vm.new_vcpu();
         second.cpu.rip = 0x1000;
@@ -382,7 +396,7 @@ fn unified_stack_and_loop_ir_has_only_model_vector_differences() {
     alias.map(0, 0x20000, Prot::RWX, RegionKind::Ram).unwrap();
     alias.write_bytes(0x1000, code).unwrap();
     let expected = x86jit_core::lift::lift_block(
-        &alias.mem,
+        alias.memory(),
         x86jit_core::lift::FetchAddr::flat(0x1000),
         CpuMode::Real16,
     )
@@ -395,11 +409,12 @@ fn unified_stack_and_loop_ir_has_only_model_vector_differences() {
     cpu.cpu.rip = 0x1000;
     cpu.cpu.gpr[4] = 0x8000;
     cpu.run_steps(&machine, 1, StepOptions::default()).unwrap();
-    let CachedBlock::Interpreted(ir) = machine
-        .cache
-        .get(BlockKey::machine_direct(0x1000, 0, true))
-        .unwrap()
-    else {
+    let CachedBlock::Interpreted(ir) = unsafe {
+        // SAFETY: this reads the cached IR without changing publications.
+        machine.test_support_cache()
+    }
+    .get(BlockKey::machine_direct(0x1000, 0, true))
+    .unwrap() else {
         panic!("Direct block must be interpreted");
     };
     assert_eq!(
@@ -443,7 +458,7 @@ fn compact_word_loop_is_shared_with_the_alias_on_both_bus_routes() {
             cpu.cpu.legacy = CpuState::legacy_real_entry([0, 0xf800, 0, 0, 0, 0]).legacy;
             cpu.set_a20_enabled(a20);
             let alias = x86jit_core::lift::lift_block(
-                &vm.mem,
+                vm.memory(),
                 x86jit_core::lift::FetchAddr::flat(0x1000),
                 CpuMode::Real16,
             )

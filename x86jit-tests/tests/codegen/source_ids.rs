@@ -125,10 +125,12 @@ fn identity_on_tier(tier: usize) {
                 assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
                 assert_eq!(cpu.reg(reg), expected);
             }
-            let cached = vm
-                .cache
-                .get(BlockKey::with_mxcsr(ENTRY, vm.cpu_mode(), cpu.cpu.mxcsr))
-                .unwrap();
+            let cached = unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .get(BlockKey::with_mxcsr(ENTRY, vm.cpu_mode(), cpu.cpu.mxcsr))
+            .unwrap();
             assert_eq!(matches!(cached, CachedBlock::Compiled { .. }), tier != 0);
             if tier == 2 {
                 vm.test_support_force_region(ENTRY + 0x10, CAPS, cpu.cpu.mxcsr)
@@ -145,17 +147,19 @@ fn identity_on_tier(tier: usize) {
             assert_eq!(cpu.reg(Reg::Rdx), 0x1234_5678);
             assert_eq!(cpu.reg(Reg::Rcx), u64::from(aux));
             assert_eq!(*source.requests.lock().unwrap(), [source_id]);
-            let cached = vm
-                .cache
-                .get(BlockKey::with_mxcsr(
-                    ENTRY + 0x10,
-                    vm.cpu_mode(),
-                    cpu.cpu.mxcsr,
-                ))
-                .unwrap();
+            let cached = unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .get(BlockKey::with_mxcsr(
+                ENTRY + 0x10,
+                vm.cpu_mode(),
+                cpu.cpu.mxcsr,
+            ))
+            .unwrap();
             assert_eq!(matches!(cached, CachedBlock::Compiled { .. }), tier != 0);
             if tier == 2 {
-                assert!(vm.cache.regions() >= 2);
+                assert!(vm.cache_stats().regions >= 2);
             }
             // Without a source, AUX is engine policy and stays zero for any ID.
             cpu.cpu.cpu_source = None;

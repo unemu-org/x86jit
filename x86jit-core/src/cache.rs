@@ -102,14 +102,33 @@ type MachineMap<V> = HashMap<MachineBlockKey, V, MachineHasher>;
 /// by the backend's code-lifetime domain before pointer resolution
 /// through the final call and cold fault handling.
 #[derive(Copy, Clone)]
-pub struct CompiledPtr(pub *const u8, u64);
+pub struct CompiledPtr(*const u8, u64);
 
 impl CompiledPtr {
-    /// An entry owned by a backend which retains code indefinitely. Reclaiming
-    /// backends must instead return the entry from `CodeLifetime::register`'s unit.
-    pub const fn new(address: *const u8) -> Self {
+    /// An untracked entry. Backends publishing reclaimable code must return the
+    /// entry from `CodeLifetime::register`'s unit instead. A direct intra-run
+    /// handoff may use an untracked entry while an execution guard pins its code.
+    ///
+    /// # Safety
+    /// `address` must name executable code with the compiled-block ABI (§8.2.1),
+    /// valid for every execution using this entry, on every calling thread.
+    /// Its storage must not be modified or reclaimed while such execution or
+    /// fault handling can still reference it. Opaque test identities may be
+    /// non-executable only if they are never resolved or entered as code.
+    ///
+    /// ```compile_fail,E0133
+    /// x86jit_core::CompiledPtr::new(1usize as *const u8);
+    /// ```
+    pub const unsafe fn new(address: *const u8) -> Self {
         Self(address, 0)
     }
+
+    /// The entry address; obtaining it does not extend the allocation's lifetime.
+    pub const fn address(self) -> *const u8 {
+        self.0
+    }
+
+    pub(crate) const EMPTY: Self = Self(std::ptr::null(), 0);
 
     pub const fn generation(self) -> u64 {
         self.1
@@ -1334,6 +1353,11 @@ impl TranslationCache {
         let [interpreted_entries, compiled_entries, region_entries, interpreted_ir_bytes] =
             std::array::from_fn(|i| self.memory_counts[i].load(Ordering::Relaxed));
         crate::CacheMemoryStats {
+            hits: self.hits(),
+            misses: self.misses(),
+            chained: self.chained(),
+            ibtc_filled: self.ibtc_filled(),
+            regions: self.regions(),
             interpreted_entries,
             compiled_entries,
             region_entries,
@@ -1667,7 +1691,8 @@ impl TranslationCache {
         };
         let target = match units.map.read().unwrap().get(key) {
             Some(unit)
-                if unit.entry().0 == entry.0 && unit.entry().generation() == entry.generation() =>
+                if unit.entry().0 == entry.address()
+                    && unit.entry().generation() == entry.generation() =>
             {
                 crate::code_lifetime::MachineTarget::new(unit, lookup, edge)
             }

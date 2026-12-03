@@ -5404,13 +5404,15 @@ impl Shared {
     fn finalized_entry(jit: &mut Jit, code: &PendingCode) -> CompiledPtr {
         let address = jit.module.get_finalized_function(code.id);
         let unit = match jit.module.get_finalized_function_generation(code.id) {
-            Some(generation) => CodeUnit {
-                generation,
-                host_start: address as usize,
-                host_len: code.code_len,
-            },
+            Some(generation) => {
+                // SAFETY: the provider reserved this identity for this finalized extent.
+                unsafe { CodeUnit::with_generation(address as usize, code.code_len, generation) }
+            }
             // The system provider retains code and has no per-extent identity.
-            None => CodeUnit::new(address as usize, code.code_len),
+            None => unsafe {
+                // SAFETY: the provider owns this aligned extent and retains it through finalization, publication and both grace periods.
+                CodeUnit::new(address as usize, code.code_len)
+            },
         };
         let slots = jit
             .pending_slots
@@ -5419,7 +5421,7 @@ impl Shared {
         assert!(jit
             .functions
             .insert(
-                unit.generation,
+                unit.generation(),
                 FunctionRecord {
                     id: code.id,
                     code: CompiledCode {
@@ -5461,7 +5463,7 @@ impl Shared {
         let fail_registration = false;
         if fail_registration
             || x86jit_core::codemap::register_with_fault_path(
-                entry.0 as usize,
+                entry.address() as usize,
                 code_len,
                 srcloc_table,
                 guest_rips,
@@ -5480,16 +5482,18 @@ impl Shared {
             return self.exhaust_code_space().ok_or(CompileError::Unavailable);
         }
         let unit = if entry.generation() == 0 {
-            CodeUnit::new(entry.0 as usize, code_len)
+            unsafe {
+                // SAFETY: the provider owns this aligned extent and retains it through finalization, publication and both grace periods.
+                CodeUnit::new(entry.address() as usize, code_len)
+            }
         } else {
-            CodeUnit {
-                generation: entry.generation(),
-                host_start: entry.0 as usize,
-                host_len: code_len,
+            // SAFETY: finalized_entry returned the provider's identity for this extent.
+            unsafe {
+                CodeUnit::with_generation(entry.address() as usize, code_len, entry.generation())
             }
         };
         let observed = self.lifecycle_observer.lock().unwrap().is_some();
-        let hold = observed.then(|| self.lifetime.hold(unit.generation));
+        let hold = observed.then(|| self.lifetime.hold(unit.generation()));
         // SAFETY: the identity is new, or finalized_entry obtained it fresh from
         // the provider; each PendingCode is consumed exactly once, after
         // registration.
@@ -5499,7 +5503,7 @@ impl Shared {
             Published {
                 unit,
                 code: CompiledCode {
-                    host_start: entry.0 as usize,
+                    host_start: entry.address() as usize,
                     host_len: code_len,
                     guest_rip,
                     kind,
@@ -6182,7 +6186,10 @@ impl Default for JitBackend {
     }
 }
 
-impl Backend for JitBackend {
+// SAFETY: finalization produces ABI-compatible executable extents registered in
+// this backend's lifetime domain. Execution guards pin code and metadata through
+// calls and fault handling; shutdown joins compiler workers before retiring code.
+unsafe impl Backend for JitBackend {
     fn compiles_machine(&self) -> bool {
         true
     }
@@ -6564,15 +6571,18 @@ mod tests {
                     }),
                 };
                 let mut vm = x86jit_core::with_barrier_unavailable(|| {
-                    Vm::with_backend_host_ram(
-                        VmConfig::flat(len as u64),
-                        Box::new(JitBackend::new()),
-                        ram,
-                    )
+                    unsafe {
+                        // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+                        Vm::with_backend_host_ram(
+                            VmConfig::flat(len as u64),
+                            Box::new(JitBackend::new()),
+                            ram,
+                        )
+                    }
                     .unwrap()
                 });
                 vm.map(0, len, Prot::RWX, RegionKind::Ram).unwrap();
-                vm.mem.set_host_fault_recovery(true);
+                vm.set_host_fault_recovery(true);
                 vm.set_tier_up_after(None);
                 let second = (page * 2) as u64;
                 let first = second - if path == "fp" { 16 } else { 4 };
@@ -6585,10 +6595,18 @@ mod tests {
                 }
                 let key = BlockKey::new(first, CpuMode::Long64);
                 let suffix_key = BlockKey::new(second, CpuMode::Long64);
-                let Some(CachedBlock::Compiled { entry: before }) = vm.cache.get(key) else {
+                let Some(CachedBlock::Compiled { entry: before }) = unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .get(key) else {
                     panic!("first block must be compiled")
                 };
-                let Some(CachedBlock::Compiled { entry: suffix }) = vm.cache.get(suffix_key) else {
+                let Some(CachedBlock::Compiled { entry: suffix }) = unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .get(suffix_key) else {
                     panic!("suffix must be compiled")
                 };
                 let fault = if commits { second } else { first };
@@ -6604,7 +6622,7 @@ mod tests {
                                     guest_base: 0,
                                     recover_host_faults: true,
                                 },
-                                memory: &vm.mem,
+                                memory: vm.memory(),
                             };
                             let mut bytes = [0x90; 32];
                             bytes[..4].copy_from_slice(&[0xb0, 2, 0x90, 0xf4]);
@@ -6617,7 +6635,7 @@ mod tests {
                                     guest_base: 0,
                                     recover_host_faults: true,
                                 },
-                                memory: &vm.mem,
+                                memory: vm.memory(),
                             };
                             let value =
                                 u64::from_le_bytes([0xb0, 2, 0x90, 0xf4, 0x90, 0x90, 0x90, 0x90]);
@@ -6631,19 +6649,28 @@ mod tests {
                     },
                 );
                 assert!(failed, "{path}");
-                assert_eq!(vm.mem.has_dirty_code(), commits, "{path}");
+                assert_eq!(vm.memory().has_dirty_code(), commits, "{path}");
                 cpu.set_reg(Reg::Rip, first);
                 assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
                 assert_eq!(cpu.reg(Reg::Rax), if commits { 2 } else { 1 }, "{path}");
-                let Some(CachedBlock::Compiled { entry: after }) = vm.cache.get(key) else {
+                let Some(CachedBlock::Compiled { entry: after }) = unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .get(key) else {
                     panic!("first block must be compiled")
                 };
-                assert_eq!(before.0 == after.0, !commits, "{path}");
-                let Some(CachedBlock::Compiled { entry: after }) = vm.cache.get(suffix_key) else {
+                assert_eq!(before.address() == after.address(), !commits, "{path}");
+                let Some(CachedBlock::Compiled { entry: after }) = unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .get(suffix_key) else {
                     panic!("suffix must stay compiled")
                 };
                 assert_eq!(
-                    suffix.0, after.0,
+                    suffix.address(),
+                    after.address(),
                     "{path}: untouched suffix was invalidated"
                 );
             }
@@ -6738,7 +6765,9 @@ mod tests {
         regions: bool,
     }
 
-    impl Backend for PausedStoreBackend {
+    // SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+
+    unsafe impl Backend for PausedStoreBackend {
         fn code_lifetime(
             &self,
         ) -> Option<std::sync::Arc<x86jit_core::code_lifetime::CodeLifetime>> {
@@ -6902,7 +6931,7 @@ mod tests {
                 ],
             )
             .unwrap();
-            assert!(!vm.mem.is_code_page(0x40));
+            assert!(!vm.memory().is_code_page(0x40));
             STORE_NOTICES.with(|count| count.set(0));
             let mut cpu = vm.new_vcpu();
             cpu.set_reg(Reg::Rip, ENTRY);
@@ -6913,7 +6942,7 @@ mod tests {
                     > 0
             );
             STORE_NOTICES.with(|count| assert_eq!(count.get(), 1));
-            assert!(!vm.mem.is_code_page(0x40));
+            assert!(!vm.memory().is_code_page(0x40));
             let stats = vm.memory_stats();
             assert_eq!(stats.source_barrier_mode, SourceBarrierMode::Degraded);
             assert_eq!(stats.source_barrier_failures, 1);
@@ -6971,14 +7000,32 @@ mod tests {
         });
         entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         if regions {
-            assert!(vm.cache.regions() > 0, "A must already be inside a region");
+            assert!(
+                vm.cache_stats().regions > 0,
+                "A must already be inside a region"
+            );
         }
-        let epoch = vm.cache.epoch();
+        let epoch = unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .epoch();
         // A is inside first; change second's increment before its next gate.
-        vm.mem.write(ENTRY + 16, 10, 1).unwrap();
+        vm.memory().write(ENTRY + 16, 10, 1).unwrap();
         assert!(matches!(b.run(&vm, None), Exit::Hlt));
-        assert!(!vm.mem.has_dirty_code(), "B must drain the SMC page list");
-        assert!(vm.cache.epoch() > epoch, "B must publish invalidation");
+        assert!(
+            !vm.memory().has_dirty_code(),
+            "B must drain the SMC page list"
+        );
+        assert!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .epoch()
+                > epoch,
+            "B must publish invalidation"
+        );
         resume_tx.send(()).unwrap();
         let (exit, a) = worker.join().unwrap();
         assert!(matches!(exit, Exit::Hlt), "{exit:?}");
@@ -7051,7 +7098,7 @@ mod tests {
     fn compiled_entry(block: CachedBlock) -> CompiledPtr {
         match block {
             CachedBlock::Compiled { entry } => {
-                assert!(!entry.0.is_null(), "compiled entry is non-null");
+                assert!(!entry.address().is_null(), "compiled entry is non-null");
                 entry
             }
             CachedBlock::Interpreted(_) => {
@@ -7078,18 +7125,18 @@ mod tests {
         ));
         assert_eq!(cpu.reg(Reg::Rax), 0);
         assert_eq!(cpu.reg(Reg::Rip), ENTRY);
-        assert!(vm.backend.code_space_exhausted());
+        assert!(vm.backend().code_space_exhausted());
         let compile_id = shared.jit(0).next_id;
         shared.fail_compile_stage.store(0, Ordering::Relaxed);
         vm.write_bytes(ENTRY + 0x100, CODE).unwrap();
         let fresh = lift_block(
-            &vm.mem,
+            vm.memory(),
             x86jit_core::lift::FetchAddr::flat(ENTRY + 0x100),
             CpuMode::Long64,
         )
         .unwrap();
         assert!(matches!(
-            vm.backend
+            vm.backend()
                 .materialize(&fresh, MemConsistency::Fast, None, 0),
             CachedBlock::Interpreted(_)
         ));
@@ -7209,11 +7256,17 @@ mod tests {
         cpu.set_reg(Reg::Rip, ENTRY);
         assert!(matches!(cpu.run(&vm, Some(64)), Exit::BudgetExhausted));
         if region {
-            assert!(vm.cache.regions() > 0, "must warm a compiled region loop");
+            assert!(
+                vm.cache_stats().regions > 0,
+                "must warm a compiled region loop"
+            );
         } else {
-            assert!(vm.cache.chained() > 0, "must warm compiled chain edges");
+            assert!(
+                vm.cache_stats().chained > 0,
+                "must warm compiled chain edges"
+            );
         }
-        vm.mem.write(SIGNAL, 0, 8).unwrap();
+        vm.memory().write(SIGNAL, 0, 8).unwrap();
         let waiting = vm.new_vcpu();
         let words: Vec<_> = shared
             .dispatch_words
@@ -7230,7 +7283,7 @@ mod tests {
             tx.send((exit, cpu)).unwrap();
         });
         let deadline = Instant::now() + TIMEOUT;
-        while vm.mem.read(SIGNAL, 8).unwrap() == 0 {
+        while vm.memory().read(SIGNAL, 8).unwrap() == 0 {
             if Instant::now() >= deadline {
                 request.request_exit();
                 worker.join().unwrap();
@@ -7249,7 +7302,7 @@ mod tests {
         worker.join().unwrap();
         let (exit, mut cpu) = result.expect("exhaustion must bound an unbudgeted run");
         assert!(matches!(exit, Exit::CodeSpaceExhausted { .. }), "{exit:?}");
-        assert_eq!(vm.mem.read(SIGNAL, 8).unwrap(), 1);
+        assert_eq!(vm.memory().read(SIGNAL, 8).unwrap(), 1);
         use x86jit_core::vm::CODE_SPACE_EXHAUSTED;
         assert_eq!(words[0].load(Ordering::Acquire), 0);
         assert_eq!(words[1].load(Ordering::Acquire), CODE_SPACE_EXHAUSTED);
@@ -7281,7 +7334,7 @@ mod tests {
             .map(0, 0x4000, Prot::RWX, RegionKind::Ram)
             .unwrap();
         reference_vm.write_bytes(ENTRY, &code).unwrap();
-        reference_vm.mem.write(SIGNAL, 1, 8).unwrap();
+        reference_vm.memory().write(SIGNAL, 1, 8).unwrap();
         let mut reference = reference_vm.new_vcpu();
         reference.cpu = cpu.cpu.clone();
         assert!(matches!(reference.run(&reference_vm, None), Exit::Hlt));
@@ -7338,7 +7391,14 @@ mod tests {
             Exit::CodeSpaceExhausted { addr: ENTRY, .. }
         ));
         handle.wait_idle();
-        assert_eq!(vm.cache.tier_pending_len(), 0);
+        assert_eq!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .tier_pending_len(),
+            0
+        );
         assert!(
             shared.inner.lock().unwrap().is_none(),
             "never compiled inline"
@@ -7370,7 +7430,8 @@ mod tests {
             jit: JitBackend,
             armed: Arc<AtomicBool>,
         }
-        impl Backend for ExhaustOnCaps {
+        // SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+        unsafe impl Backend for ExhaustOnCaps {
             fn code_lifetime(
                 &self,
             ) -> Option<std::sync::Arc<x86jit_core::code_lifetime::CodeLifetime>> {
@@ -7422,7 +7483,14 @@ mod tests {
             cpu.run(&vm, Some(1)),
             Exit::CodeSpaceExhausted { addr: ENTRY, .. }
         ));
-        assert_eq!(vm.cache.tier_pending_len(), 0);
+        assert_eq!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .tier_pending_len(),
+            0
+        );
         assert!(matches!(cpu.run(&vm, Some(100)), Exit::Hlt));
         assert_eq!(cpu.reg(Reg::Rax), 28);
     }
@@ -7453,7 +7521,13 @@ mod tests {
         let mut cpu = vm.new_vcpu();
         cpu.set_reg(Reg::Rip, ENTRY);
         assert!(matches!(cpu.run(&vm, Some(1)), Exit::BudgetExhausted));
-        let original = match vm.cache.get(key).unwrap() {
+        let original = match unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .get(key)
+        .unwrap()
+        {
             CachedBlock::Interpreted(ir) => ir,
             _ => panic!("cold block must be interpreted"),
         };
@@ -7468,7 +7542,15 @@ mod tests {
                 assert!(matches!(exit, Exit::CodeSpaceExhausted { addr: ENTRY, .. }));
             }
             if region && heat < 3 {
-                assert_eq!(vm.cache.tier_pending_len(), 0, "waiting for T2");
+                assert_eq!(
+                    unsafe {
+                        // SAFETY: the witness controls publications and invalidation before executing cached code.
+                        vm.test_support_cache()
+                    }
+                    .tier_pending_len(),
+                    0,
+                    "waiting for T2"
+                );
             }
         }
         if background {
@@ -7495,12 +7577,20 @@ mod tests {
                 Exit::CodeSpaceExhausted { addr: ENTRY, .. }
             ));
         }
-        assert!(vm.backend.code_space_exhausted());
+        assert!(vm.backend().code_space_exhausted());
         cpu.set_reg(Reg::Rip, ENTRY);
         assert!(matches!(cpu.run(&vm, Some(1)), Exit::BudgetExhausted));
-        assert_eq!(vm.cache.tier_pending_len(), 0, "failed completion cleared");
-        assert_eq!(vm.cache.tier_bg_published(), 0);
-        assert_eq!(vm.cache.tier_bg_rejected(), u64::from(background));
+        assert_eq!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .tier_pending_len(),
+            0,
+            "failed completion cleared"
+        );
+        assert_eq!(vm.cache_stats().tier_bg_published, 0);
+        assert_eq!(vm.cache_stats().tier_bg_rejected, u64::from(background));
         assert_eq!(
             vm.memory_stats().cache.tier_bg_rejected_compile_failed,
             u64::from(background)
@@ -7527,8 +7617,13 @@ mod tests {
         assert_eq!(stats.tier_bg_failed_descriptor_limit, 0);
         assert_eq!(stats.tier_bg_failed_other_backend, 0);
         assert_eq!(stats.tier_bg_interpreter_only, 0);
-        assert_eq!(vm.cache.regions(), 0);
-        let CachedBlock::Interpreted(retained) = vm.cache.get(key).unwrap() else {
+        assert_eq!(vm.cache_stats().regions, 0);
+        let CachedBlock::Interpreted(retained) = unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .get(key)
+        .unwrap() else {
             panic!("failed compilation must leave the interpreted cache entry");
         };
         if background {
@@ -7602,7 +7697,7 @@ mod tests {
         assert!(stats.tier_bg_failed_other_backend + 1 >= stats.tier_bg_submitted);
         assert_eq!(stats.tier_bg_interpreter_only, 0);
         assert_eq!(stats.tier_bg_failed_code_space, 0);
-        assert!(!vm.backend.code_space_exhausted());
+        assert!(!vm.backend().code_space_exhausted());
         let events = events.lock().unwrap();
         assert_eq!(events.len() as u64, stats.tier_bg_submitted);
         assert!(events
@@ -7621,7 +7716,14 @@ mod tests {
             handle.wait_idle();
         }
         assert_eq!(vm.memory_stats().cache.tier_bg_published, 1);
-        assert_eq!(vm.cache.tier_pending_len(), 0);
+        assert_eq!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .tier_pending_len(),
+            0
+        );
     }
 
     #[test]
@@ -7889,23 +7991,36 @@ mod tests {
         vm.map(0, 0x4000, Prot::RWX, RegionKind::Ram).unwrap();
         vm.write_bytes(0x1000, &[0xf4]).unwrap();
         let mut ir = lift_block(
-            &vm.mem,
+            vm.memory(),
             x86jit_core::lift::FetchAddr::flat(0x1000),
             CpuMode::Long64,
         )
         .unwrap();
         for i in 0..130 {
             ir.guest_start = 0x1000 + i;
-            let block = vm.backend.materialize(&ir, MemConsistency::Fast, None, 0);
+            let block = vm.backend().materialize(&ir, MemConsistency::Fast, None, 0);
             assert!(matches!(block, CachedBlock::Compiled { .. }));
-            vm.cache.insert(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .insert(
                 x86jit_core::BlockKey::new(ir.guest_start, CpuMode::Long64),
                 block,
                 vec![(ir.guest_start, 1)],
                 |_| {},
             );
         }
-        assert_eq!(vm.cache.code_lifetime().live_units().len(), 130);
+        assert_eq!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .code_lifetime()
+            .live_units()
+            .len(),
+            130
+        );
         assert_eq!(released.load(Ordering::SeqCst), 0);
         assert_eq!(vm.shutdown().unwrap().outstanding_handles, 0);
         assert_eq!(released.load(Ordering::SeqCst), 130);
@@ -8087,9 +8202,9 @@ mod tests {
     }
 
     /// The host range a compiled block emits to the perf map starts
-    /// at the same host entry `codemap` recorded (both take `entry.0` at the same
+    /// at the same host entry `codemap` recorded (both take `entry.address()` at the same
     /// call site), and the block is genuinely covered by `codemap` at that guest
-    /// RIP. This intentionally does NOT assert on `codemap::lookup(entry.0)`: at the
+    /// RIP. This intentionally does NOT assert on `codemap::lookup(entry.address())`: at the
     /// exact entry offset the srcloc table may have no covering entry (returns
     /// `None`), because the first source location can follow the prologue — which is
     /// *why* perfmap names the symbol from `ir.guest_start` directly, not from
@@ -8108,7 +8223,7 @@ mod tests {
         )
         .unwrap();
         let entry = compiled_entry(jit.materialize(&ir, MemConsistency::Fast, None, 0));
-        let start = entry.0 as usize;
+        let start = entry.address() as usize;
         // Some host offset inside the compiled block must resolve, via codemap, to
         // the same guest RIP (ENTRY) the perf-map symbol `jit_0x1000` names. Scan a
         // small window — the first srcloc need not be at offset 0.

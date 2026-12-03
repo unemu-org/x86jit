@@ -401,7 +401,7 @@ fn retired_interrupted_rep_completion() {
     let mut scratch = Vec::new();
     assert!(matches!(
         step_one(
-            &vm.mem,
+            vm.memory(),
             &mut cpu.cpu,
             CpuMode::Long64,
             &mut scratch,
@@ -415,7 +415,7 @@ fn retired_interrupted_rep_completion() {
     request.store(0, Ordering::Relaxed);
     assert!(matches!(
         step_one(
-            &vm.mem,
+            vm.memory(),
             &mut cpu.cpu,
             CpuMode::Long64,
             &mut scratch,
@@ -427,5 +427,5 @@ fn retired_interrupted_rep_completion() {
     assert_eq!(cpu.reg(Reg::Rcx), 0);
     assert_eq!(cpu.reg(Reg::Rdi), 0x3000);
     assert_eq!(cpu.reg(Reg::Rip), 0x1002);
-    assert_eq!(vm.mem.read(0x2fff, 1).unwrap(), 0x42);
+    assert_eq!(vm.memory().read(0x2fff, 1).unwrap(), 0x42);
 }

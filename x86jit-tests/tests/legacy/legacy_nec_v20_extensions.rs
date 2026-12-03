@@ -58,10 +58,10 @@ fn step(vm: &Vm, cpu: &mut Vcpu, count: u64) {
     );
 }
 fn byte(vm: &Vm, addr: u64) -> u64 {
-    vm.mem.read(addr, 1).unwrap()
+    vm.memory().read(addr, 1).unwrap()
 }
 fn word(vm: &Vm, addr: u64) -> u64 {
-    vm.mem.read(addr, 2).unwrap()
+    vm.memory().read(addr, 2).unwrap()
 }
 fn flags(cpu: &Vcpu) -> u16 {
     cpu.cpu.flags.to_flags16() & STATUS
@@ -71,7 +71,7 @@ fn set_flags(cpu: &mut Vcpu, image: u16) {
     cpu.cpu.flags.set_flags16(rest | image);
 }
 fn vector(vm: &Vm, n: u8, ip: u16, cs: u16) {
-    vm.mem
+    vm.memory()
         .write(u64::from(n) * 4, u64::from(ip) | (u64::from(cs) << 16), 4)
         .unwrap();
 }
@@ -155,7 +155,7 @@ fn bit_tests_set_z_and_clear_v_and_cy() {
                 cpu.cpu.gpr[0] = ax;
                 cpu.cpu.gpr[3] = bx;
                 cpu.cpu.gpr[1] = cl;
-                vm.mem.write(0x105, mem, 2).unwrap();
+                vm.memory().write(0x105, mem, 2).unwrap();
                 set_flags(&mut cpu, start);
                 step(&vm, &mut cpu, 1);
                 assert_eq!(cpu.cpu.rip, IP + code.len() as u64, "{code:x?}");
@@ -242,7 +242,7 @@ fn bit_clear_set_and_invert_change_one_bit_and_no_flags() {
             cpu.cpu.gpr[3] = 0x100;
             cpu.cpu.gpr[5] = 0x104;
             cpu.cpu.gpr[1] = 0x0b;
-            vm.mem.write(0x2105, before, 2).unwrap();
+            vm.memory().write(0x2105, before, 2).unwrap();
             set_flags(&mut cpu, PF | CF);
             step(&vm, &mut cpu, 1);
             assert_eq!(word(&vm, 0x2105), after, "{model:?} {code:x?}");
@@ -300,7 +300,7 @@ fn nibble_rotates_follow_the_manual_examples() {
             cpu.cpu.ds = 0x300;
             cpu.cpu.gpr[6] = 0x40;
             cpu.cpu.gpr[0] = 0xf3;
-            vm.mem.write(0x3040, 0x12, 1).unwrap();
+            vm.memory().write(0x3040, 0x12, 1).unwrap();
             set_flags(&mut cpu, 0);
             step(&vm, &mut cpu, 1);
             assert_eq!(byte(&vm, 0x3040), stored);
@@ -344,7 +344,7 @@ fn bit_fields_follow_the_worked_examples() {
         let (vm, mut cpu) = setup(model, b"\x0f\x33\xd1\x0f\x3b\xc1\x0c");
         cpu.cpu.ds = 0x3000;
         cpu.cpu.gpr[6] = 0x0200;
-        vm.mem.write(0x30200, 0x3333_5555, 4).unwrap();
+        vm.memory().write(0x30200, 0x3333_5555, 4).unwrap();
         cpu.cpu.gpr[1] = 3;
         cpu.cpu.gpr[2] = 4;
         cpu.cpu.gpr[0] = 0xffff;
@@ -362,7 +362,7 @@ fn bit_fields_follow_the_worked_examples() {
         let (vm, mut cpu) = setup(model, b"\x0f\x3b\xc2\x0f");
         cpu.cpu.ds = 0x3000;
         cpu.cpu.gpr[6] = 0x0200;
-        vm.mem.write(0x30200, 0xbeef, 2).unwrap();
+        vm.memory().write(0x30200, 0xbeef, 2).unwrap();
         cpu.cpu.gpr[2] = 0;
         step(&vm, &mut cpu, 1);
         assert_eq!(cpu.cpu.gpr[0], 0xbeef);
@@ -435,8 +435,8 @@ fn bit_field_words_wrap_inside_the_segment() {
         cpu.cpu.ds = 0x4000;
         cpu.cpu.gpr[6] = 0xffff;
         cpu.cpu.gpr[1] = 0;
-        vm.mem.write(0x4ffff, 0x34, 1).unwrap();
-        vm.mem.write(0x40000, 0x12, 1).unwrap();
+        vm.memory().write(0x4ffff, 0x34, 1).unwrap();
+        vm.memory().write(0x40000, 0x12, 1).unwrap();
         step(&vm, &mut cpu, 1);
         assert_eq!(cpu.cpu.gpr[0], 0x1234);
         assert_eq!(cpu.cpu.gpr[6], 0x0001);
@@ -505,8 +505,8 @@ fn bcd_setup(model: CpuModel, code: &[u8]) -> (Vm, Vcpu) {
     cpu.cpu.gpr[6] = 0x10;
     cpu.cpu.gpr[7] = 0x20;
     cpu.cpu.gpr[1] = 8;
-    vm.mem.write(0x4010, 0x0765_4321, 4).unwrap();
-    vm.mem.write(0x4020, 0x0765_4321, 4).unwrap();
+    vm.memory().write(0x4010, 0x0765_4321, 4).unwrap();
+    vm.memory().write(0x4020, 0x0765_4321, 4).unwrap();
     (vm, cpu)
 }
 
@@ -528,8 +528,8 @@ fn bcd_strings_follow_the_manual_example() {
             (0x9234_5679, false, true),
         ] {
             step(&vm, &mut cpu, 1);
-            assert_eq!(vm.mem.read(0x4020, 4).unwrap(), str1);
-            assert_eq!(vm.mem.read(0x4010, 4).unwrap(), 0x0765_4321);
+            assert_eq!(vm.memory().read(0x4020, 4).unwrap(), str1);
+            assert_eq!(vm.memory().read(0x4010, 4).unwrap(), 0x0765_4321);
             let f = flags(&cpu);
             assert_eq!((f & ZF != 0, f & CF != 0), (z, cy), "{str1:#x}");
             assert_eq!(f & (OF | SF | AF | PF), OF | SF | AF | PF);
@@ -539,7 +539,7 @@ fn bcd_strings_follow_the_manual_example() {
             );
         }
         assert_eq!(cpu.cpu.rip, IP + code.len() as u64);
-        assert_eq!(vm.mem.read(0x4024, 1).unwrap(), 0);
+        assert_eq!(vm.memory().read(0x4024, 1).unwrap(), 0);
     }
 }
 
@@ -549,8 +549,8 @@ fn bcd_strings_carry_override_and_wrap() {
         // 99 + 01 = (1)00: Z = 1, CY = 1 (two digits).
         let (vm, mut cpu) = bcd_setup(model, b"\x0f\x20");
         cpu.cpu.gpr[1] = 2;
-        vm.mem.write(0x4010, 0x01, 1).unwrap();
-        vm.mem.write(0x4020, 0x99, 1).unwrap();
+        vm.memory().write(0x4010, 0x01, 1).unwrap();
+        vm.memory().write(0x4020, 0x99, 1).unwrap();
         step(&vm, &mut cpu, 1);
         assert_eq!(byte(&vm, 0x4020), 0x00);
         assert_eq!(byte(&vm, 0x4021), 0x43);
@@ -561,16 +561,16 @@ fn bcd_strings_carry_override_and_wrap() {
         cpu.cpu.cs = 0;
         cpu.cpu.gpr[6] = 0x3000;
         cpu.cpu.gpr[1] = 2;
-        vm.mem.write(0x3000, 0x11, 1).unwrap();
+        vm.memory().write(0x3000, 0x11, 1).unwrap();
         step(&vm, &mut cpu, 1);
         assert_eq!(byte(&vm, 0x4020), 0x32);
         // §10 Fig. 10-1: IY = FFFFh, four digits -> DS1:FFFF and DS1:0000.
         let (vm, mut cpu) = bcd_setup(model, b"\x0f\x22");
         cpu.cpu.gpr[7] = 0xffff;
         cpu.cpu.gpr[1] = 4;
-        vm.mem.write(0x4010, 0x0001, 2).unwrap();
-        vm.mem.write(0x13fff, 0x00, 1).unwrap();
-        vm.mem.write(0x4000, 0x10, 1).unwrap();
+        vm.memory().write(0x4010, 0x0001, 2).unwrap();
+        vm.memory().write(0x13fff, 0x00, 1).unwrap();
+        vm.memory().write(0x4000, 0x10, 1).unwrap();
         step(&vm, &mut cpu, 1);
         // 1000 - 0001 = 0999.
         assert_eq!(byte(&vm, 0x13fff), 0x99);
@@ -581,7 +581,7 @@ fn bcd_strings_carry_override_and_wrap() {
         let (vm, mut cpu) = bcd_setup(model, b"\x0f\x20");
         cpu.cpu.gpr[6] = 0x20;
         step(&vm, &mut cpu, 1);
-        assert_eq!(vm.mem.read(0x4020, 4).unwrap(), 0x1530_8642);
+        assert_eq!(vm.memory().read(0x4020, 4).unwrap(), 0x1530_8642);
     }
 }
 
@@ -604,14 +604,14 @@ fn bcd_string_refusals_change_nothing() {
                 let r = run(&vm, &mut cpu, 1);
                 assert_eq!(unsupported(&r), Some(op), "{code:x?} {cl}");
                 assert_eq!((r.steps(), cpu.cpu.rip), (0, IP));
-                assert_eq!(vm.mem.read(0x4020, 4).unwrap(), 0x0765_4321);
+                assert_eq!(vm.memory().read(0x4020, 4).unwrap(), 0x0765_4321);
                 assert_eq!(flags(&cpu), ZF);
             }
         }
         // A digit above 9 in either string, found before any store.
         for (at, value) in [(0x4013, 0x0a), (0x4021, 0xb0)] {
             let (vm, mut cpu) = bcd_setup(model, b"\x0f\x20");
-            vm.mem.write(at, value, 1).unwrap();
+            vm.memory().write(at, value, 1).unwrap();
             let r = run(&vm, &mut cpu, 1);
             assert_eq!(unsupported(&r), Some(U::NecBcdDigit));
             assert_eq!(byte(&vm, 0x4020), 0x21);
@@ -626,7 +626,7 @@ fn bcd_string_refusals_change_nothing() {
         cpu.cpu.es = 0x0fff;
         cpu.cpu.gpr[7] = 0x000e;
         cpu.cpu.gpr[1] = 8;
-        vm.mem.write(0xfffe, 0x0101, 2).unwrap();
+        vm.memory().write(0xfffe, 0x0101, 2).unwrap();
         let r = run(&vm, &mut cpu, 1);
         assert!(
             matches!(r.stop(), StepStop::Exit(Exit::UnmappedMemory { .. })),
@@ -706,8 +706,8 @@ fn carry_repeats_compare_while_cy_holds() {
         cpu.cpu.gpr[6] = 0x104;
         cpu.cpu.gpr[7] = 0x204;
         cpu.cpu.flags.df = true;
-        vm.mem.write(0x100, 0x0005_0005_0001, 6).unwrap();
-        vm.mem.write(0x200, 0x0002_0002_0002, 6).unwrap();
+        vm.memory().write(0x100, 0x0005_0005_0001, 6).unwrap();
+        vm.memory().write(0x200, 0x0002_0002_0002, 6).unwrap();
         step(&vm, &mut cpu, 3);
         assert_eq!((cpu.cpu.gpr[1], cpu.cpu.gpr[6]), (0, 0xfe));
         assert!(cpu.cpu.flags.cf);
@@ -715,7 +715,7 @@ fn carry_repeats_compare_while_cy_holds() {
         cpu.cpu.gpr[0] = 0x1000;
         cpu.cpu.gpr[1] = 5;
         cpu.cpu.gpr[7] = 0x200;
-        vm.mem.write(0x200, 0x0fff_2000, 4).unwrap();
+        vm.memory().write(0x200, 0x0fff_2000, 4).unwrap();
         step(&vm, &mut cpu, 2);
         assert_eq!((cpu.cpu.gpr[1], cpu.cpu.gpr[7]), (3, 0x204));
         assert!(!cpu.cpu.flags.cf);
@@ -1035,9 +1035,9 @@ fn multi_instruction_block_equals_stepping() {
             cpu.cpu.gpr[3] = 0x40;
             cpu.cpu.gpr[6] = 0x10;
             cpu.cpu.gpr[7] = 0x20;
-            vm.mem.write(0x9010, 0x1234, 2).unwrap();
-            vm.mem.write(0x9020, 0x5678, 2).unwrap();
-            vm.mem.write(0x9040, 0x0008, 2).unwrap();
+            vm.memory().write(0x9010, 0x1234, 2).unwrap();
+            vm.memory().write(0x9020, 0x5678, 2).unwrap();
+            vm.memory().write(0x9040, 0x0008, 2).unwrap();
         };
         let (vm_a, mut a) = setup(model, code);
         init(&mut a, &vm_a);
@@ -1247,7 +1247,7 @@ fn bcd_overlap_order_is_refused_where_observable() {
                 r.stop()
             );
             assert_eq!((r.steps(), cpu.cpu.rip), (0, IP));
-            assert_eq!(vm.mem.read(0x10, 3).unwrap(), 0x33_2211);
+            assert_eq!(vm.memory().read(0x10, 3).unwrap(), 0x33_2211);
         }
         // The same overlap through segments: DS1:0001 is DS0:0011 when
         // DS1 = DS0 + 1 (IY = 1, IX = 10h).
@@ -1278,7 +1278,7 @@ fn bcd_overlap_order_is_refused_where_observable() {
         vm.write_bytes(0x10, &[0x11, 0x22, 0x33]).unwrap();
         let r = run(&vm, &mut cpu, 1);
         assert_eq!(r.steps(), 1, "{:?}", r.stop());
-        assert_eq!(vm.mem.read(0x10, 3).unwrap(), 0x33_5533);
+        assert_eq!(vm.memory().read(0x10, 3).unwrap(), 0x33_5533);
         // CMP4S with IY = IX + 1 stores nothing and runs: 3322h - 2211h.
         let (vm, mut cpu) = setup(model, b"\x0f\x26");
         cpu.cpu.gpr[1] = 4;
@@ -1288,7 +1288,7 @@ fn bcd_overlap_order_is_refused_where_observable() {
         let r = run(&vm, &mut cpu, 1);
         assert_eq!(r.steps(), 1, "{:?}", r.stop());
         assert!(!cpu.cpu.flags.zf && !cpu.cpu.flags.cf);
-        assert_eq!(vm.mem.read(0x10, 3).unwrap(), 0x33_2211);
+        assert_eq!(vm.memory().read(0x10, 3).unwrap(), 0x33_2211);
     }
 }
 
@@ -1383,11 +1383,11 @@ fn bcd_zero_flag_covers_every_byte() {
             cpu.cpu.gpr[1] = 8;
             cpu.cpu.gpr[6] = 0x10;
             cpu.cpu.gpr[7] = 0x20;
-            vm.mem.write(0x10, src, 4).unwrap();
-            vm.mem.write(0x20, dst, 4).unwrap();
+            vm.memory().write(0x10, src, 4).unwrap();
+            vm.memory().write(0x20, dst, 4).unwrap();
             let r = run(&vm, &mut cpu, 1);
             assert_eq!(r.steps(), 1);
-            assert_eq!(vm.mem.read(0x20, 4).unwrap(), expected);
+            assert_eq!(vm.memory().read(0x20, 4).unwrap(), expected);
             assert!(!cpu.cpu.flags.zf, "{model:?} {dst:#x}");
         }
     }
@@ -1465,8 +1465,8 @@ fn buslock_on_the_nec_forms() {
             cpu.cpu.rip,
             cpu.cpu.gpr,
             flags(&cpu),
-            vm.mem.read(0x1010, 4).unwrap(),
-            vm.mem.read(0x7ff0, 8).unwrap() | vm.mem.read(0x7ff8, 8).unwrap(),
+            vm.memory().read(0x1010, 4).unwrap(),
+            vm.memory().read(0x7ff0, 8).unwrap() | vm.memory().read(0x7ff8, 8).unwrap(),
         )
     };
     let executes: &[&[u8]] = &[
@@ -1586,7 +1586,7 @@ fn buslock_not1_from_two_vcpus_loses_no_update() {
                     code.extend_from_slice(&[0xe2, back as u8, 0xf4]);
                     vm.write_bytes(at, &code).unwrap();
                 }
-                vm.mem.write(0x2000, 0, 1).unwrap();
+                vm.memory().write(0x2000, 0, 1).unwrap();
                 std::thread::scope(|scope| {
                     for at in [0x1300u64, 0x1400] {
                         let vm = &vm;

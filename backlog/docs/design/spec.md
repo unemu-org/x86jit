@@ -243,12 +243,28 @@ impl Vm {
     pub fn new(config: VmConfig) -> Self;
     /// Inject a backend — this is how the JIT gets in (see the note below).
     pub fn with_backend(config: VmConfig, backend: Box<dyn Backend>) -> Self;
+    pub fn memory(&self) -> &Memory;
+    pub fn backend(&self) -> &dyn Backend;
+    pub fn set_backend(&mut self, backend: Box<dyn Backend>);
 }
 ```
 
 > **Backend selection is an injected trait object, NOT a config enum.** An earlier draft had `pub enum Backend { Interpreter, Jit }` in `VmConfig` — that cannot work: `x86jit-cranelift` depends on the core, so the core **cannot name or construct** the JIT backend (the dependency points the other way). The `Backend` *trait* (§8) is defined in the core; the interpreter implements it in the core; `x86jit-cranelift` exports a `JitBackend` implementing the same trait, and the user passes it into `Vm::with_backend`. This keeps the JIT crate optional without a feature-flag knot in the core.
 
 > **Flat vs map():** in the `Flat` model, `size` is the total size of the allocated host buffer. `map()` does NOT add memory — it divides the already existing buffer into regions with different permissions and type (Ram/Trap). In `SoftMmu`, `map()` really allocates pages. Keep this distinction clear, because otherwise `map(guest_addr = 0x7fff_0000_0000, ...)` in Flat mode would mean an attempt to allocate 128 TB.
+
+**Sealed VM ownership.** Backend, translation-cache and memory fields are private
+outside the core. `memory()` supports inspection and stores that retain SMC
+notifications; mapping changes use `Vm::map` and `Vm::unmap`. Code-tag clearing and
+draining code-write notifications are crate-private. `set_backend` stops the old
+compile workers, invalidates translations, pending work and links, and rebinds the
+emptied cache to the replacement's lifetime domain. Idle vCPUs reconcile before
+executing again. Deferred old domains remain attached for shutdown; counters remain
+cumulative. Tiering, timing and dispatch registrations follow the replacement.
+Host-RAM adoption, compiled-pointer construction and code-unit registration require
+unsafe ownership, extent, alignment and lifetime guarantees. `Backend` is an unsafe
+trait responsible for the compiled ABI and worker/lifetime protocol. See the
+[embedder migration note](../sealed-vm-api-migration.md) for exact replacements.
 
 **Sparse host backing.** Backing allocation is separate from the memory model:
 `Vm::sparse(config) -> Result<Vm, SparseError>` selects the interpreter;
@@ -299,10 +315,10 @@ bytes the interpreter fetched for their unit, and `Vm::unmap` drops the units of
 pages it unmaps; regions change only under `&mut Vm`, between runs, and each
 compiling run empties the view when the mapping changed. A new inline access class
 in compiled Machine code must keep this invariant. Ordinary backing's generated code
-is unchanged, and so is the Machine code generated for sparse backing. Because `Vm::mem` is
-public, run entry detects a sparse/ordinary backing-policy change and invalidates
-translations, chained links, vCPU predictions and pending publications before
-dispatch; switching back to ordinary backing can compile fresh code.
+is unchanged, and so is the Machine code generated for sparse backing. Unsafe
+backing-replacement witnesses retain run-entry detection of sparse/ordinary policy
+changes, which invalidates translations, chained links, vCPU predictions and pending
+publications before dispatch. Public embedders select backing through constructors.
 The interpreter checks containment/adjacent RAM pieces and device kinds before
 dereferencing; fetch and lifter snapshots stop at region boundaries. Aligned
 atomic containing granules stay within committed host pages even for sub-page
@@ -1214,8 +1230,12 @@ pub enum StepResult {
 /// The backend materializes IR into an executable form. This is the only backend-dependent
 /// operation. Injected into the Vm as a `Box<dyn Backend>` (§4.1): the interpreter impl lives
 /// in the core, the JIT impl in x86jit-cranelift.
-pub trait Backend {
-    fn materialize(&mut self, ir: &IrBlock) -> CachedBlock;
+/// # Safety
+/// Returned code must obey the compiled ABI and memory configuration, with code
+/// retained through execution/signal-reader grace and workers stopped on shutdown.
+pub unsafe trait Backend {
+    fn materialize(&self, ir: &IrBlock, consistency: MemConsistency,
+        mmio: Option<(u64, u64)>, guest_base: u64) -> CachedBlock;
 }
 
 /// Execution is uniform — the dispatcher calls it on a CachedBlock regardless of the backend.

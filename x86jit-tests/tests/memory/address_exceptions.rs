@@ -133,7 +133,10 @@ fn check(tier: usize, code: &[u8], base: Reg, address: u64, vector: Option<u8>) 
         );
     }
     if tier == 2 {
-        assert!(vm.cache.regions() > 0, "must exercise compiled region");
+        assert!(
+            vm.cache_stats().regions > 0,
+            "must exercise compiled region"
+        );
     }
 }
 
@@ -181,7 +184,7 @@ fn noncanonical(tier: usize) {
     // The upper canonical half is unmapped, rather than a canonicality exception.
     let vm = Vm::with_backend(VmConfig::flat(0x8000), backend(tier));
     assert_eq!(
-        vm.mem.read(0xffff_8000_0000_0000, 8),
+        vm.memory().read(0xffff_8000_0000_0000, 8),
         Err(x86jit_core::MemTrap::Unmapped)
     );
 }
@@ -368,7 +371,7 @@ fn configured_operand(
     let mut vm = Vm::with_backend(VmConfig::flat(0x8000), backend(tier));
     vm.set_tier_up_after(None);
     vm.set_cpu_mode(mode);
-    vm.mem.set_host_fault_recovery(routed);
+    vm.set_host_fault_recovery(routed);
     vm.map(0, 0x8000, Prot::RWX, RegionKind::Ram).unwrap();
     // R8 is independent of string pointers, counts, and paired-CAS operands.
     let mut bytes = if tier == 2 && mode == x86jit_core::CpuMode::Compat32 {
@@ -489,7 +492,7 @@ fn configured_operand(
     vm.read_bytes(DATA, &mut after).unwrap();
     assert_eq!(after, image);
     if tier == 2 {
-        assert!(vm.cache.regions() > 0);
+        assert!(vm.cache_stats().regions > 0);
     }
 }
 
@@ -1135,7 +1138,7 @@ fn alignment_tail_preserves_each_instruction_entry() {
                 }
             );
             if tier == 2 {
-                assert!(vm.cache.regions() > 0);
+                assert!(vm.cache_stats().regions > 0);
             }
         }
     }

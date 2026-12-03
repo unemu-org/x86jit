@@ -44,8 +44,12 @@ fn reset_and_resume(vm: &Vm, cpu: &mut Vcpu, mode: CpuMode) {
     let executed = cpu.executed_instructions();
     let source_id = cpu.cpu.source_id;
     let next_id = vm.next_source_id();
-    let misses = vm.cache.misses();
-    let epoch = vm.cache.epoch();
+    let misses = vm.cache_stats().misses;
+    let epoch = unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .epoch();
     let registers = cpu.cpu.gpr;
     let old_cs_ip = (cpu.cpu.cs, cpu.cpu.rip);
     cpu.reset_execution_state(ResetOptions::default());
@@ -93,8 +97,15 @@ fn reset_and_resume(vm: &Vm, cpu: &mut Vcpu, mode: CpuMode) {
             0x2023
         }
     );
-    assert_eq!(vm.cache.epoch(), epoch);
-    assert_eq!(vm.cache.misses(), misses); // unchanged code needs no re-lift or compile
+    assert_eq!(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .epoch(),
+        epoch
+    );
+    assert_eq!(vm.cache_stats().misses, misses); // unchanged code needs no re-lift or compile
 }
 
 #[test]
@@ -338,13 +349,17 @@ fn compiled_indirect_branch_and_call_predictions_can_be_reset_without_recompilin
         assert!(matches!(cpu.run(&vm, Some(100)), Exit::Syscall));
         assert_eq!(cpu.reg(Reg::Rsp), 0x4ff8);
         if tier != 0 {
-            assert!(vm.cache.ibtc_filled() > 0);
+            assert!(vm.cache_stats().ibtc_filled > 0);
         }
         if tier == 2 {
-            assert!(vm.cache.regions() > 0);
+            assert!(vm.cache_stats().regions > 0);
         }
-        let misses = vm.cache.misses();
-        let epoch = vm.cache.epoch();
+        let misses = vm.cache_stats().misses;
+        let epoch = unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .epoch();
         cpu.reset_execution_state(ResetOptions::default());
         cpu.set_reg(Reg::Rbx, 0);
         cpu.set_reg(Reg::Rax, 0x1030);
@@ -360,8 +375,15 @@ fn compiled_indirect_branch_and_call_predictions_can_be_reset_without_recompilin
         assert_eq!(cpu.reg(Reg::Rip), 0x1033);
         assert_eq!(cpu.reg(Reg::Rbx), 2);
         assert_eq!(cpu.reg(Reg::Rsp), 0x5000);
-        assert_eq!(vm.cache.epoch(), epoch);
-        assert_eq!(vm.cache.misses(), misses);
+        assert_eq!(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .epoch(),
+            epoch
+        );
+        assert_eq!(vm.cache_stats().misses, misses);
     }
 }
 

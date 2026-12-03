@@ -78,6 +78,16 @@ pub struct BackendMemoryStats {
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
 pub struct CacheMemoryStats {
+    /// Successful shared-cache lookups.
+    pub hits: u64,
+    /// Shared-cache lookup misses.
+    pub misses: u64,
+    /// Compiled blocks reached through a direct chain.
+    pub chained: u64,
+    /// Indirect branch cache slots filled.
+    pub ibtc_filled: u64,
+    /// Regions compiled over the cache's lifetime.
+    pub regions: u64,
     /// Current interpreted entries (one per decode/FP-mode cache key).
     pub interpreted_entries: u64,
     /// Current compiled single-block entries.

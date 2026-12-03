@@ -66,7 +66,8 @@ fn vm_reports_its_tier_up_policy_to_the_backend() {
         last: Arc<AtomicUsize>, // 1 = tiered, 0 = eager
     }
     struct Spy(Log);
-    impl Backend for Spy {
+    // SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+    unsafe impl Backend for Spy {
         fn materialize(
             &self,
             _ir: &IrBlock,

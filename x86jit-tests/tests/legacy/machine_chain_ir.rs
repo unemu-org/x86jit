@@ -262,7 +262,11 @@ impl Pair {
             }
         }
         // A page that lost a unit to a rewrite keeps images (decision-27).
-        pair.avm.cache.remember_machine_rewrite_for_test(A);
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            pair.avm.test_support_cache()
+        }
+        .remember_machine_rewrite_for_test(A);
         pair.settle();
         pair
     }

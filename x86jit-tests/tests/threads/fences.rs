@@ -55,7 +55,7 @@ fn fences_lift_to_explicit_ir() {
         let mut vm = Vm::new(VmConfig::flat(0x10000));
         vm.map(0, 0x10000, Prot::RWX, RegionKind::Ram).unwrap();
         vm.write_bytes(CODE, &[0x0f, 0xae, modrm, 0xf4]).unwrap();
-        let ir = lift_block(&vm.mem, FetchAddr::flat(CODE), CpuMode::Long64).unwrap();
+        let ir = lift_block(vm.memory(), FetchAddr::flat(CODE), CpuMode::Long64).unwrap();
         let fences: Vec<_> = ir
             .ops
             .iter()
@@ -154,7 +154,10 @@ fn race(tier: MemConsistency, mode: &str, helper_mp: bool) -> usize {
         assert!(matches!(warm.run(&vm, Some(8)), Exit::Hlt));
     }
     if regions {
-        assert!(vm.cache.regions() > 0, "region path must actually execute");
+        assert!(
+            vm.cache_stats().regions > 0,
+            "region path must actually execute"
+        );
     }
     let vm = Arc::new(vm);
     let sync = Arc::new(Rendezvous::default());
@@ -196,8 +199,8 @@ fn race(tier: MemConsistency, mode: &str, helper_mp: bool) -> usize {
         iters / 10,
         Duration::from_secs(30),
         || {
-            vm.mem.write(X, 0, 8).unwrap();
-            vm.mem.write(Y, 0, 8).unwrap();
+            vm.memory().write(X, 0, 8).unwrap();
+            vm.memory().write(Y, 0, 8).unwrap();
         },
         |result| {
             relaxed += usize::from(if helper_mp {
@@ -301,7 +304,7 @@ fn fence_loop_costs() {
                         }
                     }
                     if mode == "regions" {
-                        assert!(vm.cache.regions() > 0);
+                        assert!(vm.cache_stats().regions > 0);
                     }
                 }
                 eprintln!("{kind} cost {tier:?}/{mode}: control={:.3} ns/slot, fenced={:.3} ns/fence, delta={:.3} ns/fence",
@@ -347,7 +350,7 @@ fn serializing_instructions_lift_with_a_full_fence() {
         let mut vm = Vm::new(VmConfig::flat(0x10000));
         vm.map(0, 0x10000, Prot::RWX, RegionKind::Ram).unwrap();
         vm.write_bytes(CODE, bytes).unwrap();
-        let ir = lift_block(&vm.mem, FetchAddr::flat(CODE), mode);
+        let ir = lift_block(vm.memory(), FetchAddr::flat(CODE), mode);
         if supported {
             let ir = ir.unwrap();
             if let Some(nt_check) = ir.ops.iter().position(|op| matches!(op, IrOp::CheckIretNt)) {
@@ -486,7 +489,7 @@ fn interpreter_fences_order_message_passing() {
                 // Independent cache-line traffic makes delayed X publication
                 // observable without adding ordering to either guest thread.
                 for _ in 0..64 {
-                    vm.mem.write(X + 8, value, 8).unwrap();
+                    vm.memory().write(X + 8, value, 8).unwrap();
                     value = value.wrapping_add(1);
                 }
                 thread::yield_now();
@@ -597,11 +600,11 @@ fn helper_string_loop_costs() {
                             times.push(elapsed);
                         }
                         let mut out = vec![0; bytes as usize];
-                        vm.mem.read_bytes(X, &mut out).unwrap();
+                        vm.read_bytes(X, &mut out).unwrap();
                         assert!(out.iter().all(|b| *b == 0x5a));
                     }
                     if mode == "regions" {
-                        assert!(vm.cache.regions() > 0);
+                        assert!(vm.cache_stats().regions > 0);
                     }
                     times.sort_unstable();
                     let median = times[times.len() / 2];

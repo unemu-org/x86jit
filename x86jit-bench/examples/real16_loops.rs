@@ -271,7 +271,11 @@ impl Workload {
         // dense-code probe. Checked Machine contexts use a per-vCPU block cache.
         for i in 0..self.fillers {
             let pc = 0x7000 + i;
-            vm.cache.insert(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .insert(
                 BlockKey::new(pc, CpuMode::Real16),
                 CachedBlock::Interpreted(std::sync::Arc::new(IrBlock {
                     mode: CpuMode::Real16,
@@ -284,7 +288,7 @@ impl Workload {
                     link_exit: false,
                 })),
                 vec![(pc, 1)],
-                |_| vm.mem.mark_code(pc, 1),
+                |_| vm.memory().mark_code(pc, 1),
             );
         }
         (vm, cpu)

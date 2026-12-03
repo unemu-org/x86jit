@@ -381,17 +381,21 @@ fn setup(path: &str, work: &str) -> (Vm, x86jit_core::Vcpu, x86jit_cranelift::Ti
         while decoder.can_decode() {
             let addr = decoder.decode().ip();
             let ir = x86jit_core::lift::lift_one(
-                &vm.mem,
+                vm.memory(),
                 x86jit_core::lift::FetchAddr { pa: addr, ip: addr },
                 CpuMode::Compat32,
             )
             .unwrap();
             let len = ir.guest_len;
-            vm.cache.insert(
+            unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .insert(
                 BlockKey::new(addr, CpuMode::Compat32),
                 CachedBlock::Interpreted(Arc::new(ir)),
                 vec![(addr, len)],
-                |_| vm.mem.mark_code(addr, len),
+                |_| vm.memory().mark_code(addr, len),
             );
         }
     }

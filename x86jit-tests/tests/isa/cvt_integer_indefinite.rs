@@ -307,7 +307,11 @@ fn run_tier(input: &VectorInput, tier: usize) -> Vec<u8> {
     if tier > 0 {
         assert!(
             matches!(
-                vm.cache.get(x86jit_core::BlockKey::with_mxcsr(
+                unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .get(x86jit_core::BlockKey::with_mxcsr(
                     ENTRY,
                     x86jit_core::CpuMode::Long64,
                     input.cpu_init.mxcsr
@@ -318,7 +322,10 @@ fn run_tier(input: &VectorInput, tier: usize) -> Vec<u8> {
         );
     }
     if tier == 2 {
-        assert!(vm.cache.regions() > 0, "must execute a compiled region");
+        assert!(
+            vm.cache_stats().regions > 0,
+            "must execute a compiled region"
+        );
     }
     let mut out = vec![0; 4096];
     vm.read_bytes(OUTPUT, &mut out).unwrap();

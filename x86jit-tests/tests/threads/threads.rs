@@ -91,9 +91,9 @@ fn parallel_squares(backend: Box<dyn Backend>) {
     // link (JIT). So total lifts stay O(threads × blocks), never O(threads ×
     // iters): proof the shared cache is doing its job. The program has 3 blocks.
     assert!(
-        vm.cache.misses() <= THREADS * 8,
+        vm.cache_stats().misses <= THREADS * 8,
         "expected bounded lifts, got {} (reuse failed)",
-        vm.cache.misses(),
+        vm.cache_stats().misses,
     );
 }
 

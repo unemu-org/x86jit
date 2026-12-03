@@ -69,7 +69,10 @@ fn main() {
     let keys: Vec<_> = (0..thunks)
         .map(|i| BlockKey::new(0x10000 + 32 * i as u64, CpuMode::Long64))
         .collect();
-    let entry = CompiledPtr::new(std::ptr::dangling()); // Never executed.
+    let entry = unsafe {
+        // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+        CompiledPtr::new(std::ptr::dangling())
+    }; // Never executed.
     let compiled = CachedBlock::Compiled { entry };
     let interpreted = CachedBlock::Interpreted(Arc::new(IrBlock {
         legacy_context: None,
@@ -132,7 +135,7 @@ fn main() {
     measure(n, iterations, "public_cache_get", |i, _| {
         black_box(cache.get(keys[(i as usize) & mask]));
     });
-    let entry_address = entry.0 as usize;
+    let entry_address = entry.address() as usize;
     measure(n, iterations, "private_refill", |i, slots| {
         let rip = keys[(i as usize) & mask].guest_addr;
         let index = (rip.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;

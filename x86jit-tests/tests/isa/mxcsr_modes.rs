@@ -601,14 +601,14 @@ fn mxcsr_modes_cache_identity_and_mode_write_barrier() {
         assert_eq!(cpu.cpu.xmm[0] as u32, 0x3f800000);
         assert_eq!(cpu.cpu.xmm[2] as u32, 0x40000000);
         let ir = x86jit_core::lift::lift_block(
-            &vm.mem,
+            vm.memory(),
             x86jit_core::lift::FetchAddr::flat(0x1000),
             x86jit_core::CpuMode::Long64,
         )
         .unwrap();
         assert_eq!(ir.icount, 2, "mode write must end the block");
         let lifted = x86jit_core::lift::lift_region(
-            &vm.mem,
+            vm.memory(),
             0x1000,
             x86jit_core::RegionCaps {
                 max_blocks: 8,
@@ -619,7 +619,7 @@ fn mxcsr_modes_cache_identity_and_mode_write_barrier() {
         .unwrap();
         assert_eq!(lifted.blocks.len(), 1, "region must stop at the mode write");
         assert_eq!(
-            vm.cache.chained(),
+            vm.cache_stats().chained,
             0,
             "mode write must dispatch, never chain"
         );
@@ -636,14 +636,16 @@ fn mxcsr_modes_cache_identity_and_mode_write_barrier() {
                     0x3f800000
                 }
             );
-            assert!(vm
-                .cache
-                .get(x86jit_core::BlockKey::with_mxcsr(
-                    0x1000,
-                    x86jit_core::CpuMode::Long64,
-                    mode
-                ))
-                .is_some());
+            assert!(unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .get(x86jit_core::BlockKey::with_mxcsr(
+                0x1000,
+                x86jit_core::CpuMode::Long64,
+                mode
+            ))
+            .is_some());
         }
     }
 }
@@ -707,12 +709,18 @@ fn mxcsr_modes_block_region_and_background_tier_up_are_bit_identical() {
                 }
             }
             if tier >= 2 {
-                assert!(vm.cache.regions() > 0, "tier={tier} must form a region");
+                assert!(
+                    vm.cache_stats().regions > 0,
+                    "tier={tier} must form a region"
+                );
             }
             if tier > 0 {
                 assert!(matches!(
-                    vm.cache
-                        .get(BlockKey::with_mxcsr(0x1000, CpuMode::Long64, mode)),
+                    unsafe {
+                        // SAFETY: the witness controls publications and invalidation before executing cached code.
+                        vm.test_support_cache()
+                    }
+                    .get(BlockKey::with_mxcsr(0x1000, CpuMode::Long64, mode)),
                     Some(CachedBlock::Compiled { .. })
                 ));
             }
@@ -786,7 +794,7 @@ fn mxcsr_modes_non_afp_fallback_is_only_at_tininess_boundary() {
         cpu.cpu.xmm[1] = y as u128;
         assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
         let calls = vm
-            .backend
+            .backend()
             .helper_calls()
             .into_iter()
             .filter(|(n, _)| *n == "fp_boundary_helper")
@@ -1012,7 +1020,8 @@ fn mxcsr_modes_preexisting_host_control_jit() {
 #[test]
 fn mxcsr_modes_restore_preexisting_host_control_on_panic() {
     struct PanicBackend(std::sync::Arc<std::sync::atomic::AtomicU64>);
-    impl Backend for PanicBackend {
+    // SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+    unsafe impl Backend for PanicBackend {
         fn materialize(
             &self,
             _: &x86jit_core::ir::IrBlock,
@@ -1070,7 +1079,7 @@ fn standalone_default_rounding(raw_call: bool) {
     vm.write_bytes(0x1000, &a.assemble(0x1000).unwrap())
         .unwrap();
     let ir = x86jit_core::lift::lift_block(
-        &vm.mem,
+        vm.memory(),
         x86jit_core::lift::FetchAddr::flat(0x1000),
         x86jit_core::CpuMode::Long64,
     )
@@ -1089,7 +1098,7 @@ fn standalone_default_rounding(raw_call: bool) {
     }
     let exit = unsafe {
         if raw_call {
-            let mut ctx = x86jit_core::jit_abi::MemCtx::for_memory(&vm.mem);
+            let mut ctx = x86jit_core::jit_abi::MemCtx::for_memory(vm.memory());
             assert_eq!(
                 x86jit_core::jit_abi::call_block(entry, &mut cpu, &mut ctx),
                 x86jit_core::jit_abi::RET_HLT
@@ -1099,7 +1108,7 @@ fn standalone_default_rounding(raw_call: bool) {
             x86jit_core::jit_abi::run_compiled(
                 entry,
                 &mut cpu,
-                &vm.mem,
+                vm.memory(),
                 x86jit_core::CpuMode::Long64,
                 x86jit_core::MemConsistency::Fast,
             )
@@ -1131,14 +1140,16 @@ fn mxcsr_modes_standalone_mmio_replay_uses_default_fp() {
     cpu.cpu.xmm[0] = 0x3f800000;
     assert!(matches!(cpu.run(&vm, None), Exit::MmioRead { .. }));
     cpu.complete_mmio_read(0x33800000);
-    let entry = match vm
-        .cache
-        .get(x86jit_core::BlockKey::with_mxcsr(
-            0x1000,
-            x86jit_core::CpuMode::Long64,
-            0x1f80,
-        ))
-        .unwrap()
+    let entry = match unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .get(x86jit_core::BlockKey::with_mxcsr(
+        0x1000,
+        x86jit_core::CpuMode::Long64,
+        0x1f80,
+    ))
+    .unwrap()
     {
         x86jit_core::CachedBlock::Compiled { entry } => entry,
         _ => panic!("compiled expected"),
@@ -1151,7 +1162,7 @@ fn mxcsr_modes_standalone_mmio_replay_uses_default_fp() {
         x86jit_core::jit_abi::run_compiled(
             entry,
             &mut cpu.cpu,
-            &vm.mem,
+            vm.memory(),
             x86jit_core::CpuMode::Long64,
             vm.consistency,
         )
@@ -1188,7 +1199,7 @@ fn interpreter_entry_normalizes_caller_control(entry: u8) {
     vm.write_bytes(0x1000, &a.assemble(0x1000).unwrap())
         .unwrap();
     let ir = x86jit_core::lift::lift_one(
-        &vm.mem,
+        vm.memory(),
         x86jit_core::lift::FetchAddr::flat(0x1000),
         x86jit_core::CpuMode::Long64,
     )
@@ -1208,7 +1219,7 @@ fn interpreter_entry_normalizes_caller_control(entry: u8) {
     let result = match entry {
         0 => cpu.step_instruction(&vm),
         1 => x86jit_core::interp::step_one(
-            &vm.mem,
+            vm.memory(),
             &mut cpu.cpu,
             x86jit_core::CpuMode::Long64,
             &mut scratch,
@@ -1217,7 +1228,7 @@ fn interpreter_entry_normalizes_caller_control(entry: u8) {
         _ => x86jit_core::interp::interpret_block(
             &ir,
             &mut cpu.cpu,
-            &vm.mem,
+            vm.memory(),
             &mut scratch,
             &mut info,
         ),

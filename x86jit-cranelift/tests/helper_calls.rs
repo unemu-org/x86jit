@@ -35,7 +35,7 @@ fn helper_calls(code: &[u8], seed: &[(Reg, u64)]) -> Vec<(&'static str, u64)> {
         }
         assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
     }
-    vm.backend.helper_calls()
+    vm.backend().helper_calls()
 }
 
 /// Plain scalar arithmetic lowers natively — no helper should fire. If this ever

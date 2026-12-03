@@ -105,7 +105,7 @@ fn nmi_line_signal_handler_does_not_allocate() {
     .unwrap();
     vm.write_bytes(0x1000, b"\x90\xf4").unwrap();
     vm.write_bytes(0x1800, b"\xf4").unwrap();
-    vm.mem.write(8, 0x1800, 4).unwrap();
+    vm.memory().write(8, 0x1800, 4).unwrap();
     let mut cpu = vm.new_vcpu();
     cpu.cpu.rip = 0x1000;
     cpu.cpu.gpr[4] = 0x8000;
@@ -137,7 +137,7 @@ fn nmi_line_signal_handler_does_not_allocate() {
     assert!(line.is_raised() && cpu.has_pending_nmi());
     assert!(matches!(cpu.run(&vm, Some(4)), Exit::Hlt));
     assert_eq!(
-        (cpu.cpu.rip, vm.mem.read(0x7ffa, 2).unwrap()),
+        (cpu.cpu.rip, vm.memory().read(0x7ffa, 2).unwrap()),
         (0x1801, 0x1000)
     );
 }

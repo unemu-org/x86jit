@@ -31,7 +31,11 @@ fn interpreted_ir_and_live_vcpu_allocations() {
         vm.memory_stats().cache.interpreted_ir_bytes,
         lifted.cache.interpreted_ir_bytes
     );
-    vm.cache.invalidate_overlapping(0x1000, 0x1009, || {});
+    unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .invalidate_overlapping(0x1000, 0x1009, || {});
     assert_eq!(vm.memory_stats().cache.interpreted_entries, 0);
     assert_eq!(vm.memory_stats().cache.interpreted_ir_bytes, 0);
     drop(cpu2);
@@ -64,7 +68,10 @@ fn cache_replacements_and_stale_upgrades_preserve_accounting() {
     });
     let interpreted = CachedBlock::Interpreted(ir);
     let compiled = CachedBlock::Compiled {
-        entry: CompiledPtr::new(std::ptr::null()),
+        entry: unsafe {
+            // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+            CompiledPtr::new(std::ptr::null())
+        },
     };
     cache.insert(key, interpreted.clone(), vec![(0x1000, 1)], |_| {});
     let bytes = cache.memory_stats().interpreted_ir_bytes;
@@ -98,8 +105,16 @@ fn invalidation_activity_counts_calls_and_victims() {
     cpu.set_reg(Reg::Rip, 0x1000);
     assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
     let before = vm.memory_stats().cache;
-    vm.cache.invalidate_overlapping(0x1800, 0x1801, || {});
-    vm.cache.invalidate_overlapping(0x1000, 0x1001, || {});
+    unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .invalidate_overlapping(0x1800, 0x1801, || {});
+    unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .invalidate_overlapping(0x1000, 0x1001, || {});
     let after = vm.memory_stats().cache;
     assert_eq!(after.invalidation_calls - before.invalidation_calls, 2);
     assert_eq!(

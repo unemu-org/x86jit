@@ -170,8 +170,8 @@ fn case(
                 r.stop()
             );
             assert_eq!((cpu.cpu.cs, cpu.cpu.rip & 0xffff), (0, 0x501), "{what}");
-            assert_eq!(vm.mem.read(0x7ffa, 2).unwrap(), next, "{what}");
-            assert_eq!(vm.mem.read(0x7ffc, 2).unwrap(), 0, "{what}");
+            assert_eq!(vm.memory().read(0x7ffa, 2).unwrap(), next, "{what}");
+            assert_eq!(vm.memory().read(0x7ffc, 2).unwrap(), 0, "{what}");
             assert_eq!(cpu.cpu.gpr[3] & 0xffff, 0, "{what}");
             assert_eq!(cpu.retired_instructions(), 2, "{what}");
             return;

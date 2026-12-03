@@ -53,24 +53,27 @@ fn vm(tier: u8, routed: bool, layout: &[(u64, u64, RegionKind)]) -> Vm {
             0,
         );
         assert_ne!(ptr, libc::MAP_FAILED);
-        Vm::with_backend_host_ram(
-            VmConfig::flat(BASE + len as u64),
-            backend,
-            HostRam {
-                ptr: ptr.cast(),
-                len,
-                guest_base: BASE,
-                protect: None,
-                dtor: Box::new(|p, len| {
-                    libc::munmap(p.cast(), len);
-                }),
-            },
-        )
+        {
+            // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+            Vm::with_backend_host_ram(
+                VmConfig::flat(BASE + len as u64),
+                backend,
+                HostRam {
+                    ptr: ptr.cast(),
+                    len,
+                    guest_base: BASE,
+                    protect: None,
+                    dtor: Box::new(|p, len| {
+                        libc::munmap(p.cast(), len);
+                    }),
+                },
+            )
+        }
         .unwrap()
     };
     vm.set_tier_up_after(None);
     vm.set_precise_split_stores(true);
-    vm.mem.set_host_fault_recovery(routed);
+    vm.set_host_fault_recovery(routed);
     for &(start, end, kind) in layout {
         vm.map(start, (end - start) as usize, Prot::RWX, kind)
             .unwrap();
@@ -87,7 +90,7 @@ fn protect(vm: &Vm, prot: i32) {
     unsafe {
         assert_eq!(
             libc::mprotect(
-                vm.mem.host_base().add(page() * 4).cast_mut().cast(),
+                vm.memory().host_base().add(page() * 4).cast_mut().cast(),
                 page(),
                 prot
             ),
@@ -315,24 +318,27 @@ fn twenty_bit_word_store_over_protected_page_commits_no_byte() {
                 0,
             );
             assert_ne!(ptr, libc::MAP_FAILED);
-            Vm::with_backend_host_ram(
-                VmConfig::flat(SIZE as u64),
-                Box::new(InterpreterBackend),
-                HostRam {
-                    ptr: ptr.cast(),
-                    len: SIZE,
-                    guest_base: 0,
-                    protect: None,
-                    dtor: Box::new(|p, len| {
-                        libc::munmap(p.cast(), len);
-                    }),
-                },
-            )
+            {
+                // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+                Vm::with_backend_host_ram(
+                    VmConfig::flat(SIZE as u64),
+                    Box::new(InterpreterBackend),
+                    HostRam {
+                        ptr: ptr.cast(),
+                        len: SIZE,
+                        guest_base: 0,
+                        protect: None,
+                        dtor: Box::new(|p, len| {
+                            libc::munmap(p.cast(), len);
+                        }),
+                    },
+                )
+            }
             .unwrap()
         };
         vm.set_cpu_mode(CpuMode::Real16);
         vm.set_cpu_model(model);
-        vm.mem.set_host_fault_recovery(true);
+        vm.set_host_fault_recovery(true);
         vm.map(0, SIZE, Prot::RWX, RegionKind::Ram).unwrap();
         // mov [di], ax ; hlt
         vm.write_bytes(0x1000, &[0x89, 0x05, 0xf4]).unwrap();
@@ -352,7 +358,7 @@ fn twenty_bit_word_store_over_protected_page_commits_no_byte() {
         let protect = |prot| unsafe {
             assert_eq!(
                 libc::mprotect(
-                    vm.mem.host_base().add(g as usize).cast_mut().cast(),
+                    vm.memory().host_base().add(g as usize).cast_mut().cast(),
                     page(),
                     prot
                 ),

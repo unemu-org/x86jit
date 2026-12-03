@@ -51,9 +51,9 @@ fn backend(region: bool) -> Box<dyn Backend> {
 fn stores(width: usize, sliding: bool, region: bool, routed: bool) {
     let mut vm = Vm::with_backend(VmConfig::flat(0x100000), backend(region));
     vm.set_tier_up_after(None);
-    vm.mem.set_host_fault_recovery(routed);
+    vm.set_host_fault_recovery(routed);
     vm.map(0, 0x100000, Prot::RWX, RegionKind::Ram).unwrap();
-    let data = 0x40000 + (vm.mem.host_base() as usize).wrapping_neg() % 64;
+    let data = 0x40000 + (vm.memory().host_base() as usize).wrapping_neg() % 64;
     let mut a = CodeAssembler::new(64).unwrap();
     let mut top = a.create_label();
     a.mov(ecx, 100_000).unwrap();
@@ -84,7 +84,7 @@ fn stores(width: usize, sliding: bool, region: bool, routed: bool) {
     cpu.set_reg(Reg::Rip, 0x1000);
     cpu.set_xmm(0, u128::from_le_bytes([0x35; 16]));
     assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
-    assert!(vm.mem.read(data as u64, 2).is_ok());
+    assert!(vm.memory().read(data as u64, 2).is_ok());
 }
 
 fn main() {

@@ -140,19 +140,13 @@ impl std::fmt::Display for HostRamError {
 }
 impl std::error::Error for HostRamError {}
 
-/// Host-provided backing for a `Reserved` address space. The
-/// embedder can supply its own allocation policy and hand core the raw region through
-/// [`Memory::from_host_ram`]. `dtor(ptr, len)` frees it when the `Memory` drops.
-///
-/// # Safety
-/// `ptr` must retain its reserved address span `[ptr, ptr+len)` for the lifetime
-/// of the `Memory` it backs, and `dtor` must correctly release exactly that region.
-/// RAM must permit each performed host access. With host-fault recovery enabled,
-/// host protections may reject accesses; a pure store requires only write access.
-/// Guard-page hook: `protect(page_ptr, len, accessible)` `mprotect`s a page-aligned
-/// sub-range of a [`HostRam`] mapping RW (`true`) or `PROT_NONE` (`false`).
+/// Guard-page hook: protect a page-aligned sub-range of a host reservation
+/// as read/write (`true`) or inaccessible (`false`).
 pub type ProtectFn = Box<dyn Fn(*mut u8, usize, bool) + Send + Sync>;
 
+/// Descriptor for embedder-provided guest RAM. Adoption requires the unsafe
+/// [`Memory::from_host_ram`] or [`crate::Vm::with_backend_host_ram`] contract.
+/// Dropping the descriptor calls `dtor(ptr, len)`, including on construction error.
 pub struct HostRam {
     pub ptr: *mut u8,
     pub len: usize,
@@ -1906,7 +1900,21 @@ impl Memory {
     /// The host pointer must be congruent to `guest_base` modulo 16, so aligned
     /// guest CMPXCHG16B operands are aligned on the host. Page-aligned mappings
     /// and identity mappings satisfy this. Invalid backings return an error.
-    pub fn from_host_ram(model: MemoryModel, ram: HostRam) -> Result<Self, HostRamError> {
+    ///
+    /// # Safety
+    /// `ram.ptr` must describe an owned, non-wrapping reservation of `ram.len`
+    /// bytes, retained until the resulting Memory is dropped. Adoption requires
+    /// enough bytes for the model above `guest_base` and a pointer equal to
+    /// `guest_base` modulo 16; these numeric constraints are checked and return
+    /// an error before adoption if unmet. Accessible RAM must be
+    /// initialized and permit every performed host access; fault-recovery mode
+    /// may instead reject accesses with host protections. No outside code may
+    /// write the backing while the VM owns it; writes must use the VM's memory
+    /// APIs so code invalidation is recorded. Outside reads must be synchronized
+    /// with VM writes. `dtor` must release exactly this allocation once (including
+    /// on error), and `protect`, if present, must only change protections within
+    /// this reservation and preserve its storage and contents.
+    pub unsafe fn from_host_ram(model: MemoryModel, ram: HostRam) -> Result<Self, HostRamError> {
         // The JIT and `map()` bound guest accesses against the model span (`size()`),
         // but the backing is only `ram.len` bytes and represents guest `[guest_base,
         // guest_base + ram.len)`. A guest address `a` indexes the backing at `a -
@@ -2476,7 +2484,7 @@ impl Memory {
     }
 
     /// Clear a page's code tag after its blocks have been invalidated (§10).
-    pub fn clear_code_page(&self, page: u64) {
+    pub(crate) fn clear_code_page(&self, page: u64) {
         let clear = || {
             let mut aliases = self.code_aliases.lock().unwrap();
             aliases.translated.remove(&page);
@@ -2492,7 +2500,7 @@ impl Memory {
 
     /// Clear every code-page tag — for a whole-cache invalidation (e.g. mapping a
     /// Trap region, §5.2 M4-T10), the bulk counterpart of [`Self::clear_code_page`].
-    pub fn clear_all_code_pages(&self) {
+    pub(crate) fn clear_all_code_pages(&self) {
         let clear = || {
             let mut aliases = self.code_aliases.lock().unwrap();
             aliases.translated.clear();
@@ -2777,6 +2785,48 @@ impl Memory {
             word.fetch_or(DISPATCH_DIRTY, Ordering::Relaxed);
         }
         words.push(Arc::downgrade(word));
+    }
+
+    pub(crate) fn for_each_dispatch_word(&self, mut visit: impl FnMut(&Arc<AtomicU64>)) {
+        let mut words = self.dispatch_words.lock().unwrap();
+        words.retain(|weak| {
+            if let Some(word) = weak.upgrade() {
+                visit(&word);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Clear a code tag for a bookkeeping witness.
+    ///
+    /// # Safety
+    /// All translations, private proofs and pending compiles for the page must
+    /// already be invalidated, with backend links cleared before execution resumes.
+    #[doc(hidden)]
+    pub unsafe fn test_support_clear_code_page(&self, page: u64) {
+        self.clear_code_page(page);
+    }
+
+    /// Clear code tags for a bookkeeping witness.
+    ///
+    /// # Safety
+    /// All translations, private proofs and pending compiles must already be
+    /// invalidated, with backend links cleared before execution resumes.
+    #[doc(hidden)]
+    pub unsafe fn test_support_clear_all_code_pages(&self) {
+        self.clear_all_code_pages();
+    }
+
+    /// Drain code writes for a bookkeeping witness.
+    ///
+    /// # Safety
+    /// The caller must invalidate every translation and private proof affected
+    /// by the returned pages and clear backend links before execution resumes.
+    #[doc(hidden)]
+    pub unsafe fn test_support_take_dirty_code(&self) -> Vec<u64> {
+        self.take_dirty_code()
     }
 
     /// Whether any code page has been written since the last `take_dirty_code` — the
@@ -3077,7 +3127,7 @@ impl Memory {
     /// lock-free in the common case (nothing self-modified). A store beside an
     /// engine translation, in none of its bytes, may go unreported;
     /// a page marked by [`Self::mark_code`] reports every store.
-    pub fn take_dirty_code(&self) -> Vec<u64> {
+    pub(crate) fn take_dirty_code(&self) -> Vec<u64> {
         // Common case (nothing self-modified): shared loads, not a swap — the
         // latter takes the cache line exclusive on every dispatch even when clean.
         let absorbed = self.absorbed_last.load(Ordering::Acquire) != u64::MAX;
@@ -5456,12 +5506,15 @@ mod tests {
             protect: None,
         };
         assert!(matches!(
-            Memory::from_host_ram(
-                MemoryModel::Reserved {
-                    span: (1 << 47) + 1
-                },
-                ram
-            ),
+            unsafe {
+                // SAFETY: the fixture transfers its owned allocation and matching destructor, or supplies an empty span rejected before access; writes use Memory APIs.
+                Memory::from_host_ram(
+                    MemoryModel::Reserved {
+                        span: (1 << 47) + 1,
+                    },
+                    ram,
+                )
+            },
             Err(HostRamError::NonCanonicalSpan)
         ));
     }
@@ -5496,7 +5549,11 @@ mod tests {
             }),
             protect: None,
         };
-        Memory::from_host_ram(MemoryModel::Reserved { span: span as u64 }, ram).unwrap()
+        unsafe {
+            // SAFETY: the fixture transfers its owned allocation and matching destructor, or supplies an empty span rejected before access; writes use Memory APIs.
+            Memory::from_host_ram(MemoryModel::Reserved { span: span as u64 }, ram)
+        }
+        .unwrap()
     }
 
     #[test]
@@ -5547,7 +5604,11 @@ mod tests {
             })),
         };
         (
-            Memory::from_host_ram(MemoryModel::Reserved { span: span as u64 }, ram).unwrap(),
+            unsafe {
+                // SAFETY: the fixture transfers its owned allocation and matching destructor, or supplies an empty span rejected before access; writes use Memory APIs.
+                Memory::from_host_ram(MemoryModel::Reserved { span: span as u64 }, ram)
+            }
+            .unwrap(),
             log,
         )
     }
@@ -6174,12 +6235,15 @@ mod tests {
             }),
             protect: None,
         };
-        Memory::from_host_ram(
-            MemoryModel::Reserved {
-                span: guest_base + len as u64,
-            },
-            ram,
-        )
+        unsafe {
+            // SAFETY: the fixture transfers its owned allocation and matching destructor, or supplies an empty span rejected before access; writes use Memory APIs.
+            Memory::from_host_ram(
+                MemoryModel::Reserved {
+                    span: guest_base + len as u64,
+                },
+                ram,
+            )
+        }
         .unwrap()
     }
 

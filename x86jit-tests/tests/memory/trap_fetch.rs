@@ -57,11 +57,14 @@ macro_rules! both_backends {
 fn shared_fetch_rejects_trap_backing() {
     let vm = vm(Box::new(InterpreterBackend));
     vm.write_bytes(TRAP, &[0xf4]).unwrap();
-    assert_eq!(vm.mem.code_slice(CODE, 0x2000).unwrap().len(), 0x1000);
-    assert!(matches!(vm.mem.code_slice(TRAP, 15), Err(MemTrap::Mmio)));
+    assert_eq!(vm.memory().code_slice(CODE, 0x2000).unwrap().len(), 0x1000);
+    assert!(matches!(
+        vm.memory().code_slice(TRAP, 15),
+        Err(MemTrap::Mmio)
+    ));
     for lift in [lift_block, lift_one] {
         assert!(matches!(
-            lift(&vm.mem, FetchAddr::flat(TRAP), CpuMode::Long64),
+            lift(vm.memory(), FetchAddr::flat(TRAP), CpuMode::Long64),
             Err(LiftError::DecodeFault { addr: TRAP })
         ));
     }
@@ -111,7 +114,10 @@ fn call(backend: Box<dyn Backend>) {
     assert_eq!(cpu.reg(Reg::Rbx), MARKER);
     // SDM Vol 1 §6.4.1, §6.2.5: near CALL pushes the return IP on the 64-bit stack.
     assert_eq!(cpu.reg(Reg::Rsp), STACK - 8);
-    assert_eq!(vm.mem.read(STACK - 8, 8).unwrap(), CODE + code.len() as u64);
+    assert_eq!(
+        vm.memory().read(STACK - 8, 8).unwrap(),
+        CODE + code.len() as u64
+    );
 }
 
 both_backends!(call, call_interp, call_jit);
@@ -128,7 +134,7 @@ fn fall_through(backend: Box<dyn Backend>) {
     cpu.set_reg(Reg::Rip, start);
     assert_fetch_exit(&vm, &mut cpu, TRAP);
     assert_eq!(cpu.reg(Reg::Rbx), MARKER);
-    assert_eq!(vm.mem.read(0x3000, 8).unwrap(), MARKER);
+    assert_eq!(vm.memory().read(0x3000, 8).unwrap(), MARKER);
 }
 
 both_backends!(fall_through, fall_through_interp, fall_through_jit);
@@ -151,7 +157,7 @@ fn straddling_instruction(backend: Box<dyn Backend>) {
     cpu.set_reg(Reg::Rax, MARKER);
     assert_fetch_exit_at(&vm, &mut cpu, TRAP, fault);
     assert_eq!(cpu.reg(Reg::Rbx), MARKER);
-    assert_eq!(vm.mem.read(0x3000, 8).unwrap(), MARKER);
+    assert_eq!(vm.memory().read(0x3000, 8).unwrap(), MARKER);
     // SDM Vol 3A §7.5: a fault preserves the state before the faulting instruction.
     assert_eq!(cpu.reg(Reg::Rax), MARKER);
     // Re-entry must report the same incomplete instruction without changing state.

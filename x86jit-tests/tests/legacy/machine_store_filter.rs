@@ -34,9 +34,13 @@ impl Trio {
             .into_iter()
             .map(|(subject, filter_off)| {
                 let (vm, cpu) = machine(JitBackend::new(), model, code, subject, setup, 7);
-                vm.mem.set_code_filter_off_for_test(filter_off);
+                vm.memory().set_code_filter_off_for_test(filter_off);
                 for page in 0..128 {
-                    vm.cache.remember_machine_rewrite_for_test(page * 4096);
+                    unsafe {
+                        // SAFETY: the witness controls publications and invalidation before executing cached code.
+                        vm.test_support_cache()
+                    }
+                    .remember_machine_rewrite_for_test(page * 4096);
                 }
                 let mut all = vec![cpu];
                 for _ in 1..cpus {
@@ -98,8 +102,8 @@ impl Trio {
     /// Stores that queued no notice, filter on and off.
     fn filtered(&self) -> (u64, u64) {
         (
-            self.machines[0].0.mem.filtered_code_stores_for_test(),
-            self.machines[1].0.mem.filtered_code_stores_for_test(),
+            self.machines[0].0.memory().filtered_code_stores_for_test(),
+            self.machines[1].0.memory().filtered_code_stores_for_test(),
         )
     }
 }
@@ -193,7 +197,10 @@ fn a_table_on_the_code_page_is_rewritten() {
     for subject in SUBJECTS {
         let mut trio = Trio::new(CpuModel::I80486Dx, &code, subject, PAGED_USER, 1);
         trio.event(|vm| {
-            vm.mem.take_dirty_code();
+            unsafe {
+                // SAFETY: this bookkeeping witness invalidates affected code before resuming execution.
+                vm.memory().test_support_take_dirty_code()
+            };
         });
         trio.run(&nothing, "table count");
         assert!(trio.filtered().0 >= 64 * 11, "{:?}", trio.filtered());
@@ -368,10 +375,10 @@ fn embedder_and_device_writes_beside_and_into_code() {
             let imm = (call * 3).to_le_bytes();
             // SAFETY: the page is mapped RAM and no vCPU runs.
             unsafe {
-                let host = vm.mem.host_base() as *mut u8;
+                let host = vm.memory().host_base() as *mut u8;
                 std::ptr::copy_nonoverlapping(imm.as_ptr(), host.add(at as usize + 1), 4);
             }
-            vm.mem.note_write(u64::from(at + 1), 4);
+            vm.memory().note_write(u64::from(at + 1), 4);
         }
     });
 }
@@ -479,7 +486,7 @@ fn a_write_into_a_paged_lift_in_flight_repeats_it() {
         vm.write_bytes(0x1800, &[0x90, 0xf4]).unwrap();
         cpu.cpu.rip = 0x1800;
         cpu.run_steps(&vm, 1, StepOptions::default()).unwrap();
-        assert!(vm.mem.is_code_page(1));
+        assert!(vm.memory().is_code_page(1));
         cpu.cpu.rip = 0x1000;
         cpu.paging_publication_hook_for_test(match offset {
             1 => |vm: &Vm| vm.write_bytes(0x1001, &[0x40]).unwrap(),
@@ -638,7 +645,7 @@ fn a_device_retry_of_a_paged_string_owns_one_iteration() {
                             setup,
                             7,
                         );
-                        vm.mem.set_code_filter_off_for_test(off);
+                        vm.memory().set_code_filter_off_for_test(off);
                         cpu.cpu.flags.df = false;
                         cpu.cpu.gpr[1] = 6;
                         cpu.cpu.gpr[3] = 0;
@@ -702,7 +709,7 @@ fn a_device_retry_of_a_real_mode_string_owns_one_iteration() {
                             vm.set_tier_up_background(true);
                         }
                     }
-                    vm.mem.set_code_filter_off_for_test(off);
+                    vm.memory().set_code_filter_off_for_test(off);
                     // REP MOVSB; HLT.
                     vm.write_bytes(0x1000, &[0xf3, 0xa4, 0xf4]).unwrap();
                     let mut cpu = vm.new_vcpu();
@@ -847,7 +854,7 @@ fn real_mode_shared_blocks_with_the_filter_on_and_off() {
             let mut vm = Vm::new(VmConfig::flat(0x40000));
             vm.set_cpu_model(model);
             vm.map(0, 0x40000, Prot::RWX, RegionKind::Ram).unwrap();
-            vm.mem.set_code_filter_off_for_test(off);
+            vm.memory().set_code_filter_off_for_test(off);
             vm.write_bytes(0x10100, &code).unwrap();
             let mut cpu = vm.new_vcpu();
             cpu.cpu = x86jit_core::CpuState::legacy_real_entry([0x1000; 6]);
@@ -867,7 +874,7 @@ fn real_mode_shared_blocks_with_the_filter_on_and_off() {
             let expected = (1..=60u64).fold(0, |s, i| (s + 0x1234 + 0x11 * i) & 0xffff);
             assert_eq!(cpu.cpu.gpr[3] & 0xffff, expected, "{model:?}");
             assert_eq!(
-                vm.mem.filtered_code_stores_for_test() > 0,
+                vm.memory().filtered_code_stores_for_test() > 0,
                 !off,
                 "{model:?}"
             );

@@ -45,11 +45,13 @@ fn backend_replacement_rejects_cached_compiled_entries_and_private_predictions()
     cpu.set_reg(Reg::Rip, 0x1000);
     assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
     assert_eq!(vm.memory_stats().cache.compiled_entries, 1);
-    vm.backend = Box::new(x86jit_core::InterpreterBackend);
-    assert!(vm
-        .cache
-        .get(BlockKey::new(0x1000, CpuMode::Long64))
-        .is_none());
+    vm.set_backend(Box::new(x86jit_core::InterpreterBackend));
+    assert!(unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .get(BlockKey::new(0x1000, CpuMode::Long64))
+    .is_none());
     for mut vcpu in [cpu, vm.new_vcpu()] {
         vcpu.set_reg(Reg::Rip, 0x1000);
         assert!(matches!(vcpu.run(&vm, None), Exit::Hlt));
@@ -65,11 +67,15 @@ fn uncached_execution_after_backend_replacement_never_registers_code() {
         if tiered {
             vm.set_tier_up_after(Some(1));
         }
-        let old = vm.cache.code_lifetime();
+        let old = unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .code_lifetime();
         let mut cpu = vm.new_vcpu();
         for value in 1..=2 {
             if value == 2 {
-                vm.backend = Box::new(JitBackend::new());
+                vm.set_backend(Box::new(JitBackend::new()));
                 assert!(!old.is_open());
             }
             vm.write_bytes(0x1001, &[value]).unwrap();
@@ -78,8 +84,15 @@ fn uncached_execution_after_backend_replacement_never_registers_code() {
                 assert!(matches!(cpu.run(&vm, Some(4)), Exit::Hlt));
             });
             assert_eq!(cpu.reg(Reg::Rax), u64::from(value));
-            let current = vm.backend.code_lifetime().unwrap();
-            assert!(Arc::ptr_eq(&vm.cache.code_lifetime(), &current));
+            let current = vm.backend().code_lifetime().unwrap();
+            assert!(Arc::ptr_eq(
+                &unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .code_lifetime(),
+                &current
+            ));
             assert_eq!(current.unit_stats(), (0, 0, 0, 0));
             assert_eq!(old.unit_stats(), (0, 0, 0, 0));
             let stats = vm.memory_stats();
@@ -117,20 +130,24 @@ fn backend_replacement_preserves_source_barrier_mode() {
                     x86jit_core::SourceBarrierMode::Process
                 },
             );
-            let code_range = vm.mem.code_range_ptr();
+            let code_range = vm.memory().code_range_ptr();
             let mut cpu = vm.new_vcpu();
             cpu.set_reg(Reg::Rip, 0x1000);
             assert!(matches!(cpu.run(&vm, Some(4)), Exit::Hlt));
-            vm.backend = Box::new(JitBackend::new());
+            vm.set_backend(Box::new(JitBackend::new()));
             cpu.set_reg(Reg::Rip, 0x1000);
             assert!(matches!(cpu.run(&vm, Some(4)), Exit::Hlt));
             assert_eq!(cpu.reg(Reg::Rax), 7);
             assert_eq!(vm.memory_stats().source_barrier_mode, mode);
-            assert_eq!(vm.mem.code_range_ptr(), code_range);
+            assert_eq!(vm.memory().code_range_ptr(), code_range);
             assert_eq!(vm.memory_stats().cache.compiled_entries, 1);
             assert!(Arc::ptr_eq(
-                &vm.cache.code_lifetime(),
-                &vm.backend.code_lifetime().unwrap(),
+                &unsafe {
+                    // SAFETY: the witness controls publications and invalidation before executing cached code.
+                    vm.test_support_cache()
+                }
+                .code_lifetime(),
+                &vm.backend().code_lifetime().unwrap(),
             ));
         }
     });
@@ -166,10 +183,15 @@ fn shutdown_joins_deferred_worker_from_replaced_backend() {
     cpu.set_reg(Reg::Rip, 0x1000);
     assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
     drop(cpu);
-    let domain = vm.cache.code_lifetime().clone();
+    let domain = unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .code_lifetime()
+    .clone();
     let mut participant = domain.participant();
     let held = participant.enter();
-    vm.backend = Box::new(x86jit_core::InterpreterBackend);
+    vm.set_backend(Box::new(x86jit_core::InterpreterBackend));
     drop(held);
     finished_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(!domain.has_pending_reclamation());
@@ -217,9 +239,18 @@ fn eager_units_stay_allocated_until_execution_grace_after_invalidation() {
     assert_eq!(compiled.cache.compiled_entries, 1);
     assert_eq!(compiled.cache.interpreted_entries, 0);
     assert!(compiled.codemap_bytes > before.codemap_bytes);
-    let mut participant = vm.cache.code_lifetime().participant();
+    let mut participant = unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .code_lifetime()
+    .participant();
     let held = participant.enter();
-    vm.cache.invalidate_overlapping(0x1000, 0x1006, || {});
+    unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .invalidate_overlapping(0x1000, 0x1006, || {});
     let invalidated = vm.memory_stats();
     assert_eq!(invalidated.cache.compiled_entries, 0);
     assert_eq!(
@@ -227,7 +258,11 @@ fn eager_units_stay_allocated_until_execution_grace_after_invalidation() {
         compiled.backend.code_bytes_reserved
     );
     assert_eq!(invalidated.backend.compiled_units_live, 1);
-    let lifetime = vm.cache.code_lifetime();
+    let lifetime = unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .code_lifetime();
     assert!(lifetime.live_units().is_empty());
     let retired = lifetime.retired_units();
     assert_eq!(retired.len(), 1);
@@ -251,23 +286,35 @@ fn compiled_tier_replacement_retires_the_previous_generation() {
     let mut cpu = vm.new_vcpu();
     cpu.set_reg(Reg::Rip, 0x1000);
     assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
-    let lifetime = vm.cache.code_lifetime();
+    let lifetime = unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .code_lifetime();
     let old = lifetime.live_units()[0];
     let mut participant = lifetime.participant();
     let held = participant.enter();
-    let ir = lift_block(&vm.mem, FetchAddr::flat(0x1000), CpuMode::Long64).unwrap();
+    let ir = lift_block(vm.memory(), FetchAddr::flat(0x1000), CpuMode::Long64).unwrap();
     let replacement = vm
-        .backend
-        .materialize(&ir, vm.consistency, None, vm.mem.guest_base());
-    assert!(vm.cache.upgrade(
+        .backend()
+        .materialize(&ir, vm.consistency, None, vm.memory().guest_base());
+    assert!(unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .upgrade(
         BlockKey::new(0x1000, CpuMode::Long64),
         replacement,
         (0x1000, ir.guest_len),
-        vm.cache.publication_generation(),
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .publication_generation(),
     ));
     assert_eq!(lifetime.retired_units()[0].unit(), old);
     assert!(!lifetime.execution_complete(lifetime.retired_units()[0]));
-    assert_ne!(lifetime.live_units()[0].generation, old.generation);
+    assert_ne!(lifetime.live_units()[0].generation(), old.generation());
     drop(held);
     cpu.set_reg(Reg::Rip, 0x1000);
     assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
@@ -278,16 +325,20 @@ fn compiled_tier_replacement_retires_the_previous_generation() {
 fn materialized_identity_survives_cache_and_direct_entry_and_rejects_stale_clones() {
     let vm = fixture(JitBackend::new());
     let key = BlockKey::new(0x1000, CpuMode::Long64);
-    let ir = lift_block(&vm.mem, FetchAddr::flat(0x1000), CpuMode::Long64).unwrap();
+    let ir = lift_block(vm.memory(), FetchAddr::flat(0x1000), CpuMode::Long64).unwrap();
     let block = vm
-        .backend
-        .materialize(&ir, vm.consistency, None, vm.mem.guest_base());
+        .backend()
+        .materialize(&ir, vm.consistency, None, vm.memory().guest_base());
     let x86jit_core::CachedBlock::Compiled { entry } = block.clone() else {
         panic!("expected compiled entry")
     };
-    let domain = vm.cache.code_lifetime();
+    let domain = unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .code_lifetime();
     assert_ne!(entry.generation(), 0);
-    assert_eq!(domain.live_units()[0].generation, entry.generation());
+    assert_eq!(domain.live_units()[0].generation(), entry.generation());
     let mut participant = domain.participant();
     let guard = participant.enter();
     assert!(guard.admits(entry));
@@ -298,53 +349,92 @@ fn materialized_identity_survives_cache_and_direct_entry_and_rejects_stale_clone
         x86jit_core::jit_abi::run_compiled(
             entry,
             &mut cpu,
-            &vm.mem,
+            vm.memory(),
             CpuMode::Long64,
             vm.consistency,
         )
     };
     assert!(matches!(result, x86jit_core::StepResult::Exit(Exit::Hlt)));
     assert_eq!(cpu.gpr[0], 7);
-    vm.cache
-        .insert(key, block.clone(), vec![(0x1000, ir.guest_len)], |_| {});
-    let x86jit_core::CachedBlock::Compiled { entry: cached } = vm.cache.get(key).unwrap() else {
+    unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .insert(key, block.clone(), vec![(0x1000, ir.guest_len)], |_| {});
+    let x86jit_core::CachedBlock::Compiled { entry: cached } = unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .get(key)
+    .unwrap() else {
         unreachable!()
     };
     assert_eq!(cached.generation(), entry.generation());
-    vm.cache.invalidate_overlapping(0x1000, 0x1006, || {});
+    unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .invalidate_overlapping(0x1000, 0x1006, || {});
     assert!(!guard.admits(entry));
     assert!(!domain.execution_complete(domain.retired_units()[0]));
-    assert!(!vm.cache.upgrade(
+    assert!(!unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .upgrade(
         key,
         block,
         (0x1000, ir.guest_len),
-        vm.cache.publication_generation()
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .publication_generation()
     ));
     drop(guard);
     let new_guard = participant.enter();
     assert!(!new_guard.admits(entry));
     let replacement = vm
-        .backend
-        .materialize(&ir, vm.consistency, None, vm.mem.guest_base());
+        .backend()
+        .materialize(&ir, vm.consistency, None, vm.memory().guest_base());
     let x86jit_core::CachedBlock::Compiled { entry: new_entry } = replacement.clone() else {
         unreachable!()
     };
     assert_ne!(entry.generation(), new_entry.generation());
     assert!(new_guard.admits(new_entry));
     let raw = x86jit_core::CachedBlock::Compiled {
-        entry: x86jit_core::CompiledPtr::new(new_entry.0),
+        entry: unsafe {
+            // SAFETY: the fixture retains ABI-compatible executable code, or uses this only as an opaque identity that is never entered.
+            x86jit_core::CompiledPtr::new(new_entry.address())
+        },
     };
-    assert!(!vm.cache.upgrade(
+    assert!(!unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .upgrade(
         key,
         raw,
         (0x1000, ir.guest_len),
-        vm.cache.publication_generation()
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .publication_generation()
     ));
-    assert!(vm.cache.upgrade(
+    assert!(unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .upgrade(
         key,
         replacement,
         (0x1000, ir.guest_len),
-        vm.cache.publication_generation()
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .publication_generation()
     ));
 }
 
@@ -354,7 +444,12 @@ fn backend_teardown_defers_reclamation_until_execution_grace() {
     let mut cpu = vm.new_vcpu();
     cpu.set_reg(Reg::Rip, 0x1000);
     assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
-    let lifetime = vm.cache.code_lifetime().clone();
+    let lifetime = unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .code_lifetime()
+    .clone();
     let unit = lifetime.live_units()[0];
     let mut participant = lifetime.participant();
     let held = participant.enter();
@@ -365,14 +460,14 @@ fn backend_teardown_defers_reclamation_until_execution_grace() {
     assert_eq!(retired[0].unit(), unit);
     assert!(!lifetime.execution_complete(retired[0]));
     assert!(lifetime.live_units().is_empty());
-    assert!(x86jit_core::codemap::contains(unit.host_start));
+    assert!(x86jit_core::codemap::contains(unit.host_start()));
     drop(held);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !lifetime.retired_units().is_empty() {
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert!(!x86jit_core::codemap::contains(unit.host_start));
+    assert!(!x86jit_core::codemap::contains(unit.host_start()));
 }
 
 #[test]
@@ -386,11 +481,31 @@ fn vcpu_cannot_carry_predictions_into_another_execution_domain_with_equal_epoch(
     cpu.set_reg(Reg::Rip, 0x1000);
     assert!(matches!(cpu.run(&first, None), Exit::Hlt));
     assert_eq!(cpu.reg(Reg::Rax), 7);
-    assert_eq!(first.cache.epoch(), second.cache.epoch());
+    assert_eq!(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            first.test_support_cache()
+        }
+        .epoch(),
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            second.test_support_cache()
+        }
+        .epoch()
+    );
     cpu.set_reg(Reg::Rip, 0x1000);
     assert!(matches!(cpu.run(&second, None), Exit::Hlt));
     assert_eq!(cpu.reg(Reg::Rax), 9);
-    assert_eq!(second.cache.code_lifetime().live_units().len(), 1);
+    assert_eq!(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            second.test_support_cache()
+        }
+        .code_lifetime()
+        .live_units()
+        .len(),
+        1
+    );
 }
 
 #[derive(Debug, Default)]
@@ -435,8 +550,16 @@ fn vcpu_inside_compiled_helper_pins_retired_generation_until_dispatch_returns() 
         .wait_timeout_while(state, std::time::Duration::from_secs(20), |s| !s.0)
         .unwrap();
     let entered = !timeout.timed_out();
-    let lifetime = vm.cache.code_lifetime();
-    vm.cache.invalidate_overlapping(0x1000, 0x1003, || {});
+    let lifetime = unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .code_lifetime();
+    unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .invalidate_overlapping(0x1000, 0x1003, || {});
     let retired = lifetime.retired_units();
     let pinned = retired
         .first()
@@ -455,7 +578,7 @@ fn vcpu_inside_compiled_helper_pins_retired_generation_until_dispatch_returns() 
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert!(!x86jit_core::codemap::contains(
-        retired[0].unit().host_start
+        retired[0].unit().host_start()
     ));
 }
 
@@ -514,7 +637,11 @@ fn background_queue_batch_and_publication_are_distinct() {
     assert_eq!(published.cache.interpreted_ir_bytes, 0);
     assert_eq!(published.cache.compiled_entries, 1);
     assert_eq!(published.backend.background_in_flight, 0);
-    vm.cache.invalidate_overlapping(0x1000, 0x1006, || {});
+    unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .invalidate_overlapping(0x1000, 0x1006, || {});
     assert_eq!(vm.memory_stats().cache.compiled_entries, 0);
     assert_eq!(vm.memory_stats().backend.compiled_units_total, 1);
 }
@@ -537,7 +664,11 @@ fn region_publications_have_their_own_category() {
     assert_eq!(stats.cache.region_entries, 1);
     assert_eq!(stats.cache.compiled_entries, 0);
     assert_eq!(stats.backend.compiled_units_total, 1);
-    vm.cache.invalidate_overlapping(0x1007, 0x100b, || {});
+    unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .invalidate_overlapping(0x1007, 0x100b, || {});
     assert_eq!(vm.memory_stats().cache.region_entries, 0);
 }
 #[test]
@@ -554,11 +685,17 @@ fn repeated_invalidation_recompilation_bounds_storage_and_metadata() {
         cpu.set_reg(Reg::Rip, 0x1000);
         assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
         assert_eq!(cpu.reg(Reg::Rax), 7);
-        vm.cache.invalidate_overlapping(0x1000, 0x1006, || {});
-        assert!(vm
-            .cache
-            .get(BlockKey::new(0x1000, CpuMode::Long64))
-            .is_none());
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .invalidate_overlapping(0x1000, 0x1006, || {});
+        assert!(unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .get(BlockKey::new(0x1000, CpuMode::Long64))
+        .is_none());
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let stats = vm.memory_stats();

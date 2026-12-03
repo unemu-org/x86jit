@@ -127,14 +127,14 @@ fn check_end(vm: &Vm, cpu: &Vcpu, handler: Handler, label: &str) {
     match handler {
         Handler::Iret => {}
         Handler::Count => {
-            assert_eq!(vm.mem.read(COUNT, 2).unwrap(), TRAPS, "{label}: traps")
+            assert_eq!(vm.memory().read(COUNT, 2).unwrap(), TRAPS, "{label}: traps")
         }
         Handler::Log => {
-            assert_eq!(vm.mem.read(COUNT, 2).unwrap(), TRAPS * 2, "{label}");
+            assert_eq!(vm.memory().read(COUNT, 2).unwrap(), TRAPS * 2, "{label}");
             for (i, (ip, zf)) in expected_traps().into_iter().enumerate() {
                 let at = 2 * i as u64;
-                let frame_ip = vm.mem.read(LOG_IP + at, 2).unwrap();
-                let frame_flags = vm.mem.read(LOG_FLAGS + at, 2).unwrap();
+                let frame_ip = vm.memory().read(LOG_IP + at, 2).unwrap();
+                let frame_flags = vm.memory().read(LOG_FLAGS + at, 2).unwrap();
                 assert_eq!(frame_ip, u64::from(ip), "{label}: trap {i} IP");
                 let tf_after = ip != HLT;
                 assert_eq!(frame_flags & 0x100 != 0, tf_after, "{label}: trap {i} TF");
@@ -225,8 +225,8 @@ fn tf_dec_jnz_loop_step_by_step_trap_delivery() {
                     0
                 };
                 assert_eq!(sp, 0x8000 - 6 - pushed, "{l}");
-                assert_eq!(vm.mem.read(sp, 2).unwrap(), u64::from(next), "{l}");
-                let flags = vm.mem.read(sp + 4, 2).unwrap();
+                assert_eq!(vm.memory().read(sp, 2).unwrap(), u64::from(next), "{l}");
+                let flags = vm.memory().read(sp + 4, 2).unwrap();
                 assert_eq!(flags & 0x100 != 0, next != HLT, "{l}: pushed TF");
                 if let Some(zf) = zf {
                     assert_eq!(flags & 0x40 != 0, zf, "{l}: pushed ZF");
@@ -239,7 +239,7 @@ fn tf_dec_jnz_loop_step_by_step_trap_delivery() {
                 // IRET restores the pushed TF; the trap after the clearing
                 // POPF returns with it clear.
                 assert_eq!(tf(&cpu), flags & 0x100 != 0, "{l}: IRET restores TF");
-                assert_eq!(vm.mem.read(COUNT, 2).unwrap(), traps, "{l}");
+                assert_eq!(vm.memory().read(COUNT, 2).unwrap(), traps, "{l}");
             }
             let r = cpu.run_steps(&vm, 1, StepOptions::default()).unwrap();
             assert!(matches!(r.stop(), StepStop::Exit(Exit::Hlt)), "{l}");

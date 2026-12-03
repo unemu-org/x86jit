@@ -64,13 +64,17 @@ fn main() {
             ops: vec![IrOp::Hlt],
             link_exit: false,
         };
-        vm.cache.insert(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .insert(
             BlockKey::new(pc, CpuMode::Long64),
             CachedBlock::Interpreted(std::sync::Arc::new(ir)),
             vec![(pc, 1)],
             |spans| {
                 for &(start, len) in spans {
-                    vm.mem.mark_code(start, len);
+                    vm.memory().mark_code(start, len);
                 }
             },
         );
@@ -87,20 +91,23 @@ fn main() {
     };
     run(100);
     assert!(
-        !vm.mem.is_code_page((0x8000 - 8) >> 12),
+        !vm.memory().is_code_page((0x8000 - 8) >> 12),
         "stack must be data-only"
     );
     assert!(
-        vm.cache
-            .get(BlockKey::new(filler_pc(count - 1), CpuMode::Long64))
-            .is_some(),
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .get(BlockKey::new(filler_pc(count - 1), CpuMode::Long64))
+        .is_some(),
         "warmup must retain the filler translations"
     );
-    let misses = vm.cache.misses();
+    let misses = vm.cache_stats().misses;
     let start = Instant::now();
     run(stores);
     let secs = start.elapsed().as_secs_f64();
-    let lifts = vm.cache.misses() - misses;
+    let lifts = vm.cache_stats().misses - misses;
     println!(
         "{tier},{count},{},{stores},{:.3},{lifts},{:.1}",
         if overlap { "overlap" } else { "data" },

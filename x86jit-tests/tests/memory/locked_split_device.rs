@@ -408,7 +408,7 @@ fn setup_on(
     // them, and no form divides or single-steps.
     for vector in 2..32u64 {
         if (0..4).all(|i| layout.kind_at(vector * 4 + i, trap) == Some(RegionKind::Ram)) {
-            vm.mem.write(vector * 4, HANDLER, 4).unwrap();
+            vm.memory().write(vector * 4, HANDLER, 4).unwrap();
         }
     }
     vm.write_bytes(HANDLER, &[0xf4]).unwrap();
@@ -637,7 +637,7 @@ fn witness_against(
     assert!(reference.bus.is_empty(), "{what}");
     let after: Vec<u8> = bytes
         .iter()
-        .map(|&a| vm.mem.read(a, 1).unwrap() as u8)
+        .map(|&a| vm.memory().read(a, 1).unwrap() as u8)
         .collect();
     let expected_bytes: Vec<u8> = bytes
         .iter()
@@ -748,7 +748,7 @@ fn witness_against(
                 if is_device(a) {
                     device_model.0[&a]
                 } else {
-                    vm.mem.read(a, 1).unwrap() as u8
+                    vm.memory().read(a, 1).unwrap() as u8
                 }
             })
             .collect();
@@ -991,7 +991,11 @@ fn byte_in_no_region_faults_before_any_transfer() {
                 assert_eq!(cpu.cpu.gpr[0] & 0xffff_ffff, 0x9e37_c35a, "{what}");
                 assert_eq!(cpu.cpu.rip & 0xffff, CODE + 1, "{what}");
                 if kind.is_some() {
-                    assert_eq!(vm.mem.read(other, 1).unwrap() as u8, seed(other), "{what}");
+                    assert_eq!(
+                        vm.memory().read(other, 1).unwrap() as u8,
+                        seed(other),
+                        "{what}"
+                    );
                 }
             }
         }
@@ -1040,35 +1044,38 @@ fn ram_piece_the_host_refuses_to_write_faults_before_any_transfer() {
                         0,
                     );
                     assert_ne!(ptr, libc::MAP_FAILED);
-                    Vm::with_backend_host_ram(
-                        VmConfig::flat(MEMORY),
-                        backend(path),
-                        HostRam {
-                            ptr: ptr.cast(),
-                            len: MEMORY as usize,
-                            guest_base: 0,
-                            protect: None,
-                            dtor: Box::new(|p, len| {
-                                libc::munmap(p.cast(), len);
-                            }),
-                        },
-                    )
+                    {
+                        // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+                        Vm::with_backend_host_ram(
+                            VmConfig::flat(MEMORY),
+                            backend(path),
+                            HostRam {
+                                ptr: ptr.cast(),
+                                len: MEMORY as usize,
+                                guest_base: 0,
+                                protect: None,
+                                dtor: Box::new(|p, len| {
+                                    libc::munmap(p.cast(), len);
+                                }),
+                            },
+                        )
+                    }
                     .unwrap()
                 };
                 let mut layout = Layout::straddle(start);
                 layout.traps = vec![window];
                 let form = &WORD_FORMS[2];
                 let (mut vm, mut cpu) = setup_on(vm, path, &layout, form, true, &program(form));
-                vm.mem.set_host_fault_recovery(true);
+                vm.set_host_fault_recovery(true);
                 signal::HANDLE.store(
                     cpu.fault_handle().as_usize(),
                     std::sync::atomic::Ordering::Relaxed,
                 );
                 let ram = if window.0 == EDGE { start } else { start + 1 };
-                let before = vm.mem.read(ram, 1).unwrap();
+                let before = vm.memory().read(ram, 1).unwrap();
                 // SAFETY: the page is aligned and belongs to this VM's live mapping.
                 unsafe {
-                    let host = vm.mem.host_base().add(guard as usize).cast_mut();
+                    let host = vm.memory().host_base().add(guard as usize).cast_mut();
                     assert_eq!(
                         libc::mprotect(host.cast(), page as usize, libc::PROT_READ),
                         0
@@ -1078,7 +1085,7 @@ fn ram_piece_the_host_refuses_to_write_faults_before_any_transfer() {
                 let run = drive(&vm, &mut cpu, Drive::Boundaries, &mut device, &|_, _| {});
                 // SAFETY: as above.
                 unsafe {
-                    let host = vm.mem.host_base().add(guard as usize).cast_mut();
+                    let host = vm.memory().host_base().add(guard as usize).cast_mut();
                     let prot = libc::PROT_READ | libc::PROT_WRITE;
                     assert_eq!(libc::mprotect(host.cast(), page as usize, prot), 0);
                 }
@@ -1090,7 +1097,7 @@ fn ram_piece_the_host_refuses_to_write_faults_before_any_transfer() {
                     "{what}"
                 );
                 assert_eq!(run.observation.retired, 1, "{what}");
-                assert_eq!(vm.mem.read(ram, 1).unwrap(), before, "{what}");
+                assert_eq!(vm.memory().read(ram, 1).unwrap(), before, "{what}");
                 assert_eq!(cpu.cpu.gpr[0] & 0xffff_ffff, 0x9e37_c35a, "{what}");
             });
             assert_eq!(status, 0, "{path:?} window {window:x?}");
@@ -1275,7 +1282,11 @@ fn adjacent_ram_regions_with_a_device_keep_the_containment_miss() {
                 assert_eq!(cpu.cpu.gpr[0] & 0xffff_ffff, 0x9e37_c35a, "{what}");
                 for a in start..start + 4 {
                     if !(WINDOW.0..WINDOW.0 + WINDOW.1).contains(&a) {
-                        assert_eq!(vm.mem.read(a, 1).unwrap() as u8, seed(a), "{what}: {a:#x}");
+                        assert_eq!(
+                            vm.memory().read(a, 1).unwrap() as u8,
+                            seed(a),
+                            "{what}: {a:#x}"
+                        );
                     }
                 }
                 // The same regions with the window as RAM: the miss without a
@@ -1353,8 +1364,8 @@ fn a_rip_write_at_the_device_read_abandons_the_ram_values() {
             let mut unused = Device(BTreeMap::new());
             let reference = drive(&vm, &mut cpu, Drive::Budget(64), &mut unused, &|_, _| {});
             let after = [
-                vm.mem.read(start, 1).unwrap() as u8,
-                vm.mem.read(start + 1, 1).unwrap() as u8,
+                vm.memory().read(start, 1).unwrap() as u8,
+                vm.memory().read(start + 1, 1).unwrap() as u8,
             ];
 
             let (vm, mut cpu) = setup(path, &layout, form, true, &code);
@@ -1378,7 +1389,11 @@ fn a_rip_write_at_the_device_read_abandons_the_ram_values() {
                 ],
                 "{what}"
             );
-            assert_eq!(vm.mem.read(start, 1).unwrap() as u8, after[0], "{what}");
+            assert_eq!(
+                vm.memory().read(start, 1).unwrap() as u8,
+                after[0],
+                "{what}"
+            );
             assert_eq!(device.0[&WINDOW.0], after[1], "{what}");
         }
     }

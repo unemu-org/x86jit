@@ -921,7 +921,7 @@ fn unsupported_step_abandons_retry(backend: Box<dyn Backend>, direct: bool) {
     vm.write_bytes(CODE, &[0x0f, 0x01, 0xc1]).unwrap();
     let result = if direct {
         x86jit_core::interp::step_one(
-            &vm.mem,
+            vm.memory(),
             &mut cpu.cpu,
             x86jit_core::CpuMode::Long64,
             &mut Vec::new(),
@@ -1321,7 +1321,7 @@ fn boundary_stops_between_vector_transfers() {
             if !trap {
                 for q in 0..4 {
                     let at = OPERAND + q * 8;
-                    vm.mem.write(at, device_answer(at), 8).unwrap();
+                    vm.memory().write(at, device_answer(at), 8).unwrap();
                 }
             }
             // inc ebx ; <case> ; inc esi ; hlt (FF /0 keeps one encoding in both modes)
@@ -1360,7 +1360,7 @@ fn boundary_stops_between_vector_transfers() {
                 .map(|q| {
                     let at = OPERAND + q * 8;
                     if store {
-                        Bus::Write(at, 8, vm.mem.read(at, 8).unwrap())
+                        Bus::Write(at, 8, vm.memory().read(at, 8).unwrap())
                     } else {
                         Bus::Read(at, 8)
                     }

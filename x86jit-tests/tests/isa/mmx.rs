@@ -441,7 +441,8 @@ fn mmx_all_forms_execute_inside_regions() {
         jit: JitBackend,
         count: Arc<AtomicUsize>,
     }
-    impl Backend for Regions {
+    // SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+    unsafe impl Backend for Regions {
         fn code_lifetime(
             &self,
         ) -> Option<std::sync::Arc<x86jit_core::code_lifetime::CodeLifetime>> {

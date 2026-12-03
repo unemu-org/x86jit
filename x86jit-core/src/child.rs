@@ -1893,26 +1893,27 @@ mod tests {
         let ptr = Box::into_raw(backing).cast::<u128>().cast::<u8>();
         let mut vm = Vm::new(VmConfig::flat(0));
         vm.consistency = crate::MemConsistency::FullTso;
-        vm.mem = Memory::from_host_ram(
-            crate::MemoryModel::Reserved {
-                span: base + len as u64,
-            },
-            crate::HostRam {
-                ptr,
-                len,
-                guest_base: base,
-                dtor: Box::new(|ptr, len| {
-                    // SAFETY: this is the boxed u128 slice transferred above.
-                    unsafe {
+        vm.mem = unsafe {
+            // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+            Memory::from_host_ram(
+                crate::MemoryModel::Reserved {
+                    span: base + len as u64,
+                },
+                crate::HostRam {
+                    ptr,
+                    len,
+                    guest_base: base,
+                    dtor: Box::new(|ptr, len| {
+                        // SAFETY: this is the boxed u128 slice transferred above.
                         drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                             ptr.cast::<u128>(),
                             len / 16,
-                        )))
-                    };
-                }),
-                protect: None,
-            },
-        )
+                        )));
+                    }),
+                    protect: None,
+                },
+            )
+        }
         .unwrap();
         vm.map(base, len, Prot::RWX, RegionKind::Ram).unwrap();
         vm.write_bytes(base, &[0x89, 0x18]).unwrap();

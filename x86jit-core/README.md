@@ -30,6 +30,11 @@ assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
 assert_eq!(cpu.reg(Reg::Rax) as u32, 5);
 ```
 
+`Vm::memory()` provides memory inspection, `Vm::backend()` reports capabilities,
+and `Vm::set_backend(...)` replaces a backend with translation invalidation. Host-RAM
+adoption and compiled-pointer construction require `unsafe`; see the
+[migration note](https://github.com/unemu-org/x86jit/blob/main/backlog/docs/sealed-vm-api-migration.md).
+
 Runnable examples: `raw_bytes`, `mmio_device`
 (`cargo run -p x86jit-core --example raw_bytes`).
 

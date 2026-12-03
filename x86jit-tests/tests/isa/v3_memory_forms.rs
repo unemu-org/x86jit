@@ -467,19 +467,22 @@ fn boundary_run(
                 0,
             );
             assert_ne!(ptr, libc::MAP_FAILED);
-            Vm::with_backend_host_ram(
-                VmConfig::flat(SPAN),
-                backend,
-                x86jit_core::HostRam {
-                    ptr: ptr.cast(),
-                    len: SPAN as usize,
-                    guest_base: 0,
-                    protect: None,
-                    dtor: Box::new(|ptr, len| {
-                        libc::munmap(ptr.cast(), len);
-                    }),
-                },
-            )
+            {
+                // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+                Vm::with_backend_host_ram(
+                    VmConfig::flat(SPAN),
+                    backend,
+                    x86jit_core::HostRam {
+                        ptr: ptr.cast(),
+                        len: SPAN as usize,
+                        guest_base: 0,
+                        protect: None,
+                        dtor: Box::new(|ptr, len| {
+                            libc::munmap(ptr.cast(), len);
+                        }),
+                    },
+                )
+            }
             .unwrap()
         }
     } else {
@@ -492,7 +495,7 @@ fn boundary_run(
     } else {
         SPAN
     };
-    vm.mem.set_host_fault_recovery(protected);
+    vm.set_host_fault_recovery(protected);
     vm.set_cpu_mode(if bits == 64 {
         CpuMode::Long64
     } else {
@@ -540,7 +543,7 @@ fn boundary_run(
         assert_eq!(
             unsafe {
                 libc::mprotect(
-                    vm.mem.host_base().add(end as usize).cast_mut().cast(),
+                    vm.memory().host_base().add(end as usize).cast_mut().cast(),
                     page,
                     libc::PROT_NONE,
                 )
@@ -566,7 +569,7 @@ fn boundary_run(
         assert_eq!(
             unsafe {
                 libc::mprotect(
-                    vm.mem.host_base().add(end as usize).cast_mut().cast(),
+                    vm.memory().host_base().add(end as usize).cast_mut().cast(),
                     page,
                     libc::PROT_READ | libc::PROT_WRITE,
                 )
@@ -600,7 +603,7 @@ fn boundary_run(
     }
     if tier == 2 {
         assert!(
-            vm.cache.regions() > 0,
+            vm.cache_stats().regions > 0,
             "{context}: did not execute compiled region"
         );
     }

@@ -146,7 +146,8 @@ impl TestJit {
         })
     }
 }
-impl x86jit_core::Backend for TestJit {
+// SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+unsafe impl x86jit_core::Backend for TestJit {
     fn code_lifetime(&self) -> Option<std::sync::Arc<x86jit_core::code_lifetime::CodeLifetime>> {
         self.jit.code_lifetime()
     }
@@ -230,8 +231,8 @@ fn check_case(
         );
         assert_eq!(tw, otw, "physical tag word: {context}");
         assert_eq!(
-            &interp.mem[1].bytes[80..88],
-            &other.mem[1].bytes[80..88],
+            interp.mem[1].bytes[80..88],
+            other.mem[1].bytes[80..88],
             "stored integer: {context}"
         );
         for i in 0..8 {
@@ -1177,7 +1178,8 @@ fn x87_rest_executes_inside_a_multiblock_region() {
         jit: x86jit_cranelift::JitBackend,
         compiled: Arc<AtomicUsize>,
     }
-    impl Backend for Regions {
+    // SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+    unsafe impl Backend for Regions {
         fn code_lifetime(
             &self,
         ) -> Option<std::sync::Arc<x86jit_core::code_lifetime::CodeLifetime>> {

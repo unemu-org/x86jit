@@ -43,7 +43,11 @@ fn unsupported_widths_fail_before_touching_memory() {
             mem.read_bytes(addr, &mut bytes).unwrap();
             assert_eq!(bytes, [0xa5; 0x40]);
         }
-        assert!(mem.take_dirty_code().is_empty());
+        assert!(unsafe {
+            // SAFETY: this bookkeeping witness has no runnable stale translation; invalidation precedes resumed execution.
+            mem.test_support_take_dirty_code()
+        }
+        .is_empty());
         assert!(mem.take_dirty_ranges().is_empty());
     }
 }

@@ -345,7 +345,7 @@ impl Fixture {
         }
         // Every processor exception enters 0000:0500, which halts.
         for vector in 0..32u64 {
-            vm.mem.write(vector * 4, HANDLER, 4).unwrap();
+            vm.memory().write(vector * 4, HANDLER, 4).unwrap();
         }
         vm.write_bytes(HANDLER, &[0xf4]).unwrap();
         vm.write_bytes(CODE, code).unwrap();
@@ -525,7 +525,7 @@ fn witness(f: &Fixture, case: &Case, failures: &mut Vec<String>) -> bool {
     let reference = drive(&vm, &mut cpu, 64, None);
     assert!(reference.bus.is_empty(), "{what}");
     let ram: Vec<u8> = (f.window.0..f.window.0 + f.window.1)
-        .map(|a| vm.mem.read(a, 1).unwrap() as u8)
+        .map(|a| vm.memory().read(a, 1).unwrap() as u8)
         .collect();
     let ram_at = |a: u64| ram[(a - f.window.0) as usize];
     let completed = reference.observation.stop == "Hlt" && reference.observation.rip == end;
@@ -736,7 +736,7 @@ fn operand_across_ram_and_device() {
                 assert_eq!(run.observation.rip, CODE + 1, "{what}");
                 assert_eq!(run.observation.retired, 1, "{what}");
                 assert_eq!(cpu.cpu.gpr[..8], expected[..8], "{what}");
-                assert_eq!(vm.mem.read(BASE, 1).unwrap(), 0x77, "{what}");
+                assert_eq!(vm.memory().read(BASE, 1).unwrap(), 0x77, "{what}");
                 continue;
             }
             let old = u64::from_le_bytes([0x77, device_byte, 0, 0, 0, 0, 0, 0]);
@@ -755,7 +755,7 @@ fn operand_across_ram_and_device() {
             assert_eq!(run.observation.retired, 4, "{what}");
             expected[6] += 1;
             assert_eq!(cpu.cpu.gpr[..8], expected[..8], "{what}");
-            assert_eq!(vm.mem.read(BASE, 1).unwrap(), new & 0xff, "{what}");
+            assert_eq!(vm.memory().read(BASE, 1).unwrap(), new & 0xff, "{what}");
             assert_eq!(u64::from(device.0[&WINDOW.0]), new >> 8, "{what}");
         }
     }
@@ -822,7 +822,7 @@ fn twenty_bit_rmw_over_ram_and_device() {
                 );
                 assert_eq!(run.observation.stop, "Hlt", "{what}");
                 assert_eq!(cpu.cpu.gpr[0] & 0xffff, ax, "{what}");
-                assert_eq!(vm.mem.read(ram_at, 1).unwrap(), ram_value, "{what}");
+                assert_eq!(vm.memory().read(ram_at, 1).unwrap(), ram_value, "{what}");
                 assert_eq!(device.0[&device_at], device_value as u8, "{what}");
                 assert_eq!(run.observation.retired, 2, "{what}");
             }
@@ -905,10 +905,10 @@ fn a20_split_operand_transfers_each_bus_piece() {
                 assert_eq!(run.bus, expected, "{what}");
                 assert_eq!(run.observation.stop, "Hlt", "{what}");
                 if !high_device {
-                    assert_eq!(vm.mem.read(0xf_ffff, 1).unwrap(), new & 0xff, "{what}");
+                    assert_eq!(vm.memory().read(0xf_ffff, 1).unwrap(), new & 0xff, "{what}");
                 }
                 if !low_device {
-                    assert_eq!(vm.mem.read(0, 1).unwrap(), new >> 8, "{what}");
+                    assert_eq!(vm.memory().read(0, 1).unwrap(), new >> 8, "{what}");
                 }
                 let ax = if name.starts_with("xchg") {
                     old
@@ -939,7 +939,7 @@ fn alias_run_reads_then_writes_once() {
             let (vm, mut cpu) = f.setup(false, &code);
             let reference = drive(&vm, &mut cpu, 64, None);
             let ram: Vec<u8> = (WINDOW.0..WINDOW.0 + WINDOW.1)
-                .map(|a| vm.mem.read(a, 1).unwrap() as u8)
+                .map(|a| vm.memory().read(a, 1).unwrap() as u8)
                 .collect();
             let completed = reference.observation.stop == "Hlt";
             let expected = if completed {
@@ -1086,7 +1086,7 @@ fn application_modes_read_then_write_once_at_every_tier() {
             // Retirement counts are the Real16/Machine contract (§17.6); compiled
             // Long64 code does not count them, so they are not compared here.
             let reference = (cpu.cpu.gpr, cpu.cpu.flags, cpu.cpu.rip);
-            let value = vm.mem.read(AT, size).unwrap();
+            let value = vm.memory().read(AT, size).unwrap();
             let mut expected = vec![Bus::Read(AT, size)];
             if kind == Kind::Rmw {
                 expected.push(Bus::Write(AT, size, value));
@@ -1157,7 +1157,7 @@ mod review {
         }
         vm.map(trap.0, trap.1, Prot::RW, RegionKind::Trap).unwrap();
         for v in 0..32u64 {
-            vm.mem.write(v * 4, 0x500, 4).unwrap();
+            vm.memory().write(v * 4, 0x500, 4).unwrap();
         }
         vm.write_bytes(0x500, &[0xf4]).unwrap();
         vm
@@ -1233,7 +1233,7 @@ mod review {
         let vm = real16(None, (0xb_8000, 0x8000), None);
         vm.write_bytes(CODE, &[0xf0, 0x26, 0x00, 0x05, 0xf4])
             .unwrap();
-        vm.mem.write(0x20 * 4, 0x600, 4).unwrap();
+        vm.memory().write(0x20 * 4, 0x600, 4).unwrap();
         vm.write_bytes(0x600, &[0xf4]).unwrap();
         let mut cpu = vcpu(&vm, 0xb800, 0x10);
         cpu.cpu.flags.if_ = true;
@@ -1293,7 +1293,7 @@ mod review {
             ["R 0x3010", "U 0x5ff8 Some([])", "R 0x3010", "Hlt"],
             "{log:?}"
         );
-        assert_eq!(vm.mem.read(0x5ff8, 8).unwrap(), 0xdead_beef);
+        assert_eq!(vm.memory().read(0x5ff8, 8).unwrap(), 0xdead_beef);
     }
 
     /// Real16: a device divisor of zero raises #DE after the read is answered.
@@ -1383,7 +1383,7 @@ mod review {
             vm.write_bytes(0xb_8010, &[0x40, 0x41]).unwrap();
         }
         for v in 0..0x21u64 {
-            vm.mem.write(v * 4, 0x500 + v, 4).unwrap();
+            vm.memory().write(v * 4, 0x500 + v, 4).unwrap();
             vm.write_bytes(0x500 + v, &[0xf4]).unwrap();
         }
         vm
@@ -1450,7 +1450,7 @@ mod review {
             assert!(bus.len() < 16);
         };
         let sp = cpu.cpu.gpr[4] & 0xffff;
-        let frame = vm.mem.read(sp, 6).unwrap_or(0);
+        let frame = vm.memory().read(sp, 6).unwrap_or(0);
         (
             bus,
             Outcome {
@@ -1816,12 +1816,12 @@ mod review {
                         assert!(matches!(stop, Exit::Interrupted), "{stop:?}");
                     }
                     cpu.complete_mmio_write();
-                    vm.mem.unmap(0x3000, 0x1000).unwrap();
+                    vm.unmap(0x3000, 0x1000).unwrap();
                     vm.map(0x3000, 0x1000, Prot::RW, RegionKind::Ram).unwrap();
-                    vm.mem.write(0x3010, 0x77, 1).unwrap();
+                    vm.memory().write(0x3010, 0x77, 1).unwrap();
                     let mut bus = Vec::new();
                     let stop = drain(&vm, &mut cpu, &mut bus);
-                    let byte = vm.mem.read(0x3010, 1).unwrap();
+                    let byte = vm.memory().read(0x3010, 1).unwrap();
                     if !bus.is_empty() || !matches!(stop, Exit::Hlt) || byte != 0x78 {
                         bad.push(format!(
                             "long64 tier {tier} {tier_up:?} host stop {host_stop}: \
@@ -1857,12 +1857,12 @@ mod review {
                 );
             }
             cpu.complete_mmio_write();
-            vm.mem.unmap(0xb_8000, 0x8000).unwrap();
+            vm.unmap(0xb_8000, 0x8000).unwrap();
             vm.map(0xb_8000, 0x8000, Prot::RW, RegionKind::Ram).unwrap();
-            vm.mem.write(0xb_8010, 0x77, 1).unwrap();
+            vm.memory().write(0xb_8010, 0x77, 1).unwrap();
             let mut bus = Vec::new();
             let stop = drain(&vm, &mut cpu, &mut bus);
-            let byte = vm.mem.read(0xb_8010, 1).unwrap();
+            let byte = vm.memory().read(0xb_8010, 1).unwrap();
             if !bus.is_empty() || !matches!(stop, Exit::Hlt) || byte != 0x78 {
                 bad.push(format!(
                     "alias host stop {host_stop}: {bus:x?} {stop:?} {byte:#x}"
@@ -1891,7 +1891,7 @@ mod review {
                 };
                 bus.push(Bus::Read(addr, size));
                 cpu.complete_mmio_read(0x1122_3344_5566_7788);
-                vm.mem.unmap(0x5000, 0x1000).unwrap();
+                vm.unmap(0x5000, 0x1000).unwrap();
                 vm.map(0x5000, 0x1000, Prot::RW, RegionKind::Trap).unwrap();
                 let stop = drain(&vm, &mut cpu, &mut bus);
                 if bus
@@ -1921,7 +1921,7 @@ mod review {
         };
         bus.push(Bus::Read(addr, size));
         cpu.complete_mmio_read(0x1234);
-        vm.mem.unmap(0xc_0000, 0x1000).unwrap();
+        vm.unmap(0xc_0000, 0x1000).unwrap();
         vm.map(0xc_0000, 0x1000, Prot::RW, RegionKind::Trap)
             .unwrap();
         let stop = drain(&vm, &mut cpu, &mut bus);

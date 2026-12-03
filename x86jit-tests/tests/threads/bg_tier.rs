@@ -101,14 +101,14 @@ fn deterministic_background_tier_up() {
         assert_eq!(one_pass(&vm, &mut cpu), 42);
     }
     assert_eq!(
-        vm.cache.tier_bg_published(),
+        vm.cache_stats().tier_bg_published,
         0,
         "submitted, not yet published"
     );
 
     handle.wait_idle(); // the worker finishes the compile — still not published
     assert_eq!(
-        vm.cache.tier_bg_published(),
+        vm.cache_stats().tier_bg_published,
         0,
         "compiled, awaiting a drain"
     );
@@ -116,11 +116,11 @@ fn deterministic_background_tier_up() {
     // The next dispatch drains the completion and publishes it.
     assert_eq!(one_pass(&vm, &mut cpu), 42);
     assert_eq!(
-        vm.cache.tier_bg_published(),
+        vm.cache_stats().tier_bg_published,
         1,
         "published on the next dispatch"
     );
-    assert_eq!(vm.cache.tier_bg_rejected(), 0, "no stale rejections");
+    assert_eq!(vm.cache_stats().tier_bg_rejected, 0, "no stale rejections");
 
     // Final state matches the interpreter oracle.
     assert_eq!(
@@ -150,7 +150,7 @@ fn real_loop_background_matches_interp_and_publishes() {
         "background result matches interp"
     );
     assert!(
-        vm.cache.tier_bg_published() > 0,
+        vm.cache_stats().tier_bg_published > 0,
         "the hot loop body tiered up in the background"
     );
 }
@@ -184,11 +184,11 @@ fn hot_loop_tiers_up_to_a_background_region() {
         "background region matches interp"
     );
     assert!(
-        vm.cache.tier_bg_published() > 0,
+        vm.cache_stats().tier_bg_published > 0,
         "the hot loop tiered up in the background"
     );
     assert!(
-        vm.cache.regions() > 0,
+        vm.cache_stats().regions > 0,
         "it formed a background REGION, not a single block"
     );
 }
@@ -229,7 +229,7 @@ fn adaptive_tier_forms_a_region_only_for_a_long_loop() {
     handle.wait_idle();
     assert_eq!(got, interp_short, "short-loop result matches interp");
     assert_eq!(
-        vm.cache.regions(),
+        vm.cache_stats().regions,
         0,
         "a short loop must NOT form a region (below T2)"
     );
@@ -244,7 +244,7 @@ fn adaptive_tier_forms_a_region_only_for_a_long_loop() {
     handle.wait_idle();
     assert_eq!(got, interp_long, "long-loop result matches interp");
     assert!(
-        vm.cache.regions() > 0,
+        vm.cache_stats().regions > 0,
         "a long loop must tier up to a region (crossed T2)"
     );
 }
@@ -260,7 +260,7 @@ fn interp_backend_background_falls_back_to_inline() {
     let on = run_to_hlt(&bg_vm);
     assert_eq!(on, off, "bg flag is a no-op on the interpreter backend");
     assert_eq!(
-        bg_vm.cache.tier_bg_published(),
+        bg_vm.cache_stats().tier_bg_published,
         0,
         "interp never publishes bg"
     );
@@ -281,15 +281,23 @@ fn smc_while_pending_rejects_then_reheats() {
 
     heat_to_submit(&vm, &mut cpu, 42);
     handle.wait_idle(); // compile now sits in `done`, undrained
-    assert_eq!(vm.cache.tier_bg_published(), 0);
+    assert_eq!(vm.cache_stats().tier_bg_published, 0);
 
     // Overwrite the block (marks its page dirty; invalidation lands next dispatch).
     vm.write_bytes(CODE, &single_block_val(7)).unwrap();
 
     assert_eq!(one_pass(&vm, &mut cpu), 7); // handle_smc → reject stale → re-lift v2
-    assert_eq!(vm.cache.tier_bg_rejected(), 1, "stale compile rejected");
-    assert_eq!(vm.cache.tier_bg_published(), 0);
-    let lifetime = vm.cache.code_lifetime();
+    assert_eq!(
+        vm.cache_stats().tier_bg_rejected,
+        1,
+        "stale compile rejected"
+    );
+    assert_eq!(vm.cache_stats().tier_bg_published, 0);
+    let lifetime = unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .code_lifetime();
     let retired = lifetime.retired_units();
     assert_eq!(
         retired.len(),
@@ -302,8 +310,16 @@ fn smc_while_pending_rejects_then_reheats() {
     heat_to_submit(&vm, &mut cpu, 7);
     handle.wait_idle();
     assert_eq!(one_pass(&vm, &mut cpu), 7);
-    assert_eq!(vm.cache.tier_bg_published(), 1, "new block published");
-    assert_eq!(vm.cache.tier_pending_len(), 0, "no stuck in-flight marker");
+    assert_eq!(vm.cache_stats().tier_bg_published, 1, "new block published");
+    assert_eq!(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .tier_pending_len(),
+        0,
+        "no stuck in-flight marker"
+    );
 }
 
 /// Mapping a Trap region mid-flight flushes the whole cache and bumps the epoch
@@ -323,13 +339,24 @@ fn trap_map_midflight_rejects_stale() {
     vm.map(0x3000, 0x1000, Prot::RW, RegionKind::Trap).unwrap();
 
     assert_eq!(one_pass(&vm, &mut cpu), 42);
-    assert_eq!(vm.cache.tier_bg_rejected(), 1, "stale compile rejected");
+    assert_eq!(
+        vm.cache_stats().tier_bg_rejected,
+        1,
+        "stale compile rejected"
+    );
 
     heat_to_submit(&vm, &mut cpu, 42);
     handle.wait_idle();
     assert_eq!(one_pass(&vm, &mut cpu), 42);
-    assert_eq!(vm.cache.tier_bg_published(), 1);
-    assert_eq!(vm.cache.tier_pending_len(), 0);
+    assert_eq!(vm.cache_stats().tier_bg_published, 1);
+    assert_eq!(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .tier_pending_len(),
+        0
+    );
 }
 
 /// An unrelated block can be invalidated without discarding this request's work.
@@ -357,7 +384,14 @@ fn unrelated_invalidation_preserves_pending_completion() {
     assert_eq!(stats.tier_bg_completed, 1);
     assert_eq!(stats.tier_bg_published, 1);
     assert_eq!(stats.tier_bg_rejected, 0);
-    assert_eq!(vm.cache.tier_pending_len(), 0);
+    assert_eq!(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .tier_pending_len(),
+        0
+    );
 }
 
 /// Even overlapping SMC cannot enqueue a replacement until the old request drains.
@@ -373,7 +407,14 @@ fn overlapping_write_cancels_without_duplicate_submission() {
     for _ in 0..10 {
         assert_eq!(one_pass(&vm, &mut cpu), 7);
     }
-    assert_eq!(vm.cache.tier_pending_len(), 1);
+    assert_eq!(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .tier_pending_len(),
+        1
+    );
     assert_eq!(vm.memory_stats().cache.tier_bg_submitted, 1);
     assert!(vm.memory_stats().cache.tier_bg_duplicates_skipped > 0);
     drop(pause);
@@ -387,7 +428,14 @@ fn overlapping_write_cancels_without_duplicate_submission() {
     assert_eq!(stats.tier_bg_completed, 2);
     assert_eq!(stats.tier_bg_published, 1);
     assert_eq!(stats.tier_bg_superseded, 0);
-    assert_eq!(vm.cache.tier_pending_len(), 0);
+    assert_eq!(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .tier_pending_len(),
+        0
+    );
 }
 
 // Shutdown consumes exclusive VM ownership. Stopping vCPU host threads, including
@@ -464,7 +512,7 @@ fn worker_spawner_configures_signal_mask() {
     assert!(rx.recv_timeout(SHUTDOWN_TIMEOUT).unwrap());
     handle.wait_idle();
     assert_eq!(one_pass(&vm, &mut cpu), 42);
-    assert_eq!(vm.cache.tier_bg_published(), 1);
+    assert_eq!(vm.cache_stats().tier_bg_published, 1);
     drop(cpu);
     assert_eq!(vm.shutdown().unwrap().workers_joined, 1);
 }
@@ -485,10 +533,21 @@ fn worker_spawner_failure_stays_interpreted() {
     ));
     assert!(matches!(cpu.run(&vm, Some(100)), Exit::Hlt));
     assert_eq!(cpu.reg(Reg::Rax), 42);
-    assert_eq!(vm.cache.tier_pending_len(), 0);
-    assert_eq!(vm.cache.tier_bg_published(), 0);
+    assert_eq!(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .tier_pending_len(),
+        0
+    );
+    assert_eq!(vm.cache_stats().tier_bg_published, 0);
     assert!(matches!(
-        vm.cache.get(x86jit_core::BlockKey::new(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .get(x86jit_core::BlockKey::new(
             CODE,
             x86jit_core::CpuMode::Long64
         )),
@@ -646,7 +705,7 @@ fn shutdown_fork_boundary(jit_enabled: bool) {
         ));
         if jit_enabled {
             assert!(
-                running_vm.cache.chained() > 0,
+                running_vm.cache_stats().chained > 0,
                 "fresh compiled loop must execute"
             );
         }
@@ -720,7 +779,7 @@ fn rebuild_after_shutdown(jit_enabled: bool) {
         handle.wait_idle();
         assert_eq!(run_to_hlt(&fresh), 500500);
         assert!(
-            fresh.cache.tier_bg_published() > 0,
+            fresh.cache_stats().tier_bg_published > 0,
             "rebuilt worker must compile and publish"
         );
     }
@@ -797,8 +856,11 @@ fn shutdown_and_drop_release_backend_before_cache_before_memory() {
             }),
             protect: None,
         };
-        let mut vm =
-            Vm::with_backend_host_ram(VmConfig::reserved(0x2000), Box::new(jit), ram).unwrap();
+        let mut vm = unsafe {
+            // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+            Vm::with_backend_host_ram(VmConfig::reserved(0x2000), Box::new(jit), ram)
+        }
+        .unwrap();
         vm.set_tier_up_after(Some(3));
         vm.set_tier_up_background(true);
         vm.map(CODE, 0x1000, Prot::RX, RegionKind::Ram).unwrap();
@@ -806,9 +868,14 @@ fn shutdown_and_drop_release_backend_before_cache_before_memory() {
         let mut cpu = vm.new_vcpu();
         heat_to_submit(&vm, &mut cpu, 42);
         {
-            let Some(x86jit_core::CachedBlock::Interpreted(ir)) = vm.cache.get(
-                x86jit_core::BlockKey::new(CODE, x86jit_core::CpuMode::Long64),
-            ) else {
+            let Some(x86jit_core::CachedBlock::Interpreted(ir)) = unsafe {
+                // SAFETY: the witness controls publications and invalidation before executing cached code.
+                vm.test_support_cache()
+            }
+            .get(x86jit_core::BlockKey::new(
+                CODE,
+                x86jit_core::CpuMode::Long64,
+            )) else {
                 panic!("paused tier-up must remain interpreted")
             };
             *cached_ir.lock().unwrap() = Arc::downgrade(&ir);
@@ -926,7 +993,8 @@ fn victim_free_drain_rejects_background_region_with_uncached_successor() {
         jit: JitBackend,
         submitted: Arc<std::sync::atomic::AtomicBool>,
     }
-    impl Backend for ObservedRegionBackend {
+    // SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+    unsafe impl Backend for ObservedRegionBackend {
         fn code_lifetime(
             &self,
         ) -> Option<std::sync::Arc<x86jit_core::code_lifetime::CodeLifetime>> {
@@ -991,35 +1059,60 @@ fn victim_free_drain_rejects_background_region_with_uncached_successor() {
         .unwrap();
     vm.write_bytes(0x4000, &[0xf4]).unwrap();
     let ir = x86jit_core::lift::lift_block(
-        &vm.mem,
+        vm.memory(),
         x86jit_core::lift::FetchAddr::flat(CODE),
         CpuMode::Long64,
     )
     .unwrap();
     let span = (CODE, ir.guest_len);
-    vm.cache.insert(
+    unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .insert(
         BlockKey::new(CODE, CpuMode::Long64),
         CachedBlock::Interpreted(Arc::new(ir)),
         vec![span],
-        |_| vm.mem.mark_code(span.0, span.1),
+        |_| vm.memory().mark_code(span.0, span.1),
     );
     let mut cpu = vm.new_vcpu();
     cpu.set_reg(Reg::Rip, CODE);
     cpu.set_reg(Reg::Rcx, 2);
     assert!(matches!(cpu.run(&vm, Some(1)), Exit::BudgetExhausted));
     assert!(submitted.load(std::sync::atomic::Ordering::Acquire));
-    assert_eq!(vm.cache.tier_pending_len(), 1);
-    assert!(vm
-        .cache
-        .get(BlockKey::new(SUCCESSOR, CpuMode::Long64))
-        .is_none());
-    let epoch = vm.cache.epoch();
+    assert_eq!(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .tier_pending_len(),
+        1
+    );
+    assert!(unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .get(BlockKey::new(SUCCESSOR, CpuMode::Long64))
+    .is_none());
+    let epoch = unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .epoch();
     vm.write_bytes(SUCCESSOR + 1, &[2]).unwrap();
     let mut drain = vm.new_vcpu();
     drain.set_reg(Reg::Rip, 0x4000);
     assert!(matches!(drain.run(&vm, Some(10)), Exit::Hlt));
-    assert!(!vm.mem.has_dirty_code());
-    assert_eq!(vm.cache.epoch(), epoch, "the cached entry survives");
+    assert!(!vm.memory().has_dirty_code());
+    assert_eq!(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .epoch(),
+        epoch,
+        "the cached entry survives"
+    );
     drop(pause);
     handle.wait_idle();
     cpu.set_reg(Reg::Rip, CODE);
@@ -1030,21 +1123,32 @@ fn victim_free_drain_rejects_background_region_with_uncached_successor() {
         2,
         "stale successor IR must not be published"
     );
-    assert!(vm.cache.tier_bg_rejected() > 0);
+    assert!(vm.cache_stats().tier_bg_rejected > 0);
     handle.wait_idle();
     cpu.set_reg(Reg::Rip, CODE);
     cpu.set_reg(Reg::Rcx, 2);
     assert!(matches!(cpu.run(&vm, Some(100)), Exit::Hlt));
     assert_eq!(cpu.reg(Reg::Rax), 2);
     assert!(
-        vm.cache.tier_bg_published() > 0,
+        vm.cache_stats().tier_bg_published > 0,
         "fresh region can still publish"
     );
     assert!(matches!(
-        vm.cache.get(BlockKey::new(CODE, CpuMode::Long64)),
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .get(BlockKey::new(CODE, CpuMode::Long64)),
         Some(CachedBlock::Compiled { .. })
     ));
-    assert_eq!(vm.cache.tier_pending_len(), 0);
+    assert_eq!(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .tier_pending_len(),
+        0
+    );
 }
 
 fn disjoint_guest_store_preserves_completion(different_page: bool) {
@@ -1057,7 +1161,7 @@ fn disjoint_guest_store_preserves_completion(different_page: bool) {
     vm.map(0, 0x5000, Prot::RWX, RegionKind::Ram).unwrap();
     // The drain of a store that changes no code byte, which the filter
     // (`CodeCover`) would not queue.
-    vm.mem.set_code_filter_off_for_test(true);
+    vm.memory().set_code_filter_off_for_test(true);
     vm.write_bytes(CODE, &single_block()).unwrap();
     vm.write_bytes(0x3000, &[0xf4]).unwrap();
     let mut a = CodeAssembler::new(64).unwrap();
@@ -1092,7 +1196,14 @@ fn disjoint_guest_store_preserves_completion(different_page: bool) {
     assert_eq!(stats.tier_bg_completed, 1);
     assert_eq!(stats.tier_bg_published, 1);
     assert_eq!(stats.tier_bg_rejected, 0);
-    assert_eq!(vm.cache.tier_pending_len(), 0);
+    assert_eq!(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .tier_pending_len(),
+        0
+    );
 }
 
 #[test]
@@ -1115,7 +1226,8 @@ fn oversized_background_unit(region: bool) {
         blocks: Vec<IrBlock>,
         region: bool,
     }
-    impl Backend for OversizedBackend {
+    // SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+    unsafe impl Backend for OversizedBackend {
         fn code_lifetime(
             &self,
         ) -> Option<std::sync::Arc<x86jit_core::code_lifetime::CodeLifetime>> {
@@ -1239,11 +1351,15 @@ fn oversized_background_unit(region: bool) {
     };
     // Drain setup writes before injecting synthetic cached IR.
     assert_eq!(pass(&vm, &mut cpu), 42);
-    vm.cache.insert(
+    unsafe {
+        // SAFETY: the witness controls publications and invalidation before executing cached code.
+        vm.test_support_cache()
+    }
+    .insert(
         BlockKey::new(CODE, CpuMode::Long64),
         CachedBlock::Interpreted(first.clone()),
         vec![(CODE, first.guest_len)],
-        |_| vm.mem.mark_code(CODE, first.guest_len),
+        |_| vm.memory().mark_code(CODE, first.guest_len),
     );
     for _ in 0..3 {
         assert_eq!(pass(&vm, &mut cpu), 42);
@@ -1262,7 +1378,14 @@ fn oversized_background_unit(region: bool) {
     assert!(stats.tier_bg_interpreter_only_skipped > 0);
     assert_eq!(stats.tier_bg_submitted, 1);
     assert_eq!(stats.tier_bg_published, 0);
-    assert_eq!(vm.cache.tier_pending_len(), 0);
+    assert_eq!(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .tier_pending_len(),
+        0
+    );
     let events = events.lock().unwrap();
     assert_eq!(events.len(), 1);
     let event = events[0];
@@ -1334,5 +1457,12 @@ fn background_320_access_program_compiles_as_bounded_blocks() {
     assert_eq!(stats.tier_bg_submitted, 2);
     assert_eq!(stats.tier_bg_published, 2);
     assert_eq!(stats.tier_bg_rejected_compile_failed, 0);
-    assert_eq!(vm.cache.tier_pending_len(), 0);
+    assert_eq!(
+        unsafe {
+            // SAFETY: the witness controls publications and invalidation before executing cached code.
+            vm.test_support_cache()
+        }
+        .tier_pending_len(),
+        0
+    );
 }

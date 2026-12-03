@@ -139,7 +139,7 @@ fn earlier_instruction_does_not_end_block() {
         assert!(matches!(cpu.run(&vm, Some(1)), Exit::Hlt), "{mode:?}");
         assert_eq!(cpu.reg(Reg::Rax), 0x17, "{mode:?}");
         assert_eq!(cpu.retired_instructions(), 4, "{mode:?}");
-        assert_eq!(vm.mem.read(START + 1, 1).unwrap(), 0x42);
+        assert_eq!(vm.memory().read(START + 1, 1).unwrap(), 0x42);
     }
 }
 
@@ -149,12 +149,12 @@ fn non_code_store_does_not_end_block() {
         let addressing = if mode == CpuMode::Real16 { 0x07 } else { 0x03 };
         let (vm, mut cpu) = setup(mode, &[0xc6, addressing, 0x42, 0xb0, 0x17, 0xf4]);
         cpu.set_reg(Reg::Rbx, 0x9000);
-        assert!(!vm.mem.is_code_page(9));
+        assert!(!vm.memory().is_code_page(9));
         assert!(matches!(cpu.run(&vm, Some(1)), Exit::Hlt), "{mode:?}");
         assert_eq!(cpu.reg(Reg::Rax), 0x17, "{mode:?}");
         assert_eq!(cpu.retired_instructions(), 3, "{mode:?}");
-        assert_eq!(vm.mem.read(0x9000, 1).unwrap(), 0x42);
-        assert!(!vm.mem.has_dirty_code());
+        assert_eq!(vm.memory().read(0x9000, 1).unwrap(), 0x42);
+        assert!(!vm.memory().has_dirty_code());
     }
 }
 
@@ -165,7 +165,7 @@ fn unrelated_bytes_on_code_page_do_not_end_block() {
     assert!(matches!(cpu.run(&vm, Some(1)), Exit::Hlt));
     assert_eq!(cpu.reg(Reg::Rax), 0x17);
     assert_eq!(cpu.retired_instructions(), 3);
-    assert_eq!(vm.mem.read(START + 0x100, 1).unwrap(), 0x42);
+    assert_eq!(vm.memory().read(START + 0x100, 1).unwrap(), 0x42);
 }
 
 #[test]
@@ -266,17 +266,17 @@ fn another_vcpu_clears_tag_before_running_block_patches_itself() {
         // The trace flush is after the second instruction's boundary check,
         // before its store. A still owns its cloned IR throughout B's dispatch.
         entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        let tagged_before = vm.mem.is_code_page(START >> 12);
-        let dirty_before = vm.mem.has_dirty_code();
+        let tagged_before = vm.memory().is_code_page(START >> 12);
+        let dirty_before = vm.memory().has_dirty_code();
         let b_exit = b.run(&vm, None);
-        let tagged_after = vm.mem.is_code_page(START >> 12);
+        let tagged_after = vm.memory().is_code_page(START >> 12);
         resume_tx.send(()).unwrap();
         let (exit, a) = running.join().unwrap();
         assert!(tagged_before && dirty_before);
         assert!(matches!(b_exit, Exit::Hlt));
         assert!(!tagged_after, "B must clear the running block's code tag");
         assert!(matches!(exit, Exit::Hlt));
-        assert_eq!(vm.mem.read(START + 9, 1).unwrap(), 0x42);
+        assert_eq!(vm.memory().read(START + 9, 1).unwrap(), 0x42);
         assert_eq!(a.reg(Reg::Rax) & 0xff, 0x42);
         assert_eq!(a.retired_instructions(), 5);
     });
@@ -340,18 +340,23 @@ fn alias_vm(prot: [Prot; 2]) -> Vm {
         }),
         protect: None,
     };
-    let mut vm = Vm::with_backend_host_ram(
-        VmConfig::reserved(0x10000),
-        Box::new(InterpreterBackend),
-        ram,
-    )
+    let mut vm = unsafe {
+        // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+        Vm::with_backend_host_ram(
+            VmConfig::reserved(0x10000),
+            Box::new(InterpreterBackend),
+            ram,
+        )
+    }
     .unwrap();
     vm.set_tier_up_after(None);
     vm.map(0, 0x4000, Prot::RWX, RegionKind::Ram).unwrap();
     vm.map(0x4000, 0x4000, prot[0], RegionKind::Ram).unwrap();
     vm.map(0x8000, 0x4000, Prot::RWX, RegionKind::Ram).unwrap();
     vm.map(0xc000, 0x4000, prot[1], RegionKind::Ram).unwrap();
-    vm.mem.declare_code_alias(0x4000, 0xc000, 0x4000).unwrap();
+    vm.memory()
+        .declare_code_alias(0x4000, 0xc000, 0x4000)
+        .unwrap();
     vm
 }
 
@@ -365,15 +370,18 @@ fn serialized_store_through_declared_alias_refetches_running_block() {
         .unwrap();
     // Alias expansion is reached through the store page's shared code tag,
     // which a declared view keeps once code ran on it, cleared or not.
-    vm.mem.mark_code(0x4000, 8);
-    assert!(vm.mem.is_code_page(0xc));
-    vm.mem.clear_code_page(4);
-    assert!(vm.mem.is_code_page(0xc));
+    vm.memory().mark_code(0x4000, 8);
+    assert!(vm.memory().is_code_page(0xc));
+    unsafe {
+        // SAFETY: this bookkeeping witness invalidates affected code before resuming execution.
+        vm.memory().test_support_clear_code_page(4)
+    };
+    assert!(vm.memory().is_code_page(0xc));
     let mut cpu = vm.new_vcpu();
     cpu.set_reg(Reg::Rip, 0x4000);
     cpu.set_reg(Reg::Rdi, 0xc006);
     assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
-    assert_eq!(vm.mem.read(0x4006, 1).unwrap(), 0x42);
+    assert_eq!(vm.memory().read(0x4006, 1).unwrap(), 0x42);
     assert_eq!(cpu.reg(Reg::Rax) & 0xff, 0x42);
     assert_eq!(cpu.retired_instructions(), 4);
 }
@@ -492,15 +500,15 @@ fn another_vcpu_clears_tag_before_running_block_patches_itself_through_an_alias(
             (exit, a)
         });
         entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        let tagged_before = vm.mem.is_code_page(4);
-        let dirty_before = vm.mem.has_dirty_code();
+        let tagged_before = vm.memory().is_code_page(4);
+        let dirty_before = vm.memory().has_dirty_code();
         let b_exit = b.run(&vm, None);
         resume_tx.send(()).unwrap();
         let (exit, a) = running.join().unwrap();
         assert!(tagged_before && dirty_before);
         assert!(matches!(b_exit, Exit::Hlt));
         assert!(matches!(exit, Exit::Hlt));
-        assert_eq!(vm.mem.read(0x4009, 1).unwrap(), 0x42);
+        assert_eq!(vm.memory().read(0x4009, 1).unwrap(), 0x42);
         assert_eq!(a.reg(Reg::Rax) & 0xff, 0x42);
         assert_eq!(a.retired_instructions(), 5);
     });

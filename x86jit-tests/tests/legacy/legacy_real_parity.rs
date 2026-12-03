@@ -10,7 +10,8 @@ use x86jit_core::{
 };
 
 struct Interpreter;
-impl Backend for Interpreter {
+// SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+unsafe impl Backend for Interpreter {
     fn materialize(
         &self,
         _: &IrBlock,
@@ -1204,7 +1205,7 @@ fn rep_port_strings_match_application_through_input_and_mmio_resumes() {
                         // indices and byte/word elements. Legacy's dword and
                         // address-override forms have architectural witnesses below.
                         if x86jit_core::lift::lift_one(
-                            &a.mem,
+                            a.memory(),
                             x86jit_core::lift::FetchAddr::flat(0x1000),
                             CpuMode::Real16,
                         )
@@ -1703,11 +1704,14 @@ fn linear_edge_fixture(code: &[u8], a20: bool) -> (Vm, Vcpu) {
             protect: None,
         }
     };
-    let mut vm = Vm::with_backend_host_ram(
-        VmConfig::reserved(len as u64),
-        machine_forced::backend(Box::new(Interpreter)),
-        ram,
-    )
+    let mut vm = unsafe {
+        // SAFETY: the fixture transfers its live, correctly sized and aligned allocation with a matching destructor; only VM APIs write it thereafter.
+        Vm::with_backend_host_ram(
+            VmConfig::reserved(len as u64),
+            machine_forced::backend(Box::new(Interpreter)),
+            ram,
+        )
+    }
     .unwrap();
     model_api::select(
         &mut vm,

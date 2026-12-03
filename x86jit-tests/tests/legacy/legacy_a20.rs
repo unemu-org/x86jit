@@ -13,7 +13,8 @@ use x86jit_core::{
 
 const GENERATIONS: [CpuGeneration; 2] = [CpuGeneration::I286, CpuGeneration::I386];
 struct NoBackend;
-impl Backend for NoBackend {
+// SAFETY: returned code and lifetime operations obey the Backend contract; interpreter-only paths return no code.
+unsafe impl Backend for NoBackend {
     fn materialize(
         &self,
         _: &IrBlock,
