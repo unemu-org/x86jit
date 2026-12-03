@@ -9473,6 +9473,7 @@ fn vpart<M: StrMem>(
     at: u64,
     size: u8,
 ) -> Result<u64, VecFault> {
+    debug_assert!((1..=8).contains(&size));
     if let Some(v) = cpu.mmio_part(cur_addr, at) {
         return Ok(v);
     }
@@ -9553,6 +9554,7 @@ fn vpart_store<M: StrMem>(
     v: u64,
     size: u8,
 ) -> Result<(), VecFault> {
+    debug_assert!((1..=8).contains(&size));
     if cpu.mmio_part(cur_addr, at).is_some() {
         return Ok(());
     }
@@ -9595,6 +9597,7 @@ fn vload<const ROUTED: bool, const ORDER: u8>(
     addr: u64,
     size: u8,
 ) -> Result<u128, VecFault> {
+    debug_assert!(matches!(size, 2 | 4 | 8 | 16));
     let _ordering = ordering::Barrier::<ORDER>::new(Some(ordering::Direction::Read), false);
     let mem = mem.unordered();
     match size {
@@ -9642,6 +9645,7 @@ fn vload_lanes<const ROUTED: bool, const ORDER: u8>(
     base: u64,
     width: u16,
 ) -> Result<[u128; 4], VecFault> {
+    debug_assert!(matches!(width, 16 | 32 | 64));
     let mut lanes = [0u128; 4];
     for (i, slot) in lanes.iter_mut().enumerate().take(width as usize / 16) {
         let ea = base.wrapping_add(i as u64 * 16);
@@ -9680,6 +9684,7 @@ fn vstore<const ROUTED: bool, const ORDER: u8, M: InterpreterMemory>(
     v: u128,
     size: u8,
 ) -> Result<(), VecFault> {
+    debug_assert!(matches!(size, 4 | 8 | 16));
     let _ordering = ordering::Barrier::<ORDER>::new(Some(ordering::Direction::Write), false);
     let mem = mem.unordered();
     if ROUTED && size == 16 {
@@ -9809,6 +9814,7 @@ fn vstore_parts<M: StrMem>(
     v: u128,
     size: u8,
 ) -> Result<(), VecFault> {
+    debug_assert!(matches!(size, 4 | 8 | 16));
     match size {
         16 => {
             let mem = &Preflighted(mem);

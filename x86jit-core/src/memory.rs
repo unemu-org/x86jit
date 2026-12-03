@@ -3534,6 +3534,7 @@ impl Memory {
     }
 
     /// Check a WRITE of `size` bytes at `addr` without consuming an MMIO answer.
+    /// Accepts 1–8 bytes or a 16-byte vector; other widths return `MemTrap::Unmapped`.
     /// In default mode this only checks region metadata. Recovery mode probes
     /// actual access; only a denied read takes the cold VM-permission fallback.
     /// Callers must skip host probes for a single-page destination and keep
@@ -3718,6 +3719,7 @@ impl Memory {
         miss: MemTrap,
         routed: bool,
     ) -> Result<u64, MemTrap> {
+        debug_assert!((1..=8).contains(&size));
         if self.adjacent_span(addr, usize::from(size)).is_none() {
             return Err(miss);
         }
@@ -3762,6 +3764,7 @@ impl Memory {
         observer: &impl InterpreterMemory,
         miss: MemTrap,
     ) -> Result<(), MemTrap> {
+        debug_assert!((1..=8).contains(&size));
         let mut note = |at, len| self.note_write_observed(at, len, observer);
         self.write_across(addr, val, size, miss, (ROUTED, PREFLIGHTED), &mut note)
     }
@@ -3785,6 +3788,7 @@ impl Memory {
         (routed, preflighted): (bool, bool),
         note: &mut dyn FnMut(u64, usize),
     ) -> Result<(), MemTrap> {
+        debug_assert!((1..=8).contains(&size));
         let Some(rom) = self.adjacent_span(addr, usize::from(size)) else {
             return Err(miss);
         };
@@ -3993,6 +3997,7 @@ impl Memory {
     }
 
     fn atomic_region_at(&self, addr: u64, size: u8) -> Result<&Region, MemTrap> {
+        debug_assert!(matches!(size, 1 | 2 | 4 | 8));
         let region = self.region_at(addr, size).map_err(|fault| {
             // §5.2: an operand partly in a device takes the device path: the
             // embedder's emulation on Long64 and Compat32, its pieces on
@@ -4194,9 +4199,13 @@ impl Memory {
     }
 
     /// Scalar read used by the interpreter and trap-out path (§8.1). Little-endian.
+    /// Accepts 1–8 bytes; other widths return `MemTrap::Unmapped`.
     /// MUST bounds-check (§8.2.3) — an out-of-range addr is a MemTrap, never a panic/UB.
     /// A `Trap` region yields `MemTrap::Mmio` (routed out as `Exit::MmioRead`).
     pub fn read(&self, addr: u64, size: u8) -> Result<u64, MemTrap> {
+        if !(1..=8).contains(&size) {
+            return Err(MemTrap::Unmapped);
+        }
         if self.recover_host_faults {
             self.read_spanning::<true>(addr, size)
         } else {
@@ -4212,6 +4221,7 @@ impl Memory {
         addr: u64,
         size: u8,
     ) -> Result<u64, MemTrap> {
+        debug_assert!((1..=8).contains(&size));
         match self.read_mode::<ROUTED>(addr, size) {
             Err(miss @ MemTrap::Unmapped) if size > 1 => self.read_across(addr, size, miss, ROUTED),
             result => result,
@@ -4225,6 +4235,7 @@ impl Memory {
         addr: u64,
         size: u8,
     ) -> Result<u64, MemTrap> {
+        debug_assert!((1..=8).contains(&size));
         let region = self.region_at(addr, size)?;
         if matches!(region.kind, RegionKind::Trap) {
             return Err(MemTrap::Mmio);
@@ -4333,7 +4344,11 @@ impl Memory {
 
     /// `&self`, not `&mut self` (§8 pitfall) — guest RAM is interior-mutable and shared.
     /// Little-endian. Bounds-checked; a `Trap` region yields `MemTrap::Mmio`.
+    /// Accepts 1–8 bytes; other widths return `MemTrap::Unmapped`.
     pub fn write(&self, addr: u64, val: u64, size: u8) -> Result<(), MemTrap> {
+        if !(1..=8).contains(&size) {
+            return Err(MemTrap::Unmapped);
+        }
         if self.recover_host_faults {
             self.write_mode::<true>(addr, val, size)
         } else {
@@ -4343,13 +4358,14 @@ impl Memory {
 
     /// [`Self::write_mode_observed`] whose containment miss stores a span over
     /// adjacent RAM/ROM regions, observed by `self`.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn write_mode<const ROUTED: bool>(
         &self,
         addr: u64,
         val: u64,
         size: u8,
     ) -> Result<(), MemTrap> {
+        debug_assert!((1..=8).contains(&size));
         self.write_spanning_observed::<ROUTED, false>(addr, val, size, self)
     }
 
@@ -4364,6 +4380,7 @@ impl Memory {
         size: u8,
         observer: &impl InterpreterMemory,
     ) -> Result<(), MemTrap> {
+        debug_assert!((1..=8).contains(&size));
         match self.write_mode_observed::<ROUTED, PREFLIGHTED>(addr, val, size, observer) {
             Err(miss @ MemTrap::Unmapped) if size > 1 => {
                 self.write_across_observed::<ROUTED, PREFLIGHTED>(addr, val, size, observer, miss)
@@ -4381,6 +4398,7 @@ impl Memory {
         size: u8,
         observer: &impl InterpreterMemory,
     ) -> Result<(), MemTrap> {
+        debug_assert!((1..=8).contains(&size));
         let region = self.region_at(addr, size)?;
         if matches!(region.kind, RegionKind::Trap) {
             return Err(MemTrap::Mmio);
@@ -4420,6 +4438,7 @@ impl Memory {
         Ok(())
     }
 
+    /// Accepts 1, 2, 4 or 8 bytes; other widths return `MemTrap::Unmapped`.
     /// Atomic read-modify-write on a mapped RAM location (§8.2.3, §11). Returns the
     /// prior value (size-masked). Uses Rust SeqCst host atomics. Full x86 locked-op
     /// ordering (SDM Vol 3A §11.2.3.9) is not guaranteed for aarch64 LL/SC paths
@@ -4427,6 +4446,9 @@ impl Memory {
     /// host atomic. A misaligned one is atomic when it lies inside one aligned
     /// 16-byte granule, and is not when it crosses one (`Memory::locked_unaligned`).
     pub fn atomic_rmw(&self, addr: u64, src: u64, size: u8, op: RmwOp) -> Result<u64, MemTrap> {
+        if !matches!(size, 1 | 2 | 4 | 8) {
+            return Err(MemTrap::Unmapped);
+        }
         if self.recover_host_faults {
             self.atomic_rmw_mode::<true>(addr, src, size, op)
         } else {
@@ -4442,6 +4464,7 @@ impl Memory {
         size: u8,
         op: RmwOp,
     ) -> Result<u64, MemTrap> {
+        debug_assert!(matches!(size, 1 | 2 | 4 | 8));
         self.atomic_rmw_mode_observed::<ROUTED>(addr, src, size, op, self)
     }
 
@@ -4454,6 +4477,7 @@ impl Memory {
         op: RmwOp,
         observer: &impl InterpreterMemory,
     ) -> Result<u64, MemTrap> {
+        debug_assert!(matches!(size, 1 | 2 | 4 | 8));
         let region = self.atomic_region_at(addr, size)?;
         // SAFETY: bounds-checked into a mapped RAM region; `ptr` is inside the
         // backing buffer. Interior-mutable shared access is the intended model (§8).
@@ -4551,7 +4575,11 @@ impl Memory {
 
     /// Atomic compare-exchange (`cmpxchg`, §8.2.3). If `[addr] == expected`, store
     /// `src`; return the prior value either way (size-masked).
+    /// Accepts 1, 2, 4 or 8 bytes; other widths return `MemTrap::Unmapped`.
     pub fn atomic_cas(&self, addr: u64, expected: u64, src: u64, size: u8) -> Result<u64, MemTrap> {
+        if !matches!(size, 1 | 2 | 4 | 8) {
+            return Err(MemTrap::Unmapped);
+        }
         if self.recover_host_faults {
             self.atomic_cas_mode::<true>(addr, expected, src, size)
         } else {
@@ -4567,6 +4595,7 @@ impl Memory {
         src: u64,
         size: u8,
     ) -> Result<u64, MemTrap> {
+        debug_assert!(matches!(size, 1 | 2 | 4 | 8));
         self.atomic_cas_mode_observed::<ROUTED>(addr, expected, src, size, self)
     }
 
@@ -4579,6 +4608,7 @@ impl Memory {
         size: u8,
         observer: &impl InterpreterMemory,
     ) -> Result<u64, MemTrap> {
+        debug_assert!(matches!(size, 1 | 2 | 4 | 8));
         let region = self.atomic_region_at(addr, size)?;
         // SAFETY: as in `atomic_rmw`.
         let ptr = unsafe { ((*self.backing.get()).as_ptr() as *mut u8).add(self.host_off(addr)) };
@@ -4648,6 +4678,7 @@ impl Memory {
         size: u8,
         update: LockedUpdate,
     ) -> Result<u64, usize> {
+        debug_assert!(matches!(size, 1 | 2 | 4 | 8));
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
         let mask = mask_bits(size);
         let host = ptr as usize;
@@ -4840,6 +4871,7 @@ unsafe fn atomic_cas128_raw(_: *mut u8, _: u128, _: u128) -> u128 {
 /// # Safety
 /// `ptr` must point to `size` valid, mapped bytes inside the backing buffer.
 unsafe fn atomic_rmw_raw(mem: &Memory, ptr: *mut u8, src: u64, size: u8, op: RmwOp) -> u64 {
+    debug_assert!(matches!(size, 1 | 2 | 4 | 8));
     use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::SeqCst};
 
     macro_rules! rmw {
@@ -4885,6 +4917,7 @@ unsafe fn atomic_rmw_raw(mem: &Memory, ptr: *mut u8, src: u64, size: u8, op: Rmw
 /// # Safety
 /// As `atomic_rmw_raw`.
 unsafe fn atomic_cas_raw(mem: &Memory, ptr: *mut u8, expected: u64, src: u64, size: u8) -> u64 {
+    debug_assert!(matches!(size, 1 | 2 | 4 | 8));
     use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::SeqCst};
 
     macro_rules! cas {
@@ -4911,13 +4944,19 @@ unsafe fn atomic_cas_raw(mem: &Memory, ptr: *mut u8, expected: u64, src: u64, si
     }
 }
 
+/// # Safety
+/// `size` must be 1–8 and `ptr` must name that many readable bytes.
 pub(crate) unsafe fn plain_read(ptr: *const u8, size: u8) -> u64 {
+    debug_assert!((1..=8).contains(&size));
     let mut buf = [0u8; 8];
     unsafe { std::ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr(), size as usize) };
     u64::from_le_bytes(buf)
 }
 
+/// # Safety
+/// `size` must be 1–8 and `ptr` must name that many writable bytes.
 pub(crate) unsafe fn plain_write(ptr: *mut u8, val: u64, size: u8) {
+    debug_assert!((1..=8).contains(&size));
     let bytes = val.to_le_bytes();
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, size as usize) };
 }
@@ -4938,6 +4977,7 @@ pub(crate) unsafe fn plain_write(ptr: *mut u8, val: u64, size: u8) {
 /// # Safety
 /// `ptr` must point to `size` valid, mapped bytes inside the backing buffer.
 pub(crate) unsafe fn atomic_load_le(ptr: *const u8, size: u8) -> u64 {
+    debug_assert!((1..=8).contains(&size));
     use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
     match size {
         1 => unsafe { (*(ptr as *const AtomicU8)).load(Relaxed) as u64 },
@@ -4962,6 +5002,7 @@ pub(crate) unsafe fn atomic_load_le(ptr: *const u8, size: u8) -> u64 {
 /// # Safety
 /// `ptr` must point to `size` valid, mapped bytes inside the backing buffer.
 pub(crate) unsafe fn atomic_store_le(ptr: *mut u8, val: u64, size: u8) {
+    debug_assert!((1..=8).contains(&size));
     use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
     match size {
         1 => unsafe { (*(ptr as *const AtomicU8)).store(val as u8, Relaxed) },
@@ -4992,6 +5033,7 @@ fn fresh_code_pages(guest_base: u64, top: u64) -> Box<[AtomicU64]> {
 }
 
 fn mask_bits(size: u8) -> u64 {
+    debug_assert!((1..=8).contains(&size));
     if size >= 8 {
         u64::MAX
     } else {
@@ -5000,6 +5042,7 @@ fn mask_bits(size: u8) -> u64 {
 }
 
 fn apply_rmw(old: u64, src: u64, op: RmwOp, size: u8) -> u64 {
+    debug_assert!((1..=8).contains(&size));
     let m = mask_bits(size);
     let r = match op {
         RmwOp::Add => old.wrapping_add(src),

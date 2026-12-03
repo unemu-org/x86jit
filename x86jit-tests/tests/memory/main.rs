@@ -29,3 +29,4 @@ mod store_no_read;
 mod string_mmio;
 mod trap_fetch;
 mod vector_mmio_resume;
+mod width_checks;

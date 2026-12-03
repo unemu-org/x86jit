@@ -244,6 +244,7 @@ unsafe fn copy_out_after_probe_fault(
     Ok(())
 }
 pub(crate) unsafe fn load(ptr: *const u8, size: u8) -> Result<u64, usize> {
+    debug_assert!((1..=8).contains(&size));
     if !matches!(size, 1 | 2 | 4 | 8) || (ptr as usize & 4095) + size as usize > 4096 {
         let mut data = [0; 8];
         // SAFETY: local buffer is live; byte fallback refines a crossing wide fault.
@@ -262,6 +263,7 @@ pub(crate) unsafe fn load(ptr: *const u8, size: u8) -> Result<u64, usize> {
     unsafe { invoke(routine, ptr.cast_mut(), 0, 0, 0).map(|v| v as u64) }
 }
 pub(crate) unsafe fn store(ptr: *mut u8, value: u64, size: u8) -> Result<(), WriteFault> {
+    debug_assert!((1..=8).contains(&size));
     // Every supported host protection granule is a multiple of 4096. The common
     // scalar path needs no page-size query; only a possible crossing does.
     if (ptr as usize & 4095) + size as usize > 4096 {
@@ -278,6 +280,7 @@ pub(crate) unsafe fn store_preflighted(
     value: u64,
     size: u8,
 ) -> Result<(), WriteFault> {
+    debug_assert!((1..=8).contains(&size));
     if !matches!(size, 1 | 2 | 4 | 8) || (ptr as usize & 4095) + size as usize > 4096 {
         let data = value.to_le_bytes();
         // SAFETY: caller validates the full span and has probed all touched pages.
@@ -302,6 +305,7 @@ pub(crate) unsafe fn store_preflighted(
 }
 /// A naturally aligned operand; `Memory::locked_unaligned` takes every other.
 pub(crate) unsafe fn cas(ptr: *mut u8, expected: u64, value: u64, size: u8) -> Result<u64, usize> {
+    debug_assert!(matches!(size, 1 | 2 | 4 | 8));
     let mask = u64::MAX >> (64 - size * 8);
     let expected = expected & mask;
     debug_assert!((ptr as usize).is_multiple_of(size as usize));
@@ -322,6 +326,7 @@ pub(crate) unsafe fn update_plain(
     size: u8,
     update: impl FnOnce(u64) -> Option<u64>,
 ) -> Result<u64, usize> {
+    debug_assert!(matches!(size, 1 | 2 | 4 | 8));
     // SAFETY: the caller validates the operand's `size` guest bytes.
     unsafe {
         invoke(
