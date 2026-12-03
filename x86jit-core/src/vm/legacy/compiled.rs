@@ -1222,36 +1222,18 @@ pub(super) fn machine_key(
     cpu: &CpuState,
     model: MachineModelId,
 ) -> crate::cache::MachineBlockKey {
-    crate::cache::MachineBlockKey {
-        physical_pc: physical,
-        decode_ip: ir.guest_start as u32,
-        model_semantics_id: model.0,
-        flags: key_flags(context, cpu),
-        mxcsr_mode: cpu.mxcsr & crate::jit_abi::fp::MODE_MASK,
-        guest_len: ir.guest_len,
-        icount: ir.icount,
-        code_segment: if context.segment_class == crate::SegmentClass::Flat32 {
-            (0, 0, 0)
-        } else {
-            let cs = &cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize];
-            (cs.base, cs.limit, cs.attributes)
-        },
-    }
+    CodeShape::new(context, cpu, model.0).unit_key(&code_place(ir, cpu, physical))
 }
 
-/// `MachineBlockKey::flags`: the context, A20 and CR0.AM.
+/// The place of `ir` at the bus address `bus` (`CodePlace`).
 #[inline(always)]
-fn key_flags(context: MachineContext, cpu: &CpuState) -> u32 {
-    let wide = |bits: u8| u32::from(bits == 32);
-    (context.regime as u32)
-        | wide(context.default_operand_bits) << 2
-        | wide(context.default_address_bits) << 3
-        | wide(context.stack_address_bits) << 4
-        | (context.segment_class as u32) << 5
-        | u32::from(context.cpl) << 9
-        | u32::from(context.paging_enabled) << 11
-        | u32::from(cpu.legacy.a20_enabled != 0) << 12
-        | u32::from(cpu.legacy.cr0 & (1 << 18) != 0) << 13
+fn code_place(ir: &IrBlock, cpu: &CpuState, bus: u64) -> CodePlace {
+    CodePlace {
+        decode_ip: ir.guest_start as u32,
+        linear: code_linear(cpu, ir.guest_start & 0xffff_ffff),
+        bus,
+        extent: (ir.guest_len, ir.icount),
+    }
 }
 
 impl Vcpu {
@@ -1425,7 +1407,7 @@ impl Vcpu {
         ChainEndBefore {
             ends: state.counters.chain_ends,
             far_chains: state.counters.far_chains,
-            flags: key_flags(context, &self.cpu),
+            flags: CodeShape::live(context, &self.cpu, self.legacy_model).unit_flags(),
             cs_base: self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize].base,
         }
     }
@@ -1461,7 +1443,7 @@ impl Vcpu {
             (before.flags, before.cs_base)
         } else {
             (
-                key_flags(context, &self.cpu),
+                CodeShape::live(context, &self.cpu, self.legacy_model).unit_flags(),
                 self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize].base,
             )
         };
@@ -1877,7 +1859,7 @@ impl Vcpu {
                     block_bus(&self.cpu, execution.paging.as_deref(), context, ir)
                         .unwrap_or(u64::MAX),
                     ir.guest_start as u32,
-                    key_flags(context, &self.cpu),
+                    CodeShape::live(context, &self.cpu, self.legacy_model).unit_flags(),
                 )
             });
         {
@@ -2125,15 +2107,15 @@ impl Vcpu {
             )?,
         };
         if let Some(fill) = fill {
+            let shape = CodeShape::new(context, &self.cpu, model.0);
             if fill.admits(
                 retired,
                 ir.guest_start,
-                key_flags(context, &self.cpu),
+                shape.unit_flags(),
                 &self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize],
             ) {
-                let linear = code_linear(&self.cpu, ir.guest_start & 0xffff_ffff);
-                let key = machine_key(ir, slot.bus, context, &self.cpu, model);
-                fill_slot(vm, fill, entry, &key, ir, linear);
+                let place = code_place(ir, &self.cpu, slot.bus);
+                fill_slot(vm, fill, entry, &shape.unit_key(&place), ir, place.linear);
             }
         }
         // Continuation slots pushed in an earlier epoch may name retired
@@ -2191,9 +2173,9 @@ impl Vcpu {
             census(counters, CHAIN_END_UNCHAINED);
         }
         let (mut cur, mut prefix, flags) = if chain {
-            let chain_flags = key_flags(context, &self.cpu);
-            let chain_edge = edge_key(
-                chain_flags,
+            let shape = CodeShape::new(context, &self.cpu, model.0);
+            let chain_flags = shape.unit_flags();
+            let chain_edge = shape.edge(
                 code_linear(&self.cpu, ir.guest_start & 0xffff_ffff),
                 slot.bus,
             );
@@ -2255,7 +2237,9 @@ impl Vcpu {
                 *next_fill = Some(Fill {
                     slot: ctx.link_slot,
                     target: self.cpu.rip,
-                    flags: flags.unwrap_or_else(|| key_flags(context, &self.cpu)),
+                    flags: flags.unwrap_or_else(|| {
+                        CodeShape::live(context, &self.cpu, self.legacy_model).unit_flags()
+                    }),
                     epoch,
                     retired: retired + prefix + n_last,
                     code_segment: self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize],
@@ -2519,7 +2503,7 @@ impl Vcpu {
             state.compiling.as_mut().unwrap().fill = Some(Fill {
                 slot: ctx.link_slot,
                 target: self.cpu.rip,
-                flags: key_flags(context, &self.cpu),
+                flags: CodeShape::live(context, &self.cpu, self.legacy_model).unit_flags(),
                 epoch,
                 retired: self.retired + 1,
                 code_segment: self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize],
@@ -2558,7 +2542,7 @@ impl Vcpu {
             state.compiling.as_mut().unwrap().fill = Some(Fill {
                 slot: result.link_slot,
                 target: self.cpu.rip,
-                flags: key_flags(context, &self.cpu),
+                flags: CodeShape::live(context, &self.cpu, self.legacy_model).unit_flags(),
                 epoch: result.epoch,
                 retired: self.retired + result.prefix_retired + n,
                 code_segment: self.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize],
@@ -2724,7 +2708,7 @@ impl Vcpu {
         chain: bool,
         hook: Option<&crate::vm::device::InBlock>,
     ) -> (Compiled, Option<Chain>) {
-        let flags = key_flags(context, &self.cpu);
+        let flags = CodeShape::live(context, &self.cpu, self.legacy_model).unit_flags();
         let model = self.legacy_model.unwrap_or(LegacyCpuModel {
             generation: CpuGeneration::I286,
             model_semantics_id: 0,
@@ -2759,7 +2743,11 @@ impl Vcpu {
                     1 => Some(CHAIN_END_EMPTY_SLOT),
                     2 => Some(CHAIN_END_UNCHAINED),
                     _ if exit_word.load(Ordering::Relaxed) != 0 => Some(CHAIN_END_WORD),
-                    _ if key_flags(context, &self.cpu) != flags => Some(CHAIN_END_FLAGS),
+                    _ if CodeShape::live(context, &self.cpu, self.legacy_model).unit_flags()
+                        != flags =>
+                    {
+                        Some(CHAIN_END_FLAGS)
+                    }
                     _ => None,
                 }
             };

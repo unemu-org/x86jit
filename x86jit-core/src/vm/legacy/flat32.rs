@@ -44,17 +44,12 @@ impl Execution {
             1,
             crate::AccessKind::Execute,
         )? as u32;
-        let key = LegacyBlockKey {
-            owner_id: self.owner_id,
-            context_id: self.context_id,
-            model_semantics_id: model.model_semantics_id,
-            decode_bits: context.default_operand_bits,
-            stack_bits: context.stack_address_bits,
-            regime: context.regime,
-            decode_ip: cpu.rip as u32,
+        let key = CodeShape::new(context, cpu, model.model_semantics_id).private_key(
+            self.owner_id,
+            self.context_id,
+            cpu.rip as u32,
             linear_fetch,
-            mxcsr_mode: cpu.mxcsr & crate::jit_abi::fp::MODE_MASK,
-        };
+        );
         if let Some(retry) = &self.instruction_retry {
             if retry.stamp == LegacyContextStamp::new(cpu, model)
                 && retry.ip == cpu.rip

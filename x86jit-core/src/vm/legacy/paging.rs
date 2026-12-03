@@ -973,20 +973,11 @@ impl State {
         linear_fetch: u32,
         bus: u64,
     ) -> Key {
+        let shape = CodeShape::new(context, cpu, model.model_semantics_id);
         Key {
-            segment_class: context.segment_class,
+            segment_class: shape.class,
             ordinary,
-            decode: LegacyBlockKey {
-                owner_id,
-                context_id: self.context_id,
-                model_semantics_id: model.model_semantics_id,
-                decode_bits: context.default_operand_bits,
-                stack_bits: context.stack_address_bits,
-                regime: context.regime,
-                decode_ip: cpu.rip as u32,
-                linear_fetch,
-                mxcsr_mode: cpu.mxcsr & crate::jit_abi::fp::MODE_MASK,
-            },
+            decode: shape.private_key(owner_id, self.context_id, cpu.rip as u32, linear_fetch),
             bus,
             cr0: cpu.legacy.cr0 & super::PAGED_IDENTITY_CR0,
         }

@@ -126,6 +126,11 @@ REVIEWED_ENTRY_POINTS = {
     # witnesses select catalogue models and build task-switch fixtures.
     "x86jit-core/src/vm/legacy/tests.rs": {"interp::legacy::tasks", "model::CpuModel"},
     "x86jit-core/src/vm/legacy/virtual8086_key_tests.rs": {"model::CpuModel"},
+    # The Machine code shape (xj-zw2.9): CR0.AM of the state a Machine block
+    # is lifted for, built only from a derived MachineContext. Its tests
+    # lift Machine blocks under catalogue models.
+    "x86jit-core/src/vm/legacy/shape.rs": {"lift::legacy::alignment_mask"},
+    "x86jit-core/src/vm/legacy/shape_tests.rs": {"model::CpuModel"},
     # The cfg(test) paged-link lifetime witness creates a Machine vCPU.
     # Far-op classification requires a segmented Machine legacy_context.
     "x86jit-core/src/vm/legacy/links.rs": {

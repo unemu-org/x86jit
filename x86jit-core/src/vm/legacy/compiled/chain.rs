@@ -97,15 +97,7 @@ pub(super) fn census(counters: &mut MachineJitCounters, reason: usize) {
     let _ = (counters, reason);
 }
 
-/// A chain edge's key (`MachineTarget::edge`): the key flags, and with
-/// paging on (flags bit 11) the block's linear page and bus frame
-/// (decision-32 §4), packed above them.
-#[inline(always)]
-pub(super) fn edge_key(flags: u32, linear: u64, bus: u64) -> u64 {
-    let paged = u64::from((flags >> 11) & 1);
-    let page = (((linear >> 12) & 0xf_ffff) << 14) | (((bus >> 12) & 0xf_ffff) << 34);
-    u64::from(flags) | (paged * page)
-}
+pub(super) use crate::vm::legacy::shape::edge_key;
 
 /// Decision-32, proposed amendment of 2026-12-01: only the unequal-edge
 /// arm probes the vCPU's reconciled fetch TLB. Compiled helpers never refill

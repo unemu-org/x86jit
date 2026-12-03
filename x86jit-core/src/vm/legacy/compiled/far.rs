@@ -76,7 +76,7 @@ fn far_chain_target(
         return false;
     };
     if target.ir().guest_start != cpu.rip
-        || target.flags != key_flags(context, cpu)
+        || target.flags != CodeShape::live(context, cpu, Some(model)).unit_flags()
         || target.code_segment != (cs.base, cs.limit, cs.attributes)
         || target.mxcsr_mode != cpu.mxcsr & crate::jit_abi::fp::MODE_MASK
         || target.edge & STRING_EDGE != 0
@@ -130,7 +130,7 @@ pub(super) struct Turn<'a, 'g, 'c> {
 pub(super) fn finish<'g>(turn: Turn<'_, 'g, '_>) -> (u64, Option<&'g MachineTarget>, u64) {
     // The helper preserves the CPU inputs of the source flags. Reconstruct
     // them here so ordinary turns need no optional flag tag.
-    let far_flags = key_flags(turn.context, turn.cpu);
+    let far_flags = CodeShape::live(turn.context, turn.cpu, turn.model).unit_flags();
     let model = turn.model.unwrap();
     let (code, cur, prefix) = run_far_chain(
         turn.cpu,
@@ -162,8 +162,9 @@ pub(super) fn finish<'g>(turn: Turn<'_, 'g, '_>) -> (u64, Option<&'g MachineTarg
         *turn.next_fill = Some(Fill {
             slot: turn.ctx.link_slot,
             target: turn.cpu.rip,
-            flags: crate::derive_legacy_context(model, turn.cpu)
-                .map_or(0, |c| key_flags(c, turn.cpu)),
+            flags: crate::derive_legacy_context(model, turn.cpu).map_or(0, |c| {
+                CodeShape::live(c, turn.cpu, Some(model)).unit_flags()
+            }),
             epoch: turn.epoch,
             retired: turn.retired + prefix + n_last,
             code_segment: turn.cpu.legacy.segments[crate::legacy::SegmentId::Cs as usize],

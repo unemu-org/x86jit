@@ -33,6 +33,8 @@ mod proof_census;
 mod proof_map;
 #[cfg(feature = "test-hooks")]
 mod reference;
+mod shape;
+use shape::{CodePlace, CodeShape};
 
 /// Whether this thread runs a reference run (`Vm::set_reference_mode_for_test`):
 /// the proof maps and the paged selection serial are not trusted.
@@ -1042,7 +1044,7 @@ impl ProofImages<'_> {
             )
             .0;
             vm.cache.shared_machine_proof(
-                BlockKey::machine_direct(physical, cpu.mxcsr, cpu.legacy.a20_enabled != 0),
+                CodeShape::live(context, cpu, vm.legacy_model).direct_key(physical),
                 ir,
                 generation,
             )
@@ -1073,7 +1075,7 @@ impl ProofImages<'_> {
             1,
         )
         .0;
-        let key = BlockKey::machine_direct(physical, cpu.mxcsr, cpu.legacy.a20_enabled != 0);
+        let key = CodeShape::live(context, cpu, vm.legacy_model).direct_key(physical);
         // A Direct claim requires the registered shared proof. Private links
         // name a proof-map version, so a valid link's map still owns its image.
         // An invalidated or evicted source must relift before it can request.
@@ -2237,17 +2239,12 @@ impl Execution {
             1,
             crate::AccessKind::Execute,
         )? as u32;
-        let key = LegacyBlockKey {
-            owner_id: self.owner_id,
-            context_id: self.context_id,
-            model_semantics_id: model.model_semantics_id,
-            decode_bits: context.default_operand_bits,
-            stack_bits: context.stack_address_bits,
-            regime: context.regime,
-            decode_ip: cpu.rip as u32,
+        let key = CodeShape::new(context, cpu, model.model_semantics_id).private_key(
+            self.owner_id,
+            self.context_id,
+            cpu.rip as u32,
             linear_fetch,
-            mxcsr_mode: cpu.mxcsr & crate::jit_abi::fp::MODE_MASK,
-        };
+        );
         // Decision-16 §3: finish the already decoded instruction on a device
         // retry. A partial CALL frame can overwrite the CALL's own bytes;
         // its IR must survive eviction and reuse of the translation's context ID.
@@ -2715,7 +2712,7 @@ fn resolve_direct(
 ) -> Result<(Arc<IrBlock>, BlockWalk), Exit> {
     let cpu = &vcpu.cpu;
     let proofs = &mut vcpu.legacy_execution.as_mut().unwrap().direct_proofs;
-    let key = BlockKey::machine_direct(physical, cpu.mxcsr, cpu.legacy.a20_enabled != 0);
+    let key = CodeShape::live(context, cpu, vcpu.legacy_model).direct_key(physical);
     if let Some(CachedBlock::Interpreted(ir)) = vm.cache.get_for_dispatch(key, vm.time_enabled) {
         if ir.guest_start == cpu.rip {
             if let Some(walk) = proofs.get(&ir, cpu.rip) {
@@ -7300,6 +7297,9 @@ mod tests;
 
 #[cfg(test)]
 mod virtual8086_key_tests;
+
+#[cfg(test)]
+mod shape_tests;
 
 #[cfg(test)]
 #[path = "legacy/exit_census.rs"]
