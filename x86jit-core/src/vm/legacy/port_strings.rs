@@ -10,6 +10,7 @@ use crate::ir::StrOp;
 use crate::vm::device::{DeviceDeadline, StringSite};
 
 const RCX: usize = 1;
+const RDX: usize = 2;
 const RSI: usize = 6;
 const RDI: usize = 7;
 
@@ -156,6 +157,9 @@ impl Vcpu {
             let physical_mask = crate::legacy::physical_mask(site.context.generation);
             crate::legacy::physical_span(cpu, physical_mask, low, 1).0
         };
+        if write && self.io_map_reached(vm, site, bus, len) {
+            return None;
+        }
         let source = &mut buf[..len as usize];
         if !vm.mem.plain_ram(bus, len)
             || (site.out && vm.mem.read_ram_checked(bus, source).is_err())
@@ -175,6 +179,53 @@ impl Vcpu {
         })
     }
 
+    /// Whether stores to `bus..bus + len` could change the I/O bitmap test
+    /// of the next element through another linear address than the TSS's
+    /// (a paging or A20 alias): the bytes `privilege::check` reads, TSS+66h
+    /// and the two bitmap bytes of the port (SDM Vol 1 §20.5.2 pp. 20-4–5;
+    /// 80386 PRM §17.2.2.5 p. 17-15). A byte whose bus address is unknown
+    /// (a TLB miss) counts as reached. No test reads them at CPL <= IOPL
+    /// outside V86 (SDM Vol 3B §23.2.8.1 p. 23-11).
+    fn io_map_reached(&self, vm: &Vm, site: &StringSite, bus: u64, len: u64) -> bool {
+        let cpu = &self.cpu;
+        let iopl = ((cpu.rflags_system >> 12) & 3) as u8;
+        if site.context.regime != MachineRegime::Virtual8086 && cpu.legacy.cpl <= iopl {
+            return false;
+        }
+        let paging = self
+            .legacy_execution
+            .as_ref()
+            .and_then(|e| e.paging.as_ref());
+        let to_bus = |linear: u32| {
+            if !site.context.paging_enabled {
+                let mask = crate::legacy::physical_mask(site.context.generation);
+                return Some(crate::legacy::physical_span(cpu, mask, linear.into(), 1).0);
+            }
+            let tlb = paging?.tlb.borrow();
+            let physical =
+                crate::interp::legacy::paging::compiled_system_translation(cpu, &tlb, linear, 1)?;
+            Some(crate::legacy::physical_span(cpu, u32::MAX, physical.into(), 1).0)
+        };
+        // The two bytes at `linear`, or None where one is reached or unknown.
+        let read = |linear: u32| {
+            let mut word = [0u8; 2];
+            for (i, byte) in word.iter_mut().enumerate() {
+                let at = to_bus(linear.wrapping_add(i as u32))?;
+                let mut one = [0u8];
+                (!(bus..bus + len).contains(&at) && vm.mem.read_ram_checked(at, &mut one).is_ok())
+                    .then_some(())?;
+                *byte = one[0];
+            }
+            Some(u16::from_le_bytes(word))
+        };
+        let tss = cpu.legacy.tr.cache.base;
+        let Some(map) = read(tss.wrapping_add(0x66)) else {
+            return true;
+        };
+        let port = cpu.gpr[RDX] as u16;
+        read(tss.wrapping_add(u32::from(map) + u32::from(port >> 3))).is_none()
+    }
+
     /// Complete elements `0..k-1` of a Handled chunk and leave element
     /// `k - 1`'s handoff as the per-element path issues it; its INS value
     /// is settled as an answered element's. None when a store fails, which
@@ -192,9 +243,9 @@ impl Vcpu {
         let k = u64::from(k);
         let left = chunk.count - k;
         let index = |i: u64| chunk.offset.wrapping_add(i.wrapping_mul(chunk.delta)) & chunk.mask;
-        self.retired += u64::from(left == 0);
-        self.executed += u64::from(left == 0);
         if site.out {
+            self.retired += u64::from(left == 0);
+            self.executed += u64::from(left == 0);
             self.cpu.write_gpr(RSI, index(k), width);
             self.cpu.write_gpr(RCX, left, width);
             self.cpu.rip = if left == 0 { site.next } else { site.ip };
@@ -213,6 +264,8 @@ impl Vcpu {
         if !stored.is_empty() {
             vm.mem.write_ram_checked(at, stored).ok()?;
         }
+        self.retired += u64::from(left == 0);
+        self.executed += u64::from(left == 0);
         let p = self.cpu.port_string_in.as_mut().unwrap();
         (p.offset, p.next_index, p.next_count) = (index(k - 1), index(k), left);
         p.next_ip = if left == 0 { p.instruction_end } else { p.rip };

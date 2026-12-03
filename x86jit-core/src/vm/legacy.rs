@@ -4953,10 +4953,12 @@ impl Vcpu {
                         let StepStop::Exit(exit) = run.stop else {
                             unreachable!()
                         };
-                        match devices.access(self, vm, steps, &exit) {
+                        let served = devices.access(self, vm, steps, &exit);
+                        // A served chunk ran its later elements too, also
+                        // when settling its last one failed.
+                        steps += std::mem::take(&mut devices.chunk_steps);
+                        match served {
                             Some(Ok(())) => {
-                                // A served chunk ran its later elements too.
-                                steps += std::mem::take(&mut devices.chunk_steps);
                                 // The run goes on after a handoff that may
                                 // have left a walk which had reloaded a data
                                 // segment and so reported no context change

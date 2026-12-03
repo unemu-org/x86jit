@@ -3700,7 +3700,7 @@ fn public_paged_cache_operations_preserve_flags() {
     any(target_arch = "aarch64", target_arch = "x86_64")
 ))]
 #[path = "../../../x86jit-cranelift/src/unwind_test_signal.rs"]
-mod paged_signal;
+pub(crate) mod paged_signal;
 
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),

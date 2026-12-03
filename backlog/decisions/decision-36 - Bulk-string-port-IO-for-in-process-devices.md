@@ -106,7 +106,8 @@ These hold whichever API shape is chosen.
    NMI, host stop, A20, paging invalidation, RAM writes, deadline) commit at the boundary
    after element `k - 1`. A device that would raise INTR earlier must return a smaller `k`
    (it knows where its sector ends). A deadline set during the call earlier than
-   `steps + k` is refused with `DeviceError`. A host stop request waits at most one chunk
+   `steps + k` is a handler failure that poisons the VM, like a bad count (amended
+   2026-12-03, below). A host stop request waits at most one chunk
    (at most 4096 elements).
 8. **One permission test per chunk.** The IOPL/bitmap test ran for element 0. Inside the
    chunk the stores go only to non-code, non-watched RAM pages and the device cannot change
@@ -264,3 +265,19 @@ device that needs element-exact interrupts inside a sector.
   under the line budget? Recommended: yes.
 - **Q3. Code-tagged and watched pages:** keep them out of chunks in the first landing (one
   element at a time there)? Recommended: yes; revisit if a loader's measured cell shows them.
+
+## Amendment 2026-12-03: a deadline inside a served chunk (rule 7)
+
+Accepted by the maintainer 2026-12-03 (bead xj-eio.14). Rule 7 said a deadline set during
+the call earlier than `steps + k` is refused with `DeviceError`. That fault is recoverable
+through `complete_device_fault`, but the device has already taken `k` elements, so a retry
+loses or duplicates them, and rules 4 and 11 (with decision-28) say a fault carries no
+device effects. Such a deadline is therefore a handler failure that poisons the VM, the
+same as a bad count. A device sets its deadline at or after the chunk's end, which it
+knows (it knows where its sector ends).
+
+`StringRequest` also carries `last`, the position of element `elements - 1`: element `i`
+is at `position.steps + i` with `position`'s retired count, except the last element, which
+has `last` (one more retired instruction when it ends the instruction). Settling a chunk
+uses element `k - 1`'s position, so an interrupt raised after a sector's last element sees
+the position single-element service gives it.

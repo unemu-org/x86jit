@@ -1,7 +1,8 @@
 //! Decision-36 (xj-eio.1): bulk string port I/O. A device that serves REP
 //! INS and OUTS in chunks (`DeviceIo::string_transfer`) leaves the guest
 //! exactly as the same device served one element at a time: registers,
-//! memory, the device's element log with each element's step, the steps,
+//! memory, the device's element log with each element's position and unit
+//! start (`StringRequest` gives them per element), the steps,
 //! retired instructions and stop of every run call. Three machines run each
 //! program in lockstep: the chunking device in the subject mode, the same
 //! device without `string_transfer` in that mode, and the reference mode
@@ -11,7 +12,8 @@
 //! address sizes (the 64 KiB index wrap), counts 0, 1 and many, chunks that
 //! end at a page, an MMIO page, ROM, a code page, a watched page, unmapped
 //! memory, a not-present and a supervisor page (#PF), a segment limit (#GP),
-//! the TSS and a device interrupt at a sector end; and budgets from one step.
+//! the TSS, the TSS I/O bitmap through a paging or A20 alias, and a device
+//! interrupt at a sector end; and budgets from one step.
 //! Sources: SDM Vol 2A §3.3 INS (pp. 3-464–465), Vol 2B §4.3 OUTS and REP
 //! (p. 4-564): elements move the index by their size, down with DF=1, and
 //! a REP stops between iterations with the index and count naming the next.
@@ -19,8 +21,9 @@ use super::machine_j1_lockstep::{
     answer, machine, same, same_memory, Setup, Subject, SIZE, SPANS, SUPERVISOR_READ_ONLY,
 };
 use x86jit_core::{
-    DeviceContext, DeviceDirection, DeviceIo, DeviceRange, DeviceRequest, DeviceResult, DeviceStop,
-    Exit, MachineJitMode, StepOptions, StepStop, StringRequest, StringResult, Vcpu, Vm,
+    DeviceContext, DeviceDeadline, DeviceDirection, DeviceIo, DevicePosition, DeviceRange,
+    DeviceRequest, DeviceResult, DeviceStop, Exit, MachineJitMode, StepOptions, StepStop,
+    StringRequest, StringResult, Vcpu, Vm,
 };
 use x86jit_cranelift::JitBackend;
 
@@ -34,10 +37,16 @@ enum Answer {
     Fallback,
     Fault,
     BadCount,
+    /// Handled with a deadline set inside the chunk.
+    EarlyDeadline,
 }
 
+/// Where an element ran: its position and its unit's start.
+type At = (DevicePosition, DevicePosition);
+
 /// A data port: reads give a seeded sequence, writes are logged. Every
-/// element is logged with its port, direction, size, value and step.
+/// element is logged with its direction, size, value, position and unit
+/// start.
 struct Disk {
     bulk: bool,
     irq: bool,
@@ -45,7 +54,12 @@ struct Disk {
     seed: u32,
     done: u64,
     calls: u64,
-    log: Vec<(bool, u8, u64, u64)>,
+    /// Elements per sector.
+    sector: u64,
+    /// At the first sector's end, a RAM write staged to this guest address,
+    /// whose host page is then made read-only, so that it fails to commit.
+    failing_write: Option<(u64, *mut libc::c_void)>,
+    log: Vec<(bool, u8, u64, At)>,
 }
 
 impl Disk {
@@ -57,20 +71,41 @@ impl Disk {
             seed: 0x1234_5678,
             done: 0,
             calls: 0,
+            sector: SECTOR,
+            failing_write: None,
             log: Vec::new(),
         }
     }
-    fn element(&mut self, out: bool, size: u8, value: u64, steps: u64) -> u64 {
+    fn element(&mut self, out: bool, size: u8, value: u64, at: At) -> u64 {
         let value = if out {
             value
         } else {
             self.seed = self.seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
             u64::from(self.seed) & (u64::MAX >> (64 - 8 * u32::from(size)))
         };
-        self.log.push((out, size, value, steps));
+        self.log.push((out, size, value, at));
         self.done += 1;
         value
     }
+    /// The effects of a sector's end.
+    fn sector_end(&mut self, context: &mut DeviceContext<'_>) {
+        if !self.done.is_multiple_of(self.sector) {
+            return;
+        }
+        if self.irq {
+            context.set_intr(true);
+        }
+        if let Some((guest, host)) = self.failing_write.take() {
+            context.write_ram(guest, &[1]).unwrap();
+            // SAFETY: one host page of the VM's backing, which outlives the run.
+            assert_eq!(unsafe { libc::mprotect(host, page(), libc::PROT_READ) }, 0);
+        }
+    }
+}
+
+fn page() -> usize {
+    // SAFETY: sysconf has no pointer argument.
+    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
 }
 
 impl DeviceIo for Disk {
@@ -82,10 +117,8 @@ impl DeviceIo for Disk {
             _ => {}
         }
         let out = r.direction == DeviceDirection::Write;
-        let value = self.element(out, r.size, r.value, r.position.steps);
-        if self.irq && self.done.is_multiple_of(SECTOR) {
-            context.set_intr(true);
-        }
+        let value = self.element(out, r.size, r.value, (r.position, r.unit_start));
+        self.sector_end(context);
         DeviceResult::Handled(value)
     }
     fn string_transfer(
@@ -102,26 +135,31 @@ impl DeviceIo for Disk {
             Answer::Fallback => return StringResult::Fallback,
             Answer::Fault => return StringResult::DeviceFault(x86jit_core::DeviceError::new(9)),
             Answer::BadCount => return StringResult::Handled(r.elements + 1),
+            Answer::EarlyDeadline => {
+                let inside = DeviceDeadline::Steps(r.position.steps + 1);
+                context.set_deadline(inside).unwrap();
+                return StringResult::Handled(r.elements);
+            }
             Answer::Serve => {}
         }
         // The chunk ends at the sector's end, where the interrupt is raised.
-        let k = u64::from(r.elements).min(SECTOR - self.done % SECTOR);
+        let k = u64::from(r.elements).min(self.sector - self.done % self.sector);
         let size = usize::from(r.size);
         let out = r.direction == DeviceDirection::Write;
         for (i, bytes) in buf.chunks_exact_mut(size).take(k as usize).enumerate() {
             let mut le = [0u8; 8];
             le[..size].copy_from_slice(bytes);
-            let value = self.element(
-                out,
-                r.size,
-                u64::from_le_bytes(le),
-                r.position.steps + i as u64,
-            );
+            // Element i's position, by the rule `StringRequest` documents.
+            let (mut position, mut unit) = (r.position, r.unit_start);
+            position.steps += i as u64;
+            if i as u32 + 1 == r.elements {
+                position = r.last;
+            }
+            unit.steps += i as u64;
+            let value = self.element(out, r.size, u64::from_le_bytes(le), (position, unit));
             bytes.copy_from_slice(&value.to_le_bytes()[..size]);
         }
-        if self.irq && self.done.is_multiple_of(SECTOR) {
-            context.set_intr(true);
-        }
+        self.sector_end(context);
         StringResult::Handled(k as u32)
     }
 }
@@ -138,6 +176,9 @@ struct Case {
     iopl3: bool,
     /// The TSS inside the destination.
     tss: bool,
+    /// A 386 TSS at this linear address whose I/O map, at 68h, permits
+    /// every port.
+    io_map: Option<u32>,
     /// ES limited to end inside the destination.
     es_limit: Option<u32>,
     irq: bool,
@@ -191,6 +232,13 @@ fn build(c: &Case, subject: Subject, reference: bool) -> (Vm, Vcpu) {
     if c.tss {
         cpu.cpu.legacy.tr.cache.base = c.dst + 0x300;
         cpu.cpu.legacy.tr.cache.limit = 0x67;
+    }
+    if let Some(base) = c.io_map {
+        // An available 386 TSS (SDM Vol 3A §10.2.2) with a full bitmap.
+        let tr = &mut cpu.cpu.legacy.tr.cache;
+        (tr.base, tr.limit, tr.attributes) = (base, 0x68 + 0x2000, 0x89);
+        vm.write_bytes(u64::from(base) + 0x66, &0x68u16.to_le_bytes())
+            .unwrap();
     }
     if let Some(limit) = c.es_limit {
         cpu.cpu.legacy.segments[2].limit = limit;
@@ -450,8 +498,9 @@ fn a_sector_costs_one_or_two_calls_instead_of_256() {
 }
 
 /// Fallback and DeviceFault take no element: the run stops at element 0 as
-/// when `access` answers so, and a count outside `1..=elements` is a handler
-/// failure that poisons the VM.
+/// when `access` answers so. A count outside `1..=elements`, or a deadline
+/// set inside the chunk the device took, is a handler failure that poisons
+/// the VM: the device took elements that no retry may take again.
 #[test]
 fn a_refused_chunk_takes_no_element() {
     let case = Case {
@@ -490,15 +539,146 @@ fn a_refused_chunk_takes_no_element() {
             runs[1].0
         );
     }
-    let (vm, mut cpu) = build(&case, Subject::Mode(MachineJitMode::Off), false);
-    let mut disk = Disk::new(true, false);
-    disk.answer = Answer::BadCount;
-    let run = cpu
-        .run_steps_with_devices(&vm, 10_000, StepOptions::default(), Some(&mut disk))
-        .unwrap();
-    assert!(matches!(
-        run.stop(),
-        StepStop::Exit(Exit::Device(DeviceStop::HandlerFailed))
-    ));
-    assert!(vm.device_poisoned());
+    for answer in [Answer::BadCount, Answer::EarlyDeadline] {
+        let (vm, mut cpu) = build(&case, Subject::Mode(MachineJitMode::Off), false);
+        let mut disk = Disk::new(true, false);
+        disk.answer = answer;
+        let run = cpu
+            .run_steps_with_devices(&vm, 10_000, StepOptions::default(), Some(&mut disk))
+            .unwrap();
+        assert!(
+            matches!(
+                run.stop(),
+                StepStop::Exit(Exit::Device(DeviceStop::HandlerFailed))
+            ),
+            "{:?}: {:?}",
+            answer as u8,
+            run.stop()
+        );
+        assert!(vm.device_poisoned());
+    }
+}
+
+/// A chunk that ends the instruction: its last element sees the instruction
+/// retired, as that element served alone does (the walk retires a string at
+/// its last element's issue), and every element sees its own unit start.
+#[test]
+fn the_element_that_ends_the_instruction_sees_it_retired() {
+    let case = Case {
+        count: 257,
+        ..words(0x2_0000, false)
+    };
+    for mode in MODES {
+        let mut logs = Vec::new();
+        for bulk in [true, false] {
+            let (vm, mut cpu) = build(&case, Subject::Mode(mode), false);
+            let mut disk = Disk::new(bulk, false);
+            disk.sector = 1024;
+            let run = cpu
+                .run_steps_with_devices(&vm, 1 << 20, StepOptions::default(), Some(&mut disk))
+                .unwrap();
+            assert!(matches!(run.stop(), StepStop::Exit(Exit::Hlt)));
+            // The INSW and the OUTSW took one call each.
+            assert_eq!(disk.calls, if bulk { 2 } else { 2 * 257 });
+            logs.push(disk.log);
+        }
+        let (first, last) = (logs[1][0].3 .0, logs[1][256].3 .0);
+        assert_eq!(
+            last.retired_instructions,
+            first.retired_instructions + 1,
+            "{mode:?}"
+        );
+        assert_eq!(logs[0], logs[1], "{mode:?}");
+    }
+}
+
+/// The I/O bitmap test of every element reads the TSS (SDM Vol 1 §20.5.2):
+/// an INS at CPL 3 with IOPL 0 whose destination reaches the bitmap's
+/// pointer at TSS+66h through another linear address, by a paging alias
+/// (linear 120000h on frame A0000h) or with A20 masked (linear 120000h on
+/// 20000h), changes the test of the elements after it, which no chunk may
+/// cross.
+#[test]
+fn chunks_end_at_an_alias_of_the_io_bitmap() {
+    let user = Setup {
+        user: true,
+        ..Setup::default()
+    };
+    matrix(&[
+        (
+            "paging alias",
+            Case {
+                setup: Setup {
+                    paged: true,
+                    ..user
+                },
+                io_map: Some(0xa_0000),
+                ..words(SIZE as u32, false)
+            },
+        ),
+        (
+            "A20 alias",
+            Case {
+                setup: Setup {
+                    a20_off: true,
+                    ..user
+                },
+                io_map: Some(0x2_0000),
+                ..words(SIZE as u32, false)
+            },
+        ),
+    ]);
+}
+
+/// A chunk whose last element's settle fails (here a device RAM write
+/// whose host page was made read-only) after its earlier elements ran:
+/// the run reports their steps and the failed element's request, as the
+/// same failure of that element served alone does.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+#[test]
+fn a_chunk_whose_settle_fails_counts_its_elements() {
+    let case = Case {
+        count: 300,
+        ..words(0x2_0000, false)
+    };
+    use super::legacy_paging::paged_signal as signal;
+    let status = signal::child(|| {
+        // SAFETY: a forked child; the handler recovers the Rust copy
+        // routines' host faults (`set_host_fault_recovery`).
+        unsafe { signal::install() };
+        let mut runs = Vec::new();
+        for bulk in [true, false] {
+            let (mut vm, mut cpu) = build(&case, Subject::Mode(MachineJitMode::Off), false);
+            vm.mem.set_host_fault_recovery(true);
+            let guest = 0x10_0000;
+            let host = vm.mem.host_base() as usize + guest as usize;
+            let host = (host & !(page() - 1)) as *mut libc::c_void;
+            let mut disk = Disk::new(bulk, false);
+            disk.failing_write = Some((guest, host));
+            let run = cpu
+                .run_steps_with_devices(&vm, 10_000, StepOptions::default(), Some(&mut disk))
+                .unwrap();
+            assert!(disk.failing_write.is_none() && vm.device_poisoned());
+            let writable = libc::PROT_READ | libc::PROT_WRITE;
+            // SAFETY: the page `sector_end` protected, before the VM drops.
+            assert_eq!(unsafe { libc::mprotect(host, page(), writable) }, 0);
+            runs.push((
+                format!("{:?} {:?}", run.stop(), run.request()),
+                run.steps(),
+                format!("{:?}", cpu.cpu),
+                cpu.retired_instructions(),
+                disk.log,
+            ));
+        }
+        assert!(
+            runs[0] == runs[1],
+            "{:?} vs {:?}",
+            (&runs[0].0, runs[0].1),
+            (&runs[1].0, runs[1].1)
+        );
+    });
+    assert_eq!(status, 0);
 }

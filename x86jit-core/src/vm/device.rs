@@ -140,7 +140,10 @@ pub enum DeviceStop {
 }
 /// A chunk of a REP INS or OUTS offered to `DeviceIo::string_transfer`
 /// (decision-36): `elements` transfers of `size` bytes at `port`. `position`
-/// is element 0's; element `i` is at `position.steps + i`.
+/// and `unit_start` are element 0's; element `i` is at `position.steps + i`
+/// with its unit starting at `unit_start.steps + i`, and its
+/// `retired_instructions` are `position`'s but for the last element, whose
+/// are `last`'s: the element that ends the instruction retires it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StringRequest {
@@ -155,6 +158,8 @@ pub struct StringRequest {
     pub vcpu_id: u64,
     pub position: DevicePosition,
     pub unit_start: DevicePosition,
+    /// The position of element `elements - 1`.
+    pub last: DevicePosition,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -986,6 +991,12 @@ impl Run<'_> {
         let position = request.position;
         let plan = cpu.plan_string_chunk(vm, site, self.deadline, position.steps, &mut storage)?;
         let buf = &mut storage[..plan.elements as usize * usize::from(site.size)];
+        // Element `k - 1`'s position: the instruction's last element retires
+        // it at its issue, as the walk does.
+        let at = |k: u32| DevicePosition {
+            retired_instructions: position.retired_instructions + u64::from(plan.count == k.into()),
+            steps: position.steps + u64::from(k) - 1,
+        };
         let string = StringRequest {
             port: request.address as u16,
             direction: request.direction,
@@ -997,6 +1008,7 @@ impl Run<'_> {
             vcpu_id: request.vcpu_id,
             position,
             unit_start: request.unit_start,
+            last: at(plan.elements),
         };
         let mut context = DeviceContext {
             vm,
@@ -1025,10 +1037,9 @@ impl Run<'_> {
                 self.refused = Some(string.port);
                 return None;
             }
+            // A deadline inside the chunk breaks the contract after the
+            // device took its elements, as a bad count does.
             Ok(StringResult::Handled(k)) if (1..=plan.elements).contains(&k) && !early(k) => Ok(k),
-            Ok(StringResult::Handled(k)) if (1..=plan.elements).contains(&k) => {
-                Err(Ok(DeviceResult::DeviceFault(DeviceError::new(2))))
-            }
             Ok(StringResult::Handled(_)) => Err(Err(Box::new("string_transfer count") as _)),
             Ok(StringResult::Fallback) => Err(Ok(DeviceResult::Fallback)),
             Ok(StringResult::DeviceFault(error)) => Err(Ok(DeviceResult::DeviceFault(error))),
@@ -1050,8 +1061,11 @@ impl Run<'_> {
             let outcome = super::port_census::Outcome::Served;
             super::port_census::transfer(string.port, site.size, site.out, outcome);
         }
+        let mut request = request.clone();
+        request.position = at(k);
+        request.unit_start.steps += u64::from(k) - 1;
         let handled = Ok(DeviceResult::Handled(value));
-        Some(self.settle(cpu, vm, exit, request, handled, effects))
+        Some(self.settle(cpu, vm, exit, &request, handled, effects))
     }
     fn call(
         &mut self,
