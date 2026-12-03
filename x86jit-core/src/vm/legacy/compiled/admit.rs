@@ -407,6 +407,9 @@ impl Vcpu {
             } else if (self.device_cpu().intr && self.cpu.flags.if_) || self.device_cpu().invalidate
             {
                 REFUSE_DEVICE_INTR
+            } else if boundary.instruction_retry {
+                // An unpaged retry runs its one iteration (`run_dispatch`).
+                REFUSE_RETRY
             } else {
                 REFUSE_ONE_STEP_OTHER
             };

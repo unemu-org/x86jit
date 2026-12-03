@@ -84,6 +84,10 @@ const KNOWN: &[(u8, u64)] = &[
     (2, 2822),
     (2, 3202),
     (2, 3792),
+    // Debug assertions after a port handler's A20 change (xj-to9.147/148):
+    // the stamped-field one (Forced) and the request-key one (background).
+    (2, 2416),
+    (2, 2920),
 ];
 
 fn digest(vm: &Vm) -> u64 {

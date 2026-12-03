@@ -5352,6 +5352,16 @@ impl Vcpu {
                     // the existing Direct source-proof fast path.
                     self.resolve_paged(vm, context)
                 } else {
+                    // A bus handoff's retry owns only the iteration it
+                    // interrupted (decision-16), as the paged string's does
+                    // (`execute_paged_string`): the drain at run entry cleared
+                    // the notice of a rewrite since, so the next REP iteration
+                    // is fetched, not run again from the retained IR. Every
+                    // unpaged retry resolves here; the twenty-bit walk keeps
+                    // its restart pair (`rep_restart20`).
+                    if boundary.instruction_retry {
+                        boundary.one_step = true;
+                    }
                     let execution = self.legacy_execution.as_mut().unwrap();
                     if execution.context_id == u64::MAX {
                         execution.sync_class(&self.cpu, model, true, crate::SegmentClass::Checked);

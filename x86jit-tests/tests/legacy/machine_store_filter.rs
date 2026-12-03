@@ -669,6 +669,76 @@ fn a_device_retry_of_a_paged_string_owns_one_iteration() {
     }
 }
 
+/// The real-mode form of the test above, on the unpaged block walks: the
+/// string's bytes are rewritten while its iteration waits for a device, and
+/// the run that completes that iteration fetches the next one, whether the
+/// string writes beside the code or on a data page. A suspended REP resumes
+/// at the string instruction (SDM Vol 2B REP p. 4-564); which bytes another
+/// writer's unsynchronized rewrite executes is model-specific (SDM Vol 3A
+/// §11.1.3 pp. 11-5–11-6), and decision-16 fixes it to the fetched ones.
+/// The twenty-bit models start a new operation instead (`rep_restart20`).
+#[test]
+fn a_device_retry_of_a_real_mode_string_owns_one_iteration() {
+    for model in [CpuModel::I80286, CpuModel::I80386, CpuModel::I80486Dx] {
+        for subject in SUBJECTS {
+            for (destination, off) in [
+                (0x10e0u64, false),
+                (0x10e0, true),
+                (0x6000, false),
+                (0x6000, true),
+            ] {
+                for budget in [1, 2, 1000] {
+                    let what = format!("{model:?} {subject:?} {destination:#x} {off} {budget}");
+                    let backend = Box::new(JitBackend::new());
+                    let mut vm = Vm::with_backend(VmConfig::flat(0x20000), backend);
+                    vm.map(0, 0x9000, Prot::RWX, RegionKind::Ram).unwrap();
+                    vm.map(0x9000, 0x1000, Prot::RW, RegionKind::Trap).unwrap();
+                    vm.set_cpu_model(model);
+                    match subject {
+                        Subject::Mode(mode) => vm.set_machine_jit_for_test(mode),
+                        Subject::Background(t1) => {
+                            vm.set_machine_jit_for_test(MachineJitMode::Off);
+                            vm.set_tier_up_after(Some(t1));
+                            vm.set_tier_up_background(true);
+                        }
+                    }
+                    vm.mem.set_code_filter_off_for_test(off);
+                    // REP MOVSB; HLT.
+                    vm.write_bytes(0x1000, &[0xf3, 0xa4, 0xf4]).unwrap();
+                    let mut cpu = vm.new_vcpu();
+                    cpu.cpu = x86jit_core::CpuState::legacy_real_entry([0; 6]);
+                    cpu.cpu.rip = 0x1000;
+                    cpu.cpu.flags.df = false;
+                    cpu.cpu.gpr[1] = 6;
+                    cpu.cpu.gpr[3] = 0;
+                    cpu.cpu.gpr[4] = 0x8000;
+                    cpu.cpu.gpr[6] = 0x9000;
+                    cpu.cpu.gpr[7] = destination;
+                    let mut reads = 0;
+                    loop {
+                        let run = cpu.run_steps(&vm, budget, StepOptions::default()).unwrap();
+                        match run.stop() {
+                            StepStop::Exit(Exit::MmioRead { .. }) => {
+                                reads += 1;
+                                if reads == 2 {
+                                    // INC BX; MOVSB; HLT.
+                                    vm.write_bytes(0x1000, &[0x43]).unwrap();
+                                }
+                                cpu.complete_mmio_read(0x5a);
+                            }
+                            StepStop::Exit(Exit::BudgetExhausted) => {}
+                            StepStop::Exit(Exit::Hlt) => break,
+                            stop => panic!("{what}: {stop:?}"),
+                        }
+                    }
+                    let (count, inc) = (cpu.cpu.gpr[1] & 0xffff, cpu.cpu.gpr[3] & 0xffff);
+                    assert_eq!((count, inc, reads), (4, 1, 3), "{what}");
+                }
+            }
+        }
+    }
+}
+
 /// The TLB lane's probes decide before its first store: lifts of another
 /// vCPU open and close their window on the stack's page between a lane's
 /// stores (PUSHA, SDM Vol 2B §4.3), and no store may be refused for it.
