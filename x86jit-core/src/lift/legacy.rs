@@ -2057,8 +2057,6 @@ pub(super) fn lower(
                 write_sp(ops, next_sp);
             } else {
                 if insn.op0_kind() == OpKind::Memory {
-                    // SDM Vol 2B §4.3 POP: ESP-based destinations use post-pop ESP.
-                    // Substitute its staged value; commit SP after the store succeeds.
                     let raw = read_reg(Reg::Rsp, ops, tg);
                     let high = alu_none(ops, tg, |dst| IrOp::And {
                         dst,
@@ -2078,19 +2076,7 @@ pub(super) fn lower(
                         size: 8,
                         set_flags: FlagMask::NONE,
                     });
-                    let first = ops.len();
-                    let target = lower_write_target(insn, 0, ops, tg)?;
-                    for op in &mut ops[first..] {
-                        if let IrOp::ReadReg { dst, reg: Reg::Rsp } = op {
-                            *op = IrOp::Or {
-                                dst: *dst,
-                                a: post,
-                                b: Val::Imm(0),
-                                size: 8,
-                                set_flags: FlagMask::NONE,
-                            };
-                        }
-                    }
+                    let target = lower_pop_target(insn, ops, tg, post)?;
                     emit_write(ops, tg, target, value);
                     write_sp(ops, next_sp);
                 } else {

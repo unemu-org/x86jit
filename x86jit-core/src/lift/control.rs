@@ -93,6 +93,31 @@ pub(crate) fn lift_push(
     Ok(())
 }
 
+/// SDM Vol 2B §4.3 POP: an ESP-based memory destination uses post-increment
+/// ESP. Substitute the staged stack pointer during destination lowering, leaving
+/// the architectural write until after the potentially faulting store (§16).
+pub(super) fn lower_pop_target(
+    insn: &Instruction,
+    ops: &mut impl LiftBuffer,
+    tg: &mut TempGen,
+    post_sp: Val,
+) -> Result<WriteTarget, LiftError> {
+    let first = ops.len();
+    let target = lower_write_target(insn, 0, ops, tg)?;
+    for op in &mut ops[first..] {
+        if let IrOp::ReadReg { dst, reg: Reg::Rsp } = op {
+            *op = IrOp::Or {
+                dst: *dst,
+                a: post_sp,
+                b: Val::Imm(0),
+                size: 8,
+                set_flags: FlagMask::NONE,
+            };
+        }
+    }
+    Ok(target)
+}
+
 /// `pop dst` — Load BEFORE committing so a faulting load leaves state untouched.
 ///
 /// Fault ordering (§16): `pop` is restartable — if the destination write faults, RSP
@@ -141,19 +166,10 @@ pub(crate) fn lift_pop(
     // register path below (commit SP first).
     let dst = match sreg_operand(insn, 0) {
         Some(seg) => WriteTarget::Reg { reg: seg, size: 2 },
-        None => lower_write_target(insn, 0, ops, tg)?,
+        None => lower_pop_target(insn, ops, tg, Val::Temp(new_rsp))?,
     };
     match dst {
         WriteTarget::Mem { .. } => {
-            // Store first (can fault), RSP write-back last → restartable on a store
-            // fault. The effective address was lowered above from the *pre-pop* RSP; a
-            // `pop [rsp+disp]` naming RSP as its own base/index is defined by the SDM
-            // against post-increment RSP, but compilers never emit it — assert loudly
-            // rather than silently address off the wrong RSP.
-            debug_assert!(
-                insn.memory_base() != Register::RSP && insn.memory_index() != Register::RSP,
-                "pop [mem] with RSP-relative destination address is unsupported",
-            );
             emit_write(ops, tg, dst, Val::Temp(val));
             ops.push(rsp_writeback);
         }

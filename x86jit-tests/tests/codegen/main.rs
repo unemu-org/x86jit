@@ -14,6 +14,7 @@ mod guest_trap_sites;
 mod interpreter;
 mod jit;
 mod lockstep_tool;
+mod pop_mem;
 mod real16_jit_guard;
 mod semantics_regressions;
 mod smoke;
