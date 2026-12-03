@@ -82,6 +82,9 @@ fn input(
                 cf: flags & 1 != 0,
                 pf: flags & 4 != 0,
                 zf: flags & 0x40 != 0,
+                af: flags & 0x10 != 0,
+                sf: flags & 0x80 != 0,
+                of: flags & 0x800 != 0,
                 ..Default::default()
             },
             ..Default::default()
@@ -179,6 +182,16 @@ impl x86jit_core::Backend for TestJit {
 }
 
 fn check(input: VectorInput, mask: u16, mode: CpuMode) -> RunOutcome {
+    check_case(input, mask, mode, "", true)
+}
+
+fn check_case(
+    input: VectorInput,
+    mask: u16,
+    mode: CpuMode,
+    case: &str,
+    compare_native_flags: bool,
+) -> RunOutcome {
     let interp = run_with_backend_mode(
         &input,
         Box::new(InterpreterBackend),
@@ -194,17 +207,20 @@ fn check(input: VectorInput, mask: u16, mode: CpuMode) -> RunOutcome {
     assert_eq!(
         (&interp.exit, &jit.exit),
         (&ExitKind::Hlt, &ExitKind::Hlt),
-        "both tiers must execute"
+        "both tiers must execute: {case}"
     );
-    let assert_same = |other: &RunOutcome| {
+    let assert_same = |other: &RunOutcome, tier: &str, compare_flags: bool| {
         let data = &input.mem_init[1].bytes;
         let context = format!(
-            "code={:02x?}, operands={:02x?}, cw={:02x?}",
+            "{case}, tier={tier}, code={:02x?}, operands={:02x?}, cw={:02x?}",
             input.mem_init[0].bytes,
             &data[..32],
             &data[64..66]
         );
-        assert_eq!(other.exit, ExitKind::Hlt);
+        assert_eq!(other.exit, ExitKind::Hlt, "exit: {context}");
+        if compare_flags {
+            assert_eq!(interp.cpu.flags, other.cpu.flags, "EFLAGS: {context}");
+        }
         let (sw, tw) = env(&interp);
         let (osw, otw) = env(other);
         assert_eq!(
@@ -224,20 +240,149 @@ fn check(input: VectorInput, mask: u16, mode: CpuMode) -> RunOutcome {
             }
         }
     };
-    assert_same(&jit);
+    assert_same(&jit, "JIT block", true);
     let region = run_with_backend_mode(
         &input,
         TestJit::backend(true),
         GuestCpuFeatures::default(),
         mode,
     );
-    assert_same(&region);
+    assert_same(&region, "JIT region", true);
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     if mode == CpuMode::Long64 {
         let native = x86jit_tests::native::run_native(&input).expect("native x87 witness");
-        assert_same(&native);
+        assert_same(&native, "native", compare_native_flags);
     }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    let _ = compare_native_flags;
     interp
+}
+
+#[test]
+fn fnstenv_masks_pending_exceptions_before_the_next_waiting_op() {
+    // SDM Vol 1 §8.1.3.3, §8.6; Vol 2A §3.3 FSTENV/FNSTENV:
+    // save the old environment, mask exceptions, and refresh ES/B without clearing ZE.
+    let mut op = CodeAssembler::new(64).unwrap();
+    op.fdiv_2(st0, st1).unwrap();
+    op.fnstenv(dword_ptr(DATA + 96)).unwrap();
+    op.fnstcw(word_ptr(DATA + 80)).unwrap();
+    op.fld1().unwrap();
+    let out = check(
+        input(
+            &op.assemble(CODE).unwrap(),
+            Some(number(1)),
+            Some(number(0)),
+            0x37b,
+            2,
+            64,
+        ),
+        EXCEPTIONS,
+        CpuMode::Long64,
+    );
+    let data = &out.mem[1].bytes;
+    assert_eq!(u16::from_le_bytes([data[100], data[101]]), 0xb084);
+    assert_eq!(u16::from_le_bytes([data[80], data[81]]), 0x037f);
+    assert_eq!(env(&out).0 & (EXCEPTIONS | 0x3800), 0x2804);
+    assert_eq!(out.cpu.st[0], number(1));
+}
+
+#[test]
+fn transcendental_stack_overflow_preserves_every_source_when_unmasked() {
+    // SDM Vol 1 §8.5.1.1; Vol 2A §3.3 FPTAN/FSINCOS/FXTRACT:
+    // unmasked #IS retains TOP, source data and tags, while setting IE/SF/C1/ES/B.
+    for opcode in [0xf2, 0xfb, 0xf4] {
+        let mut op = [0xd9, 0xe8].repeat(7);
+        op.extend([0xd9, opcode]);
+        let out = check(
+            input(&op, Some(number(1)), None, 0x037e, 2, 64),
+            EXCEPTIONS | C1,
+            CpuMode::Long64,
+        );
+        assert_eq!(env(&out), (0x82c1, 0));
+        assert_eq!(out.cpu.fpu_top, 0);
+        assert_eq!(out.cpu.st, [number(1); 8]);
+    }
+}
+
+#[test]
+fn fcomi_nan_invalid_and_fucomi_signaling_distinction() {
+    // SDM Vol 1 §8.5.1.2 Table 8-10; Vol 2A §3.3 FCOMI/FCOMIP/FUCOMI/FUCOMIP:
+    // ordered compares reject either NaN; unordered compares reject only SNaNs.
+    for pop in [false, true] {
+        for unordered in [false, true] {
+            for signaling in [false, true] {
+                for nan_first in [false, true] {
+                    for masked in [false, true] {
+                        let nan = enc(
+                            if signaling {
+                                0x8000_0000_0000_1234
+                            } else {
+                                0xc000_0000_0000_1234
+                            },
+                            0x7fff,
+                        );
+                        let (a, b) = if nan_first {
+                            (nan, number(1))
+                        } else {
+                            (number(1), nan)
+                        };
+                        let invalid = !unordered || signaling;
+                        let abandoned = invalid && !masked;
+                        let case = format!(
+                            "pop={pop}, unordered={unordered}, signaling={signaling}, nan_first={nan_first}, masked={masked}"
+                        );
+                        // SDM Vol 2A §3.3 FCOMI, Table 3-24 and Operation,
+                        // pp. 3-327–328: unmasked #IA leaves ZF/PF/CF unchanged.
+                        // The x86-64 Linux CI native oracle measured ZF/PF/CF=111
+                        // (RFLAGS & 0x45 = 0x45), versus the SDM's retained 100
+                        // (0x40). Exclude only native EFLAGS for unmasked #IA;
+                        // both JIT paths and all other native state remain checked.
+                        let out = check_case(
+                            input(
+                                &[
+                                    if pop { 0xdf } else { 0xdb },
+                                    if unordered { 0xe9 } else { 0xf1 },
+                                ],
+                                Some(a),
+                                Some(b),
+                                if masked { 0x037f } else { 0x037e },
+                                0x8d0,
+                                64,
+                            ),
+                            EXCEPTIONS | C1,
+                            CpuMode::Long64,
+                            &case,
+                            !abandoned,
+                        );
+                        assert_eq!(
+                            env(&out).0 & EXCEPTIONS,
+                            if abandoned {
+                                0x8081
+                            } else {
+                                u16::from(invalid)
+                            },
+                            "exceptions: {case}"
+                        );
+                        assert_eq!(
+                            out.cpu.flags.to_rflags() & 0x8d5,
+                            if abandoned { 0x40 } else { 0x45 },
+                            "EFLAGS (including cleared OF/SF/AF): {case}"
+                        );
+                        assert_eq!(
+                            out.cpu.fpu_top,
+                            if pop && !abandoned { 7 } else { 6 },
+                            "TOP: {case}"
+                        );
+                        assert_eq!(
+                            out.cpu.st[0],
+                            if pop && !abandoned { b } else { a },
+                            "ST(0): {case}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

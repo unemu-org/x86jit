@@ -756,29 +756,15 @@ impl F80 {
         }
     }
 
-    /// Partial remainder `a - trunc(a/b)*b` (x87 `fprem`, fmod semantics).
+    /// SDM Vol 2A §3.3 FPREM, Operation: one exact truncating reduction step.
     pub fn rem(a: F80, b: F80) -> F80 {
-        use Class::*;
-        if let Some(n) = F80::binary_nan(a, b) {
-            return n;
-        }
-        match (a.class, b.class) {
-            (Nan | Unsupported, _) | (_, Nan | Unsupported) => F80::indefinite(),
-            // fprem with an infinite dividend or a zero divisor is invalid.
-            (Inf, _) | (_, Zero) => F80::indefinite(),
-            (Zero, _) | (_, Inf) => a,
-            (Normal, Normal) => {
-                let q = F80::div(a, b).to_i64_rc(3); // toward zero
-                F80::sub(a, F80::mul(F80::from_i64(q), b))
-            }
-        }
+        Self::rem_quotient(a, b, Ctl::RESET, false).0
     }
 
-    /// SDM Vol 2A §3.2 FPREM1, Operation: exact nearest-even quotient reduction,
-    /// independent of RC and PC. Partial reductions choose N = 32..63, as permitted
-    /// by the instruction. AMD64 APM Vol 5, FPREM1, Action specifies the N choice
-    /// used here where the SDM leaves it implementation dependent.
-    pub(crate) fn rem_nearest(a: F80, b: F80, ctl: Ctl) -> (F80, Exc, bool, u8) {
+    /// SDM Vol 2A §3.3 FPREM/FPREM1, Operation: exact truncating/nearest-even
+    /// quotient reduction, independent of RC and PC. Partial reductions truncate
+    /// with N = 32..63, as permitted by both instructions.
+    pub(crate) fn rem_quotient(a: F80, b: F80, ctl: Ctl, nearest: bool) -> (F80, Exc, bool, u8) {
         use Class::*;
         let base = binary_operand_exc(a, b);
         let finish = |mut r: F80, partial: bool, q: u8| {
@@ -803,7 +789,7 @@ impl F80 {
         }
         let d = a.exp - b.exp;
         let partial = d >= 64;
-        let (mut q, remainder, exp, negative) = if d < -1 {
+        let (mut q, remainder, exp, negative) = if d < -1 || (!nearest && d < 0) {
             return finish(a, false, 0);
         } else if d == -1 {
             if a.sig <= b.sig {
@@ -816,7 +802,7 @@ impl F80 {
             let divisor = b.sig as u128;
             let mut q = numerator / divisor;
             let r = numerator % divisor;
-            let up = !partial && (2 * r > divisor || (2 * r == divisor && q & 1 != 0));
+            let up = nearest && !partial && (2 * r > divisor || (2 * r == divisor && q & 1 != 0));
             if up {
                 q += 1;
             }
@@ -939,8 +925,9 @@ impl F80 {
         (r, base.with(e), up)
     }
 
-    /// SDM Vol 2A §3.2 FCOM and FUCOM: ordered compares reject any NaN;
-    /// unordered compares reject only SNaNs and unsupported formats.
+    /// SDM Vol 1 §8.5.1.2 Table 8-10; Vol 2A §3.3 FCOM/FUCOM/FCOMI/FUCOMI:
+    /// ordered compares reject any NaN; unordered compares reject only SNaNs
+    /// and unsupported formats.
     pub(crate) fn compare_x87(a: F80, b: F80, unordered: bool) -> ((bool, bool, bool), Exc) {
         let invalid =
             binary_operand_exc(a, b).has(Exc::IE) || (!unordered && (a.is_nan() || b.is_nan()));

@@ -458,6 +458,109 @@ fn fsqrt_precision_rounding_and_exceptions() {
 }
 
 #[test]
+fn fprem_exact_reduction_and_quotient_bits() {
+    // SDM Vol 2A §3.3 FPREM/FPREM1: exact RC/PC-independent remainders;
+    // D < 64 completes, D >= 64 requires another iteration with C2 set.
+    for nearest in [false, true] {
+        let op = [0xd9, if nearest { 0xf5 } else { 0xf8 }];
+        for rc in 0..4 {
+            for pc in [0, 0x200, 0x300] {
+                for (a, b, remainder, q) in [
+                    (
+                        number(7),
+                        number(2),
+                        number(if nearest { -1 } else { 1 }),
+                        if nearest { 4 } else { 3 },
+                    ),
+                    (enc(u64::MAX, 0x403e), number(1), number(0), 7),
+                    (
+                        enc((1 << 63) + 5, 0x3fff),
+                        enc(1 << 63, 0x3fc0),
+                        number(0),
+                        5,
+                    ),
+                    (
+                        enc((1 << 63) + 5, 0x3fff),
+                        number(2),
+                        if nearest {
+                            enc(u64::MAX - 9, 0xbffe)
+                        } else {
+                            enc((1 << 63) + 5, 0x3fff)
+                        },
+                        u16::from(nearest),
+                    ),
+                ] {
+                    let out = check(
+                        input(&op, Some(a), Some(b), 0x7f | pc | rc << 10, 2, 64),
+                        EXCEPTIONS | CODES,
+                        CpuMode::Long64,
+                    );
+                    assert_eq!(out.cpu.st[0], remainder);
+                    assert_eq!(
+                        env(&out).0 & (EXCEPTIONS | CODES),
+                        ((q & 4) << 6) | ((q & 2) << 13) | ((q & 1) << 9)
+                    );
+                }
+            }
+        }
+        for exponent in [63, 64, 65, 100, 127, 1024, 16383] {
+            for sign in [0, 0x8000] {
+                let a = enc(1 << 63, (16383 + exponent) as u16 | sign);
+                let once = check_with_native(
+                    input(&op, Some(a), Some(number(3)), 0x37f, 2, 64),
+                    EXCEPTIONS | C2,
+                    CpuMode::Long64,
+                    exponent < 65,
+                );
+                assert_eq!(
+                    env(&once).0 & (EXCEPTIONS | C2),
+                    if exponent >= 65 { C2 } else { 0 }
+                );
+                if exponent >= 65 {
+                    let reduced = x86jit_core::f80::F80::from_bytes(&once.cpu.st[0]);
+                    assert!(reduced.exp <= exponent - 32);
+                }
+                let mut asm = CodeAssembler::new(64).unwrap();
+                let mut again = asm.create_label();
+                asm.set_label(&mut again).unwrap();
+                if nearest {
+                    asm.fprem1().unwrap();
+                } else {
+                    asm.fprem().unwrap();
+                }
+                asm.fnstsw(ax).unwrap();
+                asm.test(ah, 4).unwrap();
+                asm.jnz(again).unwrap();
+                let out = check(
+                    input(
+                        &asm.assemble(CODE).unwrap(),
+                        Some(a),
+                        Some(number(3)),
+                        0x37f,
+                        2,
+                        64,
+                    ),
+                    EXCEPTIONS | C2,
+                    CpuMode::Long64,
+                );
+                let remainder = if exponent % 2 == 0 {
+                    1
+                } else if nearest {
+                    -1
+                } else {
+                    2
+                };
+                assert_eq!(
+                    out.cpu.st[0],
+                    number(if sign != 0 { -remainder } else { remainder })
+                );
+                assert_eq!(env(&out).0 & (EXCEPTIONS | C2), 0);
+            }
+        }
+    }
+}
+
+#[test]
 fn fprem1_nearest_even_quotient_and_exact_remainder() {
     // SDM Vol 2A §3.2 FPREM1: Q2 -> C0, Q1 -> C3, Q0 -> C1; exact, RC independent.
     for (a, b, rem, q) in [

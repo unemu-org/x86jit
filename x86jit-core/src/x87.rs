@@ -1051,8 +1051,8 @@ fn load_env28(cpu: &mut CpuState, buf: &[u8; 28], real: bool) {
 /// ES (bit 7) is NOT one of the six. It is set when any **unmasked** exception flag is
 /// set: "if an exception flag is masked, the x87 FPU will still set the appropriate flag
 /// if the associated exception occurs, but it will not set the ES flag" (same section).
-/// This routine sets ES/B when a sticky flag is unmasked. Machine control-word and
-/// environment changes refresh summaries at their commit point. B (bit 15) "reflects
+/// This routine refreshes ES/B from sticky flags and their current masks.
+/// Control-word changes refresh summaries at their commit point. B (bit 15) "reflects
 /// the contents of the ES flag" (same section).
 ///
 /// Returns whether an exception is unmasked. Pre-operation exceptions abandon the
@@ -1066,12 +1066,15 @@ fn raise(cpu: &mut CpuState, exc: Exc) -> bool {
     // SF (bit 6) rides along with IE but is not one of the six maskable flags, so it is
     // recorded outside the 0x3f window and never consulted for masking.
     cpu.fpu_sw |= exc.0 & 0x7f;
-    let unmasked = cpu.fpu_sw & !cpu.fpu_cw & 0x3f;
-    if unmasked != 0 {
-        cpu.fpu_sw |= (1 << 7) | (1 << 15);
-        return true;
-    }
-    false
+    refresh_exception_summary(cpu)
+}
+
+/// SDM Vol 1 §8.1.3.3: ES summarizes unmasked flags; B mirrors ES.
+fn refresh_exception_summary(cpu: &mut CpuState) -> bool {
+    let pending = cpu.fpu_sw & !cpu.fpu_cw & 0x3f != 0;
+    let summary = (1 << 7) | (1 << 15);
+    cpu.fpu_sw = (cpu.fpu_sw & !summary) | if pending { summary } else { 0 };
+    pending
 }
 
 /// Whether raw double-extended bytes encode a **denormal** operand: biased exponent zero
@@ -1163,6 +1166,8 @@ pub(crate) fn waits_for_pending(kind: FpuKind) -> bool {
 /// and why this is a check at the head of the NEXT op rather than a return value from the
 /// one that raised.
 pub fn mf_pending_before(cpu: &CpuState, kind: FpuKind) -> bool {
+    // SDM Vol 1 §8.6: consume ES, refreshed when flags or CW change.
+    // Vol 2A §3.3 FXRSTOR restores the status word itself, including raw ES.
     waits_for_pending(kind) && cpu.fpu_sw & (1 << 7) != 0
 }
 
@@ -1930,6 +1935,13 @@ fn exec_x87_inner<M: FpMem>(
                 exc = exc.with(Exc::DE);
             }
             let unmasked = raise(cpu, exc);
+            if integer_flags {
+                // SDM Vol 2A §3.3 FCOMI, p. 3-327: OF/SF/AF are cleared
+                // regardless of #IA; only ZF/PF/CF depend on the exception mask.
+                cpu.flags.of = false;
+                cpu.flags.sf = false;
+                cpu.flags.set_af(false);
+            }
             if unmasked && exc.has(Exc::IE) {
                 return None;
             }
@@ -1937,9 +1949,6 @@ fn exec_x87_inner<M: FpMem>(
                 cpu.flags.zf = c3;
                 cpu.flags.set_pf(c2);
                 cpu.flags.cf = c0;
-                cpu.flags.of = false;
-                cpu.flags.sf = false;
-                cpu.flags.set_af(false);
             } else {
                 set_codes(cpu, c3, c2, c0);
             }
@@ -1987,14 +1996,14 @@ fn exec_x87_inner<M: FpMem>(
             }
             set_st(cpu, 0, r);
         }
-        Fscale | Fprem1 => {
+        Fscale | Fprem | Fprem1 => {
             let den = st_denormal(cpu, 0) || st_denormal(cpu, 1);
             let (a, b) = binary_stack_operands(cpu, 1, 0, false)?;
             let (r, exc, partial, q, up) = if kind == Fscale {
                 let (r, e, up) = F80::scale(a, b, ctl(cpu));
                 (r, e, false, 0, up)
             } else {
-                let (r, e, partial, q) = F80::rem_nearest(a, b, ctl(cpu));
+                let (r, e, partial, q) = F80::rem_quotient(a, b, ctl(cpu), kind == Fprem1);
                 (r, e, partial, q, false)
             };
             cpu.fpu_sw &= !(1 << 9);
@@ -2039,6 +2048,7 @@ fn exec_x87_inner<M: FpMem>(
                 return Some((mem.fault_addr(addr), false));
             };
             cpu.fpu_cw = normalize_cw(u16::from_le_bytes([b[0], b[1]]));
+            refresh_exception_summary(cpu);
         }
         Fnstcw => {
             if !mem.store(addr, &cpu.fpu_cw.to_le_bytes()) {
@@ -2068,10 +2078,10 @@ fn exec_x87_inner<M: FpMem>(
             if !stored {
                 return Some((mem.fault_addr(addr), true));
             }
-            // SDM: "…and then masks all floating-point exceptions" — the store is
-            // followed by setting all six exception-mask bits in the control word.
-            // Confirmed on hardware (CW 0x0360 -> 0x037F across one `fnstenv`).
+            // SDM Vol 2A §3.3 FSTENV/FNSTENV: save the environment before
+            // masking all exceptions. Vol 1 §8.1.3.3: refresh ES/B afterward.
             cpu.fpu_cw |= 0x3f;
+            refresh_exception_summary(cpu);
         }
         Fldenv => {
             let mut buf = [0u8; 28];
@@ -2134,10 +2144,6 @@ fn exec_x87_inner<M: FpMem>(
             // it. C1-C3 are left alone only because nothing needs them zeroed.
             cpu.fpu_sw &= !0b1000_0001_1111_1111;
         }
-        Fprem => {
-            let (a, b) = binary_stack_operands(cpu, 1, 0, false)?;
-            set_st(cpu, 0, F80::rem(a, b));
-        }
         // --- Transcendentals ---
         Fsin => {
             let x = operand!(cpu, 0);
@@ -2154,8 +2160,13 @@ fn exec_x87_inner<M: FpMem>(
         Fptan => {
             let x = operand!(cpu, 0);
             if in_reduction_domain(x) {
-                set_st(cpu, 0, if ext { x.tan_ext() } else { x.tan() });
+                let tangent = if ext { x.tan_ext() } else { x.tan() };
+                let top = cpu.fpu_top;
+                // SDM Vol 1 §8.5.1.1: an unmasked push fault preserves sources.
                 push(cpu, F80::from_i64(1)); // fptan pushes 1.0 (→ ST(1)=tan, ST(0)=1.0)
+                if cpu.fpu_top != top {
+                    set_st(cpu, 1, tangent);
+                }
             }
         }
         Fsincos => {
@@ -2166,8 +2177,12 @@ fn exec_x87_inner<M: FpMem>(
                 } else {
                     (x.sin(), x.cos())
                 };
-                set_st(cpu, 0, s);
+                let top = cpu.fpu_top;
+                // SDM Vol 1 §8.5.1.1: commit both results after the push check.
                 push(cpu, c); // → ST(0)=cos, ST(1)=sin
+                if cpu.fpu_top != top {
+                    set_st(cpu, 1, s);
+                }
             }
         }
         Fpatan => {
