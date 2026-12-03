@@ -143,8 +143,9 @@ impl Vcpu {
 
     fn nec_fetch(&self, vm: &Vm, insn: u16, offset: u16) -> Result<u8, Exit> {
         let pa = ((u64::from(self.cpu.cs) << 4) + u64::from(offset)) & 0xf_ffff;
+        // The escape at CS:`insn`, not the byte at `offset` that failed (`pa`).
         let at = FetchAddr {
-            pa,
+            pa: ((u64::from(self.cpu.cs) << 4) + u64::from(insn)) & 0xf_ffff,
             ip: u64::from(insn),
         };
         if let Some(policy) = &vm.mem.fetch_policy {

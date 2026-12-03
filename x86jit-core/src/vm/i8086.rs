@@ -287,6 +287,12 @@ fn fetch<const NEC: bool>(
         || cpu.pending_mmio.is_some()
         || cpu.pending_mmio_write
         || cpu.pending_port_in.is_some();
+    // A failed fetch names the instruction at CS:IP however many of its bytes
+    // came before the failing one; that byte's bus address is the fault address.
+    let at = FetchAddr {
+        pa: ((u64::from(cpu.cs) << 4) + u64::from(ip)) & 0xf_ffff,
+        ip: u64::from(ip),
+    };
     loop {
         if prefixes.is_multiple_of(256)
             && (!retrying || prefixes >= 0x1_0000)
@@ -301,10 +307,7 @@ fn fetch<const NEC: bool>(
             if verdict != crate::FetchVerdict::Allow {
                 return Err(crate::fault::fetch_exit(
                     &vm.mem,
-                    FetchAddr {
-                        pa,
-                        ip: u64::from(ip),
-                    },
+                    at,
                     CpuMode::Real16,
                     pa,
                     Some(crate::lift::FetchFailure::Policy(verdict)),
@@ -318,10 +321,7 @@ fn fetch<const NEC: bool>(
         vm.mem.fetch_code(pa, &mut b).map_err(|t| {
             crate::fault::fetch_exit(
                 &vm.mem,
-                FetchAddr {
-                    pa,
-                    ip: u64::from(ip),
-                },
+                at,
                 CpuMode::Real16,
                 pa,
                 Some(crate::lift::FetchFailure::Memory(t)),

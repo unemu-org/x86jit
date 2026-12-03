@@ -1503,7 +1503,11 @@ pub(crate) fn fetch_exit(
     m.progress.ram = MemoryEffects::None;
     m.progress.device = MemoryEffects::None;
     if mode == CpuMode::Real16 {
-        m.cs_ip = Knowledge::Known((((at.pa - at.ip) >> 4) as u16, at.ip as u16));
+        // `at.pa` is CS * 16 + IP, carried past bit 19 or dropped there by a
+        // twenty-bit bus (8086 Family UM §2.3 p. 2-12, §2.8 p. 2-68): CS * 16,
+        // below 2^20, is that address less the IP modulo 2^20.
+        let base = at.pa.wrapping_sub(at.ip) & 0xf_ffff;
+        m.cs_ip = Knowledge::Known(((base >> 4) as u16, at.ip as u16));
     }
     if m.origin == FaultOrigin::GuestMap
         && crate::memory::is_canonical(addr)

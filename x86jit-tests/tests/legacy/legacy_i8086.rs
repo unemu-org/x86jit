@@ -2,9 +2,9 @@
 //! Intel 9800722-03 §2.3 p. 2-12, §2.6 pp. 2-24–28,
 //! §2.7 pp. 2-33–48, §4.2 Tables 4-12/4-13 pp. 4-22–36.
 use x86jit_core::{
-    CpuGeneration, CpuModel, ExceptionDelivery, Exit, FpuModel, InterpreterBackend, LegacyCpuModel,
-    ModelSystem, Prot, RegionKind, ResetOptions, StepOptions, StepStop, UnsupportedSystemOperation,
-    Vcpu, Vm, VmConfig,
+    CpuGeneration, CpuModel, ExceptionDelivery, Exit, FpuModel, InterpreterBackend, Knowledge,
+    LegacyCpuModel, ModelSystem, Prot, RegionKind, ResetOptions, StepOptions, StepStop,
+    UnsupportedSystemOperation, Vcpu, Vm, VmConfig,
 };
 #[path = "../support/port_block.rs"]
 mod port_block;
@@ -222,6 +222,68 @@ fn prefix_runs_longer_than_fifteen_and_255_have_no_length_fault() {
             step(&vm, &mut cpu, 1);
             assert_eq!(cpu.cpu.gpr[0], 0x73);
             assert_eq!(cpu.cpu.rip, IP + n as u64 + 2);
+        }
+    }
+}
+/// A fetch from a trap page names the instruction's CS:IP and the failing
+/// byte's address, also when CS * 16 + IP carries past the twenty-bit bus
+/// (UM §2.8 p. 2-68), when a later byte wraps the segment (§2.3 p. 2-12), and
+/// when a prefix run puts the failing byte sixteen or more bytes on.
+#[test]
+fn fetch_fault_names_the_instruction_cs_ip_across_both_wraps() {
+    // (CS, IP, DS prefixes before the failing byte, its bus address).
+    let cases: [(u16, u16, u16, u64); 3] = [
+        // Linear 10CCD6h, bus 0CCD6h: the random Machine test's class 0 seed 248.
+        (0xfd77, 0xf566, 0, 0xccd6),
+        // A prefix at offset FFFFh; the next byte at offset 0, bus 01000h.
+        (0x0100, 0xffff, 1, 0x1000),
+        // Seventeen prefixes; the next byte at 0000:1000h.
+        (0, 0x0fef, 17, 0x1000),
+    ];
+    // The V20 and V30 fetch through the same loop.
+    for model in MODELS
+        .into_iter()
+        .chain([CpuModel::NecV20, CpuModel::NecV30])
+    {
+        for (cs, ip, prefixes, fault) in cases {
+            let mut vm = Vm::with_backend(VmConfig::flat(0x120000), Box::new(InterpreterBackend));
+            vm.set_cpu_model(model);
+            let page = fault & !0xfff;
+            vm.map(0, page as usize, Prot::RWX, RegionKind::Ram)
+                .unwrap();
+            vm.map(page, 0x1000, Prot::RW, RegionKind::Trap).unwrap();
+            vm.map(
+                page + 0x1000,
+                0x11f000 - page as usize,
+                Prot::RWX,
+                RegionKind::Ram,
+            )
+            .unwrap();
+            let mut cpu = vm.new_vcpu();
+            for i in 0..prefixes {
+                let offset = u64::from(ip.wrapping_add(i));
+                vm.write_bytes(((u64::from(cs) << 4) + offset) & 0xfffff, b"\x3e")
+                    .unwrap();
+            }
+            cpu.cpu.cs = cs;
+            cpu.cpu.rip = u64::from(ip);
+            let r = cpu.run_steps(&vm, 1, StepOptions::default()).unwrap();
+            let StepStop::Exit(exit @ Exit::UnmappedMemory { addr, .. }) = r.stop() else {
+                panic!("{model:?} {cs:#x}:{ip:#x}: {:?}", r.stop());
+            };
+            assert_eq!(*addr, fault, "{model:?} {cs:#x}:{ip:#x}");
+            let m = exit.fault_metadata().unwrap();
+            assert_eq!(
+                m.real_mode_cs_ip(),
+                Knowledge::Known((cs, ip)),
+                "{model:?} {cs:#x}:{ip:#x}"
+            );
+            assert_eq!(m.instruction_rip(), Knowledge::Known(u64::from(ip)));
+            let Knowledge::Known(address) = m.linear_address() else {
+                panic!("{model:?} {cs:#x}:{ip:#x}: no fault address");
+            };
+            assert_eq!(address.value(), fault, "{model:?} {cs:#x}:{ip:#x}");
+            assert_eq!((cpu.cpu.cs, cpu.cpu.rip), (cs, u64::from(ip)));
         }
     }
 }
