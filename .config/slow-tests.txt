@@ -299,3 +299,6 @@ x86jit-tests::legacy machine_store_filter::lane_stores_beside_code_race_another_
 x86jit-tests::legacy machine_real_mode::a_deferred_string_keeps_its_device_ledger_on_either_walk
 x86jit-tests::legacy machine_bulk_strings::chunks_with_16_bit_addresses_end_at_the_wrap
 x86jit-tests::legacy machine_bulk_strings::chunks_end_before_memory_that_is_not_plain_ram
+x86jit-tests::legacy machine_bulk_strings_real::real_mode_chunks_match_single_elements
+x86jit-tests::legacy machine_bulk_strings_real::twenty_bit_chunks_match_single_elements
+x86jit-tests::legacy machine_bulk_strings_real::v86_chunks_match_single_elements

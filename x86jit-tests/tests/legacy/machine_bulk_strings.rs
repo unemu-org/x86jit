@@ -27,9 +27,9 @@ use x86jit_core::{
 };
 use x86jit_cranelift::JitBackend;
 
-const PORT: u16 = 0x1f0;
+pub(crate) const PORT: u16 = 0x1f0;
 /// Elements per device sector: a chunk the device returns ends at one.
-const SECTOR: u64 = 256;
+pub(crate) const SECTOR: u64 = 256;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Answer {
@@ -47,7 +47,7 @@ type At = (DevicePosition, DevicePosition);
 /// A data port: reads give a seeded sequence, writes are logged. Every
 /// element is logged with its direction, size, value, position and unit
 /// start.
-struct Disk {
+pub(crate) struct Disk {
     bulk: bool,
     irq: bool,
     answer: Answer,
@@ -63,7 +63,7 @@ struct Disk {
 }
 
 impl Disk {
-    fn new(bulk: bool, irq: bool) -> Self {
+    pub(crate) fn new(bulk: bool, irq: bool) -> Self {
         Self {
             bulk,
             irq,
@@ -261,19 +261,34 @@ fn window(c: &Case) -> Vec<(u64, u64)> {
 /// Run the case on the three machines with this budget; return the bulk
 /// device's calls and the per-element device's.
 fn lockstep(c: &Case, mode: MachineJitMode, budget: u64, what: &str) -> (u64, u64) {
+    let build = |subject, reference| build(c, subject, reference);
+    lockstep_with(&build, c.irq, &window(c), mode, budget, what)
+}
+
+/// Run the machines `build` makes (a subject, or the reference mode
+/// interpreting) in lockstep, comparing `spans` after every call and all
+/// memory at the end; return the bulk device's calls and the per-element
+/// device's.
+pub(crate) fn lockstep_with(
+    build: &dyn Fn(Subject, bool) -> (Vm, Vcpu),
+    irq: bool,
+    spans: &[(u64, u64)],
+    mode: MachineJitMode,
+    budget: u64,
+    what: &str,
+) -> (u64, u64) {
     let subject = Subject::Mode(mode);
     let reference = Subject::Mode(MachineJitMode::Off);
     let mut machines = [
-        build(c, subject, false),
-        build(c, subject, false),
-        build(c, reference, true),
+        build(subject, false),
+        build(subject, false),
+        build(reference, true),
     ];
     let mut disks = [
-        Disk::new(true, c.irq),
-        Disk::new(false, c.irq),
-        Disk::new(true, c.irq),
+        Disk::new(true, irq),
+        Disk::new(false, irq),
+        Disk::new(true, irq),
     ];
-    let spans = window(c);
     for call in 0..20_000 {
         let at = format!("{what} budget {budget} call {call}");
         let mut stops = Vec::new();
@@ -295,7 +310,7 @@ fn lockstep(c: &Case, mode: MachineJitMode, budget: u64, what: &str) -> (u64, u6
                 "{at}: steps and stop"
             );
             same(cpu, rc, &at);
-            same_memory(vm, r, &spans, &at);
+            same_memory(vm, r, spans, &at);
             assert_eq!(disk.log, disks[2].log, "{at}: device log");
         }
         let stop = stops.pop().unwrap().2;
@@ -321,8 +336,8 @@ fn lockstep(c: &Case, mode: MachineJitMode, budget: u64, what: &str) -> (u64, u6
     panic!("{what}: no end");
 }
 
-const BUDGETS: [u64; 8] = [1, 2, 3, 7, 64, 255, 1000, 1 << 20];
-const MODES: [MachineJitMode; 2] = [MachineJitMode::Off, MachineJitMode::Forced];
+pub(crate) const BUDGETS: [u64; 8] = [1, 2, 3, 7, 64, 255, 1000, 1 << 20];
+pub(crate) const MODES: [MachineJitMode; 2] = [MachineJitMode::Off, MachineJitMode::Forced];
 
 fn matrix(cases: &[(&str, Case)]) {
     for (name, c) in cases {

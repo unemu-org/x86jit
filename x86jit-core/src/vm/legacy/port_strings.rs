@@ -1,5 +1,7 @@
-//! Decision-36: a served REP INS or OUTS element of the legacy walk starts a
-//! chunk in one page of plain RAM that the device moves in one call
+//! Decision-36: a served REP INS or OUTS element of the legacy walk (every
+//! Machine regime from the 80286 up, real mode and V86 included) or of the
+//! shared walk (the twenty-bit models' INM and OUTM, `IrOp::PortString`)
+//! starts a chunk in one page of plain RAM that the device moves in one call
 //! (`device::Run::chunk`). SDM Vol 2A §3.3 INS (pp. 3-464–465) and Vol 2B
 //! §4.3 OUTS: an element moves the index by its size, down with DF=1, under
 //! the address size. SDM Vol 2B §4.3 REP (p. 4-564): a REP stops between
@@ -47,24 +49,54 @@ pub(super) fn site(
     let instruction = ops
         .iter()
         .take_while(|op| !matches!(op, IrOp::InsnStart { .. }));
-    instruction.into_iter().find_map(|op| match op {
+    // The shared walk's port string (`IrOp::PortString`: the twenty-bit
+    // models' INM and OUTM) forms its base from the one selector it reads.
+    let selector = || {
+        instruction.clone().find_map(|op| match op {
+            IrOp::ReadReg { reg, .. } => match reg {
+                crate::state::Reg::Cs => Some(SegmentId::Cs),
+                crate::state::Reg::Ds => Some(SegmentId::Ds),
+                crate::state::Reg::Es => Some(SegmentId::Es),
+                crate::state::Reg::Ss => Some(SegmentId::Ss),
+                _ => None,
+            },
+            _ => None,
+        })
+    };
+    let (out, size, address_bits, source) = instruction.clone().find_map(|op| match op {
         IrOp::Legacy(crate::legacy::LegacyOp::String {
             kind: kind @ (StrOp::Ins | StrOp::Outs),
             elem,
             rep,
             address_bits,
             source,
-        }) if !matches!(rep, crate::ir::RepKind::None) => Some(StringSite {
-            out: matches!(kind, StrOp::Outs),
-            size: *elem,
-            address_bits: *address_bits,
-            source: *source,
-            context,
-            ip,
-            next: next & 0xffff_ffff,
-            room,
-        }),
+        }) if !matches!(rep, crate::ir::RepKind::None) => {
+            Some((matches!(kind, StrOp::Outs), *elem, *address_bits, *source))
+        }
+        IrOp::PortString {
+            elem,
+            rep: true,
+            addr_bits,
+            dir_out,
+            ..
+        } => Some((*dir_out, *elem, *addr_bits, selector()?)),
         _ => None,
+    })?;
+    // A twenty-bit IP wraps at 64 KiB, as the dispatcher's `direct20` does.
+    let ip_mask = if context.generation == CpuGeneration::I8086 {
+        0xffff
+    } else {
+        0xffff_ffff
+    };
+    Some(StringSite {
+        out,
+        size,
+        address_bits,
+        source,
+        context,
+        ip,
+        next: next & ip_mask,
+        room,
     })
 }
 

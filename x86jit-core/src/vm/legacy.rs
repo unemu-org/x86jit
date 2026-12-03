@@ -5739,7 +5739,6 @@ impl Vcpu {
                     // chunk where the boundaries after its elements would
                     // deliver and stop nothing but on the step budget.
                     if port
-                        && !direct20
                         && !boundary.one_step
                         && !boundary.task_pending
                         && self.pending_irq.is_none()
