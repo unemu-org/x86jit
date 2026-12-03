@@ -71,6 +71,7 @@ mod legacy_v86;
 mod legacy_v86_round_trip;
 mod legacy_x87_absent;
 mod legacy_x87_bcd;
+mod machine_a20_handler;
 mod machine_after_demo;
 mod machine_big_real;
 mod machine_chain_end_census;

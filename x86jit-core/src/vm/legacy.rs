@@ -3706,6 +3706,24 @@ impl Vcpu {
         Ok(())
     }
 
+    /// A queued A20 change applied inside the run, at an interruption point
+    /// (`apply_pending_a20`): the selected identity names the line, so the
+    /// dispatcher selects again before the next fetch, as after a served OUT
+    /// that changed it at once (`reselect_after_handoff`), and the bus proof
+    /// is derived again (xj-to9.148). A twenty-bit model queues no change.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn apply_pending_a20_in_run(
+        &mut self,
+        context: &mut MachineContext,
+        direct_bus: &mut bool,
+    ) -> Result<(), Exit> {
+        debug_assert!(!self.twenty_bit_model());
+        self.apply_pending_a20();
+        *direct_bus = raw_direct(&self.cpu);
+        self.reselect_after_handoff(context)
+    }
+
     #[inline(always)]
     pub(super) fn warm_machine_context(
         &mut self,
@@ -4655,6 +4673,7 @@ impl Vcpu {
         options: StepOptions,
         physical_mask: u32,
         boundary: &mut MachineBoundary,
+        context: &mut MachineContext,
         direct_bus: &mut bool,
     ) -> Result<(), Exit> {
         if KIND == super::DIRECT20_DISPATCH {
@@ -4684,8 +4703,7 @@ impl Vcpu {
             .pending_a20_enabled
             .is_some()
         {
-            self.apply_pending_a20();
-            *direct_bus = raw_direct(&self.cpu);
+            self.apply_pending_a20_in_run(context, direct_bus)?;
         }
         *boundary = self.machine_boundary::<SINGLE, KIND>(options);
         Ok(())
@@ -4999,6 +5017,7 @@ impl Vcpu {
                             options,
                             physical_mask,
                             &mut boundary,
+                            &mut context,
                             &mut direct_bus,
                         ) {
                             machine_exit!(exit);
@@ -5068,7 +5087,7 @@ impl Vcpu {
                     match self.machine_external::<ROUTED, ORDER, SINGLE, KIND>(
                         vm,
                         options,
-                        context,
+                        &mut context,
                         task_pending,
                         boundary.pending_io,
                         direct_bus,
@@ -5117,6 +5136,7 @@ impl Vcpu {
                             options,
                             physical_mask,
                             &mut boundary,
+                            &mut context,
                             &mut direct_bus,
                         ) {
                             machine_exit!(exit);
@@ -5857,9 +5877,12 @@ impl Vcpu {
                             .pending_a20_enabled
                             .is_some()
                         {
-                            self.apply_pending_a20();
-                            direct_bus = raw_direct(&self.cpu);
                             link_from = false;
+                            if let Err(exit) =
+                                self.apply_pending_a20_in_run(&mut context, &mut direct_bus)
+                            {
+                                machine_exit!(exit);
+                            }
                         }
                         if !direct20 && outcome.context_changed {
                             probe!(RESELECTIONS);

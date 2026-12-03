@@ -234,7 +234,7 @@ impl Vcpu {
         &mut self,
         vm: &Vm,
         options: StepOptions,
-        context: MachineContext,
+        context: &mut MachineContext,
         task_pending: bool,
         pending_io: bool,
         mut direct_bus: bool,
@@ -276,6 +276,7 @@ impl Vcpu {
                 options,
                 crate::legacy::physical_mask(model.generation),
                 &mut boundary,
+                context,
                 &mut direct_bus,
             ) {
                 return External::Stop(exit);
@@ -292,7 +293,7 @@ impl Vcpu {
                 .event_retry
                 .is_none()
         {
-            match self.machine_nmi::<ROUTED, ORDER>(vm, context, task_pending) {
+            match self.machine_nmi::<ROUTED, ORDER>(vm, *context, task_pending) {
                 None => {}
                 Some(Ok(())) => return External::Delivered,
                 Some(Err(exit)) => return External::Stop(exit),
