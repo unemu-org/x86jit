@@ -1676,6 +1676,16 @@ These counters are independent relaxed snapshots.
   masked, narrowing and REP helpers notify each committed element through the
   same fenced writer hook; x87/FXSAVE notify committed images and XSAVE uses
   notifying `Memory` transfers.
+  **Known limit (bead xj-to9.140):** compiled *Machine* (legacy) stores do not
+  take this path: an inline Machine store reads the page's code tag and the
+  watch count without a preceding fence, and a compiled REP string run reloads
+  the tag Relaxed after its bulk stores. With two or more vCPUs running at once,
+  another vCPU's lift can tag the page and re-read the old bytes while the store
+  sees a clear tag, so stale code can be published without a notice. A single
+  vCPU, and every host with a process barrier, are unaffected. A fix that fences
+  only once a second vCPU exists is parked on branch `wip/degraded-stores`: its
+  entry/exit handshake cost 1.3-2 % on one-step runs in the perf gate and about
+  4 % on a Degraded host.
 
 **Shared-address-space children (decision-19):** guest bytes remain shared with
 live parent vCPUs. The frozen code snapshot is only a preflight refusal set, not
