@@ -2911,6 +2911,46 @@ impl Memory {
         self.fetch_policy.is_some() || self.code_cover.overlaps(slot, bus, bus + size)
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn assert_code_covered(&self, lo: u64, hi: u64) {
+        if lo == hi {
+            return;
+        }
+        for page in code_page_range(lo, hi - lo) {
+            let slot = self.code_cover.slot(page);
+            if self.code_cover.is_off()
+                || slot[WINDOWS].load(Ordering::Acquire) != 0
+                || slot[WHOLE].load(Ordering::Acquire) != 0
+            {
+                continue;
+            }
+            let (first, last) = CodeCover::offsets(page, lo, hi);
+            for granule in (first >> COVER_GRANULE_BITS)..=(last >> COVER_GRANULE_BITS) {
+                let mask = CodeCover::byte_mask(granule, first, last);
+                debug_assert_eq!(
+                    slot[BYTES + granule as usize].load(Ordering::Acquire) & mask,
+                    mask,
+                    "CodeCover must cover every source byte in {lo:#x}..{hi:#x}"
+                );
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn sample_code_covered(&self, lo: u64, hi: u64) {
+        // Per-thread and deterministic: no shared atomic on a dispatch hit.
+        std::thread_local! {
+            static HITS: Cell<u16> = const { Cell::new(0) };
+        }
+        if HITS.with(|hits| {
+            let n = hits.get();
+            hits.set(n.wrapping_add(1) & 1023);
+            n == 0
+        }) {
+            self.assert_code_covered(lo, hi);
+        }
+    }
+
     /// Queue a notice for every store into a code page again, as without the
     /// coverage filter (xj-to9.116).
     #[doc(hidden)]

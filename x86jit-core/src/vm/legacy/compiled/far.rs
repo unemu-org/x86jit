@@ -205,6 +205,10 @@ fn run_far_chain<'g>(
     #[cfg(any(test, feature = "test-hooks"))] counters: &mut MachineJitCounters,
     #[cfg(any(test, feature = "test-hooks"))] retired: u64,
 ) -> (u64, Option<&'g MachineTarget>, u64) {
+    #[cfg(debug_assertions)]
+    // SAFETY: ret_stack names the run's retained MachineTlb for this chain.
+    let _tlb_guard = unsafe { &*(ctx.ret_stack as *const crate::jit_abi::machine::MachineTlb) }
+        .assert_tlb_unchanged();
     code = continuation_code(code, ctx);
     let follow = !boundary.compiled_epilogue && chains(vm);
     #[cfg(feature = "test-hooks")]
@@ -340,6 +344,10 @@ fn run_far_chain<'g>(
             unsafe { crate::jit_abi::call_block_in_mode(t.entry, cpu, ctx) },
             ctx,
         );
+        #[cfg(debug_assertions)]
+        if code == RET_MACHINE_DEFER {
+            t.assert_sources(ctx);
+        }
         if code != RET_CHAIN && !is_far(code) {
             return (code, start, prefix);
         }

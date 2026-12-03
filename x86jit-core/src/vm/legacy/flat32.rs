@@ -401,6 +401,8 @@ impl State {
                 weight,
                 image.map(|image| (Arc::as_ptr(&ir) as usize, image)),
             );
+            #[cfg(debug_assertions)]
+            self.blocks.assert_code_covered(&key, &vm.mem);
             self.last = Some((Arc::as_ptr(&ir) as usize, self.blocks.version()));
             return Ok((ir, walk));
         }

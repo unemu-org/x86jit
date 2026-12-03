@@ -2716,6 +2716,9 @@ fn resolve_direct(
     let proofs = &mut vcpu.legacy_execution.as_mut().unwrap().direct_proofs;
     let key = CodeShape::live(context, cpu, vcpu.legacy_model).direct_key(physical);
     if let Some(CachedBlock::Interpreted(ir)) = vm.cache.get_for_dispatch(key, vm.time_enabled) {
+        #[cfg(debug_assertions)]
+        vm.mem
+            .sample_code_covered(physical, physical + u64::from(ir.guest_len));
         if ir.guest_start == cpu.rip {
             if let Some(walk) = proofs.get(&ir, cpu.rip) {
                 return Ok((ir, walk));
@@ -4750,6 +4753,14 @@ impl Vcpu {
     ) -> *const crate::jit_abi::machine::OperandView {
         let address = self.fault_entry.operand_view;
         debug_assert_ne!(address, 0);
+        debug_assert_eq!(
+            address,
+            self.legacy_execution
+                .as_mut()
+                .unwrap()
+                .operand_view_address(),
+            "the run's operand view address must name its retained view"
+        );
         // SAFETY: new_vcpu cached this address in its cold allocation. The
         // Execution and machine_jit boxes stay fixed for this vCPU's lifetime.
         let view = unsafe { &mut *(address as *mut crate::jit_abi::machine::OperandView) };

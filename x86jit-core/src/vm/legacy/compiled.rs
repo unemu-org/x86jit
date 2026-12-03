@@ -2158,6 +2158,11 @@ impl Vcpu {
         if vm.time_enabled {
             crate::time_stats::compiled();
         }
+        #[cfg(debug_assertions)]
+        if let Some(bus) = physical() {
+            vm.mem
+                .sample_code_covered(bus, bus + u64::from(ir.guest_len));
+        }
         // SAFETY: `entry` is a Machine unit compiled to this ABI and live in
         // the guard's epoch, which this vCPU announces until the call returns.
         let mut code = unsafe { crate::jit_abi::call_block_in_mode(entry, &mut self.cpu, ctx) };

@@ -1165,6 +1165,8 @@ fn a_live_field_unit_gives_its_targets_its_own_block_until_it_retires() {
     let slots = std::cell::RefCell::new(Vec::new());
     let fill = |cache: &TranslationCache, key, entry, lookup: &Arc<IrBlock>| {
         let edge = crate::code_lifetime::MachineEdge {
+            #[cfg(debug_assertions)]
+            source_bytes: Vec::new(),
             flags: 0,
             edge: 0,
             code_segment: (0, 0, 0),

@@ -31,8 +31,8 @@ struct Entry<V> {
     group: u32,
     // Its first granule node; the others follow through `Node::sibling`.
     spans: u32,
-    // Its registered source byte ranges `[lo, hi)`, for the diagnostics.
-    #[cfg(feature = "test-hooks")]
+    // Its registered source byte ranges `[lo, hi)`, for diagnostics and coverage assertions.
+    #[cfg(any(debug_assertions, feature = "test-hooks"))]
     sources: Box<[(u64, u64)]>,
 }
 
@@ -373,6 +373,13 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         })
     }
 
+    #[cfg(debug_assertions)]
+    pub(super) fn assert_code_covered(&self, key: &K, memory: &crate::Memory) {
+        for &(lo, hi) in &self.proofs[key].sources {
+            memory.assert_code_covered(lo, hi);
+        }
+    }
+
     /// A resolver's lookup: `get`, counted by the proof-map census.
     #[inline(always)]
     pub(super) fn lookup(&self, key: &K) -> Option<&V> {
@@ -674,7 +681,7 @@ impl<K: ProofKey, V> ProofMap<K, V> {
                 slot,
                 group,
                 spans,
-                #[cfg(feature = "test-hooks")]
+                #[cfg(any(debug_assertions, feature = "test-hooks"))]
                 sources: ranges.collect(),
             },
         );
@@ -833,6 +840,22 @@ impl<K: ProofKey, V> ProofMap<K, V> {
                 cold_weight += entry.weight;
             }
         }
+        #[cfg(debug_assertions)]
+        {
+            // One audit traversal per sweep; the eviction loop checks the
+            // maintained totals against release_entry's incremental accounting.
+            let (mut counted_cold, mut counted_cold_weight, mut total) = (0, 0, 0);
+            for entry in proofs.values() {
+                total += entry.weight;
+                if !entry.used.get() {
+                    counted_cold += 1;
+                    counted_cold_weight += entry.weight;
+                }
+            }
+            debug_assert_eq!(cold, counted_cold);
+            debug_assert_eq!(cold_weight, counted_cold_weight);
+            debug_assert_eq!(total, self.weight, "pinned IR stays in the eviction weight");
+        }
         #[cfg(feature = "test-hooks")]
         let mut sweep = [proofs.len() as u64, 0, 0];
         for fallback in [false, true] {
@@ -878,6 +901,8 @@ impl<K: ProofKey, V> ProofMap<K, V> {
                 self.on(crate::vm::invalidation::Event::ProofEviction);
                 self.release_entry(key, entry, why, None);
             }
+            debug_assert_eq!(left, proofs.len(), "pinned and cold proofs counted once");
+            debug_assert_eq!(heavy, incoming + self.weight);
             if left <= count && heavy <= target {
                 break;
             }

@@ -173,6 +173,9 @@ pub struct MachineTlb {
     sync_context: Option<(u32, u32, u8, u32)>,
     // A pending mutation log is visible without borrowing its TLB.
     sync_signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    // Clock::Tlb: mirror paged fills/clears so audits visit only valid slots.
+    #[cfg(debug_assertions)]
+    debug_valid: [u64; TLB_SLOTS / 64],
 }
 
 /// String-only state. Ordinary entry and chain code never reads these fields.
@@ -211,6 +214,8 @@ impl Default for MachineTlb {
             budget: 0,
             sync_context: None,
             sync_signal: None,
+            #[cfg(debug_assertions)]
+            debug_valid: [0; TLB_SLOTS / 64],
         }
     }
 }
@@ -252,6 +257,45 @@ impl MachineTlb {
         }
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn assert_tlb_unchanged(&self) -> impl Drop {
+        struct Guard {
+            source: usize,
+            before: Option<crate::interp::legacy::paging::DebugTlbStamp>,
+        }
+        impl Guard {
+            fn stamp(&self) -> Option<crate::interp::legacy::paging::DebugTlbStamp> {
+                if self.source == 0 {
+                    return None;
+                }
+                // SAFETY: the run retains the source TLB until this chain returns.
+                Some(
+                    unsafe { &*(self.source as *const PagedTlb) }
+                        .borrow()
+                        .debug_stamp(),
+                )
+            }
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    return;
+                }
+                debug_assert_eq!(
+                    self.before,
+                    self.stamp(),
+                    "a compiled chain must preserve TLB generation, context and view log length"
+                );
+            }
+        }
+        let mut guard = Guard {
+            source: self.source,
+            before: None,
+        };
+        guard.before = guard.stamp();
+        guard
+    }
+
     #[cold]
     pub(crate) fn flush(&mut self) {
         #[cfg(any(test, feature = "test-hooks"))]
@@ -260,6 +304,8 @@ impl MachineTlb {
             populated(&self.entries),
         );
         self.entries = [FastEntry::default(); TLB_SLOTS];
+        #[cfg(debug_assertions)]
+        self.debug_valid.fill(0);
     }
 
     /// With paging on, before a compiled entry or interpreted probe: clear the slots of every
@@ -283,6 +329,13 @@ impl MachineTlb {
         {
             #[cfg(any(test, feature = "test-hooks"))]
             crate::vm::invalidation::kept(crate::vm::invalidation::Dependent::CompiledView);
+            #[cfg(debug_assertions)]
+            // A caller may retain the mutable borrow across a no-op sync.
+            if let Ok(tlb) = tlb.try_borrow() {
+                tlb.assert_context(cpu);
+                debug_assert!(tlb.view_log_empty());
+                self.assert_subset(cpu, &tlb);
+            }
             return;
         }
         if self.source != source {
@@ -314,6 +367,11 @@ impl MachineTlb {
                         populated([&self.entries[page as usize % TLB_SLOTS]]),
                     );
                     self.entries[page as usize % TLB_SLOTS] = FastEntry::default();
+                    #[cfg(debug_assertions)]
+                    {
+                        let index = page as usize % TLB_SLOTS;
+                        self.debug_valid[index / 64] &= !(1 << (index % 64));
+                    }
                 }
             }
         }
@@ -397,6 +455,11 @@ impl MachineTlb {
         if self.entries[page as usize % TLB_SLOTS].checked_tag == page + 1 {
             return;
         }
+        #[cfg(debug_assertions)]
+        {
+            let index = page as usize % TLB_SLOTS;
+            self.debug_valid[index / 64] &= !(1 << (index % 64));
+        }
         let Some(rights) = crate::interp::legacy::paging::view_rights(cpu, tlb, linear) else {
             // A later TLB fill logs this slot before the next probe.
             self.entries[page as usize % TLB_SLOTS] = FastEntry {
@@ -431,31 +494,42 @@ impl MachineTlb {
             checked_tag: page + 1,
         };
         #[cfg(debug_assertions)]
-        self.assert_subset(cpu, tlb);
+        {
+            let index = page as usize % TLB_SLOTS;
+            self.debug_valid[index / 64] |= 1 << (index % 64);
+            self.assert_subset(cpu, tlb);
+        }
     }
 
     /// Decision-32 §3: every valid entry equals a current TLB entry, with
     /// its frame and no right or D bit the TLB does not hold.
     #[cfg(debug_assertions)]
     fn assert_subset(&self, cpu: &CpuState, tlb: &crate::interp::legacy::paging::Tlb) {
-        for (index, entry) in self.entries.iter().enumerate() {
-            let tag = entry.read_tag | entry.write_tag | entry.user_read_tag | entry.user_write_tag;
-            if tag == 0 {
-                continue;
+        for (word, &valid) in self.debug_valid.iter().enumerate() {
+            let mut bits = valid;
+            while bits != 0 {
+                let index = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let entry = &self.entries[index];
+                let tag =
+                    entry.read_tag | entry.write_tag | entry.user_read_tag | entry.user_write_tag;
+                if tag == 0 {
+                    continue;
+                }
+                let page = entry.read_tag.wrapping_sub(1);
+                assert!(
+                    entry.read_tag != 0 && page as usize % TLB_SLOTS == index,
+                    "a view slot {index} without its page: {entry:?}"
+                );
+                let rights = crate::interp::legacy::paging::view_rights(cpu, tlb, page << 12)
+                    .unwrap_or_else(|| panic!("view page {page:#x} has no TLB entry"));
+                let (frame, _) =
+                    crate::legacy::physical_span(cpu, u32::MAX, u64::from(rights.frame), 1);
+                assert_eq!(u64::from(entry.frame), frame >> 12, "view page {page:#x}");
+                assert!(entry.write_tag == 0 || rights.supervisor_write, "{page:#x}");
+                assert!(entry.user_read_tag == 0 || rights.user_read, "{page:#x}");
+                assert!(entry.user_write_tag == 0 || rights.user_write, "{page:#x}");
             }
-            let page = entry.read_tag.wrapping_sub(1);
-            assert!(
-                entry.read_tag != 0 && page as usize % TLB_SLOTS == index,
-                "a view slot {index} without its page: {entry:?}"
-            );
-            let rights = crate::interp::legacy::paging::view_rights(cpu, tlb, page << 12)
-                .unwrap_or_else(|| panic!("view page {page:#x} has no TLB entry"));
-            let (frame, _) =
-                crate::legacy::physical_span(cpu, u32::MAX, u64::from(rights.frame), 1);
-            assert_eq!(u64::from(entry.frame), frame >> 12, "view page {page:#x}");
-            assert!(entry.write_tag == 0 || rights.supervisor_write, "{page:#x}");
-            assert!(entry.user_read_tag == 0 || rights.user_read, "{page:#x}");
-            assert!(entry.user_write_tag == 0 || rights.user_write, "{page:#x}");
         }
     }
 }
@@ -685,6 +759,11 @@ impl OperandView {
             if !permits(entry) || !eligible() || (write && entry.code_tagged()) {
                 return None;
             }
+            debug_assert_eq!(
+                u64::from(entry.frame) << 12,
+                crate::legacy::physical_span(cpu, mask, linear & !0xfff, 1).0,
+                "an unpaged view hit must equal the gated frame"
+            );
             count_view_hit();
             Some((
                 entry.addend.wrapping_add(linear),

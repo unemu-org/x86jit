@@ -637,6 +637,13 @@ impl Default for Tlb {
     }
 }
 
+#[cfg(debug_assertions)]
+pub(crate) type DebugTlbStamp = (
+    crate::vm::invalidation::TlbGeneration,
+    Option<(u32, u32, u8, u32)>,
+    u8,
+);
+
 /// The pages a TLB's mutations touched, for the compiled view's clears; past
 /// its capacity, or on an invalidation, the whole view is cleared.
 struct ViewLog {
@@ -710,6 +717,16 @@ impl Tlb {
         // never share a slot: a block straddling two pages keeps both
         // entries (xj-to9.70); bits 8-14 and 15-19 enter at bits 1-7.
         ((page ^ (((page >> 8) ^ (page >> 15)) << 1)) as usize) & (TLB_ENTRIES - 1)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_stamp(&self) -> DebugTlbStamp {
+        (self.generation, self.context, self.view.len)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn assert_context(&self, cpu: &CpuState) {
+        debug_assert_eq!(self.context, Some(translation_context(cpu)));
     }
 
     /// Advance the generation, counting why.

@@ -163,7 +163,19 @@ pub(super) fn fill_slot(
     ir: &Arc<IrBlock>,
     linear: u64,
 ) {
+    #[cfg(debug_assertions)]
+    vm.mem
+        .assert_code_covered(key.physical_pc, key.physical_pc + u64::from(ir.guest_len));
     let edge = crate::code_lifetime::MachineEdge {
+        #[cfg(debug_assertions)]
+        source_bytes: (0..u64::from(ir.guest_len))
+            .map(|offset| {
+                let bus = key.physical_pc + offset;
+                let mut byte = [0];
+                debug_assert!(vm.mem.read_bytes(bus, &mut byte).is_ok());
+                (bus, byte[0])
+            })
+            .collect(),
         flags: fill.flags,
         code_segment: (
             fill.code_segment.base,
@@ -264,6 +276,10 @@ pub(super) fn run_machine_chain<'g>(
     #[cfg(any(test, feature = "test-hooks"))] vm: &Vm,
     #[cfg(any(test, feature = "test-hooks"))] retired: u64,
 ) -> (u64, Option<&'g MachineTarget>, u64) {
+    #[cfg(debug_assertions)]
+    // SAFETY: ret_stack names the run's retained MachineTlb for this chain.
+    let _tlb_guard = unsafe { &*(ctx.ret_stack as *const crate::jit_abi::machine::MachineTlb) }
+        .assert_tlb_unchanged();
     let mut start: Option<&MachineTarget> = None;
     let mut prefix = 0;
     loop {
@@ -379,6 +395,10 @@ pub(super) fn run_machine_chain<'g>(
         // SAFETY: the segment validated the word and epoch, the cold probe
         // validated this fetch, and the same guard still pins the entry.
         let code = unsafe { crate::jit_abi::call_block_in_mode(t.entry, cpu, ctx) };
+        #[cfg(debug_assertions)]
+        if code == RET_MACHINE_DEFER {
+            t.assert_sources(ctx);
+        }
         if code != RET_CHAIN {
             return (code, start, prefix);
         }
@@ -474,6 +494,10 @@ pub(super) fn run_machine_chain_segment<'g>(
         // retirement would have advanced the epoch the edge tested,
         // which the guard pins against reclamation.
         code = unsafe { crate::jit_abi::call_block_in_mode(t.entry, cpu, ctx) };
+        #[cfg(debug_assertions)]
+        if code == RET_MACHINE_DEFER {
+            t.assert_sources(ctx);
+        }
         if code != RET_CHAIN {
             if code == UNEQUAL_EDGE {
                 return (INVALID_SEGMENT_RETURN, cur, prefix);
@@ -714,6 +738,10 @@ fn run_string_units<'g>(
         ctx.machine_ordinal = 0;
         // SAFETY: the validated descriptor and executable entry are pinned by guard.
         let mut code = unsafe { crate::jit_abi::call_block_in_mode(target.entry, cpu, ctx) };
+        #[cfg(debug_assertions)]
+        if code == RET_MACHINE_DEFER {
+            target.assert_sources(ctx);
+        }
         if code == RET_CHAIN {
             let (next_code, last, prefix) = run_machine_chain(
                 cpu,

@@ -55,6 +55,40 @@ const EDGES: [(u64, u32); 8] = [
     (0x2000, 5),
 ];
 
+#[cfg(debug_assertions)]
+#[test]
+fn coverage_assertion_detects_holes_across_granules_and_pages() {
+    for (start, len) in EDGES {
+        let end = start + u64::from(len);
+        let vm = vm();
+        vm.mem.mark_code_sources(start, len);
+        vm.mem.assert_code_covered(start, end);
+        vm.mem.assert_code_covered(start, start);
+        for hole in [
+            start,
+            start + 1,
+            end - 1,
+            (start | 63) + 1,
+            (start | 0xfff) + 1,
+        ]
+        .into_iter()
+        .filter(|&hole| hole < end)
+        {
+            let vm = self::vm();
+            if hole > start {
+                vm.mem.mark_code_sources(start, (hole - start) as u32);
+            }
+            if hole + 1 < end {
+                vm.mem.mark_code_sources(hole + 1, (end - hole - 1) as u32);
+            }
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                vm.mem.assert_code_covered(start, end);
+            }))
+            .is_err());
+        }
+    }
+}
+
 #[test]
 fn sources_of_shared_code_are_covered_to_the_byte() {
     for (start, len) in EDGES {

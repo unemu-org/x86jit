@@ -334,6 +334,8 @@ impl SlotIndex {
 /// then freed after execution grace.
 // Optimization row: chain slots.
 pub struct MachineTarget {
+    #[cfg(debug_assertions)]
+    source_bytes: Vec<(u64, u8)>,
     pub entry: CompiledPtr,
     ir: Arc<crate::ir::IrBlock>,
     pub icount: u32,
@@ -359,6 +361,8 @@ impl Assumes for MachineTarget {
 /// The parts of a [`MachineTarget`] the filling turn gives: its edge's key
 /// (`MachineTarget::flags`, `edge`, `code_segment`, `mxcsr_mode`).
 pub(crate) struct MachineEdge {
+    #[cfg(debug_assertions)]
+    pub(crate) source_bytes: Vec<(u64, u8)>,
     pub(crate) flags: u32,
     pub(crate) edge: u64,
     pub(crate) code_segment: (u32, u32, u16),
@@ -376,7 +380,25 @@ impl MachineTarget {
         let ir = unit.target_ir(lookup).clone();
         // One key, one extent: a lift of it decodes the same instructions.
         debug_assert_eq!(ir.icount, lookup.icount);
+        #[cfg(debug_assertions)]
+        let source_bytes = {
+            let mut source_bytes = edge.source_bytes;
+            for op in &ir.ops {
+                if let crate::ir::IrOp::Legacy(crate::legacy::LegacyOp::LiveField {
+                    bus,
+                    bytes,
+                    ..
+                }) = op
+                {
+                    let field = *bus..*bus + u64::from(*bytes);
+                    source_bytes.retain(|(bus, _)| !field.contains(bus));
+                }
+            }
+            source_bytes
+        };
         Self {
+            #[cfg(debug_assertions)]
+            source_bytes,
             entry: unit.entry(),
             icount: ir.icount,
             ir,
@@ -384,6 +406,32 @@ impl MachineTarget {
             edge: edge.edge,
             code_segment: edge.code_segment,
             mxcsr_mode: edge.mxcsr_mode,
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn assert_sources(&self, ctx: &crate::jit_abi::MemCtx) {
+        // Sample DEFERs only, so ordinary chain hits cannot consume their checks.
+        std::thread_local! {
+            static DEFERS: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+        }
+        if !DEFERS.with(|hits| {
+            let n = hits.get();
+            hits.set(n.wrapping_add(1) & 1023);
+            n == 0
+        }) {
+            return;
+        }
+        // SAFETY: the dispatcher retains MemCtx's Memory through every compiled call.
+        let memory = unsafe { &*(ctx.mem_self as *const crate::Memory) };
+        for &(bus, expected) in &self.source_bytes {
+            memory.assert_code_covered(bus, bus + 1);
+            let mut byte = [0];
+            debug_assert!(memory.read_bytes(bus, &mut byte).is_ok());
+            debug_assert_eq!(
+                byte[0], expected,
+                "a chained DEFER's descriptor bytes must equal memory at {bus:#x}"
+            );
         }
     }
 

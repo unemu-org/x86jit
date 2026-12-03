@@ -1394,6 +1394,8 @@ impl State {
                 weight,
                 image.map(|image| (Arc::as_ptr(&ir) as usize, image)),
             );
+            #[cfg(debug_assertions)]
+            self.blocks.assert_code_covered(&key, &vm.mem);
             self.last = Some((Arc::as_ptr(&ir) as usize, self.blocks.version()));
             let version = self.blocks.version();
             remember_lanes(&mut self.lane_slots, version, &ir, lanes.as_ref(), plan);
@@ -1943,9 +1945,24 @@ impl Vcpu {
         // fetched, as an unpaged retry's is.
         let retried = execution.instruction_retry.is_some();
         let state = paging_state(&mut execution.paging);
+        // A snapshot without a proof gets one interpreted iteration, outside
+        // the continuation loop. Dispatch resolves the next iteration afresh.
+        if !state.holds(ir) {
+            return self.execute_paged::<ROUTED, ORDER>(vm, ir, context, 1, ordinary);
+        }
         let generation = state.tlb.borrow().generation;
         let mut steps = 0;
         loop {
+            debug_assert!(
+                self.legacy_execution
+                    .as_ref()
+                    .unwrap()
+                    .paging
+                    .as_ref()
+                    .unwrap()
+                    .holds(ir),
+                "a REP continuation must retain its source proof"
+            );
             let mut progress = self.execute_paged::<ROUTED, ORDER>(vm, ir, context, 1, ordinary);
             steps += progress.steps;
             let continuing = progress.outcome.as_ref().is_some_and(|result| {
@@ -1959,21 +1976,19 @@ impl Vcpu {
             if continuing && self.cpu.mmio_retry_active {
                 self.cpu.finish_mmio_retry(None);
             }
+            let state = self
+                .legacy_execution
+                .as_ref()
+                .unwrap()
+                .paging
+                .as_ref()
+                .unwrap();
             if !continuing
                 || retried
+                || !state.holds(ir)
                 || steps >= limit
                 || self.exit_request.word.load(Ordering::Relaxed) != 0
-                || self
-                    .legacy_execution
-                    .as_ref()
-                    .unwrap()
-                    .paging
-                    .as_ref()
-                    .unwrap()
-                    .tlb
-                    .borrow()
-                    .generation
-                    != generation
+                || state.tlb.borrow().generation != generation
             {
                 progress.steps = steps;
                 return progress;
@@ -2938,6 +2953,68 @@ impl Vcpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpublished_rep_snapshot_ends_after_one_iteration() {
+        let mut vm = crate::with_barrier_success(|| Vm::new(crate::VmConfig::flat(0x8000)));
+        vm.set_cpu_model(crate::CpuModel::I80486Dx);
+        vm.map(0, 0x8000, crate::Prot::RWX, crate::RegionKind::Ram)
+            .unwrap();
+        vm.write_bytes(0x2000, &0x3007u32.to_le_bytes()).unwrap();
+        for page in [4u32, 5] {
+            vm.write_bytes(
+                0x3000 + u64::from(page * 4),
+                &((page << 12) | 7).to_le_bytes(),
+            )
+            .unwrap();
+        }
+        // SDM Vol 2B §4.3 REP: each completed STOSB iteration decrements ECX.
+        vm.write_bytes(0x4000, b"\xf3\xaa").unwrap();
+        let mut cpu = vm.new_vcpu();
+        cpu.cpu.rip = 0x4000;
+        cpu.cpu.legacy.cr0 = 0x80000001;
+        cpu.cpu.legacy.cr3 = 0x2000;
+        for (i, cache) in cpu.cpu.legacy.segments[..4].iter_mut().enumerate() {
+            cache.base = 0;
+            cache.limit = u32::MAX;
+            cache.attributes = if i == 0 { 0x409b } else { 0x4093 };
+        }
+        cpu.cpu.legacy.segments[crate::legacy::SegmentId::Ds as usize].limit = 0xffff;
+        cpu.cpu.gpr[crate::Reg::Rcx as usize] = 4;
+        cpu.cpu.gpr[crate::Reg::Rdi as usize] = 0x5000;
+        cpu.cpu.gpr[crate::Reg::Rax as usize] = 0x5a;
+        let context =
+            derive_legacy_context(crate::CpuModel::I80486Dx.legacy_model(), &cpu.cpu).unwrap();
+        crate::with_barrier_flush_failure(|| {
+            let (ir, _) = cpu.resolve_paged(&vm, context).unwrap();
+            assert!(vm.memory_stats().source_barrier_failures > 0);
+            assert!(!cpu
+                .legacy_execution
+                .as_ref()
+                .unwrap()
+                .paging
+                .as_ref()
+                .unwrap()
+                .holds(&ir));
+            let progress = cpu.execute_paged::<false, 0>(&vm, &ir, context, 4, false);
+            assert_eq!(
+                progress.steps, 1,
+                "an unpublished snapshot serves only its first iteration"
+            );
+            assert_eq!(cpu.cpu.gpr[crate::Reg::Rcx as usize], 3);
+            let mut stored = [0; 4];
+            vm.mem.read_bytes(0x5000, &mut stored).unwrap();
+            assert_eq!(stored, [0x5a, 0, 0, 0]);
+            // Dispatch must resolve the following iteration from the current source.
+            vm.write_bytes(0x4000, b"\x90\xf4").unwrap();
+            let (next, _) = cpu.resolve_paged(&vm, context).unwrap();
+            assert!(!Arc::ptr_eq(&ir, &next));
+            assert!(!next
+                .ops
+                .iter()
+                .any(|op| matches!(op, IrOp::Legacy(crate::legacy::LegacyOp::String { .. }))));
+        });
+    }
 
     // xj-to9.59: a paged USE16 ring-0 loop whose every iteration writes each
     // class of stamped field from inside a block walk: data-segment loads
