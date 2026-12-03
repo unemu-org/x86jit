@@ -199,6 +199,7 @@ pub(super) fn production(vm: &Vm) -> bool {
 
 /// Whether this run of a Machine VM compiles: in production, or under a test
 /// mode. Scripted units run no generated code, so they need no admission.
+/// Callers publish outside before querying the backend.
 pub(super) fn compiles(vm: &Vm) -> bool {
     production(vm)
         || match vm.machine_jit {

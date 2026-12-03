@@ -806,6 +806,7 @@ pub(super) struct State {
     pub(super) compiling: Option<Box<CompilingAllocation>>,
     lifetime: Option<Arc<crate::code_lifetime::CodeLifetime>>,
     participant: Option<crate::code_lifetime::ExecutionParticipant>,
+    run_compiles: bool,
 }
 
 /// Keep the ordinary compiled state at offset zero, with its original layout.
@@ -1237,6 +1238,16 @@ fn code_place(ir: &IrBlock, cpu: &CpuState, bus: u64) -> CodePlace {
 }
 
 impl Vcpu {
+    /// Snapshot admission before publishing INSIDE; short runs need no callback
+    /// leave/reenter pair just to ask whether this backend compiles Machine IR.
+    pub(in crate::vm) fn prepare_machine_compile(&mut self, vm: &Vm) {
+        self.legacy_execution
+            .as_mut()
+            .unwrap()
+            .machine_jit
+            .run_compiles = compiles(vm);
+    }
+
     /// Run entry of a Machine run on a VM that requests compilation
     /// (`Vm::machine_compile_requested`): whether this run compiles
     /// ([`compiles`]), and if so `State::begin_run` (decision-29: compiled
@@ -1247,11 +1258,18 @@ impl Vcpu {
     #[cold]
     #[inline(never)]
     pub(super) fn begin_machine_compile(&mut self, vm: &Vm, stop_when_ready: bool) -> u64 {
-        if !compiles(vm) {
+        if !self
+            .legacy_execution
+            .as_ref()
+            .unwrap()
+            .machine_jit
+            .run_compiles
+        {
             return 0;
         }
         let mut lifetime = vm.cache.code_lifetime();
         if !lifetime.is_open() {
+            let _outside = crate::memory::admission::outside();
             if let Some(next) = vm.backend.code_lifetime() {
                 if vm
                     .cache

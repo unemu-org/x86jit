@@ -336,6 +336,7 @@ pub(in crate::vm::legacy) fn capture_lift(
 
 #[cold]
 pub(in crate::vm::legacy) fn captures(vm: &Vm) -> bool {
+    let _outside = crate::memory::admission::outside();
     compiles(vm) && !matches!(vm.machine_jit, MachineJitMode::Scripted(_))
 }
 

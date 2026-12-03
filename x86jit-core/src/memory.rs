@@ -3088,16 +3088,20 @@ impl Memory {
         pages
     }
 
+    #[inline(always)]
+    pub(crate) fn has_dispatch_smc(&self, word: &AtomicU64) -> bool {
+        let notices = DISPATCH_DIRTY | crate::child::DISPATCH_CHILD_DIRTY;
+        word.load(Ordering::Acquire) & notices != 0 || self.has_dirty_code()
+    }
+
     /// Serialize invalidation and this vcpu's acknowledgement with notifications
     /// and other dispatchers. A running vcpu must retain its own notice until it
     /// reaches dispatch, even if another vcpu already drained the global list.
     #[inline(always)]
     pub(crate) fn dispatch_smc(&self, word: &AtomicU64, invalidate: impl FnOnce(&[(u64, u64)])) {
-        let notices = DISPATCH_DIRTY | crate::child::DISPATCH_CHILD_DIRTY;
-        if word.load(Ordering::Acquire) & notices == 0 && !self.has_dirty_code() {
-            return;
+        if self.has_dispatch_smc(word) {
+            self.drain_dispatch_smc(word, invalidate);
         }
-        self.drain_dispatch_smc(word, invalidate);
     }
 
     #[inline(never)]

@@ -169,6 +169,9 @@ pub trait Backend: Send + Sync {
     /// Whether code storage has exhausted its capacity. Once true, it stays true
     /// for this backend's lifetime: materialization falls back to interpretation.
     /// Each vcpu reports the transition through [`Exit::CodeSpaceExhausted`].
+    /// Polled on every dispatch boundary while execution is admitted: must not
+    /// block, wait for another thread, or call back into the VM. Read an atomic
+    /// snapshot instead; asynchronous changes use `register_dispatch_word`.
     fn code_space_exhausted(&self) -> bool {
         false
     }
@@ -420,6 +423,9 @@ pub trait Backend: Send + Sync {
     /// handed it, and Machine code stays interpreted. `true` also promises
     /// `materialize_machine`, which tier-up calls on the vcpu when background
     /// tier-up is off (decision-37 A1).
+    /// Run admission snapshots this answer before publishing execution inside;
+    /// lift/capture misses may query it again outside execution admission.
+    /// The answer may change; callers must not cache it for the backend's lifetime.
     fn compiles_machine(&self) -> bool {
         false
     }
@@ -1881,20 +1887,31 @@ impl Vm {
 
     #[inline(always)]
     fn handle_smc(&self, word: &AtomicU64) {
+        if self.mem.has_dispatch_smc(word) {
+            self.handle_pending_smc(word);
+        }
+    }
+
+    // Keep callback guard bookkeeping off ordinary block boundaries.
+    #[cold]
+    #[inline(never)]
+    fn handle_pending_smc(&self, word: &AtomicU64) {
+        let mut invalidated = false;
         self.mem.dispatch_smc(word, |dirty| {
             // Once a private proof exists, record the written bytes, so
             // private proof maps drop only what a write overlapped.
-            let invalidated = if self.cache.records_written() {
+            invalidated = if self.cache.records_written() {
                 self.invalidate_recorded(dirty)
             } else {
                 self.invalidate_dirty::<false>(dirty)
             };
-            // Clear all backend-owned cached code pointers so no surviving block chains
-            // into a dropped unit. Cleared slots re-link on their next traversal.
-            if invalidated {
-                self.backend.invalidate_links();
-            }
         });
+        if invalidated {
+            // Registration can take the dispatch registry lock. Invoke the
+            // embedder after dispatch_smc releases it, outside admission.
+            let _outside = crate::memory::admission::outside();
+            self.backend.invalidate_links();
+        }
     }
 
     #[cold]
@@ -3882,6 +3899,9 @@ impl Vcpu {
         options: StepOptions,
         devices: &mut device::Run<'_>,
     ) -> Result<StepRun, StepRunError> {
+        if KIND == MACHINE_DISPATCH && vm.machine_compile_requested && budget != Some(0) {
+            self.prepare_machine_compile(vm);
+        }
         if KIND >= MACHINE_DISPATCH && self.fault_entry.admission.tracking() {
             return self.run_tracking_devices::<KIND, STEPPED, DEVICES, OBSERVED>(
                 vm, budget, options, devices,
@@ -3932,8 +3952,8 @@ impl Vcpu {
         let state = Arc::as_ptr(&self.fault_entry.admission);
         // SAFETY: sync_dispatch_word precedes this wrapper. The engine cannot
         // replace admission during a run, and the vCPU owns it through guard drop.
-        let admission =
-            (KIND >= MACHINE_DISPATCH).then(|| vm.mem.enter_execution(unsafe { &*state }));
+        debug_assert!(KIND >= MACHINE_DISPATCH);
+        let admission = vm.mem.enter_tracked_execution(unsafe { &*state });
         let result = self.run_admitted_engine_devices::<KIND, STEPPED, DEVICES, OBSERVED>(
             vm, budget, options, devices,
         );
@@ -5031,6 +5051,7 @@ fn resolve_uncached<const DEFAULT: bool>(
 }
 
 fn discard_materialized(vm: &Vm, block: &CachedBlock) {
+    let _outside = crate::memory::admission::outside();
     // The cache may belong to a replaced backend. Only the allocator's domain
     // can retire an unpublished entry rejected by that cache.
     if let Some(lifetime) = vm.backend.code_lifetime() {

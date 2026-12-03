@@ -1,7 +1,7 @@
 //! Degraded second-writer quiescence (spec.md §10).
 use super::{Memory, FENCED_STORES};
 use std::cell::Cell;
-use std::sync::atomic::{fence, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 
 const OUTSIDE: u8 = 0;
@@ -43,13 +43,11 @@ impl State {
         if self.phase.load(Ordering::Relaxed) == DISABLED {
             return false;
         }
-        // spec.md §10: every pre-switch byte store precedes this full fence.
-        // The switcher sets the forcing bit SC before inspecting phases SC.
-        // Either it observes OUTSIDE after this fence, or it requests an INSIDE
-        // vCPU and waits for its fenced acknowledgement. Entry publishes INSIDE
-        // SC before re-reading the bit SC: it cannot both miss the switch and
-        // escape the switcher's scan. All later stores observe the sticky bit.
-        fence(Ordering::SeqCst);
+        // spec.md §10: the switcher acquires this Release publication, or a
+        // later phase publication (including INSIDE on callback reentry), so
+        // it acquires all preceding stores. A separate fence is redundant. Entry
+        // publishes INSIDE SC before re-reading the bit SC: it cannot both miss
+        // the switch and escape its SC scan. DISABLED is also published Release.
         self.phase.store(OUTSIDE, Ordering::SeqCst);
         true
     }
@@ -125,6 +123,7 @@ impl Memory {
         }
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn enter_execution<'a>(&'a self, state: &'a State) -> Option<Execution<'a>> {
         // Non-Degraded memories and acknowledged switches cost one relaxed load.
@@ -135,21 +134,24 @@ impl Memory {
     }
 
     #[inline(always)]
-    fn enter_tracked_execution<'a>(&'a self, state: &'a State) -> Execution<'a> {
+    pub(crate) fn enter_tracked_execution<'a>(&'a self, state: &'a State) -> Execution<'a> {
         state.inside(self);
         let current = Current {
             state,
             memory: self,
         };
-        let (previous, slot) = CURRENT.with(|slot| {
-            (
-                slot.replace(Some(current)),
-                slot as *const Cell<Option<Current>>,
-            )
+        let slot = CURRENT.with(|slot| {
+            // Every user callback leaves admission before a nested run. Keeping
+            // a parent here would hide an unguarded callback and its deadlock.
+            debug_assert!(
+                slot.get().is_none(),
+                "nested execution must publish outside"
+            );
+            slot.set(Some(current));
+            slot as *const Cell<Option<Current>>
         });
         Execution {
             current,
-            previous,
             slot,
             lifetime: std::marker::PhantomData,
         }
@@ -167,7 +169,6 @@ thread_local! {
 
 pub(crate) struct Execution<'a> {
     current: Current,
-    previous: Option<Current>,
     slot: *const Cell<Option<Current>>,
     lifetime: std::marker::PhantomData<(&'a State, &'a Memory)>,
 }
@@ -178,13 +179,14 @@ impl Drop for Execution<'_> {
         unsafe { (&*self.current.state).outside() };
         // SAFETY: this non-Send guard stays on the thread that owns the TLS
         // cell, which has no destructor and remains allocated through guard drop.
-        unsafe { (&*self.slot).set(self.previous) };
+        unsafe { (&*self.slot).set(None) };
     }
 }
 
 pub(crate) struct Outside(Option<Current>);
 /// Call before invoking embedder code, including callbacks made inside a block.
 /// Clearing the TLS slot makes nested runs and nested callbacks independent.
+#[inline(always)]
 pub(crate) fn outside() -> Outside {
     let current = CURRENT.with(|slot| slot.take());
     if let Some(current) = current {
@@ -196,6 +198,7 @@ pub(crate) fn outside() -> Outside {
     Outside(None)
 }
 impl Drop for Outside {
+    #[inline(always)]
     fn drop(&mut self) {
         if let Some(current) = self.0 {
             // SAFETY: this callback's Execution remains live until it returns.

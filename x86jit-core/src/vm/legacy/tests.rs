@@ -1878,3 +1878,149 @@ fn reused_contexts_revalidate_code_bytes_and_between_run_cache_edits() {
     assert_eq!(execution.context_id, before_id);
     assert_eq!(execution.lifts, 5);
 }
+
+#[test]
+fn backend_callbacks_allow_a_second_vcpu_to_register_on_another_thread() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{mpsc, Weak};
+    use std::time::Duration;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Callback {
+        Admission,
+        Capture,
+        Materialize,
+        Invalidate,
+        Completion,
+        Lifetime,
+    }
+    struct WaitingBackend {
+        vm: Arc<Mutex<Weak<Vm>>>,
+        armed: Arc<AtomicBool>,
+        callback: Callback,
+    }
+    impl WaitingBackend {
+        fn wait(&self, callback: Callback) {
+            if self.callback != callback || !self.armed.swap(false, Ordering::Relaxed) {
+                return;
+            }
+            let vm = self.vm.lock().unwrap().upgrade().unwrap();
+            let (done, completed) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                drop(vm.new_vcpu());
+                let _ = done.send(());
+            });
+            completed
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|_| panic!("{callback:?} blocked second-vCPU admission"));
+            thread.join().unwrap();
+        }
+    }
+    impl Backend for WaitingBackend {
+        fn compiles_machine(&self) -> bool {
+            self.wait(Callback::Admission);
+            self.wait(Callback::Capture);
+            true
+        }
+        fn materialize(
+            &self,
+            ir: &IrBlock,
+            _: MemConsistency,
+            _: Option<(u64, u64)>,
+            _: u64,
+        ) -> CachedBlock {
+            CachedBlock::Interpreted(Arc::new(ir.clone()))
+        }
+        fn materialize_machine(
+            &self,
+            _: &IrBlock,
+            _: MemConsistency,
+            _: u64,
+            _: crate::GuestUnit,
+        ) -> Option<crate::CompiledPtr> {
+            self.wait(Callback::Materialize);
+            None
+        }
+        fn invalidate_links(&self) {
+            self.wait(Callback::Invalidate);
+        }
+        fn tier_up_finished(&self) -> Vec<TierUpFinished> {
+            self.wait(Callback::Completion);
+            Vec::new()
+        }
+        fn code_lifetime(&self) -> Option<Arc<crate::code_lifetime::CodeLifetime>> {
+            self.wait(Callback::Lifetime);
+            None
+        }
+    }
+
+    for callback in [
+        Callback::Admission,
+        Callback::Capture,
+        Callback::Materialize,
+        Callback::Invalidate,
+        Callback::Completion,
+        Callback::Lifetime,
+    ] {
+        let weak = Arc::new(Mutex::new(Weak::new()));
+        let armed = Arc::new(AtomicBool::new(false));
+        let mut vm = crate::with_barrier_unavailable(|| {
+            Vm::with_backend(
+                VmConfig::flat(0x10000),
+                Box::new(WaitingBackend {
+                    vm: weak.clone(),
+                    armed: armed.clone(),
+                    callback,
+                }),
+            )
+        });
+        vm.set_cpu_model(crate::CpuModel::I80386);
+        vm.set_tier_up_after(Some(1));
+        vm.map(0, 0x10000, Prot::RWX, RegionKind::Ram).unwrap();
+        vm.write_bytes(0x1000, &[0x43, 0xeb, 0xfd]).unwrap();
+        let vm = Arc::new(vm);
+        *weak.lock().unwrap() = Arc::downgrade(&vm);
+        let mut cpu = vm.new_vcpu();
+        cpu.cpu.rip = 0x1000;
+        if matches!(callback, Callback::Admission | Callback::Materialize) {
+            armed.store(true, Ordering::Relaxed);
+            cpu.run_steps(&vm, 4, StepOptions::default()).unwrap();
+        } else {
+            // Populate a source-tagged interpreted unit before the SMC case.
+            cpu.run_steps(&vm, 4, StepOptions::default()).unwrap();
+            armed.store(true, Ordering::Relaxed);
+            let _execution = vm.mem.enter_execution(&cpu.fault_entry.admission);
+            match callback {
+                Callback::Capture => {
+                    assert!(compiled::captures(&vm));
+                }
+                Callback::Invalidate => {
+                    vm.write_bytes(0x1000, &[0x4b]).unwrap();
+                    vm.handle_smc(&cpu.exit_request.word);
+                }
+                Callback::Completion => {
+                    compiled::drain(&vm, &cpu.exit_request.word, &cpu.engine_sections);
+                }
+                Callback::Lifetime => {
+                    super::super::discard_materialized(
+                        &vm,
+                        &CachedBlock::Interpreted(Arc::new(
+                            crate::lift::lift_block(
+                                &vm.mem,
+                                crate::lift::FetchAddr::flat(0x1000),
+                                CpuMode::Real16,
+                            )
+                            .unwrap(),
+                        )),
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert!(
+            !armed.load(Ordering::Relaxed),
+            "{callback:?} was not called"
+        );
+        assert!(vm.mem.machine_stores_need_fence(), "{callback:?}");
+    }
+}

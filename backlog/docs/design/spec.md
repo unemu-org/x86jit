@@ -1681,15 +1681,51 @@ These counters are independent relaxed snapshots.
   forcing bit SeqCst, then scans each registered vCPU's quiescence word SeqCst.
   Execution publishes `inside` SeqCst before re-reading the forcing bit SeqCst.
   At run exit and before device, fetch-policy, CPU-source, trace-writer and
-  engine callbacks it executes a SeqCst fence after its last guest store and
-  publishes `outside`. Callback return re-enters and re-reads the bit. A
+  engine callbacks it publishes `outside` SeqCst (including Release ordering).
+  Callback return re-enters and re-reads the bit. A
   switcher acknowledges outside vCPUs directly; it wakes inside vCPUs through
-  the existing dispatch poll and waits for their fenced acknowledgements.
-  No callback waits for its own execution, and registration holds no run lock.
-  Every pre-switch store therefore precedes a full fence before the second
-  writer proceeds; every later store observes the forcing bit. Tracking ends
+  the existing dispatch poll and waits for their Acquire acknowledgements.
+  The scan's successful SeqCst CAS acquires an `outside` publication; a scan
+  finding `inside` changes it to `requested` and waits with Acquire until the
+  owner publishes a new phase. That may be `outside`, `disabled`, or a new
+  `inside` on callback reentry: the Acquire wait cannot read an `inside` from
+  before its own `requested` RMW (atomic write-read coherence). Each new phase
+  publication is Release and follows the old guest stores. Reentry's SeqCst bit
+  read observes the switch before any new guest store. `disabled` is published
+  after observing the forcing bit. Thus all pre-switch stores happen before the
+  switcher proceeds; an additional fence before publishing `outside` is
+  redundant. Entry's two SeqCst operations and the switcher's SeqCst bit-set
+  and scan prohibit both missing the forcing bit and escaping the scan.
+  Every later store observes the forcing bit. No callback waits for its own
+  execution, and registration holds no run lock. Tracking ends
   permanently after acknowledgement and observation; subsequent boundaries cost
   at most one relaxed phase load, as do non-Degraded runs.
+
+  Sole-vCPU execution still publishes entry and exit. Omitting publication
+  based on a registered-writer count does not establish whether the sole vCPU
+  is idle: an idle owner may never poll the dispatch word again, whereas an
+  executing owner may already have passed its last poll before registration.
+  Waiting unconditionally deadlocks the former; admitting without a boundary
+  races the latter. Elision needs another atomic entry/idle handshake.
+
+  Run admission snapshots the backend's Machine capability and code-space
+  status before publishing `inside`; it refreshes that snapshot on every run.
+  Capture queries, code-lifetime reconciliation, rejected materialization cleanup
+  and link invalidation publish outside on their cold paths. SMC invalidation calls the backend after releasing the dispatch registry
+  lock so callbacks can register a vCPU. Materialization, compile submission and
+  completion draining already publish outside through their engine sections
+  (Machine submission also has its explicit callback guard). Capture queries
+  occur on lift/proof misses, not ordinary block entries. The per-boundary
+  `Backend::code_space_exhausted` query stays fence-free: its trait contract
+  requires a nonblocking snapshot, with no waiting or VM reentry; the built-in
+  JIT reads an atomic. The trait does not promise constant Machine capability,
+  so admission queries are not cached for the backend's lifetime. Application
+  region queries and setup/observability methods run outside Machine admission.
+  The execution guard asserts in debug builds that a nested run has first
+  published outside; it need not save and restore an admitted parent. Device,
+  fetch-policy, CPU-source, host-protection and trace-writer callbacks also
+  publish outside. Execution-duration assertions cannot establish that an
+  arbitrary implementation never waits on another thread.
 
   The dispatch wake bit has independent explicit-request and admission-reason
   bits. One Acquire RMW consumes and classifies all three: a consumed explicit
