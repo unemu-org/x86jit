@@ -453,7 +453,7 @@ pub(crate) fn segmented_block(ir: &IrBlock) -> bool {
                 .iter()
                 .position(|op| matches!(op, IrOp::InsnStart { .. }))
                 .unwrap_or(ops.len());
-            lowered_segmented_instruction(&ops[..end])
+            lowered_segmented_instruction(&ops[..end]) || segmented_flag_singleton(ir)
         }
 }
 
@@ -477,6 +477,29 @@ pub(crate) fn system_op(op: &IrOp) -> bool {
     }
 }
 
+/// Flag completion stays outside the Segmented ordinary walk.
+/// SDM Vol 2A §3.3 CLI; Vol 2B §4.3 PUSHF, POPF, STI.
+// Optimization row: segmented flag singletons.
+#[inline(always)]
+fn segmented_flag_singleton(ir: &IrBlock) -> bool {
+    ir.ops.last().is_some_and(|op| {
+        matches!(
+            op,
+            IrOp::SetIf { .. } | IrOp::Legacy(L::Flags { size: 2 | 4, .. })
+        )
+    }) && ir.icount == 1
+        && ir.legacy_context.is_some_and(|c| {
+            c.segment_class == crate::SegmentClass::Segmented
+                && c.regime == crate::MachineRegime::Protected
+                && c.generation == crate::CpuGeneration::I386
+                && matches!(c.cpl, 0 | 3)
+        })
+        && lowered_instruction(match ir.ops.first() {
+            Some(IrOp::InsnStart { .. }) => &ir.ops[1..],
+            _ => &ir.ops,
+        })
+}
+
 /// Whether a block outside the ordinary walk is one instruction a compiled
 /// Machine block completes: CLI, STI, IN, OUT, PUSHF or POPF of Flat32
 /// protected-mode code, or CLI, STI, PUSHF or POPF of paged V86 code
@@ -484,6 +507,7 @@ pub(crate) fn system_op(op: &IrOp) -> bool {
 /// operand is `SS:ESP` with SS flat (`SegmentClass::Flat32`), and at CPL 0
 /// no alignment check applies (SDM Vol 3A §7.15, Event 17, p. 7-53).
 /// V86 uses live SS and the lifted alignment gate, before its stack access.
+/// Segmented flag singletons also use live SS, under the same fallibility rule.
 pub(crate) fn system_singleton(ir: &IrBlock) -> bool {
     let Some(context) = ir.legacy_context else {
         return false;
@@ -496,7 +520,7 @@ pub(crate) fn system_singleton(ir: &IrBlock) -> bool {
             || context.segment_class == crate::SegmentClass::Flat32
                 && context.regime == crate::MachineRegime::Protected)
     {
-        return false;
+        return segmented_flag_singleton(ir);
     }
     let ops = match ir.ops.first() {
         Some(IrOp::InsnStart { .. }) => &ir.ops[1..],

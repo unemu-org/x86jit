@@ -97,7 +97,8 @@ fn segment_classes_keep_their_singleton_refusals() {
             if name == "string" && shape == "paged16" {
                 assert!(c.string_entries > 0 && c.string_steps > 0, "{shape}: {c:?}");
             } else if matches!(name, "pushf" | "popf" | "string") {
-                if shape == "paged-v86" && name != "string" {
+                if matches!(shape, "seg16" | "seg32" | "paged16" | "paged-v86") && name != "string"
+                {
                     assert!(c.entries > 0, "{shape} {name}: {c:?}");
                 } else {
                     assert_eq!(c.entries, 0, "{shape} {name}: {c:?}");

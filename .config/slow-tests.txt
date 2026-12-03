@@ -330,3 +330,9 @@ x86jit-tests::legacy machine_j5c_v86::paragraph_load_chains_keep_word_epoch_and_
 x86jit-tests::legacy machine_store_filter::embedder_and_device_writes_beside_and_into_code
 x86jit-tests::legacy machine_store_filter::strings_and_pushes_beside_and_into_code
 x86jit-tests::legacy machine_game_census::paged_proof_storage_breakdown
+
+x86jit-tests::legacy machine_flag_singletons::segmented_flag_matrix
+x86jit-tests::legacy machine_flag_singletons::segmented_flags_paged_386
+x86jit-tests::legacy machine_flag_singletons::segmented_flags_unpaged_486
+x86jit-tests::legacy machine_flag_singletons::segmented_flags_paged_486
+x86jit-tests::legacy machine_flag_singletons::flag_units_retire_in_every_tier

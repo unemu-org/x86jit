@@ -1546,9 +1546,14 @@ fn lift_body<const CAPTURE: bool>(
         let ordinary = blocks
             && ordinary_context(context)
             && crate::interp::legacy::paged_ordinary(&instruction);
-        // Decision-34 §6: retain interpreter-only V86 block shapes.
+        // Preserve interpreter-only shapes; compiling V86 and Segmented
+        // flags use the existing single-instruction boundary representation.
         let singleton = (context.segment_class == crate::SegmentClass::Flat32
-            || vm.machine_compile_requested && context.regime == MachineRegime::Virtual8086)
+            || vm.machine_compile_requested
+                && (context.regime == MachineRegime::Virtual8086
+                    || context.segment_class == crate::SegmentClass::Segmented
+                        && context.generation == crate::CpuGeneration::I386
+                        && matches!(context.cpl, 0 | 3)))
             && instruction.ops.iter().any(|op| {
                 matches!(
                     op,

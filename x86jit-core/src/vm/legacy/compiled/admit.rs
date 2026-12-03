@@ -319,8 +319,8 @@ pub(super) fn checked_admitted(
 /// Decision-34 §2 (J5a): whether a Segmented block is admitted: on its
 /// ordinary walk, unpaged the ordinary one with its bytes in one linear page
 /// (`checked_page`), paged the paged one (whose page `paged_entry` tests),
-/// and a block `machine_jit::segmented_block` lowers. Out of line, so the
-/// Flat32 turn keeps its code.
+/// and a block `machine_jit::segmented_block` lowers. A flag singleton may
+/// also take the Protected walk. Out of line, so the Flat32 turn keeps its code.
 #[inline(never)]
 pub(super) fn segmented_admitted(
     cpu: &CpuState,
@@ -333,7 +333,7 @@ pub(super) fn segmented_admitted(
     let walked = if paged {
         matches!(walk, BlockWalk::Paged) || singleton
     } else {
-        matches!(walk, BlockWalk::Direct) && checked_page(cpu, ir)
+        (matches!(walk, BlockWalk::Direct) || singleton) && checked_page(cpu, ir)
     };
     if !walked {
         return ir.link_exit && far::admitted(cpu, ir);

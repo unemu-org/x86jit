@@ -110,7 +110,7 @@ const PATHS: [&str; 28] = [
     "machine-protected32seg-bg",
     "machine-paged-v86-bg",
 ];
-const WORKS: [&str; 11] = [
+const WORKS: [&str; 13] = [
     "register",
     "memory",
     "callret",
@@ -122,6 +122,8 @@ const WORKS: [&str; 11] = [
     "popds",
     "segload",
     "leave",
+    "flags",
+    "ssloads",
 ];
 
 fn cr3_interval() -> u64 {
@@ -170,6 +172,14 @@ fn code(work: &str, real: bool) -> Vec<u8> {
             bytes
         }
         // INC A; ADD B,A; XOR D,B; DEC DI; JNZ start.
+        // SDM Vol 2A §3.3 CLI; Vol 2B §4.3 PUSHF, POPF, STI.
+        "flags" => vec![
+            0x9c, 0xfa, 0x9d, 0xfa, 0xfb, 0x90, 0x40, 0x4f, 0x75, 0xf6, 0xf4,
+        ],
+        // SDM Vol 3A §7.8.3: each SS load is followed by its held instruction.
+        "ssloads" => vec![
+            0x8c, 0xd3, 0x8e, 0xd3, 0x90, 0x16, 0x17, 0x90, 0x40, 0x4f, 0x75, 0xf4, 0xf4,
+        ],
         "register" => vec![0x40, 0x01, 0xc3, 0x31, 0xda, 0x4f, 0x75, 0xf8, 0xf4],
         // PUSH BP; MOV BP,SP; LEAVE; INC A; DEC DI; JNZ start.
         "leave" => vec![0x55, 0x89, 0xe5, 0xc9, 0x40, 0x4f, 0x75, 0xf8, 0xf4],
@@ -238,23 +248,19 @@ fn code(work: &str, real: bool) -> Vec<u8> {
     }
 }
 
-fn setup(path: &str, work: &str) -> (Vm, x86jit_core::Vcpu) {
+fn setup(path: &str, work: &str) -> (Vm, x86jit_core::Vcpu, x86jit_cranelift::TierUpHandle) {
     let sliced = work.ends_with("-sliced");
     let work = work.trim_end_matches("-sliced");
     let data = if sliced { 0x40000 } else { DATA };
     let gdt = if sliced { 0x800 } else { 0x3000 };
     let memory_size = if sliced { 0x80000 } else { 0x20000 };
+    let backend = Box::new(JitBackend::with_opt_level(OptLevel::Speed));
+    let tier_up = backend.tier_up_handle();
     let mut vm = if path == "application-jit32" {
-        Vm::with_backend(
-            VmConfig::flat(memory_size),
-            Box::new(JitBackend::with_opt_level(OptLevel::Speed)),
-        )
+        Vm::with_backend(VmConfig::flat(memory_size), backend)
     } else if path == "machine-protected32-jit" || path == "machine-paged32-jit" {
         #[allow(unused_mut)]
-        let mut vm = Vm::with_backend(
-            VmConfig::flat(memory_size),
-            Box::new(JitBackend::with_opt_level(OptLevel::Speed)),
-        );
+        let mut vm = Vm::with_backend(VmConfig::flat(memory_size), backend);
         #[cfg(feature = "test-hooks")]
         vm.set_machine_jit_for_test(x86jit_core::MachineJitMode::Forced);
         vm
@@ -262,7 +268,6 @@ fn setup(path: &str, work: &str) -> (Vm, x86jit_core::Vcpu) {
         || path == "machine-protected32-bg-nochain"
         || (path.starts_with("machine") && segment_census())
     {
-        let backend = Box::new(JitBackend::with_opt_level(OptLevel::Speed));
         // Decision-33: a 4 GiB sparse span with only the workload's RAM
         // committed.
         let mut vm = if std::env::var("MACHINE32_SPARSE").as_deref() == Ok("1") {
@@ -443,7 +448,11 @@ fn setup(path: &str, work: &str) -> (Vm, x86jit_core::Vcpu) {
             segment.unusable = 0;
         }
     }
-    if seg16 || seg32 || (work == "farcall" && machine) {
+    if seg16
+        || seg32
+        || (work == "farcall" && machine)
+        || (work == "ssloads" && machine && !real && !v86)
+    {
         cpu.cpu.cs = if user { 11 } else { 8 };
         cpu.cpu.ds = if user { 19 } else { 16 };
         cpu.cpu.es = cpu.cpu.ds;
@@ -524,11 +533,14 @@ fn setup(path: &str, work: &str) -> (Vm, x86jit_core::Vcpu) {
         cpu.cpu.legacy.cpl = 3;
         cpu.cpu.rflags_system = 0x23000; // VM=1, IOPL=3 (SDM Vol 3A §21.2).
     }
+    if work == "flags" {
+        cpu.cpu.rflags_system |= 0x3000;
+    }
     cpu.set_a20_enabled(true);
     if std::env::var("MACHINE32_DELIVERY_LOG").as_deref() == Ok("1") {
         cpu.enable_delivery_log(64).unwrap();
     }
-    (vm, cpu)
+    (vm, cpu, tier_up)
 }
 
 fn execute(vm: &Vm, cpu: &mut x86jit_core::Vcpu, real: bool, n: u64, sliced: bool, cr3: bool) {
@@ -630,7 +642,8 @@ fn main() {
                 let seg16 = path.contains("protected16") || path.contains("paged16");
                 let seg32 = path.contains("32seg");
                 let real_mix = base_work == "segmix" && path.starts_with("machine-real16");
-                if (base_work == "farpair" && !path.starts_with("machine-paged16-cpl3"))
+                if (matches!(base_work, "flags" | "ssloads") && !path.starts_with("machine"))
+                    || (base_work == "farpair" && !path.starts_with("machine-paged16-cpl3"))
                     || ((base_work == "farseg" || base_work == "segmix")
                         && !seg16
                         && !seg32
@@ -657,9 +670,18 @@ fn main() {
                     || path.starts_with("machine-bigreal")
                     || seg16
                     || v86;
-                let (vm, mut cpu) = setup(path, work);
+                let (vm, mut cpu, tier_up) = setup(path, work);
                 let cr3 = base_work == "cr3switch";
-                execute(&vm, &mut cpu, real, 10000, sliced, cr3);
+                // Keep worker compilation outside the process instruction counter.
+                let warm = if cr3 {
+                    cr3_interval().saturating_mul(128).max(10000)
+                } else {
+                    10000
+                };
+                for _ in 0..4 {
+                    execute(&vm, &mut cpu, real, warm, sliced, cr3);
+                    tier_up.wait_idle();
+                }
                 cpu.set_reg(Reg::Rax, 0);
                 cpu.set_reg(Reg::Rbx, 0);
                 cpu.set_reg(Reg::Rdx, 0);
@@ -722,6 +744,7 @@ fn main() {
                     "cr3switch" => 7,
                     "popds" => 7,
                     "leave" => 6,
+                    "flags" | "ssloads" => 9,
                     _ => 5,
                 }) * n
                     // Three more at each CR3 load.

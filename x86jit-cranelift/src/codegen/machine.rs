@@ -181,6 +181,7 @@ impl Translator<'_, '_> {
                 || machine.v86 && machine.single && abi::lowered_instruction(&body[..end])
         } else if machine.segmented {
             abi::lowered_segmented_instruction(&body[..end])
+                || machine.single && abi::lowered_instruction(&body[..end])
                 || body[..end]
                     .last()
                     .is_some_and(|op| abi::string_meta(op).is_some())
@@ -275,24 +276,7 @@ impl Translator<'_, '_> {
             // gate only at CPL 3 (`lift::legacy::lower`), and the unit's key
             // names its CPL, so it never runs at another.
             IrOp::Legacy(LegacyOp::I486Gate) => {
-                use x86jit_core::CpuState;
-                let legacy = std::mem::offset_of!(CpuState, legacy);
-                let cr0 = self.builder.ins().uload32(
-                    MemFlagsData::trusted(),
-                    self.cpu,
-                    (legacy + std::mem::offset_of!(x86jit_core::legacy::LegacyCpuState, cr0))
-                        as i32,
-                );
-                let rflags = self.builder.ins().load(
-                    types::I64,
-                    MemFlagsData::trusted(),
-                    self.cpu,
-                    std::mem::offset_of!(CpuState, rflags_system) as i32,
-                );
-                let both = self.builder.ins().band(cr0, rflags);
-                let ac = self.builder.ins().band_imm_s(both, 1 << 18);
-                let deferred = self.builder.ins().icmp_imm_s(IntCC::NotEqual, ac, 0);
-                self.machine_defer_if(deferred);
+                self.machine_alignment_gate();
                 Some(false)
             }
             // Decision-34 §3 (J5c/J5e): every operand check of a Checked
@@ -1280,6 +1264,26 @@ impl Translator<'_, '_> {
         self.write_gpr(RBP, value, size);
     }
 
+    fn machine_alignment_gate(&mut self) {
+        use x86jit_core::CpuState;
+        let legacy = std::mem::offset_of!(CpuState, legacy);
+        let cr0 = self.builder.ins().uload32(
+            MemFlagsData::trusted(),
+            self.cpu,
+            (legacy + std::mem::offset_of!(x86jit_core::legacy::LegacyCpuState, cr0)) as i32,
+        );
+        let rflags = self.builder.ins().load(
+            types::I64,
+            MemFlagsData::trusted(),
+            self.cpu,
+            std::mem::offset_of!(CpuState, rflags_system) as i32,
+        );
+        let both = self.builder.ins().band(cr0, rflags);
+        let ac = self.builder.ins().band_imm_s(both, 1 << 18);
+        let deferred = self.builder.ins().icmp_imm_s(IntCC::NotEqual, ac, 0);
+        self.machine_defer_if(deferred);
+    }
+
     /// PUSHF/PUSHFD with a flat stack or V86 SS (SDM Vol 2B §4.3
     /// PUSHF; Vol 3B §23.2.7): the interpreter's image (`machine_pushf`), stored at
     /// ESP - size, then ESP written, its only commit after the store.
@@ -1296,7 +1300,7 @@ impl Translator<'_, '_> {
             0xffff_ffff
         };
         let sp = self.builder.ins().band_imm_s(sp, mask);
-        let address = self.machine_flags_address(sp, size);
+        let address = self.machine_flags_address(sp, size, true);
         let config = self.machine.as_ref().unwrap().config;
         let stopped = if config & abi::CONFIG_ROUTED == 0 {
             self.machine_inline_store(address, image, size, config)
@@ -1325,7 +1329,7 @@ impl Translator<'_, '_> {
             0xffff_ffff
         };
         let sp = self.builder.ins().band_imm_s(esp, mask);
-        let address = self.machine_flags_address(sp, size);
+        let address = self.machine_flags_address(sp, size, false);
         let config = self.machine.as_ref().unwrap().config;
         let image = if config & abi::CONFIG_ROUTED == 0 {
             self.machine_inline_load(address, size, config)
@@ -1352,8 +1356,24 @@ impl Translator<'_, '_> {
 
     /// SDM Vol 3B §23.2.7; 80386 PRM §15.1.2: V86 flag transfers
     /// use the live SS paragraph and the whole-operand 64 KiB bound.
-    fn machine_flags_address(&mut self, sp: Value, size: u8) -> Value {
-        if self.machine.as_ref().unwrap().v86 {
+    fn machine_flags_address(&mut self, sp: Value, size: u8, write: bool) -> Value {
+        if self.machine.as_ref().unwrap().segmented {
+            // SDM Vol 2B §4.3 PUSHF/POPF: SS.B selects SP/ESP; the
+            // whole operand must pass SS rights and limit checks (§6.3, Vol 3A).
+            if self.machine.as_ref().unwrap().context.cpl == 3 {
+                self.machine_alignment_gate();
+            }
+            self.machine_segmented_address(
+                x86jit_core::SegmentId::Ss,
+                sp,
+                size,
+                if write {
+                    x86jit_core::AccessKind::Write
+                } else {
+                    x86jit_core::AccessKind::Read
+                },
+            )
+        } else if self.machine.as_ref().unwrap().v86 {
             self.machine_v86_address(x86jit_core::legacy::SegmentId::Ss, sp, size)
         } else {
             self.machine_stack_check(sp, size);

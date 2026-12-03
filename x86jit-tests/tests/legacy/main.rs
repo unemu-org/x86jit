@@ -115,3 +115,5 @@ mod machine_far_pairs;
 mod machine_chain_irq;
 
 mod machine_random;
+
+mod machine_flag_singletons;

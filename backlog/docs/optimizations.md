@@ -70,6 +70,70 @@ them. A cell nobody has established says `UNKNOWN`.
 | shared translation cache | `x86jit-core/src/cache.rs` `TranslationCache` | Source, Lifetime | real-mode and twenty-bit blocks and compiled units shared by every vCPU | `invalidate_overlapping` drops the units a write overlaps | UNKNOWN | none | kept: the shared translation cache | `x86jit-core/src/cache/tests.rs::a_write_with_no_victims_leaves_the_epoch_alone` | not converted | UNKNOWN |
 | bulk port strings | `x86jit-core/src/vm/device.rs` `StringSite` | none; a chunk ends before any page that is not plain RAM (code-tagged, watched, MMIO, ROM, unmapped, not translated by the TLB) and checks its far element's segment limit, so no element of it can fault | one handler call and one dispatcher turn per chunk of a REP INS or OUTS instead of per element (decision-36) | no entries: a site is read once, by the access that serves its element (`Run::access`) | one chunk: at most one page, a 4 KiB stack buffer | `reference_on` | off: bulk port strings | `x86jit-tests/tests/legacy/machine_bulk_strings.rs::chunks_end_before_memory_that_is_not_plain_ram` | not converted | UNKNOWN; a 512-byte sector of REP INSW: 256 handler calls -> 1 or 2 (`a_sector_costs_one_or_two_calls_instead_of_256`), host time not measured |
 
+| segmented flag singletons | `x86jit-core/src/interp/legacy/machine_jit.rs` `segmented_flag_singleton` | none; stateless admission, existing unit Source and Lifetime proofs remain required | compiled Segmented PUSHF/POPF/CLI/STI singletons | no state | no state | `MachineJitMode` | absent | `x86jit-tests/tests/legacy/machine_flag_singletons.rs::segmented_flag_matrix` | not converted | flags -53.6 to -63.6%; worst cell +0.471% release / +0.461% perf; both profiles pass |
+
+## Segmented flag singletons (xj-to9.132, landing A)
+
+The landing sequence is A: Segmented flag singletons; B: Direct flag singletons;
+C: SS-load completion and its shadow result; D: compilation of the single
+instruction under an STI/SS hold. Each landing has a 400-product-line ceiling,
+one mechanism and its own optimization row. Only A is implemented here.
+A touches 162 product lines (107 engine, 55 benchmark), counting additions and
+removals; it adds no cache or runtime state. Decision-38 is proposed, pending
+acceptance. The benchmark adds flag and SS-load loops, checks their retirement,
+and drains background compilation during warm-up on both sides.
+
+The ARM64 digest was regenerated only with `X86JIT_BLESS_DIGEST=1`. Its exact
+semantic changes are:
+
+- `random/c1/s3/05@5003`: newly compiled 16-bit POPF.
+- `random/c2/s3/04@5000`: the paged prefix now ends before the CLI singleton.
+- `random/c2/s3/05@5004`: newly compiled CLI.
+- `random/c2/s3/06@5005`: newly compiled 16-bit PUSHF.
+- `random/c2/s3/09@5013`: newly compiled 32-bit POPFD.
+
+The other seed-3 rows only change ordinal: c1's old ordinals 5–12 become 6–13;
+c2's old `05@5006`, `06@6200`, `07@5015` become `07@5006`, `08@6200`,
+`10@5015`. Their hashes are identical. Every other unit is identical. The total
+is 296 -> 300 units. `x86_64.txt` still requires a native refresh: the available
+toolchains have no x86-64 Darwin standard library, the download host is
+unreachable, and cross-normalization does not reproduce the native baseline.
+
+Performance: base `6a0b46b2` against the working tree, Rust 1.98.1,
+ARM64 macOS, ASLR off, default QoS. The standard `perf-campaign.sh` protocol
+covers 144 loop cells and eight store-probe cells. The additional
+`machine32_loops` matrix covers 79 supported workload/path cells: register,
+memory, near/far calls, segment loads, LEAVE, flags and SS loads on the nine
+background Machine paths. Both profiles use three alternating processes per
+side and three rounds per Machine process, 500,000 iterations. No Machine
+cell's process spread exceeds 0.5%, so no bimodal fallback is needed.
+
+The first A version scanned every IR op before rejecting a non-flag singleton.
+That added +0.65–0.73% to four far-transfer cells, +1.43–1.50% to two LEAVE
+cells and +1.48–1.66% to three SS-load cells, in both profiles. An inlined
+constant-time tail-op test removes that scan from rejected units. All 231
+final cells pass **in both profiles**. The Machine worst is SS loads in
+protected16, +0.470504% release; LEAVE in protected16, +0.461226% perf.
+The standard gate worst is +0.078626% release / +0.085411% perf.
+
+Flag host instructions/step, release and perf respectively:
+
+- protected16: 1068.485 -> 486.873 (-54.433%); 1027.963 -> 477.198 (-53.578%).
+- paged16 CPL 3: 1217.132 -> 443.153 (-63.590%); 1160.271 -> 431.360 (-62.822%).
+- protected32seg: 1068.023 -> 485.481 (-54.544%); 1027.525 -> 475.806 (-53.694%).
+
+[The per-cell CSV](../../bench/history/xj-to9.132-A.csv) retains the initial
+and final phases, including every formerly blocking cell.
+
+Validation on ARM64: formatting and all-target/all-feature clippy with warnings
+denied pass; 2,007 legacy tests pass in each of debug and release (six ignored
+in each); the release run covers seeds 0–1999 of all three `machine_random`
+classes. All 740 core library tests and 178 script tests pass. Five new tests
+are in the slow list, regenerated with `scripts/test-tiers.py sync`. The native
+ARM64 digest matches its 300-unit expectation in debug and release. No accepted
+decision text was changed.
+
+
 ## Paged proof storage (xj-to9.157)
 
 `machine_game_census::paged_proof_storage_breakdown` runs the existing 512-routine
