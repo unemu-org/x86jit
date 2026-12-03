@@ -2157,6 +2157,7 @@ fn peek<const ROUTED: bool, const ORDER: u8>(
         )
     })
 }
+#[inline(always)]
 fn target(cpu: &CpuState, context: MachineContext, value: u64, size: u8) -> Result<u64, Exit> {
     let offset = value & mask(size);
     segment_access(cpu, context, SegmentId::Cs, offset, 1, AccessKind::Execute)?;

@@ -5217,3 +5217,290 @@ Two-profile interpreter gate (`scripts/perf-campaign.sh`, base e3a1526d, before 
 change, which touches only the compiled chain loop): DRIFT only, on `smc-rmw-64` of the
 twenty-bit models (I8086, I8088, V20, V30), −1.5 % release and +1.3 % perf; no cell over the
 gate in both profiles; the store gate passes.
+
+
+## CodeShape projection cost investigation (2026-12-03)
+
+Release instruction counting on ARM64 macOS 27, Rust 1.98.1, for xj-to9.158.
+This first round retained no product change (the follow-up below did). The attributed embedder regression was not reproduced:
+`d3688f77` stays within 0.13% of its parent on these interpreted cells. The local
+`8bb4f5f4` ALU/store counts are higher than the projection commit's, so the two
+comparisons must be distinguished. The stores below target RAM; the embedder's
+CPU-ceiling and VGA-store harness and build settings were unavailable.
+
+Protocol: `RUSTC_WRAPPER=`, `CARGO_BUILD_JOBS=4`, default release profile,
+`cargo build --locked --release -p x86jit-bench --example real16_loops
+--example machine32_loops`. All builds finished before measuring. Commit sources came
+from `git archive`, with source mtimes refreshed to force Cargo to rebuild them.
+The PATH Rust toolchain used the available Nix clang wrapper for linking because
+Nix development-shell entry was sandbox-blocked and the default linker rejected
+the installed SDK. All commits used the same compiler, linker and profile.
+
+Values are host instructions per guest step from `proc_pid_rusage`, median of
+three interleaved processes, each reporting the median of three rounds. Processes
+used `scripts/perf_campaign.py::run_process` with ASLR disabled. Commands:
+`real16_loops 8 3 WORKLOAD`; `machine32_loops 400000 3 PATH register` and
+`memory`; `machine32_loops 20000 3 PATH segmix`. Step, retirement and warm-up
+counts matched across sides and rounds. The first series interleaved `8bb4f5f4`,
+the parent, the projection commit and main; the final series interleaved the
+parent, projection commit, main and the experimental borrowed view.
+
+`parent` is `7de247cf` (`d3688f77^`), `shape` is `d3688f77`, and `main` is
+`b1904ae8`. The retained branch's product source equals main; its column reuses
+main's measurement, rather than claiming an independent performance change.
+`trial/main` records the discarded borrowed-view experiment's change from main.
+
+### Where projection work runs
+
+The commit preserves key layouts, hashing and equality. It introduces eager
+`CodeShape::new` construction at Direct/private lookups and compiled-unit/edge
+projections. Warm successor links bypass those lookups. Release disassembly
+eliminates the unused CS, FP and AM inputs: there is no CpuState copy and no
+out-of-line alignment-mask call. The unpaged Flat32/Segmented resolver remains
+155 instructions; the paged cold resolver remains 1293. Some Direct dispatcher
+variants and `compiled::machine_key` gain one instruction through instruction
+selection (the latter 59 to 60), rather than a larger key or a new resolver branch.
+
+A borrowed `CodeShape` view was tried while retaining all ten projection tests,
+the 3072-context frozen comparisons, all fourteen input mutations and the lift
+witnesses. It provided no meaningful steady interpreted improvement. Compiled
+V86 segmix repeatedly increased about 0.08%; a compiled-progress flags fallback
+closure grew from 32 to 38 instructions. The experiment was discarded to satisfy
+the compiled-cell constraint. No cache, clock or persistent state was added.
+
+The target is not claimed achieved. Main already differs from the parent through
+later commits, including roughly +0.52% on twenty-bit `ip-boundary-1` cells that
+never call CodeShape, and improvements greater than 0.2% on several other paths.
+Reproducing the embedder's affected run API, model and build settings is needed
+before attributing and fixing its reported +1.394% / +0.765% deltas.
+
+### Measured cells
+
+| Workload / path | 8bb4f5f4 | parent | shape | main | retained branch | trial/main |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| alu/application-real16 | 297.536 | 300.904 | 300.912 | 297.676 | = main | -0.010% |
+| alu/machine-i8088 | 299.282 | 294.870 | 294.858 | 295.426 | = main | -0.024% |
+| alu/machine-i8086 | 299.283 | 294.926 | 294.906 | 295.462 | = main | -0.044% |
+| alu/machine-nec-v20 | 299.282 | 294.922 | 294.830 | 295.410 | = main | +0.012% |
+| alu/machine-nec-v30 | 299.282 | 294.875 | 294.857 | 295.384 | = main | +0.008% |
+| alu/legacy-i286 | 297.279 | 294.924 | 294.914 | 293.101 | = main | -0.001% |
+| alu/legacy-i386 | 297.286 | 294.936 | 294.852 | 293.232 | = main | -0.046% |
+| alu/legacy-i286-a20-off | 297.290 | 294.947 | 294.873 | 293.223 | = main | -0.023% |
+| alu/legacy-i386-a20-off | 297.287 | 295.030 | 294.891 | 293.154 | = main | -0.007% |
+| store/application-real16 | 375.078 | 379.609 | 379.794 | 375.198 | = main | -0.002% |
+| store/machine-i8088 | 400.059 | 394.283 | 394.251 | 394.849 | = main | +0.003% |
+| store/machine-i8086 | 400.063 | 394.196 | 394.271 | 394.813 | = main | +0.009% |
+| store/machine-nec-v20 | 400.053 | 394.165 | 394.188 | 394.905 | = main | -0.005% |
+| store/machine-nec-v30 | 400.061 | 394.277 | 394.112 | 394.880 | = main | +0.000% |
+| store/legacy-i286 | 372.057 | 368.777 | 368.788 | 366.547 | = main | -0.023% |
+| store/legacy-i386 | 372.051 | 368.815 | 368.951 | 366.571 | = main | -0.014% |
+| store/legacy-i286-a20-off | 372.046 | 368.778 | 368.818 | 366.535 | = main | -0.026% |
+| store/legacy-i386-a20-off | 372.059 | 368.790 | 368.867 | 366.487 | = main | +0.003% |
+| ip-boundary-1/application-real16 | 1021.830 | 1035.157 | 1035.602 | 1022.061 | = main | -0.001% |
+| ip-boundary-1/machine-i8088 | 1153.219 | 1153.298 | 1153.293 | 1159.433 | = main | +0.005% |
+| ip-boundary-1/machine-i8086 | 1153.111 | 1153.298 | 1153.537 | 1159.438 | = main | +0.021% |
+| ip-boundary-1/machine-nec-v20 | 1153.146 | 1153.410 | 1153.295 | 1159.541 | = main | -0.011% |
+| ip-boundary-1/machine-nec-v30 | 1153.209 | 1153.491 | 1153.201 | 1159.248 | = main | +0.014% |
+| ip-boundary-1/legacy-i286 | 1356.360 | 1355.692 | 1357.401 | 1321.705 | = main | -0.024% |
+| ip-boundary-1/legacy-i386 | 1360.220 | 1359.330 | 1360.970 | 1325.701 | = main | +0.005% |
+| ip-boundary-1/legacy-i286-a20-off | 1356.243 | 1355.389 | 1356.473 | 1322.141 | = main | -0.049% |
+| ip-boundary-1/legacy-i386-a20-off | 1360.265 | 1359.395 | 1361.035 | 1325.312 | = main | +0.010% |
+| register/machine-real16 | 278.835 | 276.911 | 276.843 | 275.485 | = main | +0.005% |
+| register/machine-protected16 | 436.260 | 434.903 | 434.909 | 431.979 | = main | +0.010% |
+| register/machine-protected32 | 440.261 | 438.925 | 439.009 | 435.846 | = main | +0.014% |
+| register/machine-paged32 | 500.247 | 500.135 | 500.186 | 494.728 | = main | +0.039% |
+| register/machine-paged32seg | 496.251 | 496.144 | 496.099 | 490.762 | = main | -0.007% |
+| register/machine-real16-bg | 20.016 | 20.018 | 20.019 | 20.019 | = main | +0.000% |
+| register/machine-protected16-bg | 20.617 | 20.617 | 20.617 | 20.617 | = main | +0.024% |
+| register/machine-paged32-bg | 17.806 | 17.806 | 17.810 | 17.806 | = main | +0.011% |
+| register/machine-protected32seg-bg | 18.408 | 18.408 | 18.408 | 18.415 | = main | +0.005% |
+| memory/machine-real16 | 356.042 | 354.225 | 354.189 | 352.810 | = main | -0.026% |
+| memory/machine-protected16 | 592.853 | 591.668 | 591.660 | 588.721 | = main | -0.021% |
+| memory/machine-protected32 | 600.053 | 598.785 | 598.852 | 595.735 | = main | +0.001% |
+| memory/machine-paged32 | 667.862 | 667.881 | 667.768 | 662.373 | = main | -0.005% |
+| memory/machine-paged32seg | 667.472 | 667.371 | 667.539 | 662.367 | = main | -0.047% |
+| memory/machine-real16-bg | 36.015 | 36.038 | 36.039 | 36.031 | = main | +0.011% |
+| memory/machine-protected16-bg | 39.020 | 39.020 | 39.023 | 39.023 | = main | +0.010% |
+| memory/machine-paged32-bg | 30.806 | 30.811 | 30.806 | 30.817 | = main | -0.013% |
+| memory/machine-protected32seg-bg | 36.806 | 36.806 | 36.816 | 36.809 | = main | +0.003% |
+| segmix/machine-protected16 | 939.340 | 939.695 | 939.872 | 937.140 | = main | -0.020% |
+| segmix/machine-paged16-cpl3 | 1087.999 | 1092.513 | 1092.233 | 1081.169 | = main | +0.043% |
+| segmix/machine-paged-v86 | 959.777 | 964.013 | 964.142 | 953.044 | = main | -0.017% |
+| segmix/machine-protected16-bg | 270.398 | 269.812 | 269.941 | 269.713 | = main | -0.032% |
+| segmix/machine-paged16-cpl3-bg | 285.916 | 286.249 | 286.277 | 284.534 | = main | -0.096% |
+| segmix/machine-paged-v86-bg | 375.949 | 379.087 | 378.528 | 369.668 | = main | +0.081% |
+
+### Validation
+
+`cargo fmt --check` and `cargo clippy --all-targets --all-features -- -D warnings`
+passed. The full legacy binary passed 1997 tests in debug and 1997 in release
+(six ignored tests per profile); both generated-unit digest checks matched their
+checked-in expectations without blessing. Core library testing passed 737 tests
+initially; the remaining direct-rustc landing-symbol test passed on a focused
+retry after exposing the working clang wrapper as `cc` on PATH (three ignored
+core tests). `python3 -B -m unittest discover -s scripts/tests` passed all 178
+tests, including the optimization-table guard. No product files, digest files,
+cache inventory rows or clocks changed. Build targets and temporary source and
+binary artifacts were removed after validation; no extra worktree was created.
+
+
+## Served-device interpreter follow-up (2026-12-03)
+
+The retained product change forces `interp/legacy.rs::target` to inline into
+its opcode caller. The measured avoidable work was a call returning
+`Result<u64, Exit>`, a 64-byte callee frame and a target-width mask computed
+from a runtime argument. Inlining folds the call site's constant width and
+removes the call/frame. The caller's frame stays the same size. No CodeShape,
+CodePlace, projection, key layout, hash, equality, cache or clock changes.
+The borrowed-shape experiment was already absent at this follow-up's start.
+
+These are ARM64 macOS measurements with Rust 1.98.1. They do not reproduce the
+embedder's x86-64 Linux +1.306%/+0.765% result. The change removes independently
+measured interpreter overhead; attribution of the Linux regression remains open.
+
+### Protocol
+
+The [machine_interpreted example](../../x86jit-bench/examples/machine_interpreted.rs)
+uses sparse 4 GiB backing with 1 MiB mapped,
+background tier-up off, CPL 0 and A20 on. Eleven cells: 80286 real16, plus 80386
+and Intel486 real16, protected32, paged32, flat32 and flat-paged32. Segmented
+code has a 64 KiB CS at F8000h; paged cells identity-map 256 PTEs. A served port
+sets an exact device deadline; VGA stores use served Trap MMIO at A0000h.
+Every run asserts step/retirement counts and zero compiled units.
+
+plain has no JIT backend; none attaches Cranelift with threshold None; cold
+uses Some(u32::MAX), keeping admission active on this branch below tier-up.
+On the older pins, background-off skips admission even with a threshold;
+their Some(50) cells also asserted zero compiled units. Their cold cost cannot
+be compared to this branch's active-admission cost.
+
+```sh
+RUSTC_WRAPPER= CARGO_BUILD_JOBS=4 cargo build --locked --profile perf \
+  -p x86jit-bench --example machine_interpreted
+target/perf/examples/machine_interpreted 10000000 1 none alu
+```
+
+Repeat with `--release`. `perf` has one codegen unit for core and bench, no LTO;
+default release is the layout control.
+The PATH toolchain and available linker wrapper were used after Nix shell entry
+was sandbox-blocked. Historical git-archive sources reused the same source path
+with refreshed timestamps. Final release controls were explicitly rebuilt from
+frozen source to prevent reuse of an in-flight build's fingerprint.
+
+First, three processes per cell ran exact 10-million-step calls after a
+10,000-step warm-up: machine_interpreted 10000000 1 none alu (also vga, plain,
+cold; old pins also 50). Later process ranges reached about 1%, so the result
+of record below uses seven interleaved ASLR-disabled processes per side, each
+with three 1-million-step rounds, through perf_campaign.run_process. Each cell
+is the median of process medians, from proc_pid_rusage ri_instructions; the
+aggregates are geometric means of eleven cells. On Linux, count the example
+externally with perf stat -e instructions:u.
+
+parent = 7de247cf (d3688f77^), shape = d3688f77, base = b1904ae8,
+inline = this branch. No rebase or history change was made.
+
+### Results of record
+
+Attached backend, threshold None; host instructions per guest step:
+
+| Profile | Work | parent | shape | base | inline | inline/base |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| perf | alu | 436.547 | 436.540 | 438.312 | 434.686 | -0.827% |
+| perf | vga | 1572.356 | 1570.140 | 1577.634 | 1571.205 | -0.407% |
+| release | alu | 451.558 | 451.564 | 453.337 | 449.115 | -0.931% |
+| release | vga | 1637.943 | 1637.948 | 1642.889 | 1634.362 | -0.519% |
+
+Plain interpreter and active-admission controls:
+
+| Profile | Work | Backend | base | inline | Change |
+| --- | --- | --- | ---: | ---: | ---: |
+| perf | alu | plain | 438.317 | 434.669 | -0.832% |
+| perf | alu | cold | 543.371 | 539.692 | -0.677% |
+| perf | vga | plain | 1577.632 | 1571.261 | -0.404% |
+| perf | vga | cold | 1838.598 | 1832.162 | -0.350% |
+| release | alu | plain | 453.337 | 449.103 | -0.934% |
+| release | alu | cold | 555.695 | 551.447 | -0.764% |
+| release | vga | plain | 1642.896 | 1634.353 | -0.520% |
+| release | vga | cold | 1897.113 | 1888.663 | -0.445% |
+
+The largest positive before/after cell delta across all three backend settings
+was +0.009% (perf, 80386 real16 ALU); no cell exceeded +0.01%.
+
+### Generated code audit
+
+The projection commit changes no interpreter source or walk inline annotation.
+All projection methods are inline(always). Warm successors bypass key
+construction; unused CodeShape inputs disappear in optimized code. In both
+profiles the selected execute_instructions, execute_op, BlockPass methods,
+m9::instruction, m3::block, target and segment-access functions keep their
+instruction counts across parent/shape. The served Machine dispatcher keeps
+its 6,628 instructions and frame size in perf; its Direct-key instruction
+selection changes without an extra instruction. compiled::machine_key grows
+from 59 to 60 instructions. No larger key or CpuState copy was found.
+
+With the inline change, execute_op<false,0,false,false> grows from 4,278 to
+4,305 static instructions in perf, while its 832-byte local frame is unchanged.
+Its eight target calls disappear; the shared target's 64-byte frame disappears
+too. execute_instructions and m3::block retain their sizes/frames. This pins
+the measured mechanism without assigning it as the unverified Linux cause.
+
+### Validation
+
+cargo fmt --all --check; cargo clippy --all-targets --all-features -- -D warnings;
+core library: 738 passed, three skipped; legacy: 1,997 passed and six skipped
+in each of debug and release; python3 -B -m unittest discover -s scripts/tests:
+178 passed. Both generated-unit digest tests passed in both profiles, with
+blessing disabled and no expectation file changed. Cargo used
+CARGO_BUILD_JOBS=4; nextest used --test-threads 6.
+
+### Per-cell attached-backend counts
+
+| Profile | Work | Model/path | parent | shape | base | inline | Change |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| perf | alu | 286/real16 | 305.644 | 305.636 | 307.838 | 307.856 | +0.006% |
+| perf | alu | 386/real16 | 305.642 | 305.636 | 307.836 | 307.863 | +0.009% |
+| perf | alu | 386/protected32 | 463.058 | 463.062 | 464.858 | 459.273 | -1.201% |
+| perf | alu | 386/paged32 | 531.667 | 531.673 | 532.684 | 527.077 | -1.053% |
+| perf | alu | 386/flat32 | 468.643 | 468.671 | 470.460 | 464.678 | -1.229% |
+| perf | alu | 386/flat-paged32 | 537.271 | 537.271 | 538.272 | 532.492 | -1.074% |
+| perf | alu | 486/real16 | 305.658 | 305.638 | 307.850 | 307.856 | +0.002% |
+| perf | alu | 486/protected32 | 463.063 | 463.042 | 464.867 | 459.302 | -1.197% |
+| perf | alu | 486/paged32 | 531.687 | 531.670 | 532.691 | 527.088 | -1.052% |
+| perf | alu | 486/flat32 | 468.672 | 468.648 | 470.459 | 464.685 | -1.227% |
+| perf | alu | 486/flat-paged32 | 537.286 | 537.274 | 538.264 | 532.507 | -1.070% |
+| perf | vga | 286/real16 | 492.725 | 492.730 | 496.385 | 496.378 | -0.001% |
+| perf | vga | 386/real16 | 492.712 | 492.722 | 496.392 | 496.381 | -0.002% |
+| perf | vga | 386/protected32 | 986.821 | 986.777 | 989.751 | 980.427 | -0.942% |
+| perf | vga | 386/paged32 | 6101.293 | 6078.396 | 6105.165 | 6094.050 | -0.182% |
+| perf | vga | 386/flat32 | 998.784 | 998.772 | 1001.779 | 992.089 | -0.967% |
+| perf | vga | 386/flat-paged32 | 5792.616 | 5769.489 | 5796.213 | 5788.033 | -0.141% |
+| perf | vga | 486/real16 | 492.731 | 492.719 | 496.409 | 496.372 | -0.007% |
+| perf | vga | 486/protected32 | 986.762 | 986.777 | 989.802 | 980.433 | -0.947% |
+| perf | vga | 486/paged32 | 6103.280 | 6080.460 | 6107.160 | 6096.143 | -0.180% |
+| perf | vga | 486/flat32 | 998.782 | 998.769 | 1001.768 | 992.099 | -0.965% |
+| perf | vga | 486/flat-paged32 | 5794.272 | 5771.401 | 5798.164 | 5790.226 | -0.137% |
+| release | alu | 286/real16 | 306.229 | 306.248 | 308.451 | 307.648 | -0.261% |
+| release | alu | 386/real16 | 306.231 | 306.235 | 308.432 | 307.656 | -0.252% |
+| release | alu | 386/protected32 | 497.062 | 497.058 | 498.679 | 492.073 | -1.325% |
+| release | alu | 386/paged32 | 543.106 | 543.087 | 544.281 | 537.290 | -1.284% |
+| release | alu | 386/flat32 | 502.659 | 502.663 | 504.267 | 498.873 | -1.070% |
+| release | alu | 386/flat-paged32 | 548.671 | 548.674 | 549.876 | 544.089 | -1.052% |
+| release | alu | 486/real16 | 306.237 | 306.233 | 308.441 | 307.653 | -0.255% |
+| release | alu | 486/protected32 | 497.050 | 497.053 | 498.665 | 492.067 | -1.323% |
+| release | alu | 486/paged32 | 543.062 | 543.077 | 544.280 | 537.269 | -1.288% |
+| release | alu | 486/flat32 | 502.652 | 502.670 | 504.265 | 498.845 | -1.075% |
+| release | alu | 486/flat-paged32 | 548.652 | 548.680 | 549.862 | 544.096 | -1.049% |
+| release | vga | 286/real16 | 506.390 | 506.395 | 510.069 | 508.725 | -0.263% |
+| release | vga | 386/real16 | 506.379 | 506.402 | 510.058 | 508.730 | -0.260% |
+| release | vga | 386/protected32 | 1051.777 | 1051.863 | 1054.427 | 1042.443 | -1.137% |
+| release | vga | 386/paged32 | 6249.129 | 6249.138 | 6251.438 | 6234.207 | -0.276% |
+| release | vga | 386/flat32 | 1063.919 | 1063.827 | 1066.451 | 1057.461 | -0.843% |
+| release | vga | 386/flat-paged32 | 5986.103 | 5985.775 | 5988.264 | 5976.606 | -0.195% |
+| release | vga | 486/real16 | 506.423 | 506.382 | 510.055 | 508.746 | -0.257% |
+| release | vga | 486/protected32 | 1051.810 | 1051.788 | 1054.474 | 1042.451 | -1.140% |
+| release | vga | 486/paged32 | 6251.034 | 6251.328 | 6253.885 | 6236.355 | -0.280% |
+| release | vga | 486/flat32 | 1063.788 | 1063.820 | 1066.477 | 1057.432 | -0.848% |
+| release | vga | 486/flat-paged32 | 5987.885 | 5988.244 | 5990.311 | 5978.160 | -0.203% |
+
+Build targets, temporary binaries and source snapshots were removed at handoff;
+no extra git worktree was created. History and digest expectations are unchanged.
