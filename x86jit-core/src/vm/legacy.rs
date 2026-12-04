@@ -972,7 +972,8 @@ struct MachineBoundary {
     // which never take one (`machine_jit::plain_outcome`); an INT n defers,
     // and the walk that runs it takes the slow arm. So under the log alone a
     // chain starts (decision-31 Q6, amended) and a completion takes the fast
-    // arm, as with the log off.
+    // arm, as with the log off. A held native entry also sets this call-local
+    // flag when its cap or outcome requires dispatcher completion.
     compiled_epilogue: bool,
     irq_pending: bool,
     /// Test-only: which of the single-step run, a queued A20 change, the
@@ -5538,6 +5539,27 @@ impl Vcpu {
                 let hook = in_block.get();
                 // Decision-29: a compiled unit produces the walk's result.
                 let compiled = if KIND == MACHINE_DISPATCH && ctx.ret_stack != 0 {
+                    let compiled_budget = if !SINGLE
+                        && boundary.one_step
+                        && matches!(
+                            context.segment_class,
+                            crate::SegmentClass::Direct | crate::SegmentClass::Segmented
+                        )
+                        && self.held_block(options, &boundary, exit_word)
+                    {
+                        if DEVICES {
+                            devices.cap(
+                                self,
+                                &ir,
+                                steps,
+                                limit.map_or(u64::MAX, |limit| limit - steps),
+                            )
+                        } else {
+                            limit.map_or(u64::MAX, |limit| limit - steps)
+                        }
+                    } else {
+                        remaining
+                    };
                     // Decision-30 §4: compiled accesses to devices served in
                     // process take the in-block path, armed for this block.
                     // A turn with a transfer or retry open (E5, `pending_io`)
@@ -5562,8 +5584,8 @@ impl Vcpu {
                         &ir,
                         walk,
                         context,
-                        remaining,
-                        &boundary,
+                        compiled_budget,
+                        &mut boundary,
                         &mut ctx,
                         exit_word,
                         if armed { hook } else { None },
@@ -5600,8 +5622,8 @@ impl Vcpu {
                 };
                 // Decision-30 §6: a compiled block that completed its
                 // instructions with the default outcome takes the fast arm.
-                // It armed no shadow, changed no boundary input and left no
-                // retry (E3-E5), so the boundary stays valid for the next turn.
+                // It armed no shadow and left no retry (E3-E5). A held entry
+                // consumes inhibition and refreshes the next boundary.
                 // It took no software interrupt, so the delivery log has
                 // nothing to record (`MachineBoundary::compiled_epilogue`).
                 let compiled = match compiled {

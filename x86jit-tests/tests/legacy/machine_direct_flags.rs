@@ -202,7 +202,7 @@ fn direct_pending_events_and_sti_shadow() {
 
 #[test]
 fn direct_flags_retire_in_every_tier() {
-    // Seven of eight compile. The NOP under STI's hold stays interpreted.
+    // All eight instructions compile, including the held NOP.
     let code = [0x9c, 0xfa, 0x9d, 0xfa, 0xfb, 0x90, 0x43, 0xeb, 0xf7];
     for model in MODELS {
         for a20_off in [false, true] {
@@ -241,7 +241,7 @@ fn direct_flags_retire_in_every_tier() {
                     same(&a, &b, &what);
                     same_memory(&avm, &bvm, &[(0, 0x9000)], &what);
                     let after = a.machine_jit_counters_for_test();
-                    if after.compiled_retired - before.compiled_retired >= 1740
+                    if after.compiled_retired - before.compiled_retired >= 1990
                         && after.helper_defers == before.helper_defers
                     {
                         break;
@@ -275,8 +275,8 @@ fn compiled_sti_returns_its_shadow_to_dispatch() {
             assert_eq!(cpu.cpu.rip, 2);
             assert!(cpu.cpu.flags.if_);
             let c = cpu.machine_jit_counters_for_test();
-            assert_eq!(c.compiled_retired, 1, "{model:?} A20off={a20_off}: {c:?}");
-            assert_eq!(c.refusals[6], 1, "the held INC is interpreted: {c:?}");
+            assert_eq!(c.compiled_retired, 2, "{model:?} A20off={a20_off}: {c:?}");
+            assert_eq!(c.refusals[6], 0, "the held INC is compiled: {c:?}");
             assert!(cpu.irq_ready(), "the STI hold ends after INC");
         }
     }

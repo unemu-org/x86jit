@@ -1686,8 +1686,8 @@ impl Vcpu {
         ir: &Arc<IrBlock>,
         walk: BlockWalk,
         context: MachineContext,
-        remaining: u64,
-        boundary: &MachineBoundary,
+        mut remaining: u64,
+        boundary: &mut MachineBoundary,
         ctx: &mut MemCtx,
         exit_word: &AtomicU64,
         hook: Option<&crate::vm::device::InBlock>,
@@ -1819,7 +1819,15 @@ impl Vcpu {
             }
             return None;
         }
-        let eligible = !boundary.one_step
+        // Optimization row: compiled held instruction.
+        // Entry is still behind the dispatcher's event checks. The unit
+        // fits the existing whole-unit budget. A pending event caps that budget
+        // at one, admitting only a singleton at the exposed boundary.
+        let held = boundary.one_step
+            && (direct || segmented)
+            && (self.sti_shadow || self.ss_shadow & SS_HOLD != 0)
+            && !machine_jit::string_singleton(ir);
+        let eligible = (!boundary.one_step || held)
             && remaining >= n
             && !boundary.instruction_retry
             && !boundary.task_pending
@@ -1835,7 +1843,7 @@ impl Vcpu {
             execution.machine_jit.counters().refused += 1;
             #[cfg(any(test, feature = "test-hooks"))]
             {
-                let reason = self.refusal(vm, ir, boundary, remaining, paged);
+                let reason = self.refusal(vm, ir, boundary, remaining, paged, held);
                 let state = self
                     .legacy_execution
                     .as_mut()
@@ -2173,6 +2181,27 @@ impl Vcpu {
         // nothing to record for a completed compiled block). `cur` is the
         // running block's target; `None` for the first block, which `ir`
         // names.
+        // A quiet entry's completed instruction consumes the only one-step
+        // term. Eventful entries retain their cap and dispatcher epilogue.
+        if boundary.one_step {
+            let prefix = match code {
+                RET_MACHINE_DEFER | RET_MACHINE_STOP => ctx.machine_ordinal & !HELPER_DEFER,
+                // A flag/SS singleton's outcome still needs the incoming hold.
+                RET_MACHINE_BOUNDARY => 0,
+                _ => n,
+            };
+            if remaining > 1 && prefix != 0 {
+                // SDM Vol 3A §7.8.3; Vol 2B §4.3 STI: the prefix consumed it.
+                self.sti_shadow = false;
+                self.ss_shadow = 0;
+                boundary.one_step = false;
+            } else {
+                if code == RET_MACHINE_DEFER {
+                    remaining = remaining.min(1);
+                }
+                boundary.compiled_epilogue = true;
+            }
+        }
         let chain = code == RET_CHAIN && !boundary.compiled_epilogue && chains(vm);
         #[cfg(feature = "test-hooks")]
         let chain = chain && !execution.paging.as_deref().is_some_and(|p| p.test_complete);

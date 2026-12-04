@@ -384,6 +384,30 @@ pub(super) fn paged_entry(
 }
 
 impl Vcpu {
+    /// With no event due after the held instruction, the existing whole-unit
+    /// boundary is sufficient. Eventful entries retain their one-step cap.
+    #[inline(never)]
+    pub(in crate::vm::legacy) fn held_block(
+        &self,
+        options: StepOptions,
+        boundary: &MachineBoundary,
+        exit_word: &AtomicU64,
+    ) -> bool {
+        (self.sti_shadow || self.ss_shadow & SS_HOLD != 0)
+            && !boundary.single_step
+            && !boundary.irq_pending
+            && !boundary.task_pending
+            && !boundary.pending_io
+            && !boundary.instruction_retry
+            && !options.stop_when_irq_ready
+            && !self.device_cpu().intr
+            && !self.device_cpu().invalidate
+            && exit_word.load(Ordering::Relaxed) & (EXIT_REQUESTED | NMI_EDGE) == 0
+            && self.legacy_execution.as_ref().is_some_and(|e| {
+                e.pending_a20_enabled.is_none() && e.handoff_service == 0 && e.event_retry.is_none()
+            })
+    }
+
     /// Test-only: the first entry condition (E3-E10) that refused this
     /// turn's admitted block, as `machine_progress` tests them.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -396,10 +420,11 @@ impl Vcpu {
         boundary: &MachineBoundary,
         remaining: u64,
         paged: bool,
+        held: bool,
     ) -> usize {
         let execution = self.legacy_execution.as_ref().unwrap();
         let paging = execution.paging.as_deref();
-        if boundary.one_step {
+        if boundary.one_step && !held {
             return if boundary.single_step {
                 REFUSE_TRAP_FLAG
             } else if self.sti_shadow || self.ss_shadow & SS_HOLD != 0 {

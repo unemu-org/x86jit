@@ -1126,8 +1126,8 @@ impl Vcpu {
     /// at a block's first op, so from `c` > 0 it walks the block's suffix
     /// (`direct_suffix`), a block of the same instructions whose armed
     /// in-block hook counts from `c`. Nothing the compiled prefix completed
-    /// arms a shadow or takes an event (E3: none was pending at entry), so
-    /// the walk starts with none.
+    /// arms a shadow or takes an event. A defer before instruction zero
+    /// retains an entry's inhibition, including on a fault before retirement.
     #[cold]
     #[inline(never)]
     fn deferred_direct<const ROUTED: bool, const ORDER: u8>(
@@ -1161,8 +1161,8 @@ impl Vcpu {
             &mut self.interp_scratch,
             remaining - c,
             exit_word,
-            false,
-            0,
+            c == 0 && self.sti_shadow,
+            if c == 0 { self.ss_shadow } else { 0 },
             false,
             self.nmi_state & NMI_BLOCKED != 0,
         );

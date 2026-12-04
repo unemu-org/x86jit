@@ -75,6 +75,8 @@ them. A cell nobody has established says `UNKNOWN`.
 
 | compiled SS loads | `x86jit-core/src/interp/legacy/machine_jit.rs` `ss_load_singleton` | none; stateless admission, existing unit Source and Lifetime proofs remain required | compiled Segmented and Direct MOV SS, POP SS and LSS singletons, with MOV/POP inhibition returned to dispatch | no runtime state; compilation-local outcome bits leave with their unit | no runtime state | `MachineJitMode` | absent | `x86jit-tests/tests/legacy/machine_ss_loads.rs::segmented_ss_loads` | not converted | landing C vs `1e9d030a`: SS-load paths −45.0 to −53.7 %; 231 cells pass the two-profile +0.5 % gate ([data](../../bench/history/xj-to9.132-C.csv)) |
 
+| compiled held instruction | `x86jit-core/src/vm/legacy/compiled.rs` `held` | none; call-local admission and existing Source/Lifetime unit proofs | one compiled Direct/Segmented instruction under STI or SS inhibition | existing call budget and dispatcher outcome consume the hold; no retained state | no state | `MachineJitMode` | absent | `x86jit-tests/tests/legacy/machine_ss_loads.rs::held_instructions_direct` | not converted | flags 20.4–26.0%, SS 38.1–39.9% fewer host instructions/step; 231-cell gate passes |
+
 ## Compiled SS loads (xj-to9.132, landing C)
 
 [Decision-40](../decisions/decision-40%20-%20Compiled%20SS%20loads.md) is
@@ -457,3 +459,84 @@ core library tests; 2,014 legacy tests in each of debug and release; 178 Python
 script tests. Host unit digests match without blessing. Debug tests over three
 seconds are in the synchronized slow list. Both allocator probes pass. The
 temporary probe and build/scratch directories were removed.
+
+## Compiled held instruction (xj-to9.132, landing D)
+
+[Decision-41](../decisions/decision-41%20-%20Compiled%20instruction%20under%20an%20interrupt%20shadow.md)
+is proposed, pending the maintainer's acceptance. D changes 104 product lines
+(additions plus removals), one mechanism, with no new state, cache or ABI.
+Existing ordinary Direct and Segmented units and supported flag/SS singletons
+can enter under STI/MOV SS/POP SS inhibition when they fit the existing
+whole-unit budget. Quiet entries reuse
+the ordinary budget; pending events and other forced boundaries retain their
+one-step cap. Singletons can compile there; larger units keep the budget
+fallback. Native instruction bodies are unchanged. REP/string units retain
+their existing interpreted element scheduling while a hold is active.
+
+The dispatcher checks pending events against the live shadows before entry.
+Native units deliver no asynchronous events internally. A quiet completed
+prefix consumes inhibition and clears its call-local one-step boundary term
+before the existing chain checks or a deferred suffix: the quiet-entry
+predicate proves that no other one-step term was set, keeping the ordinary
+completion fast path valid. A pending-event entry retains its one-step
+epilogue. Flag/SS singleton outcomes keep incoming inhibition until ordinary
+completion, so consecutive SS loads cannot extend IRQ inhibition. Interpreter fallbacks and a
+defer before native retirement keep their one-step cap. A fault reported
+before first retirement preserves the reference interpreter's pre-delivery
+inhibition; a later fault cannot revive it after a completed instruction or
+REP element. Exception delivery keeps its existing shadow cleanup.
+
+Witnesses compare full state, memory, step results and IRQ/NMI readiness with
+the reference interpreter: both models, Direct, Segmented and paged CPL-3
+Segmented code, code/stack widths 16 and 32, budgets 1–5, and IRQ/NMI/TF
+injected before the shadowing instruction, before its successor and after it.
+ALU, load, store, PUSH, POP, STI and MOV SS singletons assert native retirement
+under the hold, including IRQ/NMI/TF-pending entries where the event is held.
+Multi-instruction and faulting DIV cases check budget fallback
+and faults after a native prefix. Additional cases cross the A20 alias, fault
+REP before or after a completed element, and establish a fresh POP SS hold
+after a quiet chain or paged deferred prefix. Steady shadow loops require
+near-complete native retirement through Forced, Delayed and Background tiers.
+Consecutive STI and SS loads do not extend IRQ inhibition (SDM Vol 2B §4.3
+STI; Vol 3A §7.8.3). The reference's separate consecutive-load NMI policy is
+preserved (spec.md §17.10).
+
+Only `aarch64.txt` was re-blessed with `X86JIT_BLESS_DIGEST=1`. All 320 existing
+unit hashes remain unchanged; 6 held-successor units bring the total to 326.
+`x86_64.txt` is unchanged. Added unit IDs:
+
+- `ss/direct/mov/02@1004`.
+- `ss/direct/pop/02@1002`.
+- `ss/segmented/mov/02@1004`.
+- `ss/segmented/pop/02@1002`.
+- `ss/paged/mov/02@1004`.
+- `ss/paged/pop/02@1002`.
+
+Measurement: [interleaved process medians](../../bench/history/xj-to9.132-D.csv)
+against main `391d59b003dd4bb3402be4c56958f5a45e0f28e5`, on AArch64,
+Rust 1.98.1, in release and perf profiles. Five processes per side and cell,
+alternating side order, with three rounds per process (seven for straight-line);
+bimodal cells receive seven processes and the established like-mode comparison.
+All 231 cells meet +0.5% in at least one profile. Every cell passes in perf;
+the worst better-profile increase is +0.3905% (`segload`, protected 32-bit
+Segmented). Raw whole-process medians also meet the gate without an exception.
+Release-only increases remain recorded rather than hidden by an aggregate.
+
+Across the real 16-bit, protected 16-bit, paged 16-bit CPL-3 and protected
+32-bit Segmented cells in both profiles, flags loops use 20.36–25.96% fewer
+host instructions per step; SS loops use 38.12–39.92% fewer.
+
+The CSV also retains the rejected native per-instruction budget-check experiment:
+its ordinary register loops cost about 6% more in both profiles. No part of
+that code remains; the final mechanism reuses existing whole-unit admission,
+return codes and instruction bodies.
+
+Validation: formatting; all-target/all-feature clippy with `-D warnings`;
+746 core library tests; 2,026 legacy tests in debug and 2,026 in release;
+178 Python script tests; 2,000 release seeds in each of the three random
+Machine classes (6,000 total), through Forced, Delayed and Background tiers,
+plus Scripted for Flat32. All pass. The pending-event matrix requires native
+retirement of eligible held singletons, and the fresh-hold witness
+requires quiet unpaged chaining. Debug tests over three seconds are in the
+synchronized slow list. Digest verification passes with the six additions
+listed above and no changed existing unit hashes.

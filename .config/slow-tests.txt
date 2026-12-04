@@ -350,3 +350,28 @@ x86jit-tests::legacy machine_ss_loads::segmented_ss_loads
 x86jit-tests::legacy machine_ss_loads::selector_faults_commit_nothing
 x86jit-tests::legacy machine_ss_loads::changed_ss_context_and_faulting_operands
 x86jit-tests::legacy machine_unit_digest::generated_units_match_the_blessed_digest
+x86jit-tests::legacy machine_ss_loads::held_instructions_direct
+x86jit-tests::legacy machine_ss_loads::held_instructions_segmented
+x86jit-tests::legacy machine_ss_loads::held_instructions_paged
+x86jit-core codemap::tests::metadata_is_bounded_at_one_hundred_thousand_units_and_freed_on_drop
+x86jit-core memory::tests::smc_47bit_zero_based_tables_stay_sparse_when_cleared
+x86jit-core vm::device::tests::handler_equals_exit_census
+x86jit-core vm::device::tests::in_pass_effects_and_single_step_take_the_handoff_and_equal_exit
+x86jit-tests::legacy legacy_code_alias_smc::store_through_a_third_view_is_fetched_through_the_first
+x86jit-tests::legacy legacy_code_alias_smc::uncached_block_sees_a_store_through_the_other_view
+x86jit-tests::legacy legacy_paged_rollback::every_operand_page_fault_and_device_handoff_restarts_exactly_386
+x86jit-tests::legacy legacy_paged_rollback::every_operand_page_fault_and_device_handoff_restarts_exactly_486
+x86jit-tests::legacy machine_chain_ir::random_patches_and_rewrites_equal_the_interpreter_flat32_paged
+x86jit-tests::legacy machine_chain_ir::random_patches_and_rewrites_equal_the_interpreter_segmented_paged
+x86jit-tests::legacy machine_chain_ir::random_patches_and_rewrites_equal_the_interpreter_flat32_unpaged
+x86jit-tests::legacy machine_chain_ir::random_patches_and_rewrites_equal_the_interpreter_segmented_unpaged
+x86jit-tests::legacy machine_chain_irq::a_chained_block_that_sets_if_stops_at_the_first_ready_boundary
+x86jit-tests::legacy machine_churn_census::generated_routines_with_data_apart
+x86jit-tests::legacy machine_direct_flags::direct_pending_events_and_sti_shadow
+x86jit-tests::legacy machine_far_pairs::a_frame_that_wraps_a_64_kib_stack_faults_whole
+
+x86jit-tests::legacy legacy_seg286::census_against_checked_cpl0
+
+x86jit-tests::legacy legacy_seg286::census_against_checked_cpl3
+
+x86jit-tests::legacy machine_real_mode::real_mode_stack_wrap_faults_at_every_ordinal
