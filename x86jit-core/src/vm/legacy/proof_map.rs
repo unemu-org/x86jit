@@ -222,21 +222,15 @@ fn merged(ranges: impl Iterator<Item = (u64, u64)>) -> impl Iterator<Item = (u64
 
 // Cold ownership paired with the proof entries, without widening each entry
 // or the map that the interpreter probes. Both indices leave with the proof.
-struct Images<K> {
-    by_ir: EngineMap<usize, K>,
-    by_key: EngineMap<K, (usize, Arc<crate::cache::MachineLiftImage>)>,
-}
-impl<K> Default for Images<K> {
-    fn default() -> Self {
-        Self {
-            by_ir: EngineMap::default(),
-            by_key: EngineMap::default(),
-        }
-    }
+// Optimization row: proof image slots.
+#[derive(Default)]
+struct Images {
+    by_ir: EngineMap<usize, u32>,
+    by_slot: EngineMap<u32, (usize, Arc<crate::cache::MachineLiftImage>)>,
 }
 
 struct SourceIndex<K> {
-    images: Option<Box<Images<K>>>,
+    images: Option<Box<Images>>,
     // Each granule's chain of the nodes that register its bytes.
     granules: EngineMap<u64, u32>,
     // Each group's chain (`ProofKey::group`).
@@ -451,6 +445,69 @@ impl<K: ProofKey> SourceIndex<K> {
 }
 
 impl<K: ProofKey, V> ProofMap<K, V> {
+    /// Name, len, capacity, buckets, entry bytes, requested bytes and charge.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(super) fn backing_layout(&self) -> Vec<(&'static str, [usize; 6])> {
+        fn table<K, V>(
+            name: &'static str,
+            map: &EngineMap<K, V>,
+            buckets: usize,
+        ) -> (&'static str, [usize; 6]) {
+            let buckets = buckets.max(if map.capacity() == 0 {
+                0
+            } else {
+                map.capacity().next_power_of_two().max(4)
+            });
+            let entry = std::mem::size_of::<(K, V)>();
+            let requested = if buckets == 0 {
+                0
+            } else {
+                buckets * (entry + 1) + if cfg!(target_arch = "x86_64") { 16 } else { 8 }
+            };
+            (
+                name,
+                [
+                    map.len(),
+                    map.capacity(),
+                    buckets,
+                    entry,
+                    requested,
+                    allocation_weight(requested),
+                ],
+            )
+        }
+        fn slab<T>(name: &'static str, values: &Vec<T>) -> (&'static str, [usize; 6]) {
+            let entry = std::mem::size_of::<T>();
+            let requested = values.capacity() * entry;
+            (
+                name,
+                [
+                    values.len(),
+                    values.capacity(),
+                    0,
+                    entry,
+                    requested,
+                    allocation_weight(requested),
+                ],
+            )
+        }
+        let i = &self.index;
+        let b = &self.capacity_weight.buckets;
+        let mut rows = vec![
+            table("proofs", &self.proofs, b[0]),
+            table("granules", &i.granules, b[1]),
+            table("groups", &i.groups, b[2]),
+            slab("nodes", &i.nodes),
+            slab("keys", &i.keys),
+            slab("free_keys", &i.free_keys),
+        ];
+        if let Some(images) = &i.images {
+            rows.push(table("images_by_ir", &images.by_ir, b[3]));
+            rows.push(table("images_by_slot", &images.by_slot, b[4]));
+        }
+        rows
+    }
+
     fn paged_capacity(&mut self) -> usize {
         let i = &self.index;
         let b = &mut self.capacity_weight.buckets;
@@ -462,10 +519,10 @@ impl<K: ProofKey, V> ProofMap<K, V> {
             + table_weight::<u64, u32>(i.granules.capacity(), &mut b[1])
             + table_weight::<u64, u32>(i.groups.capacity(), &mut b[2])
             + if let Some(images) = &i.images {
-                allocation_weight(std::mem::size_of::<Images<K>>())
-                    + table_weight::<usize, K>(images.by_ir.capacity(), &mut b[3])
-                    + table_weight::<K, (usize, Arc<crate::cache::MachineLiftImage>)>(
-                        images.by_key.capacity(),
+                allocation_weight(std::mem::size_of::<Images>())
+                    + table_weight::<usize, u32>(images.by_ir.capacity(), &mut b[3])
+                    + table_weight::<u32, (usize, Arc<crate::cache::MachineLiftImage>)>(
+                        images.by_slot.capacity(),
                         &mut b[4],
                     )
             } else {
@@ -524,7 +581,7 @@ impl<K: ProofKey, V> ProofMap<K, V> {
             if image {
                 let images = i.images.get_or_insert_with(Box::default);
                 images.by_ir.reserve(1);
-                images.by_key.reserve(1);
+                images.by_slot.reserve(1);
             }
             let capacity = self.paged_capacity();
             self.weight = self.weight - self.capacity_weight.bytes + capacity;
@@ -817,9 +874,9 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         self.release_entry(*key, entry, _why, _write);
     }
 
-    fn release_entry(&mut self, key: K, entry: Entry<V>, _why: Why, _write: Option<(u64, u64)>) {
+    fn release_entry(&mut self, _key: K, entry: Entry<V>, _why: Why, _write: Option<(u64, u64)>) {
         if let Some(images) = &mut self.index.images {
-            if let Some((id, _)) = images.by_key.remove(&key) {
+            if let Some((id, _)) = images.by_slot.remove(&entry.slot) {
                 images.by_ir.remove(&id);
             }
         }
@@ -827,10 +884,10 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         self.index.release(entry.slot, entry.group, entry.spans);
         #[cfg(feature = "test-hooks")]
         if let Some(census) = &mut self.census {
-            census.removed(&key, _why);
+            census.removed(&_key, _why);
         }
         #[cfg(feature = "test-hooks")]
-        self.index.remember(key, _why, _write, entry.sources);
+        self.index.remember(_key, _why, _write, entry.sources);
     }
 
     /// Why the proof for `key` was last dropped; `None` for a key this map
@@ -850,8 +907,8 @@ impl<K: ProofKey, V> ProofMap<K, V> {
 
     pub(super) fn image(&self, ir: &Arc<IrBlock>) -> Option<Arc<crate::cache::MachineLiftImage>> {
         let images = self.index.images.as_ref()?;
-        let key = images.by_ir.get(&(Arc::as_ptr(ir) as usize))?;
-        let (_, image) = images.by_key.get(key)?;
+        let slot = images.by_ir.get(&(Arc::as_ptr(ir) as usize))?;
+        let (_, image) = images.by_slot.get(slot)?;
         image.reconcile(self.generation);
         Some(image.clone())
     }
@@ -868,15 +925,15 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         if self.proofs.contains_key(&key) {
             self.remove_because(&key, why!(First), None);
         }
-        if let Some((id, image)) = image {
-            let images = self.index.images.get_or_insert_with(Box::default);
-            images.by_ir.insert(id, key);
-            images.by_key.insert(key, (id, image));
-        }
         let ranges = ranges(sources);
         #[cfg(feature = "test-hooks")]
         self.index.history.remove(&key);
         let (slot, group, spans) = self.index.register(key, ranges.clone());
+        if let Some((id, image)) = image {
+            let images = self.index.images.get_or_insert_with(Box::default);
+            images.by_ir.insert(id, slot);
+            images.by_slot.insert(slot, (id, image));
+        }
         self.proofs.insert(
             key,
             Entry {
@@ -909,8 +966,12 @@ impl<K: ProofKey, V> ProofMap<K, V> {
 
     #[cfg(feature = "test-hooks")]
     pub(super) fn storage(&self) -> impl Iterator<Item = (&V, usize, usize, usize, usize)> {
-        self.proofs.iter().enumerate().map(|(n, (key, entry))| {
-            let image = self.index.images.as_ref().and_then(|i| i.by_key.get(key));
+        self.proofs.iter().enumerate().map(|(n, (_, entry))| {
+            let image = self
+                .index
+                .images
+                .as_ref()
+                .and_then(|i| i.by_slot.get(&entry.slot));
             (
                 &entry.proof,
                 entry.weight
@@ -926,8 +987,8 @@ impl<K: ProofKey, V> ProofMap<K, V> {
     #[cfg(feature = "test-hooks")]
     pub(super) fn stored_image(&self, ir: usize) -> Option<&crate::cache::MachineLiftImage> {
         let images = self.index.images.as_ref()?;
-        let key = images.by_ir.get(&ir)?;
-        Some(&images.by_key.get(key)?.1)
+        let slot = images.by_ir.get(&ir)?;
+        Some(&images.by_slot.get(slot)?.1)
     }
 
     #[cfg(test)]

@@ -610,6 +610,9 @@ pub(crate) fn paged_census(report: impl Fn(&mut Vcpu)) {
     );
     for (name, cpu) in [("background", &mut a), ("interpreted", &mut b)] {
         report(cpu);
+        for (table, row) in cpu.paged_proof_backing_for_test() {
+            println!("backing_{table}: {row:?}");
+        }
         let rows = cpu.paged_proof_storage_for_test();
         assert!(rows.len() > 1000);
         assert_eq!(

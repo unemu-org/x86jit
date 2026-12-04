@@ -31,6 +31,7 @@ them. A cell nobody has established says `UNKNOWN`.
 
 | Name | Owner | Assumes | Provides | Advanced or cleared by | Capacity and eviction | Off-switch | Reference mode | Witness | Matrix | Measured benefit |
 |---|---|---|---|---|---|---|---|---|---|---|
+| proof image slots | `x86jit-core/src/vm/legacy/proof_map.rs` `Images` | Source; validity and lifetime follow the owning proof map | retained lift images indexed by the existing source slot instead of duplicated proof keys | image indices are removed before a source slot is released; clear drops both indices | two hash tables reserved and charged at actual backing capacity; freed with their owning proof map | none | not-covered | `x86jit-core/src/vm/legacy/paging.rs::tests::proof_images_follow_source_slot_reuse` | not converted | xj-to9.160: fresh 43K hash backing 556.4 -> 410.1 B/proof (-6 MiB); retained high-water 1111.2 -> 818.6 (-12 MiB); insert/evict instruction counts improve; 113 final paged cells at most +0.176%; details below |
 | paged instruction table suffix | `x86jit-core/src/interp/legacy/paging.rs` `Insn` | none; immutable metadata derived from the owning block | published instruction tables omit entries after the last instruction marker, preserving entry layout and direct op indexing | freed with the owning table | one entry through the last marker; follows its proof and lane slots | none | not-covered | `x86jit-core/src/interp/legacy/paging/tests.rs::published_tables_end_at_the_last_instruction_marker` | not converted | paged game census: mean charged bytes 1289.5 -> 1176.2 (-8.8%); 89 paged perf cells at most +0.180% after the longer borderline-cell run; details below |
 | paged proof pages | `x86jit-core/src/vm/legacy/paging.rs` `Proof` | Tlb; bytes and key are the paged proof map's (row proof map) | a paged proof's code pages without a walk while the TLB generation holds (`validated`, vm/legacy/paging.rs:97) | a TLB generation advance revalidates every page (vm/legacy/paging.rs:403); a mapping change drops every proof (`State::reconcile`) | with the paged proof map | `reference_on` | off: proof hits of the paged | `x86jit-tests/tests/legacy/machine_clocks.rs::proof_pages::invlpg` | Dependent::ProofPages | 9b24ef06 (xj-to9.70): 83-98 % of an embedder's paged relifts came from TLB generation advances; machine32_loops paged cells -2.6 % to +0.6 % |
 | proof map | `x86jit-core/src/vm/legacy/proof_map.rs` `ProofMap` | Source; a mapping change drops every proof at use (`reconcile`), and the written log names the bytes of every recorded advance since the map's generation, an unrecorded one drops every proof | per-vCPU proofs that survive stores beside their bytes, indexed by 64-byte granule (proof_map.rs:62) | `reconcile` and `drop_written` (proof_map.rs:820, :830); every drop advances `version`, the ProofMap clock | paged: `MAX_BLOCKS` 1<<20 and `Vm::set_paged_proof_budget` (default 256 MiB per vCPU) (vm/legacy/paging.rs:12-17); unpaged: `MAX_PROOFS` 8192 and `MAX_PROOF_BYTES` 32 MiB (flat32.rs:84-90); second-chance sweep `make_room` (proof_map.rs:649) | `reference_on` | off: proof hits of the paged and the unpaged | `x86jit-tests/tests/legacy/machine_clocks.rs::proof_bytes::code_store` | Dependent::ProofBytes | 241c4cba (xj-to9.53): lifts per million steps 61,000 -> 0 in its retained-context cell; 944c417b (xj-to9.85): `drop_written` was 19.6 % self before the granule index |
@@ -463,7 +464,7 @@ temporary probe and build/scratch directories were removed.
 ## Compiled held instruction (xj-to9.132, landing D)
 
 [Decision-41](../decisions/decision-41%20-%20Compiled%20instruction%20under%20an%20interrupt%20shadow.md)
-is proposed, pending the maintainer's acceptance. D changes 104 product lines
+was accepted by the maintainer on 2026-12-04. D changes 104 product lines
 (additions plus removals), one mechanism, with no new state, cache or ABI.
 Existing ordinary Direct and Segmented units and supported flag/SS singletons
 can enter under STI/MOV SS/POP SS inhibition when they fit the existing
@@ -540,3 +541,116 @@ retirement of eligible held singletons, and the fresh-hold witness
 requires quiet unpaged chaining. Debug tests over three seconds are in the
 synchronized slow list. Digest verification passes with the six additions
 listed above and no changed existing unit hashes.
+
+## Proof image slots (xj-to9.160)
+
+The paged map's key is 56 bytes; `Proof` is 128 bytes and is stored inline.
+A production `(Key, Entry<Proof>)` is 208 bytes (224 with diagnostic sources).
+Its other hash tables hold `(u64, u32)` granule and context-group chain heads
+(16 bytes), `(usize, Key)` IR-to-key entries (64 bytes), and
+`(Key, (usize, Arc<MachineLiftImage>))` image owners (72 bytes). Nodes (32 bytes),
+keys (56 bytes) and free slots (4 bytes) are vectors, not hash tables. The
+separate paging-context/stamp maps are bounded by 64 live and 4096 retired
+contexts; `prepare_paged` does not reserve them.
+
+The single mechanism replaces the two image tables' copies of the proof key
+with the existing `Entry::slot` (`u32`). They become `(usize, u32)` (16 bytes)
+and `(u32, (usize, Arc<MachineLiftImage>))` (24 bytes). A source slot is unique
+among resident proofs. Both image indices leave before the slot is released,
+so a replacement, group removal, sweep or clear cannot attach an old image to
+a reused slot. The proof-hit table and lookup are unchanged; image insert,
+lookup and removal hash one integer in place of a full proof key. There is no
+new allocation or cache. Sparse image populations still reserve only image
+entries, not a vector indexed by every proof slot.
+
+`prepare_paged` continues to charge backing before insertion, using the new
+entry types, retained bucket counts, control bytes and allocator classes.
+Eviction releases entries, not capacity; `release_paged_capacity` releases
+backing when a reduced budget cannot hold it. No capacity is discounted while
+its allocation remains live.
+
+The release game census has 1861 proofs in each of background and interpreted
+runs, with no retained images. Its main table has 3584 capacity / 4096 buckets
+(45.4% occupancy), and its granule table has 259 entries / 448 capacity / 512
+buckets (50.6%). The group and image tables are empty. Main/granule requests
+are 921608 / 8712 bytes; their charges are 933888 / 10240. Nodes, keys and free
+slots have capacity 2048 and request 65536 / 114688 / 8192 bytes. Total pooled
+charge remains 627.4 bytes/proof: this fixture does not benefit from image-key
+compaction. The existing owned-allocation census still checks usable sizes via
+`malloc_size` on macOS and `malloc_usable_size` on Linux.
+
+The synthetic census uses actual paged key/proof layouts, 43000 resident
+proofs, an image per proof, 128 groups and one 80-byte source range per proof
+at 64-byte strides. Payload Arcs are shared deliberately: only backing is
+being measured. A second case grows to 70000 then removes 27000 proofs.
+Hash tables have an 87.5% maximum load; fresh 43000-entry tables reserve 57344
+capacity / 65536 buckets, for 65.6% occupancy. After the high-water case they
+retain 131072 buckets, for 32.8% occupancy; tombstones can lower `capacity()`
+without releasing any buckets. Nodes/keys/free-slot vectors then retain
+262144 / 131072 / 131072 elements, requesting 15.5 MiB together, close to the
+embedder's 15.6 MiB attribution. Reservation does not allocate a key or node
+individually per insert: slots and nodes are reused from free lists.
+
+The five logical tables explain the possible table families, not an allocator
+stack trace's count of live allocations across vCPUs. The synthetic retained
+hash backing is smaller than the reported 54.0 MiB; source-granule population,
+image density, vCPU count and actual historical bucket counts are needed to
+attribute that difference. The new diagnostic hook reports each family's
+len, capacity, retained buckets, entry size, requested bytes and charge, so
+those quantities can be collected in an embedder without guessing from len.
+
+Charged hash backing, excluding the unchanged vectors and small boxed index
+headers, on release Rust 1.98.1 / aarch64 macOS:
+
+- Fresh backing: 22.817 -> 16.817 MiB; 556.4 -> 410.1 B/proof;
+  6 MiB saved (26.3%).
+- After 70000 high-water: 45.567 -> 33.567 MiB; 1111.2 -> 818.6 B/proof;
+  12 MiB saved (26.3%).
+
+Raw requested table storage is 554.9 -> 408.6 B/proof fresh and
+1109.6 -> 817.0 B/proof after the high-water case. Whole pooled charges,
+including vectors and boxed index headers, are 32101616 -> 25810160 bytes
+fresh and 64083184 -> 51500272 bytes after high-water. The budget tracks the
+larger size-class charge, not just the requested payload. Per-family counts,
+loads and bytes are in [the storage CSV](../../bench/history/xj-to9.160-table-storage.csv).
+The 54.0 MiB embedder result is an independent workload measurement, not
+reproduced by this synthetic fixture; the 12 MiB saving applies when both image
+tables retain 131072 buckets, not to an arbitrary five profiler allocations.
+
+A temporary instruction probe around the actual paged `ProofMap` operations
+used seven alternating fresh processes per side, production release layouts,
+43000 fresh inserts or 70000 inserts followed by removal to 43000, 4.3 million
+key constructions/lookups, and a sweep down to one proof. Median host
+instructions per operation (base 90b722a3 versus candidate) are in
+[the hot-path CSV](../../bench/history/xj-to9.160-table-hot-paths.csv): insert
+-6.21% / -5.01%, lookup fixture -11.24% / -11.50%, eviction -9.14% / -7.55%
+(fresh / high-water). The lookup fixture includes key construction and its
+inlined caller; its change is not an extra proof-hit mechanism. The temporary
+counter probe was removed; the large-map census and lifetime/budget assertions
+remain.
+
+The final release `machine32_loops` comparison covers **113 cells across all
+13 paged paths**, including forced/background compilation, CPL-3, segmented,
+CR3 switching and V86 #GP. Seven fresh processes per side alternate base and
+candidate order, with three serial rounds per process: 21 samples per cell.
+Initial runs use 500000 iterations (50000 for V86 #GP), with up to four
+processes at once and process-local host instruction counters. Four initial
+V86-background misses (register, memory, callret, farseg) have overlapping,
+bimodal distributions on both sides. Only those misses were repeated,
+serially at 3000000 iterations with the same 21-sample protocol; their final
+deltas are -0.0020% to +0.0005%. Initial and longer phases are both retained
+in [the per-cell CSV](../../bench/history/xj-to9.160-paged-tables.csv).
+Every final cell is within +0.2%; the largest increase is V86-background
+segmix, **529.140 -> 530.073 host instructions/step (+0.176324%)**.
+Guest instruction and retired-counter totals match between sides in every
+cell. This checkout's perf campaign uses Real16 and a store probe; it defines
+no paged legacy cells.
+
+Validation on aarch64 macOS: formatting; all-target/all-feature clippy with
+`-D warnings`; **2022 legacy tests passed in each of debug and release**;
+**750 core-library tests passed**; **178 Python script tests passed**; the
+release game census passed and retained its original component counts and
+charges. Generated-unit digests match without blessing. New witnesses take
+under one second in debug and need no slow-tier entry. Both allocator models
+are covered by the core unit tests; the Linux `malloc_usable_size` census path
+is preserved, but no Linux allocator runtime measurement was made here.

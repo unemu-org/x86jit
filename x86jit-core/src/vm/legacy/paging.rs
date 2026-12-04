@@ -2693,6 +2693,16 @@ impl Vcpu {
             .map_or(0, |s| s.blocks.index_bytes())
     }
 
+    /// Pooled table/slab layout: len, capacity, buckets, entry bytes, request, charge.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn paged_proof_backing_for_test(&self) -> Vec<(&'static str, [usize; 6])> {
+        self.legacy_execution
+            .as_ref()
+            .and_then(|e| e.paging.as_ref())
+            .map_or_else(Vec::new, |s| s.blocks.backing_layout())
+    }
+
     /// Internal proof diagnostics: translation generation, retained blocks, lifts.
     #[doc(hidden)]
     #[cfg(feature = "test-hooks")]
@@ -3991,6 +4001,140 @@ mod tests {
             .find(|(_, proof)| Arc::ptr_eq(&proof.ir, ir))
             .expect("a proof holds the block")
             .0
+    }
+
+    #[test]
+    fn proof_backing_at_a_large_working_set() {
+        // Share payloads: this census measures backing, using the real key,
+        // proof and image-entry layouts, not 43,000 copies of the IR.
+        let (seed, ir, _) = two_proved_blocks(crate::CpuModel::I80486Dx);
+        let template_key = key_of(&seed, &ir);
+        let template = seed.blocks.get(&template_key).unwrap();
+        let vm = Vm::new(crate::VmConfig::flat(0x8000));
+        let image = vm
+            .cache
+            .machine_lift_image(
+                crate::cache::MachineBlockKey {
+                    physical_pc: 0,
+                    decode_ip: 0,
+                    model_semantics_id: 0,
+                    flags: 0,
+                    mxcsr_mode: 0,
+                    guest_len: 1,
+                    icount: 1,
+                    code_segment: (0, 0, 0),
+                },
+                SourceGeneration::ZERO,
+                vec![0x90],
+            )
+            .unwrap();
+        println!(
+            "key {}, proof {}",
+            std::mem::size_of::<Key>(),
+            std::mem::size_of::<Proof>()
+        );
+        for high_water in [43_000, 70_000] {
+            let mut map = super::super::proof_map::ProofMap::default();
+            for n in 0..high_water {
+                let mut key = template_key;
+                key.bus = n * 64;
+                key.decode.context_id = n % 128;
+                let sources = [(n * 64, 80)];
+                assert!(map.prepare_paged(&key, &sources, true, 0, usize::MAX));
+                map.insert_image(
+                    key,
+                    Proof {
+                        ir: template.ir.clone(),
+                        ordinary: template.ordinary,
+                        lanes: template.lanes.clone(),
+                        plan: template.plan,
+                        permit: None,
+                        pages: template.pages.clone(),
+                        validated: Cell::new(TlbGeneration::ZERO),
+                        _registration: vm.mem.register_code_sources(&[]),
+                    },
+                    &sources,
+                    0,
+                    Some((n as usize + 1, image.clone())),
+                );
+            }
+            for n in 43_000..high_water {
+                let mut key = template_key;
+                key.bus = n * 64;
+                key.decode.context_id = n % 128;
+                map.remove(&key, why!(Bound));
+            }
+            assert_eq!(map.len(), 43_000);
+            for (name, row) in map.backing_layout() {
+                println!("synthetic_{high_water}_{name}: {row:?}");
+            }
+            println!("synthetic_{high_water}_charged: {}", map.weight());
+            map.make_room_paged(1, usize::MAX / 2, 0, why!(Bound), |_| false);
+            assert!(map.len() <= 1);
+            assert!(map.prepare_paged(&template_key, &[(0, 1)], true, 0, 4096));
+            assert!(map.weight() <= 4096);
+            assert_eq!(map.len(), 0);
+        }
+    }
+
+    #[test]
+    fn proof_images_follow_source_slot_reuse() {
+        let (seed, a, b) = two_proved_blocks(crate::CpuModel::I80486Dx);
+        let mut ka = key_of(&seed, &a);
+        ka.decode.context_id = 1;
+        let mut kb = ka;
+        kb.bus += 64;
+        let vm = Vm::new(crate::VmConfig::flat(0x8000));
+        let image = vm
+            .cache
+            .machine_lift_image(
+                crate::cache::MachineBlockKey {
+                    physical_pc: 0,
+                    decode_ip: 0,
+                    model_semantics_id: 0,
+                    flags: 0,
+                    mxcsr_mode: 0,
+                    guest_len: 1,
+                    icount: 1,
+                    code_segment: (0, 0, 0),
+                },
+                SourceGeneration::ZERO,
+                vec![0x90],
+            )
+            .unwrap();
+        for removal in 0..5 {
+            let mut map = super::super::proof_map::ProofMap::default();
+            map.insert_image(
+                ka,
+                (),
+                &[(0, 1)],
+                1,
+                Some((Arc::as_ptr(&a) as usize, image.clone())),
+            );
+            assert!(Arc::ptr_eq(&map.image(&a).unwrap(), &image));
+            match removal {
+                0 => map.remove(&ka, why!(Bound)),
+                1 => map.remove_group(1, why!(Bound)),
+                2 => {
+                    map.make_room_paged(1, 1 << 20, 1, why!(Bound), |_| false);
+                }
+                3 => map.clear(why!(Bound)),
+                4 => map.insert_image(ka, (), &[(0, 1)], 1, None),
+                _ => unreachable!(),
+            }
+            assert!(map.image(&a).is_none());
+            // Replacement without an image must release its slot too.
+            map.remove(&ka, why!(Bound));
+            map.insert_image(
+                kb,
+                (),
+                &[(0, 1)],
+                1,
+                Some((Arc::as_ptr(&b) as usize, image.clone())),
+            );
+            assert!(map.image(&a).is_none());
+            assert!(Arc::ptr_eq(&map.image(&b).unwrap(), &image));
+        }
     }
 
     // The table `lanes_for` gives the block at `ir`: its slot's, or the
