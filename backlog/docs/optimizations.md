@@ -31,11 +31,12 @@ them. A cell nobody has established says `UNKNOWN`.
 
 | Name | Owner | Assumes | Provides | Advanced or cleared by | Capacity and eviction | Off-switch | Reference mode | Witness | Matrix | Measured benefit |
 |---|---|---|---|---|---|---|---|---|---|---|
+| paged proof table shrink | `x86jit-core/src/vm/legacy/proof_map.rs` `shrink_table` | none; allocation maintenance holds no guest fact | releases excess retained table backing after paged eviction sweeps | `make_room_paged` shrinks sparse tables after `evict` and refreshes charged bucket counts | retained buckets above twice len, minimum 16; 25% headroom must fit a smaller table; 16-sweep cooldown per table, bypassed when empty; vectors retain capacity | none | not-covered | `x86jit-core/src/vm/legacy/proof_map.rs::tests::paged_table_shrink_has_headroom_and_preserves_registrations` | not converted | xj-to9.160 mechanism 2: peak 818.6 -> 410.1 B/proof; 436.0 after 100K churn inserts; four further compactions across 34 sweeps; all 113 paged cells below baseline; details below |
 | proof image slots | `x86jit-core/src/vm/legacy/proof_map.rs` `Images` | Source; validity and lifetime follow the owning proof map | retained lift images indexed by the existing source slot instead of duplicated proof keys | image indices are removed before a source slot is released; clear drops both indices | two hash tables reserved and charged at actual backing capacity; freed with their owning proof map | none | not-covered | `x86jit-core/src/vm/legacy/paging.rs::tests::proof_images_follow_source_slot_reuse` | not converted | xj-to9.160: fresh 43K hash backing 556.4 -> 410.1 B/proof (-6 MiB); retained high-water 1111.2 -> 818.6 (-12 MiB); insert/evict instruction counts improve; 113 final paged cells at most +0.176%; details below |
 | paged instruction table suffix | `x86jit-core/src/interp/legacy/paging.rs` `Insn` | none; immutable metadata derived from the owning block | published instruction tables omit entries after the last instruction marker, preserving entry layout and direct op indexing | freed with the owning table | one entry through the last marker; follows its proof and lane slots | none | not-covered | `x86jit-core/src/interp/legacy/paging/tests.rs::published_tables_end_at_the_last_instruction_marker` | not converted | paged game census: mean charged bytes 1289.5 -> 1176.2 (-8.8%); 89 paged perf cells at most +0.180% after the longer borderline-cell run; details below |
 | paged proof pages | `x86jit-core/src/vm/legacy/paging.rs` `Proof` | Tlb; bytes and key are the paged proof map's (row proof map) | a paged proof's code pages without a walk while the TLB generation holds (`validated`, vm/legacy/paging.rs:97) | a TLB generation advance revalidates every page (vm/legacy/paging.rs:403); a mapping change drops every proof (`State::reconcile`) | with the paged proof map | `reference_on` | off: proof hits of the paged | `x86jit-tests/tests/legacy/machine_clocks.rs::proof_pages::invlpg` | Dependent::ProofPages | 9b24ef06 (xj-to9.70): 83-98 % of an embedder's paged relifts came from TLB generation advances; machine32_loops paged cells -2.6 % to +0.6 % |
 | proof map | `x86jit-core/src/vm/legacy/proof_map.rs` `ProofMap` | Source; a mapping change drops every proof at use (`reconcile`), and the written log names the bytes of every recorded advance since the map's generation, an unrecorded one drops every proof | per-vCPU proofs that survive stores beside their bytes, indexed by 64-byte granule (proof_map.rs:62) | `reconcile` and `drop_written` (proof_map.rs:820, :830); every drop advances `version`, the ProofMap clock | paged: `MAX_BLOCKS` 1<<20 and `Vm::set_paged_proof_budget` (default 256 MiB per vCPU) (vm/legacy/paging.rs:12-17); unpaged: `MAX_PROOFS` 8192 and `MAX_PROOF_BYTES` 32 MiB (flat32.rs:84-90); second-chance sweep `make_room` (proof_map.rs:649) | `reference_on` | off: proof hits of the paged and the unpaged | `x86jit-tests/tests/legacy/machine_clocks.rs::proof_bytes::code_store` | Dependent::ProofBytes | 241c4cba (xj-to9.53): lifts per million steps 61,000 -> 0 in its retained-context cell; 944c417b (xj-to9.85): `drop_written` was 19.6 % self before the granule index |
-| paged proof allocation budget | `x86jit-core/src/vm/legacy/proof_map.rs` `capacity_weight` | none; allocation accounting holds no guest fact | charges every retained proof allocation and pooled map/index backing, including spare capacity, using a measured System size-class and realloc-retention model | `prepare_paged`, `clear`, `release_paged_capacity`; capacity remains charged after proof eviction | `Vm::set_paged_proof_budget`, default 256 MiB per vCPU; an oversized proof runs uncached; backing is released when a lowered budget cannot hold it | `reference_on` | off: proof hits of the paged | `x86jit-core/src/vm/legacy/proof_map.rs::tests::paged_backing_stays_charged_and_a_lower_budget_releases_it` | not converted | xj-to9.159: mean charge 2065.4 bytes/proof, about 1% above measured heap; component means within 3.1% on normal System; 1861 proofs at 256 MiB; details below |
+| paged proof allocation budget | `x86jit-core/src/vm/legacy/proof_map.rs` `capacity_weight` | none; allocation accounting holds no guest fact | charges every retained proof allocation and pooled map/index backing, including spare capacity, using a measured System size-class and realloc-retention model | `prepare_paged`, `clear`, `release_paged_capacity`; capacity remains charged after proof eviction | `Vm::set_paged_proof_budget`, default 256 MiB per vCPU; an oversized proof runs uncached; backing is released when a lowered budget cannot hold it | `reference_on` | off: proof hits of the paged | `x86jit-core/src/vm/legacy/proof_map.rs::tests::paged_backing_shrinks_after_a_sweep_and_a_lower_budget_releases_it` | not converted | xj-to9.159: mean charge 2065.4 bytes/proof, about 1% above measured heap; component means within 3.1% on normal System; 1861 proofs at 256 MiB; details below |
 | unpaged proofs | `x86jit-core/src/vm/legacy/flat32.rs` `Proof` | Source, Mapping, Selection; key is the dispatcher identity (`LegacyBlockKey`) | multi-instruction Flat32, Segmented and Checked blocks without a lift | as the proof map; `invalidate_translations` replaces the state (vm/legacy.rs:1643) | with the unpaged proof map | `reference_on` | off: unpaged Flat32/Segmented/Checked proof maps | `x86jit-core/src/vm/legacy/flat32.rs::unrecorded_advances_and_mapping_changes_drop_every_proof` | not converted | 4de10257 (xj-to9.56): protected farcall -1.2 to -3.0 %, farseg -1.3 to -1.8 % |
 | paged identity table | `x86jit-core/src/vm/legacy/paging.rs` `retired` | Selection; an interned stamp keeps its id while retired, so an equal stamp never forks its proofs' keys | the paged proof identity of a stamp without interning it again | `invalidate` (Restore), `forget_dispatch_ids` (vm/legacy.rs:1637) | `MAX_CONTEXTS` 64 live, `MAX_RETIRED` 4096 retired, least recent use first (`retired_by_use`, vm/legacy/paging.rs:126) | `set_complete_paged_identity_for_test` | off: the paged selection reuse and the live-segment identity | `x86jit-tests/tests/legacy/legacy_paging.rs::paged_context_table_evicts_the_least_recent_identity_and_keeps_its_proofs` | not converted | 3cafeaee (xj-to9.104): lifts per step seg16:4096 200,003 -> 18, v86seg:4096 200,003 -> 17 |
 | paged selection skip | `x86jit-core/src/vm/legacy/paging.rs` `synced` | Selection | a paged resolve that compares no stamp while the selection serial holds | `Execution::context_dirty` (vm/legacy.rs:1715) at every write of a stamped field outside a walk | one entry | `reference_on` | off: the selection-serial skip of the paged identity | `x86jit-tests/tests/legacy/machine_clocks.rs::selection_stamps::a20` | Dependent::SelectionStamps | 75ef58a2 (xj-to9.59): paged -10.5 %, farcall -11.3 / -13.0 %, V86 segment mix -11.9 / -12.4 % |
@@ -654,3 +655,112 @@ charges. Generated-unit digests match without blessing. New witnesses take
 under one second in debug and need no slow-tier entry. Both allocator models
 are covered by the core unit tests; the Linux `malloc_usable_size` census path
 is preserved, but no Linux allocator runtime measurement was made here.
+
+
+## Paged proof table shrink (xj-to9.160, second mechanism)
+
+After a paged bound/budget sweep, shrink a sparse hash table only when its
+retained bucket count exceeds twice its length (with a 16-bucket floor) and
+25% entry headroom fits in a table with half as many buckets. The latter
+condition avoids same-size rebuilds at power-of-two boundaries. The five
+families are checked independently. Five four-bit counters in one `u32` in the
+cold source index impose 15 skipped sweeps after each rebuild. Since a sweep
+evicts a sixteenth, another rebuild is amortized over roughly a resident set's
+worth of evictions. Empty tables bypass the cooldown; clearing the map resets
+it. The counters fit beside the existing `u32` free-node head, without widening
+the allocation. This state holds no guest fact and has no validity clock.
+The lookup, reservation, insertion and individual-removal paths are unchanged.
+`shrink_to` handles the normal case. If tombstones reduce `capacity()` below
+the target, it would skip shrinking despite retained backing; rebuild with
+headroom in that case. Both maintenance helpers stay out of line and cold.
+
+Rebuilding moves entries without changing their source slots, images or
+registrations. The eviction already advances ProofMap; allocation maintenance
+adds no guest-validity clock. Retained bucket counts reset only after the old
+table allocation is dropped. `paged_capacity` then recomputes the full charge,
+including unchanged vector capacity, and the total weight drops by the released
+backing. Ordinary removal still charges all retained storage until a sweep.
+
+The large-map witness uses the same real key/proof layouts, shared payloads,
+128 groups and one 80-byte source at 64-byte strides as Proof image slots.
+The peak case inserts 70000 proofs, removes the tail down to 45866, then bounds
+the map at 45866: its sixteenth sweep leaves exactly 43000 proofs. All five
+table families must then have the same buckets and charges as a fresh 43000
+map. Node, key and free-slot vector capacities remain at their high-water marks.
+The small witness checks source chains, group and overlapping-source removal,
+weight after every insertion, and at least 16 sweeps between a table's rebuilds
+across more than 300 steady sweeps. A colliding-key witness forces hidden
+backing, checks the rebuild fallback, and releases an empty table during its
+cooldown. Allocation-model witnesses cover both glibc and macOS bounds.
+
+
+Release measurements on aarch64 macOS, Rust 1.98.1, against `9e85d671` use
+seven fresh processes per side, alternating order. The temporary table probe
+uses production release key/proof layouts and the fixture above; payloads are
+shared so only retained backing is attributed. Charged hash storage:
+
+- Fresh 43000: **410.100 -> 410.100 B/proof**.
+- After 70000 peak and sweep to 43000: **818.557 -> 410.100 B/proof**.
+- Peak followed by 100000 churn inserts, sampled at the last 43000-proof
+  sweep: **818.557 -> 436.010 B/proof**.
+
+The peak sweep releases **17563648 bytes (16.75 MiB)** of hash allocations.
+Whole pooled charge drops **51500272 -> 33936624 bytes**; the high-water vectors
+remain charged. The fresh pooled charge is unchanged at **25810160 bytes**,
+including the packed cooldown word's owning allocation. After churn, the
+granule population grows to about 65000 and requires 131072 buckets; the proof
+and both image tables still use 65536. This explains the 6.3% difference from
+the fresh map rather than discounting required capacity. Per-family lengths,
+capacities, bucket counts, requests and charges are in
+[the storage CSV](../../bench/history/xj-to9.160-table-shrink-storage.csv).
+
+The peak sweep performs four table compactions. Its median cost changes from
+**6328117 -> 14427128 host instructions**, **1.223 -> 2.499 ms**, an extra
+8.10 million instructions / 1.28 ms. Then 100000 inserts at a bound of 45866
+cause **34 sweeps**, about one per 2866 inserts, and **four further table
+compactions**. Sweeps containing those compactions take **3.981 ms in total**
+(including ordinary sweep work); all 34 sweeps take 29.652 ms versus 37.947 ms.
+Their total instruction cost is **216212726 -> 220384448** (+1.9%); the complete
+insert/sweep fixture is **412116055 -> 433273521** (+5.1%). The cooldown bounds
+rebuild frequency, rather than eliminating the measured maintenance cost.
+The fresh-start churn case also performs four compactions across 34 sweeps.
+[The thrash CSV](../../bench/history/xj-to9.160-table-shrink-thrash.csv) records
+both populations, counts and costs. Its `rehashes` column counts shrink
+compactions, excluding hash-table growth or in-place insertion maintenance.
+
+Direct insert and bulk-eviction probes remain within +0.04% in both fresh and
+peak populations (insert -0.005% / +0.006%, eviction -0.257% / +0.032%). The
+lookup fixture includes key construction and its caller: fresh +0.003%, peak
++0.306% with the denser, compacted table. These are separate operation probes,
+not the paged-loop gate. All seven-process medians and operation counts are in
+[the hot-path CSV](../../bench/history/xj-to9.160-table-shrink-hot-paths.csv).
+
+
+The final release `machine32_loops` comparison covers **113 cells across all
+13 paged paths**, with `--features test-hooks`: forced/background compilation,
+CPL 3, Segmented, CR3 switching, V86 and V86 #GP. Seven fresh processes per
+side alternate base/candidate order, three rounds per process (21 samples per
+cell), with up to four processes at once and process-local host instruction
+counters. ASLR is disabled through the performance campaign's `run_process`.
+Each process uses 500000 iterations, or 50000 for V86 #GP. Guest instruction
+and retired-counter totals match across every sample of both sides.
+
+Every cell is below baseline: **-9.406% to -0.034456%**. The closest is
+`register/machine-paged32`, **525.306 -> 525.125 host instructions/step**.
+No cell needs a longer retry or a gate exception. The small steady fixtures
+do not invoke capacity release, so their negative deltas include generated
+code layout effects rather than a direct benefit of freeing tables. Per-cell
+medians are in [the paged CSV](../../bench/history/xj-to9.160-table-shrink-paged.csv).
+This checkout's performance campaign uses `real16_loops` and a store probe;
+it defines no additional paged legacy cells.
+
+Final validation uses the PATH toolchain with `RUSTC_WRAPPER=` because the
+sandbox blocks Nix's cache lock. Builds use `CARGO_BUILD_JOBS=4`, nextest uses
+six test threads. Formatting and all-target/all-feature clippy with warnings
+denied pass. All **753 core-library tests**, **178 Python script tests**, and
+**2028 legacy tests in each of debug and release** pass (existing ignored tests
+remain ignored). The game census passes, including owned-allocation bounds;
+both glibc and macOS allocation models pass in the core witnesses. The native
+allocator census runs on macOS; no native Linux allocator measurement is
+claimed. Generated-unit digests match unchanged, without blessing. New debug
+witnesses finish in under 0.1 seconds and need no slow-tier entry.

@@ -4033,6 +4033,7 @@ mod tests {
             std::mem::size_of::<Key>(),
             std::mem::size_of::<Proof>()
         );
+        let mut fresh_tables = Vec::new();
         for high_water in [43_000, 70_000] {
             let mut map = super::super::proof_map::ProofMap::default();
             for n in 0..high_water {
@@ -4058,13 +4059,30 @@ mod tests {
                     Some((n as usize + 1, image.clone())),
                 );
             }
-            for n in 43_000..high_water {
+            for n in 45_866..high_water {
                 let mut key = template_key;
                 key.bus = n * 64;
                 key.decode.context_id = n % 128;
                 map.remove(&key, why!(Bound));
             }
+            let before = map.weight();
+            let swept = map.make_room_paged(45_866, usize::MAX / 2, 0, why!(Bound), |_| false);
+            assert_eq!(swept, high_water > 43_000);
             assert_eq!(map.len(), 43_000);
+            if swept {
+                assert!(map.weight() < before);
+            }
+            let tables: Vec<_> = map
+                .backing_layout()
+                .into_iter()
+                .filter(|(_, row)| row[2] != 0)
+                .map(|(name, row)| (name, row[2], row[5]))
+                .collect();
+            if high_water == 43_000 {
+                fresh_tables = tables;
+            } else {
+                assert_eq!(tables, fresh_tables);
+            }
             for (name, row) in map.backing_layout() {
                 println!("synthetic_{high_water}_{name}: {row:?}");
             }

@@ -184,6 +184,45 @@ struct Backing {
     buckets: [usize; 5],
 }
 
+// Optimization row: paged proof table shrink.
+#[cold]
+#[inline(never)]
+fn shrink_table<K: Eq + Hash, V>(
+    map: &mut EngineMap<K, V>,
+    buckets: &mut usize,
+    cooldowns: &mut u32,
+    table: usize,
+) -> bool {
+    let shift = table * 4;
+    if (*cooldowns >> shift) & 15 != 0 && !map.is_empty() {
+        *cooldowns -= 1 << shift;
+        return false;
+    }
+    let target = map.len().saturating_add(map.len() / 4);
+    // Use retained buckets: tombstones can lower capacity without freeing storage.
+    // Round-down headroom must fit a smaller table, avoiding a same-size rebuild.
+    if *buckets <= map.len().saturating_mul(2).max(16) || target > *buckets / 2 - *buckets / 16 {
+        return false;
+    }
+    if map.capacity() > target {
+        map.shrink_to(target);
+    } else {
+        // shrink_to can skip a sparse table whose tombstones hide its backing.
+        let mut compact = EngineMap::with_capacity_and_hasher(target, Default::default());
+        compact.extend(map.drain());
+        *map = compact;
+    }
+    *buckets = if map.capacity() == 0 {
+        0
+    } else {
+        map.capacity().next_power_of_two().max(4)
+    };
+    // A sixteenth leaves per sweep: amortize another rebuild over roughly
+    // a resident set's worth of evictions, even after tombstone-driven growth.
+    *cooldowns = (*cooldowns & !(15 << shift)) | if map.is_empty() { 0 } else { 15 << shift };
+    true
+}
+
 fn table_weight<K, V>(capacity: usize, buckets: &mut usize) -> usize {
     if capacity != 0 {
         *buckets = (*buckets).max(capacity.next_power_of_two().max(4));
@@ -238,6 +277,9 @@ struct SourceIndex<K> {
     nodes: Vec<Node>,
     // The first free node of `nodes`, chained through `next`.
     free: u32,
+    // Clock: none; allocation maintenance, not a guest fact. Five four-bit
+    // sweep cooldowns fit beside `free`, without widening this allocation.
+    shrink_cooldowns: u32,
     // Each held proof's key, by its slot (`Entry::slot`), and the free slots.
     keys: Vec<K>,
     free_keys: Vec<u32>,
@@ -290,6 +332,7 @@ impl<K, V> Default for ProofMap<K, V> {
                 free_keys: Vec::new(),
                 written: Vec::new(),
                 victims: Vec::new(),
+                shrink_cooldowns: 0,
                 #[cfg(feature = "test-hooks")]
                 history: EngineMap::default(),
                 #[cfg(feature = "test-hooks")]
@@ -418,6 +461,7 @@ impl<K: ProofKey> SourceIndex<K> {
     }
 
     fn clear(&mut self) {
+        self.shrink_cooldowns = 0;
         self.granules.clear();
         self.groups.clear();
         self.nodes.clear();
@@ -529,6 +573,29 @@ impl<K: ProofKey, V> ProofMap<K, V> {
                 b[3..].fill(0);
                 0
             }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn shrink_paged_tables(&mut self) {
+        if self.capacity_weight.bytes == 0 {
+            return;
+        }
+        let b = &mut self.capacity_weight.buckets;
+        let i = &mut self.index;
+        let cooldowns = &mut i.shrink_cooldowns;
+        let mut shrunk = shrink_table(&mut self.proofs, &mut b[0], cooldowns, 0);
+        shrunk |= shrink_table(&mut i.granules, &mut b[1], cooldowns, 1);
+        shrunk |= shrink_table(&mut i.groups, &mut b[2], cooldowns, 2);
+        if let Some(images) = &mut i.images {
+            shrunk |= shrink_table(&mut images.by_ir, &mut b[3], cooldowns, 3);
+            shrunk |= shrink_table(&mut images.by_slot, &mut b[4], cooldowns, 4);
+        }
+        if shrunk {
+            let capacity = self.paged_capacity();
+            self.weight = self.weight - self.capacity_weight.bytes + capacity;
+            self.capacity_weight.bytes = capacity;
+        }
     }
 
     fn release_paged_capacity(&mut self) {
@@ -1083,7 +1150,9 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         if self.proofs.len() < bound && self.weight + incoming <= budget {
             return false;
         }
-        self.evict(bound, budget, incoming, why, hot)
+        let swept = self.evict(bound, budget, incoming, why, hot);
+        self.shrink_paged_tables();
+        swept
     }
 
     #[cold]
@@ -1450,7 +1519,7 @@ mod tests {
     }
 
     #[test]
-    fn paged_backing_stays_charged_and_a_lower_budget_releases_it() {
+    fn paged_backing_shrinks_after_a_sweep_and_a_lower_budget_releases_it() {
         let mut map: ProofMap<Grouped, ()> = ProofMap::default();
         for n in 0..64 {
             let key = Grouped(n, 1);
@@ -1462,13 +1531,138 @@ mod tests {
         assert!(backing > 4096);
         map.make_room_paged(1, 1 << 20, 0, why!(Bound), |_| false);
         assert!(map.len() <= 1);
-        assert_eq!(map.weight(), backing + 512 * map.len());
+        assert!(map.capacity_weight.bytes < backing);
+        assert_eq!(map.weight(), map.capacity_weight.bytes + 512 * map.len());
         let key = Grouped(1000, 1);
         assert!(map.prepare_paged(&key, &[(0, 1)], false, 512, 4096));
         map.make_room_paged(64, 4096, 512, why!(Bound), |_| false);
         map.insert(key, (), &[(0, 1)], 512);
         assert!(map.weight() <= 4096);
         assert!(map.capacity_weight.bytes < backing);
+    }
+
+    #[test]
+    fn paged_table_shrink_has_headroom_and_preserves_registrations() {
+        let mut map: ProofMap<Grouped, Vec<(u64, u64)>> = ProofMap::default();
+        for n in 0..1024 {
+            let key = Grouped(n, n % 32);
+            let sources = [(n * 64, 80)];
+            assert!(map.prepare_paged(&key, &sources, false, 128, usize::MAX));
+            map.insert(key, vec![(n * 64, n * 64 + 80)], &sources, 128);
+        }
+        let original = map.capacity_weight.bytes;
+        for n in 400..1024 {
+            map.remove(&Grouped(n, n % 32), why!(Bound));
+        }
+        assert_eq!(map.capacity_weight.bytes, original);
+        assert_eq!(map.weight(), original + 400 * 128);
+        let slots = (map.index.nodes.capacity(), map.index.keys.capacity());
+        assert!(map.make_room_paged(400, usize::MAX, 0, why!(Bound), |_| false));
+        assert_eq!(map.len(), 375);
+        assert!(map.capacity_weight.bytes < original);
+        assert_eq!(map.weight(), map.capacity_weight.bytes + 375 * 128);
+        assert_eq!(
+            slots,
+            (map.index.nodes.capacity(), map.index.keys.capacity())
+        );
+        check(&map);
+        let mut sweeps = 0;
+        let mut last_shrink = [0; 5];
+        for n in 1024..11024 {
+            let key = Grouped(n, n % 32);
+            let sources = [(n * 64, 80)];
+            assert!(map.prepare_paged(&key, &sources, false, 128, usize::MAX));
+            let buckets = map.capacity_weight.buckets;
+            sweeps +=
+                usize::from(map.make_room_paged(400, usize::MAX, 128, why!(Bound), |_| false));
+            for table in 0..5 {
+                if map.capacity_weight.buckets[table] < buckets[table] {
+                    assert!(sweeps - last_shrink[table] >= 16);
+                    last_shrink[table] = sweeps;
+                }
+            }
+            map.insert(key, vec![(n * 64, n * 64 + 80)], &sources, 128);
+            assert_eq!(map.weight(), map.capacity_weight.bytes + 128 * map.len());
+        }
+        assert!(sweeps > 300);
+        check(&map);
+        map.remove_group(7, why!(ContextEvicted));
+        assert!(map.keys().all(|key| key.1 != 7));
+        check(&map);
+        let mut victims = Vec::new();
+        map.index.overlapping(&[(0, 11024 * 64 + 80)], &mut victims);
+        let keys: std::collections::HashSet<_> = victims.iter().map(|(key, _)| *key).collect();
+        assert_eq!(keys.len(), map.len());
+        for key in keys {
+            map.remove(&key, why!(Bound));
+        }
+        assert_eq!(map.len(), 0);
+        assert_eq!(map.weight(), map.capacity_weight.bytes);
+        map.shrink_paged_tables();
+        assert!(map.capacity_weight.buckets.iter().all(|&b| b <= 16));
+        assert_eq!(map.weight(), map.paged_capacity());
+        map.clear(why!(Bound));
+        assert_eq!(map.index.shrink_cooldowns, 0);
+    }
+
+    #[test]
+    fn table_shrink_uses_retained_buckets_and_waits_for_headroom() {
+        let mut table = EngineMap::default();
+        for n in 0..1700 {
+            table.insert(n, n + 1);
+        }
+        let mut buckets = table.capacity().next_power_of_two();
+        let mut cooldown = 0;
+        assert_eq!(buckets, 2048);
+        table.retain(|&key, _| key < 800);
+        assert!(!shrink_table(&mut table, &mut buckets, &mut cooldown, 0));
+        assert_eq!(buckets, 2048);
+        table.retain(|&key, _| key < 700);
+        assert!(shrink_table(&mut table, &mut buckets, &mut cooldown, 0));
+        assert_eq!(buckets, 1024);
+        assert_eq!(table.len(), 700);
+        assert!(table.iter().all(|(&key, &value)| value == key + 1));
+        table.reserve(2000);
+        buckets = table.capacity().next_power_of_two();
+        for _ in 0..15 {
+            assert!(!shrink_table(&mut table, &mut buckets, &mut cooldown, 0));
+        }
+        assert!(shrink_table(&mut table, &mut buckets, &mut cooldown, 0));
+        assert_eq!(buckets, 1024);
+        table.clear();
+        assert!(shrink_table(&mut table, &mut buckets, &mut cooldown, 0));
+        assert_eq!(buckets, 0);
+        assert_eq!(table.capacity(), 0);
+    }
+
+    #[test]
+    fn table_shrink_rebuilds_when_tombstones_hide_backing() {
+        #[derive(PartialEq, Eq)]
+        struct Colliding(u64);
+        impl Hash for Colliding {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                0u64.hash(state);
+            }
+        }
+        let mut table = EngineMap::default();
+        for n in 0..112 {
+            table.insert(Colliding(n), n);
+        }
+        let mut buckets = table.capacity().next_power_of_two();
+        for n in 0..72 {
+            table.remove(&Colliding(n));
+        }
+        assert!(table.capacity() <= table.len() + table.len() / 4);
+        let mut cooldowns = 0;
+        assert!(shrink_table(&mut table, &mut buckets, &mut cooldowns, 4));
+        assert_eq!(buckets, 64);
+        assert_eq!(table.len(), 40);
+        assert_eq!(cooldowns, 15 << 16);
+        assert!((72..112).all(|n| table.get(&Colliding(n)) == Some(&n)));
+        table.clear();
+        assert!(shrink_table(&mut table, &mut buckets, &mut cooldowns, 4));
+        assert_eq!(buckets, 0);
+        assert_eq!(cooldowns, 0);
     }
 
     // Every chain links only held proofs' nodes, both ways, from its head;
