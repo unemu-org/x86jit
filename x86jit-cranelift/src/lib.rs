@@ -5048,6 +5048,7 @@ impl Shared {
             let afp = mxcsr_mode != 0
                 && self.target != HostTarget::Baseline
                 && x86jit_core::jit_abi::fp::has_afp();
+            let segment_signature;
             let helpers = codegen::Helpers {
                 precise_split_stores: false,
                 mxcsr_mode,
@@ -5103,11 +5104,15 @@ impl Shared {
                     x86jit_core::jit_abi::machine::machine_string,
                     NeedsDefault
                 ),
-                machine_segment: helper!(
-                    machine_segment_sig.clone(),
-                    x86jit_core::jit_abi::machine::machine_segment,
-                    NeedsDefault
-                ),
+                machine_segment: {
+                    let helper = helper!(
+                        machine_segment_sig.clone(),
+                        x86jit_core::jit_abi::machine::machine_segment,
+                        NeedsDefault
+                    );
+                    segment_signature = helper.0;
+                    helper
+                },
                 cpuid: helper!(cpuid_sig, cpuid_helper, IntegerOnly),
                 tsc: helper!(tsc_sig, tsc_helper, NeedsDefault),
                 random: helper!(random_sig, random_helper, NeedsDefault),
@@ -5204,6 +5209,23 @@ impl Shared {
                     x86jit_core::jit_abi::machine::machine_segment_paged,
                     NeedsDefault
                 ),
+                // Reuse the segment ABI: ordinary units need no extra CLIF signature.
+                machine_stack_segment: {
+                    let addr =
+                        x86jit_core::jit_abi::machine::machine_stack_segment as *const u8 as u64;
+                    assert!(hidx < MAX_HELPERS, "raise MAX_HELPERS");
+                    let counter = &self.helper_counters[hidx] as *const AtomicU64 as u64;
+                    if let Some(known) = known.as_mut() {
+                        known.helper(hidx, addr, counter);
+                    }
+                    hnames[hidx] = stringify!(x86jit_core::jit_abi::machine::machine_stack_segment);
+                    (
+                        segment_signature,
+                        addr,
+                        counter,
+                        codegen::HelperFp::NeedsDefault,
+                    )
+                },
             };
             // The names are the same for every unit; parallel workers
             // translate without holding them.

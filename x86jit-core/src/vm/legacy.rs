@@ -2895,10 +2895,10 @@ fn resolve_direct_uncached<const CAPTURE: bool>(
                     .then_some(&insn),
                     std::mem::take(&mut scratch),
                 );
-                // Decision-39: compiled flag completion reports a boundary
+                // Decisions 39/40: flags and SS loads report a boundary
                 // for this instruction alone; preserve interpreter-only shapes.
                 if compiled::capture_context(vm.machine_compile_requested, context)
-                    && matches!(
+                    && (matches!(
                         insn.mnemonic(),
                         iced_x86::Mnemonic::Pushf
                             | iced_x86::Mnemonic::Pushfd
@@ -2906,7 +2906,17 @@ fn resolve_direct_uncached<const CAPTURE: bool>(
                             | iced_x86::Mnemonic::Popfd
                             | iced_x86::Mnemonic::Cli
                             | iced_x86::Mnemonic::Sti
-                    )
+                    ) || reference.as_ref().is_ok_and(|r| {
+                        r.ops.iter().any(|op| {
+                            matches!(
+                                op,
+                                IrOp::Legacy(crate::legacy::LegacyOp::LoadSegment {
+                                    segment: crate::SegmentId::Ss,
+                                    ..
+                                })
+                            )
+                        })
+                    }))
                 {
                     // A shorter prefix must keep its original walk: removing
                     // an opaque flag op must not select the Shared walk.

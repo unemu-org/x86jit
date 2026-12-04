@@ -205,6 +205,8 @@ pub struct Helpers {
     pub note_watch: Helper,
     pub machine_segment_paged: Helper,
     pub machine_far: Helper,
+    /// A separately specialized protected SS load.
+    pub machine_stack_segment: Helper,
 }
 
 impl Helpers {
@@ -328,6 +330,7 @@ impl Helpers {
             note_watch,
             machine_segment_paged: mk(),
             machine_far: mk(),
+            machine_stack_segment: mk(),
         }
     }
 }
@@ -5453,6 +5456,7 @@ impl Translator<'_, '_> {
             h.machine_port.1,
             h.machine_pushf.1,
             h.machine_segment.1,
+            h.machine_stack_segment.1,
         ]
         .contains(&addr)
     }

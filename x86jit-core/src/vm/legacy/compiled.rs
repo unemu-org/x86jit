@@ -563,7 +563,7 @@ macro_rules! machine_result_decoder {
             // interpreted walk's for that instruction (`execute_checked`).
             RET_MACHINE_BOUNDARY => {
                 use crate::jit_abi::machine::{
-                    BOUNDARY_ARM_STI, BOUNDARY_CONTEXT, BOUNDARY_SEGMENT_LOAD,
+                    BOUNDARY_ARM_SS, BOUNDARY_ARM_STI, BOUNDARY_CONTEXT, BOUNDARY_SEGMENT_LOAD,
                 };
                 debug_assert!(
                     static_successor(ir, self.cpu.rip),
@@ -584,10 +584,12 @@ macro_rules! machine_result_decoder {
                         self.unchanged_load_context(context)
                     }
                 {
-                    return Compiled::Done {
-                        count: n,
-                        stop: false,
-                    };
+                    return Compiled::Done { count: n, stop: false };
+                }
+                if ordinal & BOUNDARY_ARM_SS != 0 {
+                    return Compiled::Walk(machine_jit::completed_ss_at_boundary(
+                        n, ordinal & BOUNDARY_CONTEXT != 0,
+                    ));
                 }
                 Compiled::Walk(machine_jit::completed_at_boundary(
                     n,

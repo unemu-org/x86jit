@@ -346,3 +346,7 @@ x86jit-tests::legacy machine_flag_singletons::segmented_flags_paged_386
 x86jit-tests::legacy machine_flag_singletons::segmented_flags_unpaged_486
 x86jit-tests::legacy machine_flag_singletons::segmented_flags_paged_486
 x86jit-tests::legacy machine_flag_singletons::flag_units_retire_in_every_tier
+x86jit-tests::legacy machine_ss_loads::segmented_ss_loads
+x86jit-tests::legacy machine_ss_loads::selector_faults_commit_nothing
+x86jit-tests::legacy machine_ss_loads::changed_ss_context_and_faulting_operands
+x86jit-tests::legacy machine_unit_digest::generated_units_match_the_blessed_digest

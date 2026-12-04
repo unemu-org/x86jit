@@ -118,3 +118,5 @@ mod machine_random;
 
 mod machine_direct_flags;
 mod machine_flag_singletons;
+
+mod machine_ss_loads;

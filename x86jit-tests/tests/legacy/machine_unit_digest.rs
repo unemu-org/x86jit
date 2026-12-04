@@ -208,10 +208,58 @@ fn random(out: &mut Vec<Row>) {
     }
 }
 
+/// Decision-40: pin each new SS singleton, including the paged helper.
+fn ss_loads(out: &mut Vec<Row>) {
+    use super::machine_j5_segmented::{segmented, ENV};
+    use x86jit_core::{CpuState, Reg, SegmentId};
+    for (name, real, paged) in [
+        ("direct", true, false),
+        ("segmented", false, false),
+        ("paged", false, true),
+    ] {
+        for (form, code) in [
+            ("mov", &b"\x8c\xd0\x8e\xd0\x90\xf4"[..]),
+            ("pop", &b"\x16\x17\x90\xf4"[..]),
+            ("lss", &b"\x0f\xb2\x16\x40\x00\x90\xf4"[..]),
+        ] {
+            let (backend, units) = observed();
+            let (vm, mut cpu) = machine(
+                backend,
+                CpuModel::I80386,
+                code,
+                Subject::Mode(MachineJitMode::Forced),
+                Setup {
+                    paged,
+                    user: paged,
+                    ..Setup::default()
+                },
+                7,
+            );
+            if real {
+                cpu.cpu = CpuState::legacy_real_entry([0x100, 0x600, 0x500, 0x700, 0, 0]);
+            } else {
+                segmented(&vm, &mut cpu, ENV);
+            }
+            let data = u64::from(cpu.cpu.legacy.segments[SegmentId::Ds as usize].base);
+            vm.write_bytes(data + 0x40, &0xf00u16.to_le_bytes())
+                .unwrap();
+            vm.write_bytes(data + 0x42, &cpu.cpu.ss.to_le_bytes())
+                .unwrap();
+            for _ in 0..3 {
+                cpu.set_reg(Reg::Rip, if real { 0 } else { 0x100 });
+                cpu.set_reg(Reg::Rsp, 0xf00);
+                run_j1(&vm, &mut cpu);
+            }
+            rows(&format!("ss/{name}/{form}"), &units, out);
+        }
+    }
+}
+
 fn corpus() -> Vec<Row> {
     let mut out = Vec::new();
     j1(&mut out);
     random(&mut out);
+    ss_loads(&mut out);
     out
 }
 

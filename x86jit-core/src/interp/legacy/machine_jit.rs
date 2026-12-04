@@ -143,7 +143,9 @@ pub(crate) fn direct_block(ir: &IrBlock) -> bool {
             .iter()
             .position(|op| matches!(op, IrOp::InsnStart { .. }))
             .unwrap_or(ops.len());
-        lowered_direct_instruction(&ops[..end], shared_walk(ir)) || direct_flag_singleton(ir)
+        lowered_direct_instruction(&ops[..end], shared_walk(ir))
+            || direct_flag_singleton(ir)
+            || ss_load_singleton(ir)
     }
 }
 
@@ -185,8 +187,7 @@ pub(crate) fn shared_walk(ir: &IrBlock) -> bool {
 /// §5, J5b; `data_segment_load`): MOV, POP, LDS, LES, LFS or LGS. In
 /// protected mode through the load helper (`segment_load`); in real mode
 /// and V86 inline, as `reload_real` and `reload_virtual8086` load the
-/// cache. An SS load ends its block and arms the shadow (SDM Vol 3A §7.8.3
-/// p. 7-8), so it stays interpreted.
+/// cache. SS loads use separate singleton admission (`ss_load_singleton`).
 #[inline]
 pub(crate) fn load_op(op: &IrOp) -> bool {
     matches!(op, IrOp::Legacy(op) if data_segment_load(op).is_some())
@@ -480,7 +481,7 @@ pub(crate) fn segmented_block(ir: &IrBlock) -> bool {
                 .iter()
                 .position(|op| matches!(op, IrOp::InsnStart { .. }))
                 .unwrap_or(ops.len());
-            lowered_segmented_instruction(&ops[..end]) || segmented_flag_singleton(ir)
+            lowered_segmented_instruction(&ops[..end]) || flag_or_ss_singleton(ir)
         }
 }
 
@@ -500,6 +501,78 @@ pub(crate) fn system_op(op: &IrOp) -> bool {
         IrOp::SetIf { .. } => true,
         IrOp::PortIo { size, .. } => matches!(size, 1 | 2 | 4),
         IrOp::Legacy(L::Flags { size, .. }) => matches!(size, 2 | 4),
+        _ => false,
+    }
+}
+
+/// Decision-40: SS completion stays outside the ordinary walk. MOV/POP
+/// report inhibition; LSS does not (SDM Vol 3A §7.8.3).
+// Optimization row: compiled SS loads.
+#[inline(always)]
+pub(crate) fn ss_load_singleton(ir: &IrBlock) -> bool {
+    ss_load_tail(&ir.ops)
+        && ir.icount == 1
+        && ir.legacy_context.is_some_and(|c| {
+            let ops = match ir.ops.first() {
+                Some(IrOp::InsnStart { .. }) => &ir.ops[1..],
+                _ => &ir.ops,
+            };
+            ss_load_instruction(ops, c)
+        })
+}
+
+#[inline(always)]
+fn ss_load_tail(ops: &[IrOp]) -> bool {
+    let op = match ops {
+        [.., op, IrOp::WriteReg { .. }] => Some(op),
+        _ => ops.last(),
+    };
+    matches!(
+        op,
+        Some(IrOp::Legacy(L::LoadSegment {
+            segment: SegmentId::Ss,
+            ..
+        }))
+    )
+}
+
+pub(crate) fn ss_load_instruction(ops: &[IrOp], c: crate::MachineContext) -> bool {
+    if !ss_load_tail(ops) || c.generation != crate::CpuGeneration::I386 || !matches!(c.cpl, 0 | 3) {
+        return false;
+    }
+    let direct =
+        c.segment_class == crate::SegmentClass::Direct && c.regime == crate::MachineRegime::Real;
+    let segmented = c.segment_class == crate::SegmentClass::Segmented
+        && c.regime == crate::MachineRegime::Protected;
+    (direct || segmented)
+        && lowered_instruction_with(ops, |op| {
+            matches!(
+                op,
+                IrOp::Legacy(L::LoadSegment {
+                    segment: SegmentId::Ss,
+                    ..
+                })
+            ) || if direct {
+                direct_op(op, false)
+            } else {
+                segmented_op(op)
+            }
+        })
+}
+
+// Share the opcode test with flag admission on non-SS singleton turns.
+#[inline(always)]
+fn flag_or_ss_singleton(ir: &IrBlock) -> bool {
+    match ir.ops.as_slice() {
+        [.., IrOp::SetIf { .. } | IrOp::Legacy(L::Flags { .. })] => segmented_flag_singleton(ir),
+        [.., IrOp::Legacy(L::LoadSegment {
+            segment: SegmentId::Ss,
+            ..
+        })]
+        | [.., IrOp::Legacy(L::LoadSegment {
+            segment: SegmentId::Ss,
+            ..
+        }), IrOp::WriteReg { .. }] => ss_load_singleton(ir),
         _ => false,
     }
 }
@@ -547,7 +620,7 @@ pub(crate) fn system_singleton(ir: &IrBlock) -> bool {
             || context.segment_class == crate::SegmentClass::Flat32
                 && context.regime == crate::MachineRegime::Protected)
     {
-        return segmented_flag_singleton(ir);
+        return flag_or_ss_singleton(ir);
     }
     let ops = match ir.ops.first() {
         Some(IrOp::InsnStart { .. }) => &ir.ops[1..],
@@ -1230,9 +1303,9 @@ pub(crate) fn system_read(
     }
 }
 
-/// The compiled DS, ES, FS or GS load of protected-mode code (decision-34
-/// §5, J5b): `load_segment`'s checks (`protected_load`), with an effect
-/// gate. A null selector loads the unusable cache. Otherwise the
+/// The compiled data or SS load of protected-mode code (decisions 34/40,
+/// J5b): `load_segment`'s checks (`protected_load`), with an effect
+/// gate. A null data selector loads the unusable cache. Otherwise the
 /// descriptor's two doublewords are read by `read`, which reads only where
 /// no walk is needed (`system_read`, or the compiled view of a page it
 /// read before) and has no effect when it refuses. The type, RPL/DPL and
@@ -1267,8 +1340,8 @@ pub(crate) fn segment_load_observed(
     observe: impl FnOnce(&CpuState, SegmentId, &legacy::SegmentCache),
 ) -> bool {
     debug_assert!(
-        cpu.legacy.cr0 & 1 != 0 && segment != SegmentId::Cs && segment != SegmentId::Ss,
-        "a compiled protected-mode data-segment load"
+        cpu.legacy.cr0 & 1 != 0 && segment != SegmentId::Cs,
+        "a compiled protected-mode segment load"
     );
     let generation = crate::CpuGeneration::I386;
     let loaded = protected_load(
@@ -1381,6 +1454,16 @@ pub(crate) fn completed_at_boundary(count: u64, arm_sti: bool, context_changed: 
             ..Outcome::default()
         })),
     }
+}
+
+/// Keep SS outcome construction off flag and data-load completion paths.
+#[cold]
+#[inline(never)]
+pub(crate) fn completed_ss_at_boundary(count: u64, context_changed: bool) -> Progress {
+    let mut progress = completed_at_boundary(count, false, context_changed);
+    progress.outcome.as_mut().unwrap().as_mut().unwrap().arm_ss =
+        crate::vm::SS_HOLD | crate::vm::NMI_HOLD;
+    progress
 }
 
 /// The walk result of `steps` interpreted turns of one string instruction

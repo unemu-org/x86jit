@@ -72,6 +72,86 @@ them. A cell nobody has established says `UNKNOWN`.
 | segmented flag singletons | `x86jit-core/src/interp/legacy/machine_jit.rs` `segmented_flag_singleton` | none; stateless admission, existing unit Source and Lifetime proofs remain required | compiled Segmented PUSHF/POPF/CLI/STI singletons | no state | no state | `MachineJitMode` | absent | `x86jit-tests/tests/legacy/machine_flag_singletons.rs::segmented_flag_matrix` | not converted | flags -53.6 to -63.6%; worst cell +0.471% release / +0.461% perf; both profiles pass |
 | direct flag singletons | `x86jit-core/src/interp/legacy/machine_jit.rs` `direct_flag_singleton` | none; stateless admission, existing unit Source and Lifetime proofs remain required | compiled Direct real-mode PUSHF/POPF/CLI/STI singletons | no state | no state | `MachineJitMode` | absent | `x86jit-tests/tests/legacy/machine_direct_flags.rs::direct_flag_matrix` | not converted | flags -22.74% release / -22.47% perf; all 231 cells within +0.5% in perf (worst +0.427%); release layout drift up to +9.439%; details below |
 
+| compiled SS loads | `x86jit-core/src/interp/legacy/machine_jit.rs` `ss_load_singleton` | none; stateless admission, existing unit Source and Lifetime proofs remain required | compiled Segmented and Direct MOV SS, POP SS and LSS singletons, with MOV/POP inhibition returned to dispatch | no runtime state; compilation-local outcome bits leave with their unit | no runtime state | `MachineJitMode` | absent | `x86jit-tests/tests/legacy/machine_ss_loads.rs::segmented_ss_loads` | not converted | landing C vs `1e9d030a`: SS-load paths −45.0 to −53.7 %; 231 cells pass the two-profile +0.5 % gate ([data](../../bench/history/xj-to9.132-C.csv)) |
+
+## Compiled SS loads (xj-to9.132, landing C)
+
+[Decision-40](../decisions/decision-40%20-%20Compiled%20SS%20loads.md) is
+proposed, pending the maintainer's acceptance. C has 271 product lines
+(additions plus removals), one mechanism: SS singleton completion and inhibition
+reporting. No runtime cache or state is introduced;
+the compilation-local `ss_boundary` field has no clock. A tail-op test refuses
+non-SS units before context validation. A separately specialized SS helper
+preserves the data helpers' passing subset, and SS outcome construction stays
+out of line so ordinary flag and data completions retain their default path. MOV/POP SS report both
+holds through the existing whole-unit boundary result, including when a reload
+leaves SS unchanged. A comparison of the selector and full SS cache before
+and after the load requests reselection whenever the SS image changes; the
+paged data-load retention rule cannot prove an SS load safe. LSS does not arm a hold (SDM Vol 3A
+§7.8.3). The instruction under a hold remains interpreted (landing D).
+
+`machine_ss_loads` compares full state, stops and RAM against the reference
+interpreter: MOV register/memory, POP and LSS to DX/EDX or SP/ESP; both
+operand sizes and stack widths; protected CPL 0/3 with paging on/off and
+Direct real mode; A20 on/off; budgets 1–5. Selector faults compare #GP and
+#SS, with a not-present DS control pinning #NP. Event witnesses inject IRQ,
+NMI or TF after completion and require the held successor to remain interpreted.
+A warmed same-selector descriptor reload asserts compiled SS completion when
+its base changes, both with and without a B-bit change, then checks a compiled
+stack access under the new image. Forced, delayed and background witnesses
+require both MOV SS and POP SS to retire compiled.
+
+The digest corpus now includes MOV SS, POP SS and LSS in Direct, unpaged
+Segmented CPL 0 and paged Segmented CPL 3 programs. Only `aarch64.txt` was
+re-blessed with `X86JIT_BLESS_DIGEST=1`. Its 18 added units are
+`ss/{direct,segmented,paged}/{mov,pop,lss}/{00,01}`: MOV/POP prefixes plus
+the SS units, and LSS units plus their successors. All 302 existing units
+retain their hashes; the total is now 320. `x86_64.txt` is unchanged and
+awaits the supervisor's CI regeneration.
+
+### Measurement
+
+Measured on aarch64 macOS with Rust 1.98.1. Production binaries (no test
+hooks), candidate versus main `1e9d030a`, use the same toolchain in
+`release` and `perf`. Base/candidate processes
+are interleaved with ASLR disabled, four processes at a time. Each cell
+has three process medians per side. Machine cells use three rounds of
+500,000 steps; the standard loop gate uses divisor eight and three rounds
+(straight-line: divisor one, seven rounds), and store probes use 200,000
+iterations of sixteen stores. Standard-gate bimodal cells are topped up
+to seven processes and compared by mode. The host may be loaded; the
+metric is host instructions per guest step.
+
+`machine32_loops ssloads`, host instructions per guest step
+(release; perf):
+
+- `machine-real16-bg`: 957.658 → 519.055 (−45.800 %);
+  914.951 → 502.885 (−45.037 %).
+- `machine-protected16-bg`: 1160.455 → 614.044 (−47.086 %);
+  1128.868 → 592.439 (−47.519 %).
+- `machine-paged16-cpl3-bg`: 1261.605 → 586.017 (−53.550 %);
+  1218.582 → 563.756 (−53.737 %).
+- `machine-protected32seg-bg`: 1168.504 → 612.054 (−47.621 %);
+  1137.188 → 590.347 (−48.087 %).
+
+All 231 cells (144 loop, eight store-probe and 79 Machine) are within
++0.5 % in at least one profile. The worst better-profile delta is
++0.225 % (`leave`, `machine-protected16-bg`). The standard campaign
+reports DRIFT: 27 cells overall exceed +0.5 % in release alone, including
+application-real16 `call-ret` at +2.208 % (perf −0.015 %); none exceeds
+it in both profiles. No gate exception is used. Process samples, medians
+and gate deltas for both profiles are in
+[`xj-to9.132-C.csv`](../../bench/history/xj-to9.132-C.csv).
+
+The release random Machine campaign runs 2,000 seeds per class in two
+non-overlapping ranges (0–999 and 1000–1999), through Forced, Delayed and
+Background, plus Scripted in the protected class. All 6,000 seeds pass.
+Validation passes: 2,020 legacy tests in each of debug and release (six
+ignored), 742 core-library tests (three ignored), 178 Python script tests,
+all-target/all-feature clippy with warnings denied, and formatting. The
+slow-test list includes the three slow SS witnesses and the expanded digest;
+its generated nextest configuration is synchronized.
+
 ## Direct flag singletons (xj-to9.132, landing B)
 
 [Decision-39](../decisions/decision-39%20-%20Direct%20compiled%20flag%20singletons.md)

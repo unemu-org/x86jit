@@ -69,6 +69,8 @@ pub(crate) struct MachineLowering {
     /// A load requiring context reselection has been lowered (decision-34
     /// §§5, 7). Canonical MOV/POP paragraph loads preserve the ordinary edge.
     loaded: bool,
+    /// Clock: none; compilation-local SSA outcome bits, never cached guest state.
+    ss_boundary: Option<Value>,
     stack_bytes: u8,
     paged: bool,
 }
@@ -107,6 +109,7 @@ impl MachineLowering {
                 .legacy_context
                 .is_some_and(|c| c.segment_class == x86jit_core::SegmentClass::Flat32),
             loaded: false,
+            ss_boundary: None,
             stack_bytes: ir.legacy_context.unwrap().stack_address_bits / 8,
             paged: ir.legacy_context.is_some_and(|c| c.paging_enabled),
         }
@@ -191,7 +194,7 @@ impl Translator<'_, '_> {
         } else {
             abi::lowered_instruction(&body[..end])
         };
-        if lowered {
+        if lowered || machine.single && abi::ss_load_instruction(&body[..end], machine.context) {
             return false;
         }
         self.emit_insn_start(&guest_addr);
@@ -415,8 +418,14 @@ impl Translator<'_, '_> {
             // helper, which defers having written nothing when it cannot
             // complete the load without an effect (`machine_segment`).
             // Later operands read the new cache live.
-            IrOp::Legacy(LegacyOp::LoadSegment { segment, value, .. }) => {
+            IrOp::Legacy(LegacyOp::LoadSegment {
+                segment,
+                value,
+                inhibit,
+            }) => {
                 use x86jit_core::legacy::SegmentCache;
+                let before_ss =
+                    (*segment == x86jit_core::SegmentId::Ss).then(|| self.machine_ss_image());
                 let selector = self.val(*value);
                 let selector = self.builder.ins().band_imm_s(selector, 0xffff);
                 let machine = self.machine.as_ref().unwrap();
@@ -465,7 +474,9 @@ impl Translator<'_, '_> {
                     let paged = machine.paged;
                     let meta = self.iconst(meta);
                     let config = self.iconst(config);
-                    let helper = if paged {
+                    let helper = if *segment == x86jit_core::SegmentId::Ss {
+                        self.helpers.machine_stack_segment
+                    } else if paged {
                         self.helpers.machine_segment_paged
                     } else {
                         self.helpers.machine_segment
@@ -480,6 +491,19 @@ impl Translator<'_, '_> {
                     );
                     self.machine_defer_if(deferred);
                 }
+                if let Some(before) = before_ss {
+                    let after = self.machine_ss_image();
+                    let mut unchanged = self.builder.ins().icmp(IntCC::Equal, before[0], after[0]);
+                    for i in 1..3 {
+                        let same = self.builder.ins().icmp(IntCC::Equal, before[i], after[i]);
+                        unchanged = self.builder.ins().band(unchanged, same);
+                    }
+                    let arm = if *inhibit { abi::BOUNDARY_ARM_SS } else { 0 };
+                    let stable = self.iconst(arm);
+                    let changed = self.iconst(arm | abi::BOUNDARY_CONTEXT);
+                    let bits = self.builder.ins().select(unchanged, stable, changed);
+                    self.machine.as_mut().unwrap().ss_boundary = Some(bits);
+                }
                 let machine = self.machine.as_mut().unwrap();
                 // The block's class is tested at the load: Checked real
                 // caches may retain limits/attributes (SDM Vol 3B §23.1.1),
@@ -488,7 +512,8 @@ impl Translator<'_, '_> {
                 // With A20 off, a selector reload can invalidate the raw
                 // Shared walk, including a chained unit's deferred suffix.
                 // The keyed gate is snapshotted for both compilation paths.
-                if !abi::stable_load_context(machine.context)
+                if *segment == x86jit_core::SegmentId::Ss
+                    || !abi::stable_load_context(machine.context)
                     || !machine.plain_segment_load
                     || (machine.direct && !machine.a20_enabled)
                 {
@@ -1448,9 +1473,33 @@ impl Translator<'_, '_> {
         } else {
             abi::BOUNDARY_CONTEXT | abi::BOUNDARY_SEGMENT_LOAD
         };
-        let bits = self.iconst(bits);
+        // SS can change a baked stack proof even when its class and B bit
+        // stay the same. Only an identical SS image avoids reselection.
+        let bits = match machine.ss_boundary {
+            Some(bits) => bits,
+            None => self.iconst(bits),
+        };
         self.store_mem(std::mem::offset_of!(MemCtx, machine_ordinal) as i32, bits);
         self.ret(RET_MACHINE_BOUNDARY);
+    }
+
+    fn machine_ss_image(&mut self) -> [Value; 3] {
+        use x86jit_core::{CpuState, SegmentId};
+        let cache = Self::machine_cache_field(SegmentId::Ss, 0);
+        [
+            self.builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), self.cpu, cache),
+            self.builder
+                .ins()
+                .uload32(MemFlagsData::trusted(), self.cpu, cache + 8),
+            self.builder.ins().uload16(
+                types::I64,
+                MemFlagsData::trusted(),
+                self.cpu,
+                std::mem::offset_of!(CpuState, ss) as i32,
+            ),
+        ]
     }
 
     /// The J1 load: the checked helper, a defer when it refuses.

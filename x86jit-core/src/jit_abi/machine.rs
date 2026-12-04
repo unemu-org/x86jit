@@ -44,6 +44,8 @@ pub const BOUNDARY: u64 = 4;
 /// context change is from completed data-segment loads (decision-34 §5).
 /// Only these completions may use the dispatcher's unchanged-identity check.
 pub const BOUNDARY_SEGMENT_LOAD: u64 = 8;
+/// MOV/POP SS holds: SDM Vol 3A §7.8.3; Vol 3C §27.4.2 Table 27-3, bit 1.
+pub const BOUNDARY_ARM_SS: u64 = 16;
 
 /// [`RET_MACHINE_STRING`](super::RET_MACHINE_STRING) in
 /// `MemCtx::machine_ordinal` (xj-to9.76): the low 32 bits count the steps
@@ -1197,6 +1199,11 @@ pub fn lowered_direct_instruction(ops: &[IrOp], shared: bool) -> bool {
     crate::interp::legacy::machine_jit::lowered_direct_instruction(ops, shared)
 }
 
+/// Decision-40: the SS singleton's complete, commit-last instruction body.
+pub fn ss_load_instruction(ops: &[IrOp], context: crate::MachineContext) -> bool {
+    crate::interp::legacy::machine_jit::ss_load_instruction(ops, context)
+}
+
 /// Whether a real-mode Direct block takes the Shared walk (its lift ends it
 /// in the walk marker) rather than the ordinary one.
 pub fn shared_walk(ir: &crate::ir::IrBlock) -> bool {
@@ -1642,11 +1649,11 @@ pub unsafe extern "C" fn machine_segment(
     _time_enabled: u64,
 ) -> u64 {
     // SAFETY: this entry forwards the compiled helper's pointer contract.
-    unsafe { machine_segment_impl::<false>(cpu, mem, meta, value, config) }
+    unsafe { machine_segment_impl::<false, false>(cpu, mem, meta, value, config) }
 }
 
 #[inline(always)]
-unsafe fn machine_segment_impl<const PAGED: bool>(
+unsafe fn machine_segment_impl<const PAGED: bool, const STACK: bool>(
     cpu: *mut u8,
     mem: *mut u8,
     meta: u64,
@@ -1659,11 +1666,15 @@ unsafe fn machine_segment_impl<const PAGED: bool>(
     // SAFETY: `for_memory` retains the Memory for the whole compiled call.
     let memory = unsafe { &*(ctx.mem_self as *const crate::Memory) };
     let (mask, routed, order) = split(config);
-    let segment = match meta as u8 {
-        1 => SegmentId::Ds,
-        2 => SegmentId::Es,
-        4 => SegmentId::Fs,
-        _ => SegmentId::Gs,
+    let segment = if STACK {
+        SegmentId::Ss
+    } else {
+        match meta as u8 {
+            1 => SegmentId::Ds,
+            2 => SegmentId::Es,
+            4 => SegmentId::Fs,
+            _ => SegmentId::Gs,
+        }
     };
     let tlb = if cpu.legacy.cr0 & PAGING == 0 {
         None
@@ -1708,7 +1719,7 @@ unsafe fn machine_segment_impl<const PAGED: bool>(
         fill(ctx, cpu, memory, mask, routed, u64::from(linear), 4);
         Some(value)
     };
-    let loaded = if PAGED {
+    let loaded = if PAGED || STACK && tlb.is_some() {
         crate::interp::legacy::machine_jit::segment_load_observed(
             cpu,
             segment,
@@ -1738,6 +1749,22 @@ unsafe fn machine_segment_impl<const PAGED: bool>(
     }
 }
 
+/// Protected SS load, separately specialized so data helpers keep their checks.
+///
+/// # Safety
+/// As [`machine_segment`].
+pub unsafe extern "C" fn machine_stack_segment(
+    cpu: *mut u8,
+    mem: *mut u8,
+    meta: u64,
+    value: u64,
+    config: u64,
+    _time_enabled: u64,
+) -> u64 {
+    // SAFETY: this entry forwards the compiled helper's pointer contract.
+    unsafe { machine_segment_impl::<false, true>(cpu, mem, meta, value, config) }
+}
+
 /// Paged segment-load entry: update only the cache contribution that changed.
 ///
 /// # Safety
@@ -1752,7 +1779,7 @@ pub unsafe extern "C" fn machine_segment_paged(
 ) -> u64 {
     let _ = time_enabled;
     // SAFETY: this entry forwards the compiled helper's pointer contract.
-    unsafe { machine_segment_impl::<true>(cpu, mem, meta, value, config) }
+    unsafe { machine_segment_impl::<true, false>(cpu, mem, meta, value, config) }
 }
 
 /// Machine PUSHF helper (xj-to9.79): the image the interpreter pushes
