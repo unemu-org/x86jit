@@ -353,11 +353,27 @@ impl Translator<'_, '_> {
         size: u8,
         set_flags: FlagMask,
     ) -> bool {
-        let seed = self.iconst(u64::from(kind == x86jit_core::RandomKind::Rdseed));
-        let size = self.iconst(u64::from(size));
-        let mask = self.iconst(u64::from(set_flags.0));
-        let call = self.call_helper(self.helpers.random, &[self.cpu, seed, size, mask]);
-        let value = self.builder.inst_results(call)[0];
+        self.flush_gprs();
+        let cur = self.iconst(self.cur_addr);
+        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            16,
+            3,
+        ));
+        self.builder.ins().stack_store(types::I64, cur, slot, 8);
+        let out = self.builder.ins().stack_addr(types::I64, slot, 0);
+        let config = self.iconst(
+            u64::from(kind == x86jit_core::RandomKind::Rdseed)
+                | (u64::from(size) << 8)
+                | (u64::from(set_flags.0) << 16),
+        );
+        let call = self.call_helper(self.helpers.random, &[self.cpu, self.mem, config, out]);
+        // Recover preceding lazy flags on #UD before discarding their recipes.
+        self.trap_if_unmapped_or_exception(call);
+        let value = self
+            .builder
+            .ins()
+            .stack_load(types::I64, types::I64, slot, 0);
         self.set(dst, value);
         // The helper's writes supersede any cold flag recovery recipe.
         for (i, pending) in self.pending_flags.iter_mut().enumerate() {

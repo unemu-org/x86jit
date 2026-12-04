@@ -699,6 +699,8 @@ pub enum RandomKind {
 ///
 /// The engine makes exactly one method call per executed instruction, never at
 /// lift/compile time. `vcpu_id` is `CpuState::source_id`; `size` is 2, 4 or 8 bytes.
+/// Random instructions hidden by effective guest CPUID raise #UD without a call
+/// (SDM Vol 2B §4.3 RDRAND/RDSEED, Protected Mode Exceptions).
 /// `None` means random data is unavailable, not a request for a fallback sample.
 /// Methods must not panic or reenter execution: JIT calls cross an extern-C boundary.
 /// The source owns rate, offset, cross-vCPU monotonicity, entropy quality and replay.

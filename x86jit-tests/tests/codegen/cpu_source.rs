@@ -13,6 +13,11 @@ fn backends() -> [Box<dyn Backend>; 2] {
 
 fn vm(backend: Box<dyn Backend>, bytes: &[u8]) -> Vm {
     let mut vm = Vm::with_backend(VmConfig::flat(0x3000), backend);
+    vm.set_guest_cpu_features(
+        GuestCpuFeatures::default()
+            .with(Feature::Rdrand)
+            .with(Feature::Rdseed),
+    );
     vm.map(0x1000, 0x1000, Prot::RX, RegionKind::Ram).unwrap();
     vm.write_bytes(0x1000, bytes).unwrap();
     vm

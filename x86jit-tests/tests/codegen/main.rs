@@ -15,6 +15,7 @@ mod interpreter;
 mod jit;
 mod lockstep_tool;
 mod pop_mem;
+mod random_cpuid;
 mod real16_jit_guard;
 mod sealed_api;
 mod semantics_regressions;

@@ -1562,10 +1562,11 @@ mod tests {
     }
 
     #[test]
-    fn random_flag_elision_barrier_masks() {
+    fn random_flag_elision_masks() {
         // SDM Vol 2B RDRAND/RDSEED, Flags Affected: full status-flag writer.
-        // Our helper barrier conservatively keeps all earlier flags materialized,
-        // even when a later XOR overwrites them. SETB must retain its ADD input.
+        // JIT fault exits recover omitted ADD flags before Random commits.
+        // SETB still needs CF eagerly. The conservative liveness walk also
+        // carries SETO's OF across Random; later XOR kills the other flags.
         for opcode in [0xf0, 0xf8] {
             for reader in [false, true] {
                 let mut bytes = vec![0x48, 0x01, 0xc0]; // add rax,rax
@@ -1599,7 +1600,14 @@ mod tests {
                         }
                     })
                     .unwrap();
-                assert_eq!(add, FlagMask::ALL);
+                assert_eq!(
+                    add,
+                    if reader {
+                        FlagMask::CF_OF
+                    } else {
+                        FlagMask(32)
+                    }
+                );
                 assert_eq!(random, FlagMask::ALL);
             }
         }
@@ -2308,9 +2316,9 @@ pub(crate) fn op_reads(op: &IrOp) -> u8 {
         | EnterReal { .. }
         | PortString { .. }
         | PortIo { .. } => FlagMask::ALL.0,
-        // SDM Vol 2B RDRAND/RDSEED, Flags Affected. Keep a helper barrier so
-        // omitted ALU recipes cannot overwrite its flags at a later fault exit.
-        Random { .. } => FlagMask::ALL.0,
+        // SDM Vol 2B §4.3 RDRAND/RDSEED, Flags Affected: no flag inputs.
+        // JIT #UD exits recover prior recipes; successful helpers discard them.
+        Random { .. } => 0,
         // SDM Vol 2A CMPXCHG8B/CMPXCHG16B, Flags Affected: preserve the
         // non-ZF inputs across the shared helper and its fault exits.
         AtomicCasPair { .. } => FlagMask::ALL.0,

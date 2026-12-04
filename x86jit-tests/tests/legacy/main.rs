@@ -46,6 +46,7 @@ mod legacy_paged_segment_identity;
 mod legacy_paging;
 mod legacy_privilege;
 mod legacy_protected;
+mod legacy_random_cpuid;
 mod legacy_real;
 mod legacy_real_exceptions;
 mod legacy_real_parity;

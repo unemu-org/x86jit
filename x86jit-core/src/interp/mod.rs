@@ -2723,7 +2723,10 @@ fn walk_ops<
                 if CHILD {
                     unreachable!("helper refused before child execution");
                 }
-                temps[*dst as usize] = random_run(cpu, *kind, *size, *set_flags);
+                let Some(value) = random_run(cpu, *kind, *size, *set_flags) else {
+                    return InterpResult::exit(random_ud(cpu, cur_addr.get())).into();
+                };
+                temps[*dst as usize] = value;
             }
             IrOp::Xgetbv => {
                 std::hint::cold_path();
@@ -12142,15 +12145,40 @@ pub fn tsc_run(cpu: &mut CpuState, aux: bool) {
     }
 }
 
+/// The #UD exit of a RDRAND/RDSEED the guest CPUID does not advertise, kept
+/// out of line so the interpreter's op walk does not grow.
+#[cold]
+#[inline(never)]
+fn random_ud(cpu: &mut CpuState, addr: u64) -> Exit {
+    cpu.rip = addr;
+    Exit::exception(addr, 6).with_fault_metadata(crate::fault::FaultMetadata::exception(
+        addr,
+        addr,
+        6,
+        crate::fault::FaultCause::InvalidOpcode,
+    ))
+}
+
 /// Shared RDRAND/RDSEED execution (§14). SDM Vol 2B RDRAND/RDSEED,
 /// Operation/Flags Affected: failure returns zero; CF is success and the other
 /// five status flags are clear. The fallback stream is engine policy, not entropy.
+/// `None` means #UD, before any source read or state change. SDM Vol 2B §4.3,
+/// RDRAND/RDSEED, Protected Mode Exceptions (also applicable in all other modes):
+/// CPUID.01H:ECX[30] / CPUID.07H.00H:EBX[18] must be set. Resolve the live
+/// CPUID description on every execution so cached code follows vCPU edits.
 pub fn random_run(
     cpu: &mut CpuState,
     kind: crate::state::RandomKind,
     size: u8,
     set_flags: FlagMask,
-) -> u64 {
+) -> Option<u64> {
+    let advertised = match kind {
+        crate::state::RandomKind::Rdrand => cpu.cpuid(1, 0).ecx & (1 << 30) != 0,
+        crate::state::RandomKind::Rdseed => cpu.cpuid(7, 0).ebx & (1 << 18) != 0,
+    };
+    if !advertised {
+        return None;
+    }
     let value = if let Some(source) = &cpu.cpu_source {
         source.read_random(cpu.source_id, kind, size)
     } else {
@@ -12176,7 +12204,7 @@ pub fn random_run(
             of: false,
         },
     );
-    res
+    Some(res)
 }
 
 /// BMI1/BMI2 result + CF for one op. Shared by the interpreter and the

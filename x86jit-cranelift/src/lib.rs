@@ -689,22 +689,42 @@ unsafe extern "C" fn tsc_helper(cpu: *mut u8, aux: u64, time_enabled: u64) {
 
 /// # Safety
 /// `cpu` is a valid exclusive pointer to a `CpuState` for this call.
+/// `mem` is the live `MemCtx`; `out` points to sixteen writable scratch bytes,
+/// with the instruction RIP in the second word and the result in the first.
 unsafe extern "C" fn random_helper(
     cpu: *mut u8,
-    seed: u64,
-    size: u64,
-    flags: u64,
+    mem: *mut u8,
+    config: u64,
+    out: *mut u64,
     time_enabled: u64,
 ) -> u64 {
-    account_helper!(time_enabled, random_helper(cpu, seed, size, flags, 0));
+    account_helper!(time_enabled, random_helper(cpu, mem, config, out, 0));
+    use x86jit_core::jit_abi::{MemCtx, RET_CONTINUE, RET_EXCEPTION_DETAIL};
     // SAFETY: the compiled-block ABI supplies the live vCPU exclusively.
     let cpu = unsafe { &mut *(cpu as *mut x86jit_core::CpuState) };
-    let kind = if seed != 0 {
+    // The control word keeps the helper's signature shape stable for unused imports.
+    let size = (config >> 8) as u8;
+    let flags = x86jit_core::FlagMask((config >> 16) as u8);
+    let kind = if config & 1 != 0 {
         x86jit_core::RandomKind::Rdseed
     } else {
         x86jit_core::RandomKind::Rdrand
     };
-    x86jit_core::interp::random_run(cpu, kind, size as u8, x86jit_core::FlagMask(flags as u8))
+    let Some(value) = x86jit_core::interp::random_run(cpu, kind, size, flags) else {
+        // SAFETY: the compiled-block ABI supplies the live context exclusively.
+        let ctx = unsafe { &mut *(mem as *mut MemCtx) };
+        // SAFETY: generated code initializes the slot's second word with this RIP.
+        let cur_addr = unsafe { out.add(1).read() };
+        cpu.rip = cur_addr;
+        ctx.exception_vector = 6;
+        ctx.next_entry = cur_addr;
+        ctx.fault_access =
+            x86jit_core::fault::cause_to_wire(x86jit_core::fault::FaultCause::InvalidOpcode);
+        return RET_EXCEPTION_DETAIL;
+    };
+    // SAFETY: generated code supplies a sixteen-byte stack slot.
+    unsafe { out.write(value) };
+    RET_CONTINUE
 }
 
 /// `xgetbv` helper: delegates to the shared `xgetbv_run` so XCR0 tracks the guest
@@ -4891,7 +4911,7 @@ impl Shared {
         let note_watch_sig = params(3, false); // note_watch(mem_self, addr, len) -> ()
         let cpuid_sig = params(1, false); // cpuid(cpu) -> ()
         let tsc_sig = params(2, false); // tsc(cpu, aux) -> ()
-        let random_sig = params(4, true); // random(cpu, seed, size, flags) -> i64
+        let random_sig = params(4, true); // random(cpu, mem, config, out) -> status
         let xgetbv_sig = params(3, true); // xgetbv(cpu, mem, cur_addr) -> status
         let vmaskmov_sig = params(7, false); // vmaskmov(cpu, dst, src, k, elem, zeroing, bytes) -> ()
         let vmaskmov_mem_sig = params(11, true); // (cpu, mem, reg, addr, k, elem, zeroing, bytes, is_store, cur_addr, broadcast_elem) -> i64

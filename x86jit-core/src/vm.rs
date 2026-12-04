@@ -1517,7 +1517,8 @@ impl Vm {
 
     /// Install time/entropy for new vCPUs; existing vCPUs retain their handle.
     /// `None` selects constant TSC 0x12345678, TSC_AUX zero and deterministic
-    /// successful random reads. See [`CpuSource`](crate::state::CpuSource).
+    /// successful random reads when guest CPUID advertises the instruction.
+    /// See [`CpuSource`](crate::state::CpuSource).
     pub fn set_cpu_source(&mut self, source: Option<Arc<dyn crate::state::CpuSource>>) {
         self.cpu_source = source;
     }
