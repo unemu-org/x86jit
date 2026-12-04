@@ -1424,12 +1424,15 @@ impl Vm {
         self.backend.set_tiering(n.is_some());
     }
 
-    /// Set the charged paged-proof byte budget per vCPU (default: 128 MiB).
+    /// Set the charged paged-proof byte budget per vCPU (default: 256 MiB).
     ///
-    /// Hash/slab spare capacity, registrations, successor links and allocator
-    /// overhead are additional: this is not a resident-memory cap. The default
-    /// avoids measured thrashing at 32 MiB: an embedder's animated workload
-    /// improved from 74% to 99.9% proof hits at 128 MiB.
+    /// Includes owned IR, instruction tables, page lists, source registrations,
+    /// lift images, and map/index backing at capacity, using a model of System
+    /// allocator size classes. The 256 MiB default accommodates honest charging
+    /// of a measured 42K-proof menu working set (~4.2 KB per large OS block).
+    /// VM-wide tracking, reconciliation scratch, successor links, compiled code,
+    /// profiler metadata and custom allocator overhead are separate from this
+    /// estimate of retained proof heap.
     ///
     /// Existing vCPUs refresh the value at their next paged block resolution;
     /// a lowered bound is enforced at the next insertion. Oversized proofs run

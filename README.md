@@ -30,7 +30,8 @@ use VM methods. Embedders upgrading should read the
   portable interpreter and a Cranelift JIT both execute it and must agree bit for bit; the
   interpreter is the JIT's oracle.
 - **Paged proof budget.** `Vm::set_paged_proof_budget` sets charged proof bytes per vCPU
-  (default 128 MiB); `Vm::paged_proof_budget` reads it.
+  (default 256 MiB); `Vm::paged_proof_budget` reads it. The default accommodates honest
+  charging of a measured 42K-proof menu working set (~4.2 KB per large OS block).
 - **Tiered execution.** Blocks start interpreted and compile once hot (`Vm::set_tier_up_after`),
   optionally on a background compiler thread (`Vm::set_tier_up_background`); without it a block
   compiles on the vCPU at the threshold, so the switch point repeats from run to run. Hot loops can

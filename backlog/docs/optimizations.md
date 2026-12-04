@@ -33,7 +33,8 @@ them. A cell nobody has established says `UNKNOWN`.
 |---|---|---|---|---|---|---|---|---|---|---|
 | paged instruction table suffix | `x86jit-core/src/interp/legacy/paging.rs` `Insn` | none; immutable metadata derived from the owning block | published instruction tables omit entries after the last instruction marker, preserving entry layout and direct op indexing | freed with the owning table | one entry through the last marker; follows its proof and lane slots | none | not-covered | `x86jit-core/src/interp/legacy/paging/tests.rs::published_tables_end_at_the_last_instruction_marker` | not converted | paged game census: mean charged bytes 1289.5 -> 1176.2 (-8.8%); 89 paged perf cells at most +0.180% after the longer borderline-cell run; details below |
 | paged proof pages | `x86jit-core/src/vm/legacy/paging.rs` `Proof` | Tlb; bytes and key are the paged proof map's (row proof map) | a paged proof's code pages without a walk while the TLB generation holds (`validated`, vm/legacy/paging.rs:97) | a TLB generation advance revalidates every page (vm/legacy/paging.rs:403); a mapping change drops every proof (`State::reconcile`) | with the paged proof map | `reference_on` | off: proof hits of the paged | `x86jit-tests/tests/legacy/machine_clocks.rs::proof_pages::invlpg` | Dependent::ProofPages | 9b24ef06 (xj-to9.70): 83-98 % of an embedder's paged relifts came from TLB generation advances; machine32_loops paged cells -2.6 % to +0.6 % |
-| proof map | `x86jit-core/src/vm/legacy/proof_map.rs` `ProofMap` | Source; a mapping change drops every proof at use (`reconcile`), and the written log names the bytes of every recorded advance since the map's generation, an unrecorded one drops every proof | per-vCPU proofs that survive stores beside their bytes, indexed by 64-byte granule (proof_map.rs:62) | `reconcile` and `drop_written` (proof_map.rs:820, :830); every drop advances `version`, the ProofMap clock | paged: `MAX_BLOCKS` 1<<20 and `Vm::set_paged_proof_budget` (default 128 MiB per vCPU) (vm/legacy/paging.rs:12-17); unpaged: `MAX_PROOFS` 8192 and `MAX_PROOF_BYTES` 32 MiB (flat32.rs:84-90); second-chance sweep `make_room` (proof_map.rs:649) | `reference_on` | off: proof hits of the paged and the unpaged | `x86jit-tests/tests/legacy/machine_clocks.rs::proof_bytes::code_store` | Dependent::ProofBytes | 241c4cba (xj-to9.53): lifts per million steps 61,000 -> 0 in its retained-context cell; 944c417b (xj-to9.85): `drop_written` was 19.6 % self before the granule index |
+| proof map | `x86jit-core/src/vm/legacy/proof_map.rs` `ProofMap` | Source; a mapping change drops every proof at use (`reconcile`), and the written log names the bytes of every recorded advance since the map's generation, an unrecorded one drops every proof | per-vCPU proofs that survive stores beside their bytes, indexed by 64-byte granule (proof_map.rs:62) | `reconcile` and `drop_written` (proof_map.rs:820, :830); every drop advances `version`, the ProofMap clock | paged: `MAX_BLOCKS` 1<<20 and `Vm::set_paged_proof_budget` (default 256 MiB per vCPU) (vm/legacy/paging.rs:12-17); unpaged: `MAX_PROOFS` 8192 and `MAX_PROOF_BYTES` 32 MiB (flat32.rs:84-90); second-chance sweep `make_room` (proof_map.rs:649) | `reference_on` | off: proof hits of the paged and the unpaged | `x86jit-tests/tests/legacy/machine_clocks.rs::proof_bytes::code_store` | Dependent::ProofBytes | 241c4cba (xj-to9.53): lifts per million steps 61,000 -> 0 in its retained-context cell; 944c417b (xj-to9.85): `drop_written` was 19.6 % self before the granule index |
+| paged proof allocation budget | `x86jit-core/src/vm/legacy/proof_map.rs` `capacity_weight` | none; allocation accounting holds no guest fact | charges every retained proof allocation and pooled map/index backing, including spare capacity, using a measured System size-class and realloc-retention model | `prepare_paged`, `clear`, `release_paged_capacity`; capacity remains charged after proof eviction | `Vm::set_paged_proof_budget`, default 256 MiB per vCPU; an oversized proof runs uncached; backing is released when a lowered budget cannot hold it | `reference_on` | off: proof hits of the paged | `x86jit-core/src/vm/legacy/proof_map.rs::tests::paged_backing_stays_charged_and_a_lower_budget_releases_it` | not converted | xj-to9.159: mean charge 2065.4 bytes/proof, about 1% above measured heap; component means within 3.1% on normal System; 1861 proofs at 256 MiB; details below |
 | unpaged proofs | `x86jit-core/src/vm/legacy/flat32.rs` `Proof` | Source, Mapping, Selection; key is the dispatcher identity (`LegacyBlockKey`) | multi-instruction Flat32, Segmented and Checked blocks without a lift | as the proof map; `invalidate_translations` replaces the state (vm/legacy.rs:1643) | with the unpaged proof map | `reference_on` | off: unpaged Flat32/Segmented/Checked proof maps | `x86jit-core/src/vm/legacy/flat32.rs::unrecorded_advances_and_mapping_changes_drop_every_proof` | not converted | 4de10257 (xj-to9.56): protected farcall -1.2 to -3.0 %, farseg -1.3 to -1.8 % |
 | paged identity table | `x86jit-core/src/vm/legacy/paging.rs` `retired` | Selection; an interned stamp keeps its id while retired, so an equal stamp never forks its proofs' keys | the paged proof identity of a stamp without interning it again | `invalidate` (Restore), `forget_dispatch_ids` (vm/legacy.rs:1637) | `MAX_CONTEXTS` 64 live, `MAX_RETIRED` 4096 retired, least recent use first (`retired_by_use`, vm/legacy/paging.rs:126) | `set_complete_paged_identity_for_test` | off: the paged selection reuse and the live-segment identity | `x86jit-tests/tests/legacy/legacy_paging.rs::paged_context_table_evicts_the_least_recent_identity_and_keeps_its_proofs` | not converted | 3cafeaee (xj-to9.104): lifts per step seg16:4096 200,003 -> 18, v86seg:4096 200,003 -> 17 |
 | paged selection skip | `x86jit-core/src/vm/legacy/paging.rs` `synced` | Selection | a paged resolve that compares no stamp while the selection serial holds | `Execution::context_dirty` (vm/legacy.rs:1715) at every write of a stamped field outside a walk | one entry | `reference_on` | off: the selection-serial skip of the paged identity | `x86jit-tests/tests/legacy/machine_clocks.rs::selection_stamps::a20` | Dependent::SelectionStamps | 75ef58a2 (xj-to9.59): paged -10.5 %, farcall -11.3 / -13.0 %, V86 segment mix -11.9 / -12.4 % |
@@ -365,3 +366,94 @@ the longer phase is the final result for that cell. All final cells are within
 Validation: formatting and all-target/all-feature clippy pass; 1,998 legacy tests
 pass in each of debug and release, 740 core library tests and 270 Cranelift tests
 pass, and all 178 script tests pass. Generated-unit digests match without blessing.
+
+
+## Paged proof allocation budget (xj-to9.159)
+
+The default is **256 MiB per vCPU**. Honest charging of the measured **42K-proof
+menu working set**, with about **4.2 KB real heap per large OS block**, needs more
+than 128 MiB. The new default provides working-set headroom; `IrOp` is unchanged.
+The preceding xj-to9.157 section records the earlier payload-only accounting.
+
+The final model replaces the initial conservative calibration (3779.2 charged
+bytes/proof). It uses the System allocator's measured size classes: on macOS,
+four bins per doubling, a 16-byte minimum and a 16-KiB large-allocation quantum.
+At class boundaries it also accounts for the usable class with a 16-byte
+profiling/alignment offset, excluding the offset itself. glibc rounds request + 8
+to 16 bytes with a 32-byte minimum chunk, then excludes 8 header bytes. It also
+charges the 16-byte remainder a reused chunk can retain when that remainder is
+too small to split: a 72-byte request can expose 88 usable bytes. At the default
+128-KiB mmap threshold, the model takes the larger of that arena bound and
+page-rounded mmap storage (with its 16-byte header), using the host page size.
+Registration nodes use the same allocation model. The model is stated beside
+`allocation_weight`; it estimates retained heap, not process RSS or arbitrary
+custom allocator metadata.
+
+A full retained-allocation probe of the 1,861-proof release census measured
+**2,046.0 bytes/proof on macOS against 2,065.4 charged (+0.95%)**, including
+diagnostic source ranges and shared backing counted once. Applying the glibc
+model to the same allocation requests predicts **2,018.3 bytes/proof**, about
+5.0% above nominal glibc usable sizes with 4-KiB pages; this is a projection,
+not a Linux allocator measurement. The census allows the 16-byte small-chunk
+slack per component, while the combined measured ops/Arc charge retains its
+10% limit. Host-independent unit tests pin both models and mmap page sizes.
+
+`shrink_weight` keeps the original macOS class above half the original request;
+glibc retains a remainder smaller than its 32-byte minimum chunk. Actual realloc
+histories pin the cases 1440 -> 864 (1536 usable throughout), 1872 -> 1080 (2048
+throughout), and 2304 -> 1224 (1280 normal System, 2544 under lite). The last case
+costs one extra native class in the model rather than doubling every IR allocation.
+**`resolve_cold` shrinks only `IrBlock.ops`**; fetch-validation snapshots are
+transient. No IR representation change or boxing is made.
+
+Hash-table bucket counts are recorded after reservation and survive deletion,
+which can lower `HashMap::capacity()` without releasing backing. The byte charge
+includes actual reserved buckets, control bytes, slabs, free slots and headers.
+Images' two tables are released with their backing records. Registration models
+bulk-built BTreeSet leaves and internal nodes (104 and 200 requested bytes,
+112 and 224 normal macOS usable bytes). A counting allocator checked the tree
+model at 0, 1, 2, 11, 12, 23, 24, 100, 143, 144, 1000 and 2048 pages.
+`capacity_weight` names no clock: it accounts allocation, not guest validity.
+
+Release Rust 1.98.1 on aarch64 macOS, using the existing 512-routine I80386 game
+census: **1,861 proofs at 256 MiB** in both background and interpreted runs.
+Bytes/proof below are mean / p50 / p90; pooled backing is uniformly amortized.
+
+- **IR ops:** charged 1057.8 / 1024 / 1792; heap 1057.1 / 1024 / 1792.
+- **IrBlock Arc:** charged 80 / 80 / 80; heap 80 / 80 / 80.
+- **Instruction-table Arc:** charged 119.8 / 160 / 192; heap 119.8 / 160 / 192.
+- **Page-list Arc:** charged 32 / 32 / 32; heap 32 / 32 / 32.
+- **Source registration:** charged 112 / 112 / 112; heap 112 / 112 / 112.
+- **Lift image:** charged 0 / 0 / 0; heap 0 / 0 / 0 (none retained here).
+- **Map/index backing:** charged 627.4 / 627 / 628; heap 608.7 / 608.7 / 608.7.
+
+The final charge is **2065.4 / 1923 / 2884 bytes/proof**, **3,843,696 bytes
+(3.67 MiB)** in total, including **36.4 / 48 / 48** charged bytes of test-only
+source copies. Excluding those diagnostic payloads, the seven components above
+sum to **2029.0 charged versus 2009.6 measured bytes/proof**: about **1%** overhead.
+The largest component-mean margin is **3.1%** for pooled backing. Every measured
+owned allocation is charged at least its usable size. The census remains
+unsaturated; the 256 MiB choice comes from the maintainer's larger 42K-proof
+working set, not this small fixture.
+
+The throwaway counting allocator delegates alloc/realloc/zeroed alloc/dealloc
+unchanged to System and associates live owners with requested and usable sizes.
+Both normal System and `MallocStackLogging=lite` probes pass. The latter reports
+1041.8 B/proof of IR and 627.4 B/proof of pooled usable backing; normal-System
+means are above. The census now ratchets individual owned allocations against
+`malloc_size` on macOS / `malloc_usable_size` on glibc, and limits component mean
+charges to +10% with integer-byte rounding. Profiler-reported usable sizes can
+use a different convention for small headers; full data is in
+[the measurement CSV](../../bench/history/xj-to9.159-proof-memory.csv).
+
+VM-wide tracking, reconciliation scratch, external Arc owners, successor links,
+compiled code and arbitrary custom allocator overhead have separate lifetimes
+and are outside this proof-storage estimate. The unpaged map retains its 32 MiB
+budget. The test-hooks pointer/charge accessors remain useful for allocator
+attribution; the temporary allocator probe is removed after measurement.
+
+Validation: formatting; all-target/all-feature clippy with `-D warnings`; 743
+core library tests; 2,014 legacy tests in each of debug and release; 178 Python
+script tests. Host unit digests match without blessing. Debug tests over three
+seconds are in the synchronized slow list. Both allocator probes pass. The
+temporary probe and build/scratch directories were removed.

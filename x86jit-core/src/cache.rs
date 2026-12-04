@@ -539,6 +539,13 @@ impl MachineLiftImage {
     pub(crate) fn weight(&self) -> usize {
         std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>() + self.bytes.capacity()
     }
+
+    pub(crate) fn allocation_sizes(&self) -> [usize; 2] {
+        [
+            std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>(),
+            self.bytes.capacity(),
+        ]
+    }
 }
 impl std::ops::Deref for MachineLiftImage {
     type Target = [u8];

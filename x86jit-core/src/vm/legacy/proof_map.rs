@@ -52,6 +52,10 @@ pub(super) struct ProofMap<K, V> {
     weight: usize,
     // Off the proof hit path, out of line.
     index: Box<SourceIndex<K>>,
+    // Optimization row: paged proof allocation budget.
+    // Clock: none; paged allocation accounting, not cached validity. Spare
+    // capacity stays charged after eviction until its allocation is released.
+    capacity_weight: Backing,
     // The proof-map census, when it is on (xj-to9.153).
     #[cfg(feature = "test-hooks")]
     census: Option<Box<super::proof_census::MapCensus>>,
@@ -106,6 +110,89 @@ pub(super) fn index_weight<K: ProofKey>(key: &K, sources: &[(u64, u32)]) -> usiz
         .sum::<usize>()
         + usize::from(key.group().is_some());
     nodes * std::mem::size_of::<Node>() + std::mem::size_of::<K>()
+}
+
+pub(super) fn allocation_weight(bytes: usize) -> usize {
+    allocation_weight_for(
+        bytes,
+        cfg!(target_os = "macos"),
+        crate::memory::host_page_size(),
+    )
+}
+
+fn allocation_weight_for(bytes: usize, macos: bool, page: usize) -> usize {
+    if bytes == 0 {
+        0
+    } else if macos {
+        // macOS nano/tiny/small classes: four bins per doubling, at least
+        // 16 bytes, capped at a 16-KiB quantum. Include the usable class at
+        // a 16-byte profiling/alignment offset, excluding the offset itself.
+        let class = |n: usize| n.next_multiple_of((n.next_power_of_two() / 8).clamp(16, 16384));
+        class(bytes).max(class(bytes + 16) - 16)
+    } else {
+        // glibc malloc/malloc.c, "Chunk representations", request2size,
+        // _int_malloc/_int_realloc and sysmalloc_mmap (64-bit chunk layout):
+        // https://sourceware.org/git/?p=glibc.git;a=blob;f=malloc/malloc.c;hb=glibc-2.42
+        // An arena chunk rounds request + 8 to 16, minimum 32, and exposes
+        // chunk - 8 bytes. A reused chunk can retain a 16-byte remainder
+        // that is too small to split. Charge that allowance as well.
+        let chunk = (bytes + 8).next_multiple_of(16).max(32);
+        let arena = chunk - 8 + 16;
+        // The default mmap threshold is 128 KiB (applied to chunk size).
+        // mmap rounds chunk + 8 to a page and has a full 16-byte header.
+        // Keep the arena bound too: glibc can raise its threshold dynamically.
+        if chunk >= 128 * 1024 {
+            arena.max((chunk + 8).next_multiple_of(page) - 16)
+        } else {
+            arena
+        }
+    }
+}
+
+pub(super) fn shrink_weight(before: usize, after: usize) -> usize {
+    shrink_weight_for(
+        before,
+        after,
+        cfg!(target_os = "macos"),
+        crate::memory::host_page_size(),
+    )
+}
+
+fn shrink_weight_for(before: usize, after: usize, macos: bool, page: usize) -> usize {
+    if after == 0 {
+        return 0;
+    }
+    let old = allocation_weight_for(before, macos, page);
+    let new = allocation_weight_for(after, macos, page);
+    // Model macOS retention above half the original request (including lite's
+    // retained boundary case); glibc keeps remainders below its 32-byte chunk.
+    if if macos {
+        after > before / 2
+    } else {
+        old.saturating_sub(new) < 32
+    } {
+        old
+    } else {
+        new
+    }
+}
+
+#[derive(Default)]
+struct Backing {
+    bytes: usize,
+    // Growth observations survive deletion/tombstones, which can lower capacity().
+    buckets: [usize; 5],
+}
+
+fn table_weight<K, V>(capacity: usize, buckets: &mut usize) -> usize {
+    if capacity != 0 {
+        *buckets = (*buckets).max(capacity.next_power_of_two().max(4));
+    }
+    if *buckets == 0 {
+        return 0;
+    }
+    let group = if cfg!(target_arch = "x86_64") { 16 } else { 8 };
+    allocation_weight(*buckets * (std::mem::size_of::<(K, V)>() + 1) + group)
 }
 
 // `[start, start + len)` of each source.
@@ -198,6 +285,7 @@ impl<K, V> Default for ProofMap<K, V> {
             generation: SourceGeneration::ZERO,
             version: ProofMapVersion::ZERO,
             weight: 0,
+            capacity_weight: Backing::default(),
             index: Box::new(SourceIndex {
                 images: None,
                 granules: EngineMap::default(),
@@ -363,6 +451,92 @@ impl<K: ProofKey> SourceIndex<K> {
 }
 
 impl<K: ProofKey, V> ProofMap<K, V> {
+    fn paged_capacity(&mut self) -> usize {
+        let i = &self.index;
+        let b = &mut self.capacity_weight.buckets;
+        allocation_weight(std::mem::size_of::<SourceIndex<K>>())
+            + table_weight::<K, Entry<V>>(self.proofs.capacity(), &mut b[0])
+            + allocation_weight(i.nodes.capacity() * std::mem::size_of::<Node>())
+            + allocation_weight(i.keys.capacity() * std::mem::size_of::<K>())
+            + allocation_weight(i.free_keys.capacity() * 4)
+            + table_weight::<u64, u32>(i.granules.capacity(), &mut b[1])
+            + table_weight::<u64, u32>(i.groups.capacity(), &mut b[2])
+            + if let Some(images) = &i.images {
+                allocation_weight(std::mem::size_of::<Images<K>>())
+                    + table_weight::<usize, K>(images.by_ir.capacity(), &mut b[3])
+                    + table_weight::<K, (usize, Arc<crate::cache::MachineLiftImage>)>(
+                        images.by_key.capacity(),
+                        &mut b[4],
+                    )
+            } else {
+                b[3..].fill(0);
+                0
+            }
+    }
+
+    fn release_paged_capacity(&mut self) {
+        self.clear(why!(Bound));
+        self.proofs = EngineMap::default();
+        let i = &mut self.index;
+        i.granules = EngineMap::default();
+        i.groups = EngineMap::default();
+        i.nodes = Vec::new();
+        i.keys = Vec::new();
+        i.free_keys = Vec::new();
+        i.written = Vec::new();
+        i.victims = Vec::new();
+        self.capacity_weight = Backing::default();
+        self.capacity_weight.bytes = self.paged_capacity();
+        self.weight = self.capacity_weight.bytes;
+    }
+
+    /// Reserve before eviction so spare backing remains in the byte budget.
+    /// A reduced budget can require releasing backing as well as proofs.
+    pub(super) fn prepare_paged(
+        &mut self,
+        key: &K,
+        sources: &[(u64, u32)],
+        image: bool,
+        incoming: usize,
+        budget: usize,
+    ) -> bool {
+        if self.proofs.contains_key(key) {
+            self.remove_because(key, why!(First), None);
+        }
+        if incoming > budget {
+            if self.capacity_weight.bytes > budget {
+                self.release_paged_capacity();
+            }
+            self.make_room_paged(usize::MAX, budget, 0, why!(Bound), |_| false);
+            return false;
+        }
+        let nodes =
+            (index_weight(key, sources) - std::mem::size_of::<K>()) / std::mem::size_of::<Node>();
+        for _ in 0..2 {
+            self.proofs.reserve(1);
+            let i = &mut self.index;
+            i.nodes.reserve(nodes);
+            let keys = usize::from(i.free_keys.is_empty());
+            i.keys.reserve(keys);
+            i.free_keys.reserve(i.keys.len() + keys - i.free_keys.len());
+            i.granules.reserve(nodes);
+            i.groups.reserve(usize::from(key.group().is_some()));
+            if image {
+                let images = i.images.get_or_insert_with(Box::default);
+                images.by_ir.reserve(1);
+                images.by_key.reserve(1);
+            }
+            let capacity = self.paged_capacity();
+            self.weight = self.weight - self.capacity_weight.bytes + capacity;
+            self.capacity_weight.bytes = capacity;
+            if capacity + incoming <= budget {
+                return true;
+            }
+            self.release_paged_capacity();
+        }
+        false
+    }
+
     #[inline(always)]
     pub(super) fn get(&self, key: &K) -> Option<&V> {
         self.proofs.get(key).map(|entry| {
@@ -529,6 +703,34 @@ impl<K: ProofKey, V> ProofMap<K, V> {
             + (index.granules.capacity() + index.groups.capacity()) * head
     }
 
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn index_allocations(&self) -> Vec<usize> {
+        let i = &self.index;
+        let mut pointers = vec![&**i as *const SourceIndex<K> as usize];
+        if i.nodes.capacity() != 0 {
+            pointers.push(i.nodes.as_ptr() as usize);
+        }
+        if i.keys.capacity() != 0 {
+            pointers.push(i.keys.as_ptr() as usize);
+        }
+        if i.free_keys.capacity() != 0 {
+            pointers.push(i.free_keys.as_ptr() as usize);
+        }
+        if let Some((key, _)) = i.granules.iter().next() {
+            pointers.push(key as *const u64 as usize);
+        }
+        if let Some((key, _)) = i.groups.iter().next() {
+            pointers.push(key as *const u64 as usize);
+        }
+        if i.written.capacity() != 0 {
+            pointers.push(i.written.as_ptr() as usize);
+        }
+        if i.victims.capacity() != 0 {
+            pointers.push(i.victims.as_ptr() as usize);
+        }
+        pointers
+    }
+
     /// The largest sum of weights since the last call. Diagnostics only.
     #[cfg(feature = "test-hooks")]
     pub(super) fn take_peak_weight(&mut self) -> usize {
@@ -547,7 +749,10 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         self.proofs.clear();
         self.index.images = None;
         self.index.clear();
-        self.weight = 0;
+        if self.capacity_weight.bytes != 0 {
+            self.capacity_weight.bytes = self.paged_capacity();
+        }
+        self.weight = self.capacity_weight.bytes;
     }
 
     /// Drop every proof; later advances are compared from `generation`.
@@ -703,16 +908,26 @@ impl<K: ProofKey, V> ProofMap<K, V> {
     }
 
     #[cfg(feature = "test-hooks")]
-    pub(super) fn storage(&self) -> impl Iterator<Item = (&V, usize, usize, usize)> {
-        self.proofs.iter().map(|(key, entry)| {
+    pub(super) fn storage(&self) -> impl Iterator<Item = (&V, usize, usize, usize, usize)> {
+        self.proofs.iter().enumerate().map(|(n, (key, entry))| {
             let image = self.index.images.as_ref().and_then(|i| i.by_key.get(key));
             (
                 &entry.proof,
-                entry.weight,
+                entry.weight
+                    + self.capacity_weight.bytes / self.proofs.len()
+                    + usize::from(n < self.capacity_weight.bytes % self.proofs.len()),
                 image.map_or(0, |(_, i)| i.weight()),
                 std::mem::size_of_val(&*entry.sources),
+                entry.weight,
             )
         })
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn stored_image(&self, ir: usize) -> Option<&crate::cache::MachineLiftImage> {
+        let images = self.index.images.as_ref()?;
+        let key = images.by_ir.get(&ir)?;
+        Some(&images.by_key.get(key)?.1)
     }
 
     #[cfg(test)]
@@ -821,8 +1036,9 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         hot: impl Fn(&V) -> bool,
     ) -> bool {
         let count = (bound - bound / 16).min(bound.saturating_sub(usize::from(incoming != 0)));
-        let target = (budget - budget / 16).max(incoming);
-        let average = (self.weight / self.proofs.len().max(1)).max(1);
+        let target = (budget - budget / 16).max(incoming + self.capacity_weight.bytes);
+        let average =
+            ((self.weight - self.capacity_weight.bytes) / self.proofs.len().max(1)).max(1);
         let (mut left, mut heavy) = (self.proofs.len(), self.weight + incoming);
         let mut proofs = std::mem::take(&mut self.proofs);
         // The existing version counter changes on eviction; mixing it gives
@@ -844,7 +1060,8 @@ impl<K: ProofKey, V> ProofMap<K, V> {
         {
             // One audit traversal per sweep; the eviction loop checks the
             // maintained totals against release_entry's incremental accounting.
-            let (mut counted_cold, mut counted_cold_weight, mut total) = (0, 0, 0);
+            let (mut counted_cold, mut counted_cold_weight, mut total) =
+                (0, 0, self.capacity_weight.bytes);
             for entry in proofs.values() {
                 total += entry.weight;
                 if !entry.used.get() {
@@ -864,7 +1081,11 @@ impl<K: ProofKey, V> ProofMap<K, V> {
                 sweep[0] += proofs.len() as u64;
             }
             let mut eligible = if fallback { proofs.len() } else { cold };
-            let mut available = if fallback { self.weight } else { cold_weight };
+            let mut available = if fallback {
+                self.weight - self.capacity_weight.bytes
+            } else {
+                cold_weight
+            };
             for (key, entry) in proofs.extract_if(|_, entry| {
                 if left <= count && heavy <= target {
                     return false;
@@ -1088,6 +1309,75 @@ impl<K: ProofKey + super::diag::DiagKey, V> ProofMap<K, V> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn allocation_models_cover_chunk_and_class_boundaries() {
+        // Hand-computed usable bounds, independent of the host allocator.
+        // glibc includes the unsplittable 16-byte arena remainder; at its
+        // default mmap threshold take the larger arena/4-KiB-mmap bound.
+        // In particular, 72 can occupy either an 80- or a 96-byte chunk,
+        // exposing 72 or 88 bytes. Both must fit the same charge.
+        for (request, glibc, macos) in [
+            (0, 0, 0),
+            (1, 40, 16),
+            (16, 40, 16),
+            (17, 40, 32),
+            (24, 40, 32),
+            (25, 56, 32),
+            (32, 56, 32),
+            (56, 72, 64),
+            (57, 88, 64),
+            (64, 88, 64),
+            (72, 88, 80),
+            (73, 104, 80),
+            (104, 120, 112),
+            (200, 216, 224),
+            (256, 280, 304),
+            (257, 280, 320),
+            (512, 536, 624),
+            (1024, 1048, 1264),
+            (1440, 1464, 1536),
+            (16384, 16408, 20464),
+            (131048, 131064, 131072),
+            (131056, 135152, 131072),
+            (131072, 135152, 147440),
+            (135144, 135160, 147456),
+            (135145, 139248, 147456),
+            (262144, 266224, 278512),
+        ] {
+            assert_eq!(
+                allocation_weight_for(request, false, 4096),
+                glibc,
+                "{request}"
+            );
+            assert_eq!(
+                allocation_weight_for(request, true, 4096),
+                macos,
+                "{request}"
+            );
+        }
+    }
+
+    #[test]
+    fn mmap_model_uses_the_host_page_size() {
+        assert_eq!(allocation_weight_for(131072, false, 16384), 147440);
+        assert_eq!(allocation_weight_for(131072, false, 65536), 196592);
+    }
+
+    #[test]
+    fn shrink_models_keep_unsplittable_remainders() {
+        for (before, after, glibc, macos) in [
+            (72, 0, 0, 0),
+            (88, 72, 104, 96),
+            (104, 72, 88, 112),
+            (1440, 864, 888, 1536),
+            (1872, 1080, 1096, 2048),
+            (2304, 1224, 1240, 2560),
+        ] {
+            assert_eq!(shrink_weight_for(before, after, false, 4096), glibc);
+            assert_eq!(shrink_weight_for(before, after, true, 4096), macos);
+        }
+    }
+
     // A key and its group, as the paged map's context id.
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
     struct Grouped(u64, u64);
@@ -1096,6 +1386,28 @@ mod tests {
         fn group(&self) -> Option<u64> {
             Some(self.1)
         }
+    }
+
+    #[test]
+    fn paged_backing_stays_charged_and_a_lower_budget_releases_it() {
+        let mut map: ProofMap<Grouped, ()> = ProofMap::default();
+        for n in 0..64 {
+            let key = Grouped(n, 1);
+            let sources = [(n * 64, 1)];
+            assert!(map.prepare_paged(&key, &sources, false, 512, 1 << 20));
+            map.insert(key, (), &sources, 512);
+        }
+        let backing = map.capacity_weight.bytes;
+        assert!(backing > 4096);
+        map.make_room_paged(1, 1 << 20, 0, why!(Bound), |_| false);
+        assert!(map.len() <= 1);
+        assert_eq!(map.weight(), backing + 512 * map.len());
+        let key = Grouped(1000, 1);
+        assert!(map.prepare_paged(&key, &[(0, 1)], false, 512, 4096));
+        map.make_room_paged(64, 4096, 512, why!(Bound), |_| false);
+        map.insert(key, (), &[(0, 1)], 512);
+        assert!(map.weight() <= 4096);
+        assert!(map.capacity_weight.bytes < backing);
     }
 
     // Every chain links only held proofs' nodes, both ways, from its head;

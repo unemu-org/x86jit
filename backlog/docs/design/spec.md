@@ -2370,13 +2370,16 @@ typed unsupported-model error; the 386 CR0 mask is unchanged.
 
 ### 17.10 CPU-model catalogue and Machine profile
 
-Paged proof storage is bounded by `Vm::set_paged_proof_budget` (128 MiB per
+Paged proof storage is bounded by `Vm::set_paged_proof_budget` (256 MiB per
 vCPU by default; minimum 4096 bytes). Existing vCPUs refresh it at paged
-block resolution; lowering it is enforced at the next insertion. Oversized
-proofs execute without caching. Charged bytes exclude hash/slab spare capacity,
-registrations, successor links and allocator overhead. The unpaged map keeps
-its separate 32 MiB bound. The larger default avoids measured proof-map
-thrashing (74% versus 99.9% hits in an animated embedder workload).
+block resolution; lowering it is enforced at the next cold resolution. Oversized
+proofs execute without caching. Charged bytes include owned IR, Arc headers,
+instruction tables, pages, registrations, images and map/index spare capacity,
+using a model of System allocator size classes. VM-wide tracking, reconciliation
+scratch, successor links, compiled code and profiler/custom allocator overhead
+are separate. The unpaged map keeps its 32 MiB bound. The 256 MiB default
+accommodates honest charging of a measured 42K-proof menu working set, whose
+large OS blocks hold about 4.2 KB per proof.
 
 
 Decision-23 §§1–4 and Migration M1 add `CpuModel::{I80286, I80386}` and a static

@@ -11,11 +11,12 @@ use std::cell::Cell;
 
 // Bytes bind before this defensive count limit, even for singleton proofs.
 const MAX_BLOCKS: usize = 1 << 20;
-// Vm::set_paged_proof_budget bounds charged bytes per vCPU (128 MiB by
-// default), beside the unpaged map's 32 MiB. Hash/slab spare capacity,
-// registrations, successor links and allocator overhead are additional;
-// this is not a resident-memory cap.
-pub(crate) const DEFAULT_PROOF_BUDGET: usize = 128 << 20;
+// Vm::set_paged_proof_budget bounds proof allocations and pooled backing per
+// vCPU, using a System allocator size-class model. VM-wide
+// tracking, successor links and compiled code have separate lifetimes/budgets.
+// Honest charging of a measured 42K-proof menu working set (~4.2 KB per
+// large OS block) needs more than 128 MiB; 256 MiB leaves working-set headroom.
+pub(crate) const DEFAULT_PROOF_BUDGET: usize = 256 << 20;
 const MAX_CONTEXTS: usize = 64;
 // Evicted interned stamps whose ids (and proofs) are kept for their return
 // (`State::evict_context`). A stamp is about 200 bytes: the two maps hold
@@ -98,6 +99,31 @@ struct Proof {
     validated: Cell<TlbGeneration>,
     // Ordered post-A20 bus spans, never a linear length applied to one frame.
     _registration: crate::memory::CodeRegistration,
+}
+
+fn allocation_weights(
+    ir: &IrBlock,
+    lanes: Option<&[Insn]>,
+    pages: usize,
+    registration: &crate::memory::CodeRegistration,
+    image: Option<&crate::cache::MachineLiftImage>,
+    _sources: usize,
+) -> [usize; 7] {
+    use super::proof_map::allocation_weight as alloc;
+    let arc = 2 * std::mem::size_of::<usize>();
+    [
+        alloc(ir.ops.capacity() * std::mem::size_of::<IrOp>()),
+        alloc(std::mem::size_of::<IrBlock>() + arc),
+        lanes.map_or(0, |l| alloc(std::mem::size_of_val(l) + arc)),
+        alloc(pages * std::mem::size_of::<(u32, u64)>() + arc),
+        registration.heap_weight(alloc),
+        image.map_or(0, |i| i.allocation_sizes().into_iter().map(alloc).sum()),
+        if cfg!(any(debug_assertions, feature = "test-hooks")) {
+            alloc(_sources * 16)
+        } else {
+            0
+        },
+    ]
 }
 
 // `pages` hold while the TLB generation holds (`validated`); the proof's
@@ -1315,7 +1341,7 @@ impl State {
             self.lifts += 1;
             let link_exit = super::links::link_exit(&ir);
             let mut ir = ir;
-            // The lift's spare capacity would count against the budget.
+            let ops_capacity = ir.ops.capacity() * std::mem::size_of::<IrOp>();
             ir.ops.shrink_to_fit();
             let ir = Arc::new(IrBlock { link_exit, ..ir });
             if !source.publishable() {
@@ -1357,15 +1383,26 @@ impl State {
             };
             let lanes = Some(crate::interp::legacy::paging::lanes(&ir));
             let plan = Plan::of(&ir);
-            let weight = image.as_ref().map_or(0, |i| i.weight())
-                + super::flat32::weight(&ir, &key, &sources)
-                + lanes
-                    .as_ref()
-                    .map_or(0, |l| l.len() * std::mem::size_of::<Insn>());
-            if weight > vm.paged_proof_budget() {
-                return Ok((ir, ordinary));
-            }
-            if !self.blocks.contains_key(&key) {
+            let mut weights = allocation_weights(
+                &ir,
+                lanes.as_deref(),
+                pages.len(),
+                registration.as_ref().unwrap(),
+                image.as_deref(),
+                sources.len(),
+            );
+            weights[0] = super::proof_map::shrink_weight(
+                ops_capacity,
+                ir.ops.capacity() * std::mem::size_of::<IrOp>(),
+            );
+            let weight = weights.into_iter().sum();
+            if self.blocks.prepare_paged(
+                &key,
+                &sources,
+                image.is_some(),
+                weight,
+                vm.paged_proof_budget(),
+            ) {
                 #[cfg(feature = "test-hooks")]
                 let bound = self.test_bound.unwrap_or(MAX_BLOCKS);
                 #[cfg(not(feature = "test-hooks"))]
@@ -1377,6 +1414,8 @@ impl State {
                     why!(Bound),
                     |proof| Arc::strong_count(&proof.ir) > 1,
                 );
+            } else {
+                return Ok((ir, ordinary));
             }
             self.blocks.insert_image(
                 key,
@@ -2479,8 +2518,7 @@ impl Vcpu {
         paging_state(&mut execution.paging).test_complete = complete;
     }
 
-    /// The paged proofs' weight in bytes now (`flat32::weight` and their
-    /// instruction tables), its peak since the last call, and their count.
+    /// The paged allocation charge now, its peak since the last call, and count.
     /// Diagnostics only.
     #[doc(hidden)]
     #[cfg(feature = "test-hooks")]
@@ -2498,10 +2536,10 @@ impl Vcpu {
     }
 
     /// Per retained proof: charged bytes, IR ops, IR capacity slack, block
-    /// header, instruction table, source index, lift image, inline proof,
+    /// header, instruction table, other charged bytes, lift image, inline proof,
     /// page payload, Arc headers (IR, table, pages), and test-only source
-    /// ranges. The last four are outside the existing byte budget, as are map
-    /// capacity and registrations. Test-only ranges are absent in production.
+    /// ranges. Other charged bytes include shared backing and allocation
+    /// allowances. Test-only ranges are absent in production.
     /// Tables and IR shared with lane slots, links and compiled requests are
     /// counted once here. LiveFields is VM-wide, not a per-proof allocation.
     #[doc(hidden)]
@@ -2517,7 +2555,7 @@ impl Vcpu {
         state
             .blocks
             .storage()
-            .map(|(p, charged, image, diagnostic_sources)| {
+            .map(|(p, charged, image, diagnostic_sources, _)| {
                 let ops = p.ir.ops.len() * std::mem::size_of::<IrOp>();
                 let slack = (p.ir.ops.capacity() - p.ir.ops.len()) * std::mem::size_of::<IrOp>();
                 let header = std::mem::size_of::<IrBlock>();
@@ -2537,6 +2575,111 @@ impl Vcpu {
                 ]
             })
             .collect()
+    }
+
+    /// Allocation bases and requested sizes for the ops and IR/table/page Arcs.
+    /// Valid only while this vCPU's proofs remain resident. Diagnostics only.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn paged_proof_allocations_for_test(&self) -> Vec<[(usize, usize); 4]> {
+        let Some(state) = self
+            .legacy_execution
+            .as_ref()
+            .and_then(|e| e.paging.as_ref())
+        else {
+            return Vec::new();
+        };
+        let header = 2 * std::mem::size_of::<usize>();
+        state
+            .blocks
+            .storage()
+            .map(|(p, ..)| {
+                [
+                    (
+                        p.ir.ops.as_ptr() as usize,
+                        p.ir.ops.capacity() * std::mem::size_of::<IrOp>(),
+                    ),
+                    (
+                        Arc::as_ptr(&p.ir) as usize - header,
+                        std::mem::size_of::<IrBlock>() + header,
+                    ),
+                    p.lanes.as_ref().map_or((0, 0), |l| {
+                        (
+                            l.as_ptr() as usize - header,
+                            std::mem::size_of_val(&**l) + header,
+                        )
+                    }),
+                    (
+                        p.pages.as_ptr() as usize - header,
+                        std::mem::size_of_val(&*p.pages) + header,
+                    ),
+                ]
+            })
+            .collect()
+    }
+
+    /// Interior pointers into each proof's registration and map-entry allocations.
+    /// A counting allocator can identify their owning allocation. Diagnostics only.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn paged_proof_owners_for_test(&self) -> Vec<[usize; 2]> {
+        self.legacy_execution
+            .as_ref()
+            .and_then(|e| e.paging.as_ref())
+            .map_or_else(Vec::new, |s| {
+                s.blocks
+                    .storage()
+                    .map(|(p, ..)| {
+                        [
+                            p._registration.allocation_for_test(),
+                            p as *const Proof as usize,
+                        ]
+                    })
+                    .collect()
+            })
+    }
+
+    /// Charges for ops, block/table/page Arcs, registrations, images,
+    /// diagnostic sources and amortized pooled backing, in that order.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn paged_proof_charges_for_test(&self) -> Vec<[usize; 8]> {
+        let Some(s) = self
+            .legacy_execution
+            .as_ref()
+            .and_then(|e| e.paging.as_ref())
+        else {
+            return Vec::new();
+        };
+        s.blocks
+            .storage()
+            .map(|(p, charged, _, sources, owned)| {
+                let image = s.blocks.stored_image(Arc::as_ptr(&p.ir) as usize);
+                let mut parts = allocation_weights(
+                    &p.ir,
+                    p.lanes.as_deref(),
+                    p.pages.len(),
+                    &p._registration,
+                    image,
+                    sources / 16,
+                );
+                parts[0] = owned - parts[1..].iter().sum::<usize>();
+                let mut row = [0; 8];
+                row[..7].copy_from_slice(&parts);
+                row[7] = charged - parts.into_iter().sum::<usize>();
+                row
+            })
+            .collect()
+    }
+
+    /// Interior pointers into pooled index backing. Diagnostics only.
+    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
+    pub fn paged_proof_index_allocations_for_test(&self) -> Vec<usize> {
+        self.legacy_execution
+            .as_ref()
+            .and_then(|e| e.paging.as_ref())
+            .map_or_else(Vec::new, |s| s.blocks.index_allocations())
     }
 
     /// The bytes the paged proof map's source index holds now
@@ -4149,13 +4292,13 @@ mod tests {
         cpu.cpu.rip = 0x1000;
         let mut state = State::default();
         let exit = AtomicU64::new(0);
-        assert_eq!(vm.paged_proof_budget(), 128 << 20);
+        assert_eq!(vm.paged_proof_budget(), 256 << 20);
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             vm.set_paged_proof_budget(4095);
         }))
         .is_err());
-        assert_eq!(vm.paged_proof_budget(), 128 << 20);
-        for (round, budget) in [128 << 20, 4096, 8192].into_iter().enumerate() {
+        assert_eq!(vm.paged_proof_budget(), 256 << 20);
+        for (round, budget) in [256 << 20, 4096, 8192].into_iter().enumerate() {
             vm.set_paged_proof_budget(budget);
             for k in 0..100 {
                 cpu.cpu.legacy.segments[0].limit = u32::MAX - (round as u32 * 100 + k);

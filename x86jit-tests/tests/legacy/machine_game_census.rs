@@ -578,6 +578,10 @@ fn routine_pieces() -> Vec<(u64, Vec<u8>)> {
 /// traffic. Compare the retained interpreted and background-tiered proofs.
 #[test]
 fn paged_proof_storage_breakdown() {
+    paged_census(|_| {});
+}
+
+pub(crate) fn paged_census(report: impl Fn(&mut Vcpu)) {
     let setup = |background| {
         let (vm, mut cpu) = machine_with(routine_pieces(), background);
         // 80386 PRM §5.2, Figs. 5-8–10: ordinary two-level identity paging.
@@ -605,6 +609,7 @@ fn paged_proof_storage_breakdown() {
         a.machine_jit_counters_for_test().compiled_retired
     );
     for (name, cpu) in [("background", &mut a), ("interpreted", &mut b)] {
+        report(cpu);
         let rows = cpu.paged_proof_storage_for_test();
         assert!(rows.len() > 1000);
         assert_eq!(
@@ -616,13 +621,126 @@ fn paged_proof_storage_breakdown() {
             rows.len(),
             cpu.paged_proof_index_bytes_for_test()
         );
+        let allocations = cpu.paged_proof_allocations_for_test();
+        let charges = cpu.paged_proof_charges_for_test();
+        for (row, charged) in rows.iter().zip(&charges) {
+            assert_eq!(row[0], charged.iter().sum::<usize>());
+        }
+        for (i, label) in [
+            "ops",
+            "block_arc",
+            "lanes_arc",
+            "pages_arc",
+            "registration",
+            "image",
+            "test_sources",
+            "pooled",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut values: Vec<_> = charges.iter().map(|r| r[i]).collect();
+            values.sort_unstable();
+            println!(
+                "charge_{label}: mean {:.1}, p50 {}, p90 {}",
+                values.iter().sum::<usize>() as f64 / values.len() as f64,
+                values[values.len() / 2],
+                values[values.len() * 9 / 10]
+            );
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let mut measured_owned = 0;
+        for (i, label) in [
+            "ops_heap",
+            "block_arc_heap",
+            "lanes_arc_heap",
+            "pages_arc_heap",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut values: Vec<_> = allocations
+                .iter()
+                .enumerate()
+                .map(|(n, r)| {
+                    let (base, requested) = r[i];
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    if requested != 0 {
+                        #[cfg(target_os = "macos")]
+                        unsafe extern "C" {
+                            fn malloc_size(ptr: *const std::ffi::c_void) -> usize;
+                        }
+                        #[cfg(target_os = "linux")]
+                        unsafe extern "C" {
+                            fn malloc_usable_size(ptr: *mut std::ffi::c_void) -> usize;
+                        }
+                        // SAFETY: the test hook returns live System allocation bases.
+                        #[cfg(target_os = "macos")]
+                        let actual = unsafe { malloc_size(base as *const _) };
+                        // SAFETY: the test hook returns live System allocation bases.
+                        #[cfg(target_os = "linux")]
+                        let actual = unsafe { malloc_usable_size(base as *mut _) };
+                        assert!(actual >= requested);
+                        assert!(
+                            actual <= charges[n][i],
+                            "{label} request {requested}, usable {actual}, charge {}",
+                            charges[n][i]
+                        );
+                        return actual;
+                    }
+                    let _ = (base, n);
+                    requested
+                })
+                .collect();
+            values.sort_unstable();
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                let charged: usize = charges.iter().map(|r| r[i]).sum();
+                let actual: usize = values.iter().sum();
+                measured_owned += actual;
+                // Round the 10% mean limit to an integer byte per allocation.
+                let mean_limit = (actual * 110).div_ceil(values.len() * 100);
+                // glibc may retain one unsplittable 16-byte remainder per
+                // arena allocation. It dominates the percentage on small Arcs.
+                let small_slack = if cfg!(target_os = "linux") {
+                    allocations
+                        .iter()
+                        .filter(|r| r[i].1 != 0 && r[i].1 < 160)
+                        .count()
+                        * 16
+                } else {
+                    0
+                };
+                assert!(
+                    charged <= mean_limit * values.len() + small_slack,
+                    "{label}: charge {charged}, heap {actual}"
+                );
+            }
+            println!(
+                "{label}: mean {:.1}, p50 {}, p90 {}",
+                values.iter().sum::<usize>() as f64 / values.len() as f64,
+                values[values.len() / 2],
+                values[values.len() * 9 / 10]
+            );
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let charged: usize = charges.iter().map(|r| r[..4].iter().sum::<usize>()).sum();
+            assert!(measured_owned <= charged);
+            assert!(charged * 100 <= measured_owned * 110);
+            println!(
+                "owned ops/Arcs: charged {:.1}, measured {:.1} bytes/proof",
+                charged as f64 / rows.len() as f64,
+                measured_owned as f64 / rows.len() as f64
+            );
+        }
         for (i, label) in [
             "charged",
             "ops",
             "slack",
             "block",
             "lanes",
-            "index",
+            "other_charged",
             "image",
             "proof",
             "pages",

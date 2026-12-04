@@ -1328,6 +1328,30 @@ pub(crate) struct CodeRegistration {
     pages: BTreeSet<u64>,
 }
 
+impl CodeRegistration {
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn allocation_for_test(&self) -> usize {
+        self.pages.first().map_or(0, |p| p as *const u64 as usize)
+    }
+
+    pub(crate) fn heap_weight(&self, allocation_weight: impl Fn(usize) -> usize) -> usize {
+        // collect() bulk-builds BTreeSet<u64>: 11 keys per leaf, 12 edges
+        // per internal node; requested nodes are 104 and 200 bytes.
+        let keys = self.pages.len();
+        if keys == 0 {
+            return 0;
+        }
+        let (leaf, internal) = (allocation_weight(104), allocation_weight(200));
+        let mut nodes = (keys + 1).div_ceil(12);
+        let mut bytes = nodes * leaf;
+        while nodes > 1 {
+            nodes = nodes.div_ceil(12);
+            bytes += nodes * internal;
+        }
+        bytes
+    }
+}
+
 impl Drop for CodeRegistration {
     fn drop(&mut self) {
         let mut aliases = self.aliases.lock().unwrap();

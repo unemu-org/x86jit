@@ -72,7 +72,7 @@ that changes.
 | `time_stats` | `TimeStats`, transition timers and sampled helper timing; per-vCPU records summed without compiler locks (§2, §9.2) |
 | `interp::legacy::paging` | Uncached 386/486 physical page walker, instruction-wide operand/system preflight, A/D CAS and typed #PF; retained snapshots and transfer ledgers resume operand, event, port and task-phase bus handoffs (paging design §§3.1–3.7) |
 | `vm::legacy::flat32` | Unpaged Flat32 page-bounded interpreted blocks, complete context keys, bounded private proofs and counted physical SMC source registrations (decision-27; spec.md §17.10) |
-| `vm::legacy::proof_map` | The Flat32/Segmented and paged private proof maps, indexed by registered source page: a code write drops only the proofs whose bytes it overlaps; an unrecorded or wide advance drops all (xj-to9.45); unpaged proofs are bounded by 8192 entries and 32 MiB; paged proofs by 1<<20 entries and `Vm::set_paged_proof_budget` (default 128 MiB), with second-chance eviction |
+| `vm::legacy::proof_map` | The Flat32/Segmented and paged private proof maps, indexed by registered source page: a code write drops only the proofs whose bytes it overlaps; an unrecorded or wide advance drops all (xj-to9.45); unpaged proofs are bounded by 8192 entries and 32 MiB; paged proofs by 1<<20 entries and `Vm::set_paged_proof_budget` (default 256 MiB), with second-chance eviction |
 | `vm::legacy::diag` | `test-hooks` only: `Vm::relift_diagnostics`, the proof lifts by class and cause, live-field statistics and rings of recent relifts and refused fields with the instruction bytes a store hit (xj-to9.53) |
 | `vm::legacy::paging` | Public Machine PG=1 dispatch and incremental paged fetch, bounded one-instruction proofs and counted physical source registrations in every build; control/entry reconciliation, `Vcpu::invalidate_paging` and pending-MMIO linear evidence (paging design §§3.2, 3.5–3.7, decision Q5) |
 | `interp::legacy::virtual8086` | Public interpreted V86 on I80386 and both 486 entries: nine-slot IRETD entry, three-slot V86 IRET, canonical paragraphs; protected IDT exit and task transfers reuse the privilege/task helpers, with optional paging (V86 design §§4.2–4.4, 11). CpuState boundary restores include RAM/tables and `invalidate_paging`; checked caches survive completed runs |
@@ -149,13 +149,16 @@ tests so failure hooks do not become production API.
 
 ## Layering rules
 
-Paged proof storage is bounded by `Vm::set_paged_proof_budget` (128 MiB per
+Paged proof storage is bounded by `Vm::set_paged_proof_budget` (256 MiB per
 vCPU by default; minimum 4096 bytes). Existing vCPUs refresh it at paged
-block resolution; lowering it is enforced at the next insertion. Oversized
-proofs execute without caching. Charged bytes exclude hash/slab spare capacity,
-registrations, successor links and allocator overhead. The unpaged map keeps
-its separate 32 MiB bound. The larger default avoids measured proof-map
-thrashing (74% versus 99.9% hits in an animated embedder workload).
+block resolution; lowering it is enforced at the next cold resolution. Oversized
+proofs execute without caching. Charged bytes include owned IR, Arc headers,
+instruction tables, pages, registrations, images and map/index spare capacity,
+using a model of System allocator size classes. VM-wide tracking, reconciliation
+scratch, successor links, compiled code and profiler/custom allocator overhead
+are separate. The unpaged map keeps its 32 MiB bound. The 256 MiB default
+accommodates honest charging of a measured 42K-proof menu working set, whose
+large OS blocks hold about 4.2 KB per proof.
 
 
 - `x86jit-core` depends on `iced-x86` only. No cranelift, no memmap2 in core.
