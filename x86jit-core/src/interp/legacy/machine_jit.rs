@@ -143,8 +143,35 @@ pub(crate) fn direct_block(ir: &IrBlock) -> bool {
             .iter()
             .position(|op| matches!(op, IrOp::InsnStart { .. }))
             .unwrap_or(ops.len());
-        lowered_direct_instruction(&ops[..end], shared_walk(ir))
+        lowered_direct_instruction(&ops[..end], shared_walk(ir)) || direct_flag_singleton(ir)
     }
+}
+
+/// Decision-39: real mode has no IOPL gate (SDM Vol 2B §4.3 POPF
+/// Table 4-20; Vol 2A §3.3 CLI Table 3-7; Vol 2B §4.3 STI Table 4-22).
+// Optimization row: direct flag singletons.
+#[inline(always)]
+fn direct_flag_singleton(ir: &IrBlock) -> bool {
+    let ops = if shared_walk(ir) {
+        &ir.ops[..ir.ops.len() - 1]
+    } else {
+        &ir.ops
+    };
+    ops.last().is_some_and(|op| {
+        matches!(
+            op,
+            IrOp::SetIf { .. } | IrOp::Legacy(L::Flags { size: 2 | 4, .. })
+        )
+    }) && ir.icount == 1
+        && ir.legacy_context.is_some_and(|c| {
+            c.segment_class == crate::SegmentClass::Direct
+                && c.regime == crate::MachineRegime::Real
+                && c.generation == crate::CpuGeneration::I386
+        })
+        && lowered_instruction(match ops.first() {
+            Some(IrOp::InsnStart { .. }) => &ops[1..],
+            _ => ops,
+        })
 }
 
 /// Whether a Direct block takes the Shared walk: its lift ends it in the

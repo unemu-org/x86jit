@@ -364,7 +364,12 @@ fn pair(seed: u64, class: u8, mode: Subject, calls: &[Call], drop: u32, chains: 
                     format!("{:?}", c.device_request()),
                 )
             };
-            assert_eq!(inputs(x), inputs(y), "{}: cpu {j} inputs", at());
+            assert_eq!(
+                inputs(x),
+                inputs(y),
+                "{}: cpu {j} inputs; result={ar:?}",
+                at()
+            );
         }
         assert_eq!(digest(&a.vm), digest(&b.vm), "{}: RAM and tables", at());
         assert_eq!(da.log, db.log, "{}: devices and positions", at());
@@ -549,6 +554,19 @@ fn campaign(class: u8) {
 #[test]
 fn real_and_big_real() {
     campaign(0);
+}
+
+#[test]
+fn direct_flag_splits_preserve_walk_and_sti_fault_state() {
+    for seed in [879, 974, 1330, 1391] {
+        for mode in [
+            Subject::Mode(MachineJitMode::Forced),
+            Subject::Mode(MachineJitMode::Delayed(2)),
+            Subject::Background,
+        ] {
+            pair(seed, 0, mode, &script(seed), 0, true);
+        }
+    }
 }
 #[test]
 fn protected_and_segmented() {

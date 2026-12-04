@@ -176,6 +176,8 @@ impl Translator<'_, '_> {
         let machine = self.machine.as_ref().unwrap();
         let lowered = if machine.direct {
             abi::lowered_direct_instruction(&body[..end], machine.shared)
+                || machine.single
+                    && abi::lowered_instruction(&body[..end - usize::from(machine.shared)])
         } else if machine.checked {
             abi::lowered_checked_instruction(&body[..end], machine.v86)
                 || machine.v86 && machine.single && abi::lowered_instruction(&body[..end])
@@ -1373,7 +1375,9 @@ impl Translator<'_, '_> {
                     x86jit_core::AccessKind::Read
                 },
             )
-        } else if self.machine.as_ref().unwrap().v86 {
+        } else if self.machine.as_ref().unwrap().v86 || self.machine.as_ref().unwrap().direct {
+            // SDM Vol 3B §23.1.1: real-mode SS supplies the paragraph base
+            // and the whole operand must fit within FFFFh, as in V86.
             self.machine_v86_address(x86jit_core::legacy::SegmentId::Ss, sp, size)
         } else {
             self.machine_stack_check(sp, size);

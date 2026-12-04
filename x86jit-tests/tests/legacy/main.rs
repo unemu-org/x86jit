@@ -116,4 +116,5 @@ mod machine_chain_irq;
 
 mod machine_random;
 
+mod machine_direct_flags;
 mod machine_flag_singletons;

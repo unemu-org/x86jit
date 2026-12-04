@@ -2856,6 +2856,7 @@ fn resolve_direct_uncached<const CAPTURE: bool>(
             let mut count = 0;
             let mut end = cpu.rip;
             let mut special = None;
+            let mut flag_shared = None;
             let mut strings = Vec::new();
             let mut scratch = Vec::new();
             while decoder.can_decode() {
@@ -2894,6 +2895,35 @@ fn resolve_direct_uncached<const CAPTURE: bool>(
                     .then_some(&insn),
                     std::mem::take(&mut scratch),
                 );
+                // Decision-39: compiled flag completion reports a boundary
+                // for this instruction alone; preserve interpreter-only shapes.
+                if compiled::capture_context(vm.machine_compile_requested, context)
+                    && matches!(
+                        insn.mnemonic(),
+                        iced_x86::Mnemonic::Pushf
+                            | iced_x86::Mnemonic::Pushfd
+                            | iced_x86::Mnemonic::Popf
+                            | iced_x86::Mnemonic::Popfd
+                            | iced_x86::Mnemonic::Cli
+                            | iced_x86::Mnemonic::Sti
+                    )
+                {
+                    // A shorter prefix must keep its original walk: removing
+                    // an opaque flag op must not select the Shared walk.
+                    let shared = !ir.ops.iter().any(|op| {
+                        matches!(op, IrOp::Legacy(op) if crate::lift::legacy::shared_helper(op))
+                    });
+                    flag_shared = Some(shared);
+                    special = reference.ok().map(|mut instruction| {
+                        if shared {
+                            instruction
+                                .ops
+                                .push(IrOp::Legacy(crate::legacy::LegacyOp::SharedWalk));
+                        }
+                        instruction
+                    });
+                    break;
+                }
                 let allowed = !insn.is_invalid()
                     && shared_instruction(&insn)
                     && reference.as_ref().is_ok_and(|r| {
@@ -2985,9 +3015,11 @@ fn resolve_direct_uncached<const CAPTURE: bool>(
                 }
                 // Opaque instructions retain the instruction helper walk's fault
                 // evidence and context handoff until the walks are unified.
-                if !ir.ops.iter().any(|op| {
-                    matches!(op,
+                if flag_shared.unwrap_or_else(|| {
+                    !ir.ops.iter().any(|op| {
+                        matches!(op,
                     IrOp::Legacy(op) if crate::lift::legacy::shared_helper(op))
+                    })
                 }) {
                     ir.ops
                         .push(IrOp::Legacy(crate::legacy::LegacyOp::SharedWalk));
@@ -5861,6 +5893,7 @@ impl Vcpu {
                         self.record_unit(direct20, &ir, &progress);
                     }
                 }
+                let failed_sti = progress.sti_shadow;
                 let outcome = progress.into_outcome();
                 if !outcome.as_ref().is_ok_and(|outcome| {
                     !outcome.context_changed && !outcome.translations_invalidated
@@ -6003,6 +6036,15 @@ impl Vcpu {
                         }
                     }
                     Err(exit) => {
+                        // A Direct flag singleton can arm STI before the Shared
+                        // walk fails. Preserve that walk's reported STI state.
+                        if KIND == MACHINE_DISPATCH
+                            && matches!(walk, BlockWalk::Shared)
+                            && context.segment_class == crate::SegmentClass::Direct
+                            && context.generation == CpuGeneration::I386
+                        {
+                            self.sti_shadow = failed_sti;
+                        }
                         // An architectural fault abandons this attempt before it is
                         // returned to the embedder; only resumable transfers keep IR.
                         self.cpu.finish_mmio_retry(Some(&exit));

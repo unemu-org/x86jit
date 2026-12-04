@@ -69,8 +69,88 @@ them. A cell nobody has established says `UNKNOWN`.
 | direct images | `x86jit-core/src/vm/legacy/compiled.rs` `direct_images` | none; lookup still requires a current registered proof | a requested Direct memo's image past a flush of its shared proof | `begin_run` and `clear_direct_images` (vm/legacy/compiled.rs:1524, :1335) | until the next run or reset | none | absent | UNKNOWN | not converted | UNKNOWN |
 | shared translation cache | `x86jit-core/src/cache.rs` `TranslationCache` | Source, Lifetime | real-mode and twenty-bit blocks and compiled units shared by every vCPU | `invalidate_overlapping` drops the units a write overlaps | UNKNOWN | none | kept: the shared translation cache | `x86jit-core/src/cache/tests.rs::a_write_with_no_victims_leaves_the_epoch_alone` | not converted | UNKNOWN |
 | bulk port strings | `x86jit-core/src/vm/device.rs` `StringSite` | none; a chunk ends before any page that is not plain RAM (code-tagged, watched, MMIO, ROM, unmapped, not translated by the TLB) and checks its far element's segment limit, so no element of it can fault | one handler call and one dispatcher turn per chunk of a REP INS or OUTS instead of per element (decision-36) | no entries: a site is read once, by the access that serves its element (`Run::access`) | one chunk: at most one page, a 4 KiB stack buffer | `reference_on` | off: bulk port strings | `x86jit-tests/tests/legacy/machine_bulk_strings.rs::chunks_end_before_memory_that_is_not_plain_ram` | not converted | UNKNOWN; a 512-byte sector of REP INSW: 256 handler calls -> 1 or 2 (`a_sector_costs_one_or_two_calls_instead_of_256`), host time not measured |
-
 | segmented flag singletons | `x86jit-core/src/interp/legacy/machine_jit.rs` `segmented_flag_singleton` | none; stateless admission, existing unit Source and Lifetime proofs remain required | compiled Segmented PUSHF/POPF/CLI/STI singletons | no state | no state | `MachineJitMode` | absent | `x86jit-tests/tests/legacy/machine_flag_singletons.rs::segmented_flag_matrix` | not converted | flags -53.6 to -63.6%; worst cell +0.471% release / +0.461% perf; both profiles pass |
+| direct flag singletons | `x86jit-core/src/interp/legacy/machine_jit.rs` `direct_flag_singleton` | none; stateless admission, existing unit Source and Lifetime proofs remain required | compiled Direct real-mode PUSHF/POPF/CLI/STI singletons | no state | no state | `MachineJitMode` | absent | `x86jit-tests/tests/legacy/machine_direct_flags.rs::direct_flag_matrix` | not converted | flags -22.74% release / -22.47% perf; all 231 cells within +0.5% in perf (worst +0.427%); release layout drift up to +9.439%; details below |
+
+## Direct flag singletons (xj-to9.132, landing B)
+
+[Decision-39](../decisions/decision-39%20-%20Direct%20compiled%20flag%20singletons.md)
+is proposed, pending the maintainer's acceptance. B adds 81 product lines
+(additions plus removals), one mechanism and no new cache, state or clock.
+Compilation requests in an admitted context isolate PUSHF/POPF (16 or 32
+bits), CLI and STI in the Direct resolver. The lowering reuses the existing
+flag-image, flag-load, whole-operand paragraph-stack gate and boundary result.
+Direct means canonical real mode on the 386/486. Big real and V86 are Checked;
+Flat32 and protected Segmented keep their existing admission. The existing
+masked-bus refusal for A20 off with a selector above F000h is retained.
+Split prefixes keep their original interpreter walk, including its SMC behavior.
+A Shared walk that fails after an STI singleton reports its existing STI state
+back to the dispatcher. SS-load completion (C) and compilation under STI/SS
+holds (D) remain deferred.
+
+`machine_direct_flags` compares the subject with the reference interpreter
+at every call: both models and operand sizes, all IOPL values, IF and VIF/VIP
+images, nonzero SS, upper ESP preservation, stack-limit faults and A20 on/off
+(including operands crossing the A20 boundary). IRQ, NMI and TF are injected
+at successive boundaries. By-value witnesses pin real-mode flag images and
+IOPL-independent IF/IOPL loads. Forced, delayed and background witnesses
+require seven of eight loop instructions to retire compiled without helper
+defers; the NOP under STI's hold remains interpreted. A separate witness
+requires the compiled STI's held INC to be charged to the dispatcher shadow
+refusal and IRQ readiness to resume afterwards. The permanent
+`machine_random::direct_flag_splits_preserve_walk_and_sti_fault_state` witness
+replays seeds 879, 974, 1330 and 1391 in forced, delayed and background modes;
+these pin self-modifying strings and a failed transfer under an STI hold.
+
+Only `aarch64.txt` was regenerated with `X86JIT_BLESS_DIGEST=1`. Changes:
+
+- `random/c0/s3/03@400c`: the CLI unit now ends before PUSHF.
+- `random/c0/s3/04@400d`: newly compiled PUSHF16.
+- `random/c0/s3/09@401b`: newly compiled POPFD.
+
+The old c0/s3 ordinals 4–7 become 5–8, and old ordinal 8 becomes 10;
+these units retain their hashes. Every other unit is identical. Total:
+300 -> 302 units. `x86_64.txt` is unchanged and awaits the supervisor's CI refresh.
+
+Performance against `d1f572bd`, Rust 1.98.1, ARM64 macOS, ASLR off,
+default QoS: 144 standard loop cells, eight store-probe cells and the same
+79 supported Machine cells as A. Each side uses three interleaved processes;
+Machine processes use three rounds of 500,000 iterations. The standard
+campaign expands workloads with two instruction-count modes to seven
+processes per side. No final Machine cell needed that extension.
+
+Real-mode flag host instructions per step:
+
+- release: 729.600 -> 563.711 (-22.737%); worst of all 231 cells +9.439%.
+- perf: 697.642 -> 540.890 (-22.469%); worst of all 231 cells +0.427%.
+
+Every cell satisfies the required +0.5% limit in at least one profile;
+all 231 satisfy it in **perf**. The standard campaign reports **DRIFT**,
+because 80 standard cells exceed +0.5% in release alone. The largest release
+increase is call-ret on machine-i8086. This is recorded rather than waived:
+the one-codegen-unit profile meets the requested gate. The final per-cell
+medians, process samples, mode flags and conservative gate deltas are in
+[the CSV](../../bench/history/xj-to9.132-B.csv).
+
+The first split changed an opaque prefix into a Shared walk, changing SMC
+behavior in seeds 879 and 1391. Preserving the original walk fixes both.
+Seeds 974 and 1330 exposed the dispatcher's stale STI state after a failed
+Shared transfer; the existing walk's reported STI state now reaches the
+failure branch. Gating that propagation to the Machine dispatcher and
+keeping it in the failure branch avoids successful-turn checks. These are
+part of the singleton boundary mechanism, with no additional runtime state.
+
+Validation: formatting and all-target/all-feature clippy with warnings denied
+pass. Both full legacy profiles pass 2,014 tests (six ignored); the core
+library passes 740 (three ignored); all 178 script tests pass. Release seeds
+0–1999 pass in each random Machine class without exclusions. The Direct
+class was rerun after fixing the four failing seeds; protected and V86
+classes retain their existing paths. The permanent four-seed regression
+passes in debug and release. One new regression and nine existing witnesses
+exceeded three seconds in loaded debug runs and were added to the slow list,
+regenerated with `scripts/test-tiers.py sync`. The native ARM64 digest matches
+its 302-unit expectation. The standalone core linker witness passes with the
+working compiler wrapper first on PATH; Nix evaluation was sandbox-blocked.
 
 ## Segmented flag singletons (xj-to9.132, landing A)
 

@@ -184,12 +184,14 @@ random/c0/s2/11@4035 Direct/Real/I386/o16a16s16/cpl0/nopg db2284640fc504b6
 random/c0/s3/00@4000 Direct/Real/I386/o16a16s16/cpl0/nopg 74635d01b8657b3d
 random/c0/s3/01@4005 Direct/Real/I386/o16a16s16/cpl0/nopg 920c43734c302df9
 random/c0/s3/02@4008 Direct/Real/I386/o16a16s16/cpl0/nopg 37486b433e9449a8
-random/c0/s3/03@400c Direct/Real/I386/o16a16s16/cpl0/nopg bf60fa8889fb6a67
-random/c0/s3/04@400b Direct/Real/I386/o16a16s16/cpl0/nopg 01e025e1a683a8bd
-random/c0/s3/05@a8d2 Direct/Real/I386/o16a16s16/cpl0/nopg 0ab6dc35e1b4df62
-random/c0/s3/06@a906 Direct/Real/I386/o16a16s16/cpl0/nopg cf39846664ce76d7
-random/c0/s3/07@400f Direct/Real/I386/o16a16s16/cpl0/nopg 5e1ae2021e55ac94
-random/c0/s3/08@401d Direct/Real/I386/o16a16s16/cpl0/nopg 16f9f2c1054cda13
+random/c0/s3/03@400c Direct/Real/I386/o16a16s16/cpl0/nopg ef968e180bf8ded9
+random/c0/s3/04@400d Direct/Real/I386/o16a16s16/cpl0/nopg d82ec800900894c2
+random/c0/s3/05@400b Direct/Real/I386/o16a16s16/cpl0/nopg 01e025e1a683a8bd
+random/c0/s3/06@a8d2 Direct/Real/I386/o16a16s16/cpl0/nopg 0ab6dc35e1b4df62
+random/c0/s3/07@a906 Direct/Real/I386/o16a16s16/cpl0/nopg cf39846664ce76d7
+random/c0/s3/08@400f Direct/Real/I386/o16a16s16/cpl0/nopg 5e1ae2021e55ac94
+random/c0/s3/09@401b Direct/Real/I386/o16a16s16/cpl0/nopg 0cf4abb56e05eb7d
+random/c0/s3/10@401d Direct/Real/I386/o16a16s16/cpl0/nopg 16f9f2c1054cda13
 random/c0/s5/00@4ff8 Checked/Real/I386/o16a16s16/cpl0/nopg e783fdf8eb3d6bf4
 random/c0/s5/01@4ffb Checked/Real/I386/o16a16s16/cpl0/nopg 67ed98227766272e
 random/c0/s5/02@4ffd Checked/Real/I386/o16a16s16/cpl0/nopg ea6ca6bb28fdc1c2
@@ -301,4 +303,4 @@ random/c2/s5/05@4024 Flat32/Protected/I386/o32a32s32/cpl3/pg a8520d4cd235f4a8
 random/c2/s5/06@402b Flat32/Protected/I386/o32a32s32/cpl3/pg fea8ec227de22da2
 random/c2/s5/07@4032 Flat32/Protected/I386/o32a32s32/cpl3/pg c02d801b9618979e
 random/c2/s5/08@4039 Flat32/Protected/I386/o32a32s32/cpl3/pg 14804a4e89335474
-total 300 9b2d9626178f9a17
+total 302 f6c4a9f972b5d4ae

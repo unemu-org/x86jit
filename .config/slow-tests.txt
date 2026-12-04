@@ -138,6 +138,8 @@ x86jit-tests::legacy legacy_smc_positions::stores_into_every_position_of_a_block
 x86jit-tests::legacy legacy_seg32::budgets_fault_ordinals_and_segment_loads_match_checked
 x86jit-tests::legacy legacy_seg16::budgets_fault_ordinals_and_segment_loads_match_checked
 x86jit-core vm::legacy::tests::context_churn_bounds_retained_contexts_and_their_blocks
+x86jit-tests::legacy machine_far_pairs::callee_default_size_and_page_crossing
+x86jit-tests::legacy machine_flag_elision::device_and_segment_exits_observe_omitted_flags
 x86jit-tests::legacy machine_j1_lockstep::compiled_machine_blocks_equal_the_interpreter_at_every_call_386
 x86jit-tests::legacy machine_j1_lockstep::compiled_machine_blocks_equal_the_interpreter_at_every_call_486
 x86jit-core vm::device::tests::in_pass_census_equals_exit_and_stage_two
@@ -147,16 +149,22 @@ x86jit-tests::legacy machine_j1_lockstep::every_lowered_family_runs_compiled
 x86jit-tests::legacy machine_inline_tier::inline_tier_up_equals_the_interpreter
 x86jit-tests::legacy legacy_relift_diag::an_opcode_store_and_the_proof_bound_are_named
 x86jit-tests::threads bg_tier::shutdown_wait_idle_race_finishes_compiler_destruction
+x86jit-tests::legacy machine_j2_devices::paged_device_accesses_equal_the_interpreter
 x86jit-tests::legacy machine_j2b_chains::chained_blocks_equal_the_interpreter_at_every_call
 x86jit-tests::legacy machine_j2b_chains::vcpus_on_threads_share_slots_while_their_code_is_rewritten
 x86jit-tests::legacy legacy_string16::memory_strings_through_device_regions
 x86jit-tests::legacy legacy_string16::port_strings
 x86jit-tests::legacy legacy_string16::memory_strings_segmented_paged
 x86jit-tests::legacy legacy_string16::memory_strings_checked_paged
+x86jit-tests::legacy machine_j34_paged::chains_run_under_the_delivery_log
 x86jit-tests::legacy machine_j34_paged::paged_and_cpl3_programs_equal_the_interpreter_386
 x86jit-tests::legacy machine_j34_paged::paged_and_cpl3_programs_equal_the_interpreter_486
 x86jit-tests::legacy machine_j34_paged::every_lowered_family_runs_compiled_paged_at_cpl3
 x86jit-tests::legacy machine_j34_paged::paged_background_tier_up_equals_the_interpreter
+x86jit-tests::legacy machine_j5_segmented::leave_entry_matches_the_interpreter_at_every_budget
+x86jit-tests::legacy machine_j5b_loads::a_chained_block_defers_after_a_compiled_segment_load
+x86jit-tests::legacy machine_j5c_v86::paragraph_load_forms_chain_with_live_operands_and_monitor_edits
+x86jit-tests::legacy machine_j5c_v86::self_alias_device_and_second_vcpu_smc_keep_device_positions
 x86jit-tests::legacy machine_real_mode::compiled_real_mode_blocks_equal_the_interpreter_at_every_call_386
 x86jit-tests::legacy machine_real_mode::compiled_real_mode_blocks_equal_the_interpreter_at_every_call_486
 x86jit-tests::legacy machine_real_mode::real_mode_loader_rewrite_expires_in_lockstep
@@ -182,6 +190,7 @@ x86jit-tests::legacy machine_determinism::an_operating_system_with_the_delivery_
 x86jit-tests::legacy machine_determinism::routine_shapes_equal_the_interpreter
 x86jit-tests::legacy machine_determinism::routine_shapes_with_devices_equal_the_interpreter
 x86jit-tests::legacy machine_system_ops::port_and_flag_instructions_equal_the_interpreter
+x86jit-tests::legacy machine_rep_strings::a_chained_comparison_fault_on_a_second_vcpu_restores_the_original_flags
 x86jit-tests::legacy machine_rep_strings::strings_equal_the_interpreter_at_every_call
 x86jit-tests::legacy machine_rep_strings::a_string_that_writes_code_ends_at_that_element
 x86jit-tests::legacy machine_rep_strings::a_short_string_stops_at_every_element_boundary
@@ -280,6 +289,7 @@ x86jit-tests::legacy machine_j5c_v86::paragraph_load_boundaries_observe_irq_nmi_
 x86jit-tests::legacy legacy_paged_insns::metadata_matches_scans_at_every_budget
 x86jit-tests::legacy machine_far_pairs::far_pairs_match_at_every_budget
 x86jit-tests::legacy machine_far_pairs::stack_descriptor_and_page_refusals_preserve_fault_order
+x86jit-tests::legacy machine_random::direct_flag_splits_preserve_walk_and_sti_fault_state
 x86jit-tests::legacy machine_random::paged_and_v86
 x86jit-tests::legacy machine_random::real_and_big_real
 
