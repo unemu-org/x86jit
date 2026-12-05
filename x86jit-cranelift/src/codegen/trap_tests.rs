@@ -839,7 +839,7 @@ fn guest_trap_sites_reject_unknown_machine_codes() {
         }));
         assert_eq!(
             refusal.expect("unknown trap codes must not panic"),
-            Err(crate::CompileError::BackendError)
+            Err(crate::CompileError::UnknownTrap(flags.trap_code().unwrap()))
         );
     }
 }
@@ -853,7 +853,9 @@ fn guest_trap_sites_reject_unknown_preparation_codes_without_panicking() {
     );
     assert_eq!(
         crate::prepare_guest_traps(&mut ctx.func, &[HIGH_BASE]),
-        Err(crate::CompileError::BackendError)
+        Err(crate::CompileError::UnknownTrap(
+            ir::TrapCode::user(250).unwrap()
+        ))
     );
 }
 

@@ -100,6 +100,7 @@ enum CompileError {
     SharedAddressSpaceChild,
     Unavailable,
     BackendError,
+    UnknownTrap(ir::TrapCode),
     /// A caught panic: the payload does not say whether the unit caused it.
     Panicked,
 }
@@ -111,9 +112,27 @@ impl CompileError {
             Self::SharedAddressSpaceChild => x86jit_core::CompileFailureReason::OtherBackendError,
             Self::Unavailable => x86jit_core::CompileFailureReason::CodeSpace,
             Self::BackendError => x86jit_core::CompileFailureReason::OtherBackendError,
+            Self::UnknownTrap(_) => x86jit_core::CompileFailureReason::OtherBackendError,
             Self::Panicked => x86jit_core::CompileFailureReason::Unclassified,
         }
     }
+}
+
+// §8.2, §17.8: a lowering defect refuses only this unit, never code storage.
+fn diagnose_unknown_trap(error: CompileError, func: &ir::Function, guest_rip: u64) -> CompileError {
+    if let CompileError::UnknownTrap(code) = error {
+        let message = format!(
+            "x86jit: unknown Cranelift trap {code:?} at guest RIP {guest_rip:#x}; \
+             refusing compiled unit; lowering:\n{}",
+            func.display()
+        );
+        if cfg!(debug_assertions) {
+            panic!("{message}");
+        }
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "{message}");
+    }
+    error
 }
 
 fn check_compile_allowed() -> Result<(), CompileError> {
@@ -148,7 +167,7 @@ fn prepare_guest_traps(
                 continue;
             };
             let Some((access, width)) = codegen::guest_trap_access(code) else {
-                return Err(CompileError::BackendError);
+                return Err(CompileError::UnknownTrap(code));
             };
             let source = func.srcloc(inst);
             let guest_rip = *guest_rips
@@ -198,7 +217,7 @@ fn collect_guest_traps(
     for trap in code.buffer.traps() {
         let index = trap.code.as_raw().get() as usize - 1;
         if metadata.get(index).is_none() {
-            return Err(CompileError::BackendError);
+            return Err(CompileError::UnknownTrap(trap.code));
         }
     }
     let mut sites = Vec::new();
@@ -5261,7 +5280,8 @@ impl Shared {
         if mxcsr_mode != 0 {
             codegen::preserve_float_environment(&mut ctx.func);
         }
-        let trap_metadata = prepare_guest_traps(&mut ctx.func, &guest_rips)?;
+        let trap_metadata = prepare_guest_traps(&mut ctx.func, &guest_rips)
+            .map_err(|error| diagnose_unknown_trap(error, &ctx.func, guest_rip))?;
         if let (Some(observer), Some(mut known)) = (digest, known) {
             known.function(0, x86jit_core::jit_abi::fp::set_control as *const u8 as u64);
             known.function(
@@ -5319,6 +5339,32 @@ impl Shared {
             mxcsr_mode: _,
         } = generated;
         let ctx = &*spent.insert(ctx);
+        let cc = ctx.compiled_code().expect("compiled code present");
+        let trap_sites = collect_guest_traps(cc, &trap_metadata).map_err(|error| {
+            let rip = cc
+                .buffer
+                .traps()
+                .iter()
+                .find(|trap| matches!(error, CompileError::UnknownTrap(code) if code == trap.code))
+                .and_then(|trap| {
+                    cc.buffer
+                        .get_srclocs_sorted()
+                        .iter()
+                        .find(|source| source.start <= trap.offset && trap.offset < source.end)
+                })
+                .filter(|source| !source.loc.is_default())
+                .and_then(|source| guest_rips.get(source.loc.bits() as usize))
+                .copied()
+                .unwrap_or(guest_rip);
+            diagnose_unknown_trap(error, &ctx.func, rip)
+        });
+        let trap_sites = match trap_sites {
+            Ok(sites) => sites,
+            Err(CompileError::Unavailable) => {
+                return self.exhaust_code_space().ok_or(CompileError::Unavailable)
+            }
+            Err(error) => return Err(error),
+        };
         let id = match jit.reusable_functions.pop() {
             Some(id) => id,
             None => jit
@@ -5334,7 +5380,6 @@ impl Shared {
             }))
             .ok_or(CompileError::Unavailable)?;
         }
-        let cc = ctx.compiled_code().expect("compiled code present");
         // What `Module::define_function` does after compiling, for code
         // compiled before the definition.
         let relocs: Vec<ModuleReloc> = cc
@@ -5352,27 +5397,14 @@ impl Shared {
         .ok_or(CompileError::Unavailable)?;
         assert!(jit.pending_slots.insert(id, slots).is_none());
         jit.allocations.define(cc.code_info().total_size as usize);
+        #[cfg(test)]
+        if self.fail_compile_stage.load(Ordering::Relaxed) == 4 {
+            return self.exhaust_code_space().ok_or(CompileError::Unavailable);
+        }
+
         // The code size + sorted `(host_off, rip_index)` srcloc table, to register
         // in the process-global `CodeMap` once the host entry address is known.
         let (code_len, srcloc_table, trap_sites, recipe) = {
-            let trap_sites = collect_guest_traps(cc, &trap_metadata);
-            #[cfg(test)]
-            let trap_sites = if self.fail_compile_stage.load(Ordering::Relaxed) == 4 {
-                let mut sites = Vec::<GuestTrapSite>::new();
-                sites
-                    .try_reserve_exact(usize::MAX)
-                    .map(|()| sites)
-                    .map_err(|_| CompileError::Unavailable)
-            } else {
-                trap_sites
-            };
-            let trap_sites = match trap_sites {
-                Ok(sites) => sites,
-                Err(CompileError::Unavailable) => {
-                    return self.exhaust_code_space().ok_or(CompileError::Unavailable)
-                }
-                Err(error) => return Err(error),
-            };
             let table: Vec<(u32, u32)> = cc
                 .buffer
                 .get_srclocs_sorted()

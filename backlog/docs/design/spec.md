@@ -2266,6 +2266,14 @@ panic-containment contract as the compiled-code observer. Canceled fetch permits
 are not compile errors. Background backend panics retain the panic-hook diagnostic
 and become `OtherBackendError` completions so the worker can continue.
 
+An unclassified Cranelift trap is a lowering defect, never code-space exhaustion.
+Debug builds panic with the trap code, guest RIP and lowered CLIF. Release builds
+print the same diagnostic to stderr and refuse the unit with `OtherBackendError`
+through the compile-failure observer and typed materialization result. The
+`Backend` path retains the interpreted block; deterministic-failure suppression
+applies as below. Trap validation precedes executable-code definition/publication,
+and the backend remains available to compile other units.
+
 `MemoryStats.cache.tier_bg_rejected_compile_failed` is split into
 `tier_bg_failed_descriptor_limit`, `tier_bg_failed_code_space` (including allocation
 and compile-budget failures), and `tier_bg_failed_other_backend` (including backends

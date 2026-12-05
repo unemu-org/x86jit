@@ -369,7 +369,7 @@ pub fn translate_block(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn translate_block_for_target(
+pub(super) fn translate_block_for_target(
     builder: &mut FunctionBuilder,
     ir: &IrBlock,
     offsets: &CpuOffsets,

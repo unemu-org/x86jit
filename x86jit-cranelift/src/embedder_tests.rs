@@ -1,10 +1,17 @@
 use super::*;
+#[path = "../tests/support/instruction_forms.rs"]
+mod instruction_forms;
 use cranelift::codegen::isa;
 use x86jit_core::lift::{lift_block, lift_region, CpuMode, FetchAddr};
 use x86jit_core::{Memory, MemoryModel, Prot, RegionKind};
 
 fn target(name: &str) -> cranelift::codegen::isa::OwnedTargetIsa {
+    target_with_opt(name, OptLevel::None)
+}
+
+fn target_with_opt(name: &str, opt: OptLevel) -> cranelift::codegen::isa::OwnedTargetIsa {
     let mut flags = settings::builder();
+    flags.set("opt_level", opt.flag()).unwrap();
     flags.set("use_colocated_libcalls", "false").unwrap();
     flags.set("is_pic", "false").unwrap();
     flags.set("preserve_frame_pointers", "true").unwrap();
@@ -22,6 +29,319 @@ fn memory(bytes: &[u8]) -> Memory {
     mem.map(0, 0x4000, Prot::RWX, RegionKind::Ram).unwrap();
     mem.write_bytes(0x1000, bytes).unwrap();
     mem
+}
+
+#[test]
+fn unknown_trap_diagnoses_lowering_without_exhausting_code_space() {
+    let backend = JitBackend::new();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        backend
+            .shared
+            .compile_with(CompiledCodeKind::Block, 0x1234, 0, |builder, _, _| {
+                let entry = builder.create_block();
+                builder.switch_to_block(entry);
+                builder.append_block_params_for_function_params(entry);
+                builder.set_srcloc(ir::SourceLoc::new(0));
+                builder.ins().trap(ir::TrapCode::INTEGER_DIVISION_BY_ZERO);
+                builder.seal_all_blocks();
+                Box::new([0x1234])
+            })
+    }));
+    if cfg!(debug_assertions) {
+        let payload = result
+            .err()
+            .expect("debug builds must diagnose the lowering defect");
+        let message = payload.downcast_ref::<String>().unwrap();
+        assert!(
+            message.contains("INTEGER_DIVISION_BY_ZERO") || message.contains("int_divz"),
+            "{message}"
+        );
+        assert!(message.contains("guest RIP 0x1234"), "{message}");
+        assert!(
+            message.contains("lowering:") && message.contains("trap"),
+            "{message}"
+        );
+    } else {
+        let error = result
+            .unwrap()
+            .err()
+            .expect("release builds must refuse the unit");
+        assert_eq!(
+            error,
+            CompileError::UnknownTrap(ir::TrapCode::INTEGER_DIVISION_BY_ZERO)
+        );
+        assert_eq!(
+            error.reason(),
+            x86jit_core::CompileFailureReason::OtherBackendError
+        );
+    }
+    assert!(!backend.code_space_exhausted());
+    let block = lift_block(
+        &memory(&[0x90, 0xf4]),
+        FetchAddr::flat(0x1000),
+        CpuMode::Long64,
+    )
+    .unwrap();
+    assert!(matches!(
+        backend.materialize(&block, MemConsistency::Fast, None, 0),
+        CachedBlock::Compiled { .. }
+    ));
+}
+
+#[test]
+fn every_lowering_has_classified_traps_on_both_isas() {
+    audit_lowering_traps(OptLevel::None);
+}
+
+#[test]
+fn every_optimized_lowering_has_classified_traps_on_both_isas() {
+    audit_lowering_traps(OptLevel::Speed);
+}
+
+fn audit_lowering_traps(opt: OptLevel) {
+    let backend = JitBackend::new();
+    for host in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let isa = target_with_opt(host, opt);
+        let mut fbctx = FunctionBuilderContext::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut compile = |name: &str, block: &IrBlock| {
+            for op in &block.ops {
+                seen.insert(
+                    format!("{op:?}")
+                        .split([' ', '{', '('])
+                        .next()
+                        .unwrap()
+                        .to_owned(),
+                );
+            }
+            let mut source = backend
+                .shared
+                .block_source(
+                    block,
+                    GuestUnit::block(block),
+                    MemConsistency::Fast,
+                    None,
+                    0,
+                    0,
+                    true,
+                )
+                .unwrap();
+            source.translate = Box::new(|builder, mut helpers, slots| {
+                helpers.precise_split_stores = true;
+                codegen::translate_block_for_target(
+                    builder,
+                    block,
+                    &backend.shared.offsets,
+                    slots,
+                    helpers,
+                    MemConsistency::Fast,
+                    None,
+                    0,
+                    false,
+                    host.starts_with("aarch64"),
+                    None,
+                )
+            });
+            let generated = backend
+                .shared
+                .generate(&*isa, source, &mut fbctx)
+                .unwrap_or_else(|error| panic!("{host}/{name}: {error:?}"));
+            collect_guest_traps(
+                generated.ctx.compiled_code().unwrap(),
+                &generated.trap_metadata,
+            )
+            .unwrap_or_else(|error| panic!("{host}/{name}: {error:?}"));
+        };
+        visit_lowering_probes(&mut compile);
+        for bytes in supplemental_lowering_forms() {
+            let block =
+                lift_block(&memory(&bytes), FetchAddr::flat(0x1000), CpuMode::Long64).unwrap();
+            compile("supplemental instruction forms", &block);
+        }
+        // IR witnesses for forms absent from the instruction probes.
+        use x86jit_core::ir::{IrOp, VLogicOp};
+        for op in [
+            IrOp::VMov256 { dst: 0, src: 1 },
+            IrOp::VBlendD {
+                dst: 0,
+                a: 1,
+                b: 2,
+                imm: 1,
+                bytes: 32,
+            },
+            IrOp::VMaskedLogic {
+                dst: 0,
+                a: 1,
+                b: 2,
+                op: VLogicOp::Xor,
+                k: 1,
+                elem: 4,
+                zeroing: true,
+                bytes: 64,
+            },
+        ] {
+            let mut block =
+                lift_block(&memory(&[0xf4]), FetchAddr::flat(0x1000), CpuMode::Long64).unwrap();
+            block.ops.insert(1, op);
+            compile("synthetic IR", &block);
+        }
+        assert_lowering_coverage(&seen);
+    }
+}
+
+fn visit_lowering_probes(mut observe: impl FnMut(&str, &IrBlock)) {
+    use iced_x86::{Code, Encoder, FlowControl, Instruction};
+    let mut visit = |name: String, code: Code, mut bytes: Vec<u8>, mode| {
+        let len = bytes.len() as u32;
+        bytes.push(0xc3);
+        let Ok(block) = lift_block(&memory(&bytes), FetchAddr::flat(0x1000), mode) else {
+            return false;
+        };
+        observe(&name, &block);
+        let intentional_exception = matches!(
+            code.flow_control(),
+            FlowControl::Exception | FlowControl::Interrupt
+        );
+        block.guest_len >= len
+            && !block.ops.iter().any(|op| {
+                matches!(op, x86jit_core::IrOp::Unsupported { .. })
+                    || (!intentional_exception
+                        && matches!(op, x86jit_core::IrOp::Trap { vector: 6 | 13, .. }))
+            })
+    };
+    for mode in [CpuMode::Long64, CpuMode::Compat32] {
+        for code in Code::values() {
+            let info = code.op_code();
+            if !(if mode == CpuMode::Long64 {
+                info.mode64()
+            } else {
+                info.mode32()
+            }) {
+                continue;
+            }
+            let mem_at = (0..info.op_count()).find(|&i| {
+                instruction_forms::template_operand(
+                    &mut Instruction::default(),
+                    i,
+                    info.op_kind(i),
+                    mode,
+                    true,
+                )
+                .is_ok()
+            });
+            let mut reg_lifted = false;
+            for memory in [false, true] {
+                if memory && (!reg_lifted || mem_at.is_none()) {
+                    continue;
+                }
+                let mut instruction = Instruction::default();
+                instruction.set_code(code);
+                if (0..info.op_count()).any(|i| {
+                    instruction_forms::template_operand(
+                        &mut instruction,
+                        i,
+                        info.op_kind(i),
+                        mode,
+                        memory && mem_at == Some(i),
+                    )
+                    .is_err()
+                }) {
+                    continue;
+                }
+                let mut encoder = Encoder::new(mode.bits());
+                if encoder.encode(&instruction, 0x1000).is_ok() {
+                    let lifted = visit(
+                        format!("{mode:?}/{code:?}/memory={memory}"),
+                        code,
+                        encoder.take_buffer(),
+                        mode,
+                    );
+                    if !memory {
+                        reg_lifted = lifted;
+                    }
+                }
+            }
+        }
+    }
+    for instruction in instruction_forms::evex_modifier_forms() {
+        let mut encoder = Encoder::new(64);
+        encoder.encode(&instruction, 0x1000).unwrap();
+        visit(
+            format!("{instruction:?}"),
+            instruction.code(),
+            encoder.take_buffer(),
+            CpuMode::Long64,
+        );
+    }
+}
+
+fn supplemental_lowering_forms() -> Vec<Vec<u8>> {
+    use iced_x86::code_asm::*;
+    let mut asm = CodeAssembler::new(64).unwrap();
+    asm.kmovw(k1, eax).unwrap();
+    asm.kmovw(eax, k1).unwrap();
+    asm.kmovw(k2, k1).unwrap();
+    asm.kandw(k1, k2, k3).unwrap();
+    asm.knotw(k1, k2).unwrap();
+    asm.kortestw(k1, k2).unwrap();
+    asm.kshiftlw(k1, k2, 1).unwrap();
+    asm.kunpckbw(k1, k2, k3).unwrap();
+    asm.vpcmpd(k1, xmm0, xmmword_ptr(rax), 1).unwrap();
+    asm.vptestnmb(k1, xmm0, xmmword_ptr(rax)).unwrap();
+    asm.vpaddq(zmm0, zmm1, zmmword_ptr(rax)).unwrap();
+    asm.hlt().unwrap();
+    vec![
+        asm.assemble(0x1000).unwrap(),
+        vec![0x74, 0, 0xf4],    // conditional branch
+        vec![0xf3, 0xa4, 0xf4], // string helper
+        vec![0x6c, 0xf4],       // port string exit
+    ]
+}
+
+fn assert_lowering_coverage(seen: &std::collections::BTreeSet<String>) {
+    let source = include_str!("../../x86jit-core/src/ir.rs");
+    let variants = source
+        .split_once("pub enum IrOp {")
+        .unwrap()
+        .1
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    // These variants are explicitly unreachable in the application JIT (§17.6).
+    let interpreter_only = [
+        "SetIf",
+        "SetSsShadow",
+        "PushfReal",
+        "PopfReal",
+        "IntGate",
+        "IntoGate",
+        "BoundGate",
+        "SegLimitCheck",
+        "IretReal",
+        "Bcd",
+        "LoopCx",
+        "FarJump",
+        "FarCall",
+        "FarRet",
+        "RepStringReal",
+        "PushaReal",
+        "PopaReal",
+        "EnterReal",
+        "Legacy",
+    ];
+    let missing: Vec<_> = variants
+        .lines()
+        .filter_map(|line| {
+            let line = line.strip_prefix("    ")?;
+            let name = line.split([' ', '{', '(', ',']).next()?;
+            name.chars().next()?.is_ascii_uppercase().then_some(name)
+        })
+        .filter(|name| !interpreter_only.contains(name) && !seen.contains(*name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "lowerings missing cross-ISA trap coverage: {missing:?}"
+    );
 }
 
 #[test]
