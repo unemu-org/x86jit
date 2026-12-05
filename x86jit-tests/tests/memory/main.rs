@@ -30,3 +30,5 @@ mod string_mmio;
 mod trap_fetch;
 mod vector_mmio_resume;
 mod width_checks;
+
+mod simd_faults;

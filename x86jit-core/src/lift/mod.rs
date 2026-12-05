@@ -2769,6 +2769,29 @@ fn lift_insn(
     } else {
         lift_insn_inner(insn, ops, tg, mode, sequence)
     };
+    // SDM Vol 2A §3.3, VADDPD, Description; Vol 2B §4.3, PXOR/VPXOR,
+    // Description: a VEX/EVEX.256 destination clears bits MAXVL-1:256.
+    // Shared lane operations preserve the upper state for legacy SSE. Apply
+    // the encoding's write rule here, after every potentially faulting read.
+    if result.is_ok()
+        && matches!(
+            insn.encoding(),
+            iced_x86::EncodingKind::VEX | iced_x86::EncodingKind::EVEX
+        )
+        && insn.op0_kind() == OpKind::Register
+        && insn.op0_register().is_ymm()
+        && !matches!(
+            insn.mnemonic(),
+            Mnemonic::Vptest | Mnemonic::Vtestps | Mnemonic::Vtestpd
+        )
+    {
+        let dst = insn.op0_register().number() as u8;
+        ops.push(IrOp::VMovWide {
+            dst,
+            src: dst,
+            bytes: 32,
+        });
+    }
     // Exclude our own FWAIT: it checks state without changing it. Every real
     // x87 op (including no-wait controls), FXRSTOR and EMMS ends the sequence.
     sequence.observe(&ops[start..]);

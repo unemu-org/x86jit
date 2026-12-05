@@ -1498,3 +1498,78 @@ fn evex_modifiers_execute_in_a_compiled_region() {
         "regions expected=>0 engine=0; {context}"
     );
 }
+
+// SDM Vol 2C §5.2, VPCMP/VPTEST; Vol 2A §2.8.4, Table 2-51:
+// inactive elements suppress memory faults across all vector/element widths.
+#[test]
+fn masked_evex_compare_test_forms_suppress_inactive_memory() {
+    let mut shapes = std::collections::BTreeSet::new();
+    for i in x86jit_tests::compat::evex_modifier_forms() {
+        if !i.op0_register().is_k()
+            || i.op_kind(2) != iced_x86::OpKind::Memory
+            || i.op_mask() == iced_x86::Register::None
+            || lifted(&i).is_none()
+        {
+            continue;
+        }
+        let mut encoder = iced_x86::Encoder::new(64);
+        encoder.encode(&i, CODE).unwrap();
+        let mut code = encoder.take_buffer();
+        code.push(0xf4);
+        let elem = i.memory_size().element_size();
+        let index = i.op1_register().size() / elem / 2;
+        for active in [0, 1u64 << index] {
+            let base = if active == 0 {
+                END
+            } else if i.is_broadcast() {
+                END - elem as u64
+            } else {
+                END - ((index + 1) * elem) as u64
+            };
+            for trap in [false, true] {
+                for backend in backends() {
+                    let mut vm = Vm::with_backend(
+                        VmConfig::flat(END + if trap { 4096 } else { 0 }),
+                        backend,
+                    );
+                    vm.map(0, END as usize, Prot::RWX, RegionKind::Ram).unwrap();
+                    if trap {
+                        vm.map(END, 4096, Prot::RW, RegionKind::Trap).unwrap();
+                    }
+                    vm.write_bytes(CODE, &code).unwrap();
+                    let mut cpu = vm.new_vcpu();
+                    cpu.set_reg(Reg::Rip, CODE);
+                    cpu.set_reg(Reg::Rax, base);
+                    let destination = i.op0_register().number();
+                    cpu.set_kmask(destination, u64::MAX);
+                    cpu.set_kmask(1, active);
+                    let exit = cpu.run(&vm, None);
+                    assert!(
+                        matches!(exit, Exit::Hlt),
+                        "{i:?}, trap={trap}, active={active:#x}: {exit:?}"
+                    );
+                    assert_eq!(cpu.kmask(destination) & !active, 0, "{i:?}, trap={trap}");
+                }
+            }
+        }
+        shapes.insert((
+            i.op1_register().size(),
+            i.memory_size().element_size(),
+            i.is_broadcast(),
+        ));
+    }
+    for width in [16, 32, 64] {
+        for elem in [1, 2, 4, 8] {
+            assert!(
+                shapes.contains(&(width, elem, false)),
+                "missing {width}/{elem}"
+            );
+        }
+        for elem in [4, 8] {
+            assert!(
+                shapes.contains(&(width, elem, true)),
+                "missing broadcast {width}/{elem}"
+            );
+        }
+    }
+}
