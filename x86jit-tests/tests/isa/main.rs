@@ -26,5 +26,6 @@ mod x87_integer_store;
 mod x87_mf;
 mod x87_pointers;
 mod x87_rest;
+mod x87_rounding_store;
 mod x87_suppressed_store_watch;
 mod xsave;

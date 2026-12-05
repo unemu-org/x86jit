@@ -611,7 +611,15 @@ const RAX: usize = 0;
 // `fpr[]` holds raw 80-bit bytes; x87 arithmetic decodes to/from `F80` at the stack
 // boundary here. The round-trip is exact for the normal floats x87 produces.
 fn push(cpu: &mut CpuState, v: F80) {
-    push_raw(cpu, v.to_bytes());
+    let (bytes, exc, up) = v.to_bytes_ctl(ctl(cpu));
+    let available = cpu.fpu_empty & (1 << ((cpu.fpu_top + 7) & 7)) != 0;
+    push_raw(cpu, bytes);
+    if available {
+        let _ = raise(cpu, exc);
+        if up {
+            cpu.fpu_sw |= 1 << 9;
+        }
+    }
 }
 
 /// Push ten raw bytes without going through [`F80`] — for `fld m80`, which is a move.
@@ -715,7 +723,12 @@ fn binary_stack_operands(cpu: &mut CpuState, sti: u8, dst: u8, pops: bool) -> Op
 
 fn set_st(cpu: &mut CpuState, i: u8, v: F80) {
     let phys = ((cpu.fpu_top + i as u32) & 7) as usize;
-    cpu.fpr[phys] = v.to_bytes();
+    let (bytes, exc, up) = v.to_bytes_ctl(ctl(cpu));
+    let _ = raise(cpu, exc);
+    if up {
+        cpu.fpu_sw |= 1 << 9;
+    }
+    cpu.fpr[phys] = bytes;
     cpu.fpu_empty &= !(1 << phys);
 }
 
@@ -1504,25 +1517,29 @@ fn exec_x87_inner<M: FpMem>(
                 F80::from_i64(i64::from_le_bytes(b[0..8].try_into().unwrap())),
             );
         }
-        FstpF64 | FstF64 => {
-            let v = operand!(cpu, 0).to_f64();
-            if !mem.store(addr, &v.to_le_bytes()) {
+        FstpF64 | FstF64 | FstpF32 | FstF32 => {
+            // SDM Vol 1 §§8.5.4–8.5.6: memory range exceptions suppress
+            // store/pop and PE; precision alone commits the rounded result.
+            let bytes = mem_write_bytes(kind).unwrap();
+            cpu.fpu_sw &= !(1 << 9);
+            let a = operand!(cpu, 0);
+            let (v, exc, up) = a.to_real_ctl(bytes, ctl(cpu));
+            let unmasked = raise(cpu, exc);
+            if unmasked && exc.has(Exc::IE.with(Exc::OE).with(Exc::UE)) {
+                return None;
+            }
+            if up {
+                cpu.fpu_sw |= 1 << 9;
+            }
+            if !mem.store(addr, &v.to_le_bytes()[..bytes]) {
                 return Some((mem.fault_addr(addr), true));
             }
-            if kind == FstpF64 {
-                pop(cpu);
-            }
-        }
-        FstpF32 | FstF32 => {
-            let v = f64::from_bits(operand!(cpu, 0).to_f64()) as f32;
-            if !mem.store(addr, &v.to_le_bytes()) {
-                return Some((mem.fault_addr(addr), true));
-            }
-            if kind == FstpF32 {
+            if matches!(kind, FstpF64 | FstpF32) {
                 pop(cpu);
             }
         }
         FstpF80 => {
+            cpu.fpu_sw &= !(1 << 9);
             // The store side of the same move: `fstp m80` writes the register's bytes
             // VERBATIM, which is why this arm does not go through `operand!` — a round
             // trip through `F80` would renormalize a pseudo-denormal and destroy an

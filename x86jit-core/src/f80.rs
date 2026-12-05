@@ -345,6 +345,15 @@ impl F80 {
 
     /// Encode to the 10-byte 80-bit format (denormalizing tiny values as needed).
     pub fn to_bytes(&self) -> [u8; 10] {
+        self.to_bytes_ctl(Ctl::RESET).0
+    }
+
+    /// SDM Vol 1 §§4.8.4.1, 8.5.5–8.5.6: encode on the extended denormal
+    /// grid using RC. Arithmetic must retain its guard/remainder until this grid
+    /// is selected, rather than round at an unbounded exponent first.
+    pub(crate) fn to_bytes_ctl(self, ctl: Ctl) -> ([u8; 10], Exc, bool) {
+        let mut exc = Exc::NONE;
+        let mut up = false;
         let (sig, biased): (u64, u16) = match self.class {
             Class::Zero => (0, 0),
             Class::Inf => (0x8000_0000_0000_0000, EXP_MAX as u16),
@@ -367,11 +376,14 @@ impl F80 {
                 } else if e <= 0 {
                     // Denormal: shift the significand right until the exponent is 1.
                     let shift = (1 - e) as u32;
-                    if shift >= 64 {
-                        (0, 0)
-                    } else {
-                        (self.sig >> shift, 0)
+                    let (kept, inexact, roundup) =
+                        round_bits(self.sig as u128, shift as i32, None, self.sign, ctl.rc());
+                    up = roundup;
+                    if inexact {
+                        exc = Exc::UE.with(Exc::PE);
                     }
+                    let sig = kept as u64;
+                    (sig, u16::from(sig >> 63 != 0))
                 } else {
                     if e < 0 {
                         e = 0;
@@ -384,7 +396,7 @@ impl F80 {
         out[0..8].copy_from_slice(&sig.to_le_bytes());
         let se = ((self.sign as u16) << 15) | (biased & 0x7fff);
         out[8..10].copy_from_slice(&se.to_le_bytes());
-        out
+        (out, exc, up)
     }
 
     // ---- conversions to/from the f64 the rest of the engine uses ----
@@ -464,6 +476,78 @@ impl F80 {
                 }
                 let f52 = m & 0xf_ffff_ffff_ffff; // drop the integer bit (bit 52)
                 sign | ((biased as u64) << 52) | f52
+            }
+        }
+    }
+
+    /// SDM Vol 2A §3.3 FST/FSTP; Vol 1 §§8.1.5.2, 8.5.4–8.5.6:
+    /// convert directly to the destination real format, ignoring PC. Stores never
+    /// raise DE; unmasked range exceptions suppress PE and the rounding indicator.
+    pub(crate) fn to_real_ctl(self, bytes: usize, ctl: Ctl) -> (u64, Exc, bool) {
+        let (p, emin, emax, bias) = if bytes == 4 {
+            (24, -126, 127, 127)
+        } else {
+            (53, -1022, 1023, 1023)
+        };
+        let sign = u64::from(self.sign) << (bytes * 8 - 1);
+        let infinity = ((emax + bias + 1) as u64) << (p - 1);
+        match self.class {
+            Class::Zero => (sign, Exc::NONE, false),
+            Class::Inf => (sign | infinity, Exc::NONE, false),
+            Class::Unsupported => (
+                (1u64 << (bytes * 8 - 1)) | infinity | (1 << (p - 2)),
+                Exc::IE,
+                false,
+            ),
+            Class::Nan => (
+                sign | infinity | (self.sig >> (64 - p) & ((1 << (p - 1)) - 1)) | (1 << (p - 2)),
+                if self.is_snan() { Exc::IE } else { Exc::NONE },
+                false,
+            ),
+            Class::Normal => {
+                // Tininess is tested after rounding with an unbounded exponent
+                // (Vol 1 §4.9.1.5); the delivered value is rounded once to its grid.
+                let (normal, _, _) =
+                    round_bits(self.sig as u128, 64 - p, None, self.sign, ctl.rc());
+                let exp = self.exp + i32::from(normal >> p != 0);
+                if exp > emax {
+                    if ctl.0 & Exc::OE.0 == 0 {
+                        return (0, Exc::OE, false);
+                    }
+                    let up = ctl.rc() == 0
+                        || (ctl.rc() == 1 && self.sign)
+                        || (ctl.rc() == 2 && !self.sign);
+                    return (
+                        sign | if up { infinity } else { infinity - 1 },
+                        Exc::OE.with(Exc::PE),
+                        up,
+                    );
+                }
+                let tiny = exp < emin;
+                if tiny && !ctl.masks_underflow() {
+                    return (0, Exc::UE, false);
+                }
+                let drop = (64 - p).max(64 - p + emin - self.exp);
+                let (mut kept, inexact, up) =
+                    round_bits(self.sig as u128, drop, None, self.sign, ctl.rc());
+                let mut exp = self.exp.max(emin);
+                if kept >> p != 0 {
+                    kept >>= 1;
+                    exp += 1;
+                }
+                let biased = if kept < 1 << (p - 1) { 0 } else { exp + bias };
+                let bits =
+                    sign | ((biased as u64) << (p - 1)) | (kept as u64 & ((1 << (p - 1)) - 1));
+                let exc = if inexact {
+                    if tiny {
+                        Exc::UE.with(Exc::PE)
+                    } else {
+                        Exc::PE
+                    }
+                } else {
+                    Exc::NONE
+                };
+                (bits, exc, up)
             }
         }
     }
@@ -1405,6 +1489,43 @@ fn rounds_up(
     }
 }
 
+/// Round once at a binary grid, keeping division/square-root remainder below
+/// `m` separately. Handles grids below all 128 source bits as well as exact ties.
+fn round_bits(
+    m: u128,
+    drop: i32,
+    frac: Option<core::cmp::Ordering>,
+    sign: bool,
+    rc: u8,
+) -> (u128, bool, bool) {
+    use core::cmp::Ordering::*;
+    let (kept, cmp, inexact) = if drop > 0 {
+        let (kept, lost, cmp) = if drop > 128 {
+            (0, m, Less)
+        } else if drop == 128 {
+            (0, m, m.cmp(&(1 << 127)))
+        } else {
+            let lost = m & ((1u128 << drop) - 1);
+            (m >> drop, lost, lost.cmp(&(1 << (drop - 1))))
+        };
+        let cmp = if cmp == Equal && frac.is_some() {
+            Greater
+        } else {
+            cmp
+        };
+        (kept, cmp, lost != 0 || frac.is_some())
+    } else {
+        let cmp = if drop == 0 {
+            frac.unwrap_or(Less)
+        } else {
+            Less
+        };
+        (m << -drop, cmp, frac.is_some())
+    };
+    let up = rounds_up(rc, sign, kept & 1 != 0, cmp, inexact);
+    (kept + u128::from(up), inexact, up)
+}
+
 /// [`normalize_round`] where the true value is `m + f`, `0 < f < 1` in units of `m`'s
 /// lowest bit, and `frac` is `f` compared against `1/2`. `None` means the value is
 /// exactly `m`. Reports the exceptions it raised alongside the result.
@@ -1437,7 +1558,6 @@ fn normalize_round_frac_rounded(
     frac: Option<core::cmp::Ordering>,
     ctl: Ctl,
 ) -> (F80, Exc, bool) {
-    use core::cmp::Ordering::*;
     if m == 0 {
         return (F80::zero(sign), Exc::NONE, false);
     }
@@ -1449,53 +1569,44 @@ fn normalize_round_frac_rounded(
     let mut exp = ref_exp - (127 - hb); // exponent of bit `hb`
     let drop = hb - (p as i32 - 1); // bits of `m` that fall below the kept field
 
-    let (mut kept, cmp_half, inexact) = if drop > 0 {
-        let sh = drop as u32;
-        let kept = (m >> sh) as u64;
-        let dropped = m & ((1u128 << sh) - 1);
-        let half = 1u128 << (sh - 1);
-        let cmp = dropped.cmp(&half);
-        // `frac` sits below every dropped bit, so it can only break the exact-half tie.
-        let cmp = if cmp == Equal && frac.is_some() {
-            Greater
+    let (kept, inexact, mut up) = round_bits(m, drop, frac, sign, ctl.rc());
+    let mut kept = kept as u64;
+    if up && kept == 0 && p == 64 {
+        exp += 1;
+        kept = 1 << 63;
+    } else if p < 64 && kept >> p != 0 {
+        kept >>= 1;
+        exp += 1;
+    }
+    // SDM Vol 1 §8.1.5.2 (p. 8-8): reduced precision clears the unused
+    // right-hand significand bits. §4.8.3.2 (pp. 4-15–4-16): denormalization
+    // inserts leading zeros, reducing significant bits within that same field.
+    // DERIVED: at EMIN the denormal grid is 2^(EMIN-(p-1)), including for
+    // PC=24/53. Round the original significand/remainder once on that grid
+    // (§§4.9.1.5, 8.5.5), retaining guard bits through denormalization.
+    if exp < EMIN && ctl.masks_underflow() {
+        let grid = EMIN - ref_exp + 128 - p as i32;
+        let (den, inexact, roundup) = round_bits(m, grid, frac, sign, ctl.rc());
+        up = roundup;
+        let exc = if inexact {
+            Exc::UE.with(Exc::PE)
         } else {
-            cmp
+            Exc::NONE
         };
-        (kept, cmp, dropped != 0 || frac.is_some())
-    } else {
-        // Nothing of `m` is discarded, so any inexactness is `frac`'s alone. When the
-        // significand is also shifted LEFT (`drop < 0`, a narrower `m` than the kept
-        // width), `frac` lies below the new low bit rather than at it, so it cannot
-        // reach half a unit in the last place — it only makes the result inexact.
-        let sh = (-drop) as u32;
-        let kept = (m << sh) as u64;
-        let (cmp, inexact) = match frac {
-            None => (Less, false),
-            Some(_) if sh > 0 => (Less, true),
-            Some(o) => (o, true),
-        };
-        (kept, cmp, inexact)
-    };
-
-    let up = rounds_up(ctl.rc(), sign, kept & 1 != 0, cmp_half, inexact);
-    if up {
-        // A carry out of the kept field renormalizes: the significand becomes 2^(p-1)
-        // again and the exponent goes up by one.
-        if p >= 64 {
-            match kept.overflowing_add(1) {
-                (_, true) => {
-                    exp += 1;
-                    kept = 1 << 63;
-                }
-                (r, false) => kept = r,
-            }
-        } else {
-            kept += 1;
-            if kept >> p != 0 {
-                kept >>= 1;
-                exp += 1;
-            }
+        if den == 0 {
+            return (F80::zero(sign), exc, up);
         }
+        let hb = 127 - den.leading_zeros() as i32;
+        return (
+            F80 {
+                sign,
+                class: Class::Normal,
+                exp: ref_exp - 127 + grid + hb,
+                sig: (den as u64) << (63 - hb),
+            },
+            exc,
+            up,
+        );
     }
     // Place the kept field's top bit at bit 63, zeroing the unused low bits.
     let (r, exc) = pack_normal_exc(sign, exp, kept << (64 - p), ctl, inexact);
@@ -1592,28 +1703,18 @@ fn finish_exc(sign: bool, exp: i32, sig: u64, ctl: Ctl, inexact: bool) -> (F80, 
         return (v, exc.with(Exc::OE).with(Exc::PE));
     }
     if exp < EMIN {
-        // Tiny. The result is inexact if ROUNDING lost bits (`inexact`) or if
-        // DENORMALIZING will — and the second is not the same thing, which is what the
-        // hardware witness caught. `min_normal * min_normal` is 2^-32764: exact as a
-        // product, with nothing rounded away, and still unrepresentable, so encoding it
-        // flushes the whole significand. Counting only the rounding loss reported no
-        // exception at all where the host reports UE and PE ("denormalization loss",
-        // SDM Vol 1 §4.9.1.5).
-        let shift = (EMIN - exp) as u32;
-        let denormalization_loses = shift >= 64 || sig & ((1u64 << shift) - 1) != 0;
-        let tiny_inexact = inexact || denormalization_loses;
-        if tiny_inexact {
-            exc = exc.with(Exc::PE);
-        }
-        // Masked underflow needs inexactness too; unmasked does not.
-        if !ctl.masks_underflow() || tiny_inexact {
+        let value = F80 {
+            sign,
+            class: Class::Normal,
+            exp,
+            sig,
+        };
+        let (bytes, encode_exc, _) = value.to_bytes_ctl(ctl);
+        exc = exc.with(encode_exc);
+        if inexact {
             exc = exc.with(Exc::UE);
         }
-        // Represent as a denormal-capable Normal (the encoding denormalizes); far below,
-        // it encodes to zero.
-        if exp < EMIN - 64 {
-            return (F80::zero(sign), exc);
-        }
+        return (F80::from_bytes(&bytes), exc);
     }
     (
         F80 {
@@ -1740,6 +1841,49 @@ mod tests {
     }
     fn back(a: F80) -> f64 {
         f64::from_bits(a.to_f64())
+    }
+
+    #[test]
+    fn extended_encode_rounds_at_the_denormal_grid() {
+        // SDM Vol 1 §4.8.4.1 Table 4-9, §§8.5.5–8.5.6:
+        // include a tie, a carry to minimum normal, and complete significand loss.
+        for (exp, sig, truncated, nearest) in [
+            (EMIN - 2, (1 << 63) + 1, 1 << 61, 1 << 61),
+            (EMIN - 1, u64::MAX, (1 << 63) - 1, 1 << 63),
+            (EMIN - 64, 1 << 63, 0, 0),
+            (EMIN - 64, (1 << 63) + 1, 0, 1),
+            (EMIN - 200, u64::MAX, 0, 0),
+        ] {
+            for sign in [false, true] {
+                for rc in 0..4 {
+                    let ctl = Ctl(0x037f | rc << 10);
+                    let up = (rc == 1 && sign) || (rc == 2 && !sign);
+                    let expected = if rc == 0 {
+                        nearest
+                    } else {
+                        truncated + u64::from(up)
+                    };
+                    let value = F80 {
+                        sign,
+                        class: Class::Normal,
+                        exp,
+                        sig,
+                    };
+                    let (bytes, exc, roundup) = value.to_bytes_ctl(ctl);
+                    assert_eq!(
+                        u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                        expected,
+                        "exp={exp} sig={sig:016x} sign={sign} rc={rc}"
+                    );
+                    assert_eq!(
+                        u16::from_le_bytes(bytes[8..].try_into().unwrap()),
+                        (u16::from(sign) << 15) | u16::from(expected >> 63 != 0)
+                    );
+                    assert_eq!(exc, Exc::UE.with(Exc::PE));
+                    assert_eq!(roundup, expected > truncated);
+                }
+            }
+        }
     }
 
     #[test]
