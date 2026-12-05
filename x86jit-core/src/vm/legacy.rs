@@ -5539,27 +5539,6 @@ impl Vcpu {
                 let hook = in_block.get();
                 // Decision-29: a compiled unit produces the walk's result.
                 let compiled = if KIND == MACHINE_DISPATCH && ctx.ret_stack != 0 {
-                    let compiled_budget = if !SINGLE
-                        && boundary.one_step
-                        && matches!(
-                            context.segment_class,
-                            crate::SegmentClass::Direct | crate::SegmentClass::Segmented
-                        )
-                        && self.held_block(options, &boundary, exit_word)
-                    {
-                        if DEVICES {
-                            devices.cap(
-                                self,
-                                &ir,
-                                steps,
-                                limit.map_or(u64::MAX, |limit| limit - steps),
-                            )
-                        } else {
-                            limit.map_or(u64::MAX, |limit| limit - steps)
-                        }
-                    } else {
-                        remaining
-                    };
                     // Decision-30 §4: compiled accesses to devices served in
                     // process take the in-block path, armed for this block.
                     // A turn with a transfer or retry open (E5, `pending_io`)
@@ -5574,22 +5553,45 @@ impl Vcpu {
                             .unwrap()
                             .event_retry
                             .is_none();
-                    if armed {
-                        hook.unwrap().arm_compiled(devices, self, &ir, steps);
-                    }
                     #[cfg(any(test, feature = "test-hooks"))]
                     let chain_end_before = self.chain_end_before(context);
-                    let compiled = self.machine_progress::<ROUTED, ORDER>(
-                        vm,
-                        &ir,
-                        walk,
-                        context,
-                        compiled_budget,
-                        &mut boundary,
-                        &mut ctx,
-                        exit_word,
-                        if armed { hook } else { None },
-                    );
+                    let compiled = if !SINGLE
+                        && boundary.one_step
+                        && matches!(
+                            context.segment_class,
+                            crate::SegmentClass::Direct | crate::SegmentClass::Segmented
+                        ) {
+                        self.held_progress::<ROUTED, ORDER, DEVICES>(
+                            vm,
+                            &ir,
+                            walk,
+                            context,
+                            remaining,
+                            &mut boundary,
+                            &mut ctx,
+                            exit_word,
+                            if armed { hook } else { None },
+                            options,
+                            devices,
+                            steps,
+                            limit,
+                        )
+                    } else {
+                        if armed {
+                            hook.unwrap().arm_compiled(devices, self, &ir, steps);
+                        }
+                        self.machine_progress::<ROUTED, ORDER>(
+                            vm,
+                            &ir,
+                            walk,
+                            context,
+                            remaining,
+                            &mut boundary,
+                            &mut ctx,
+                            exit_word,
+                            if armed { hook } else { None },
+                        )
+                    };
                     // The turn's last block is the one whose exit ended
                     // its chain.
                     #[cfg(any(test, feature = "test-hooks"))]

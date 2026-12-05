@@ -1,0 +1,133 @@
+{
+  "revisions": {
+    "parent": "90b722a3",
+    "regressed": "7cfc9ef7",
+    "main": "349c1335623310cd367aa9028f767dc833fabe9a",
+    "candidate": "working tree on 349c1335623310cd367aa9028f767dc833fabe9a"
+  },
+  "architecture": "arm64",
+  "system": "Darwin",
+  "compiler": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "aslr": false,
+  "processes": 3,
+  "loop_rounds": 3,
+  "straight_line_rounds": 7,
+  "machine_iterations": 100000,
+  "served_steps": 2000000,
+  "primary_served_steps": 83900000,
+  "store_iterations": 200000,
+  "binary_sha256": {
+    "parent-release/real16_loops": "c22b71612b4b10ce66a8ad542044294d8729f3c823caa9bb9916f125d489a364",
+    "parent-release/interpreter_store_probe": "2b8d7bc3012220642a3a43738cd74d54f895da21cbb38269933c87cb30716d0b",
+    "parent-release/machine32_loops": "4e91fd4d669b65797fbc0b85f7a60a3783c4119bf96438d6cd82263f06d46464",
+    "parent-release/machine_interpreted": "e814827545bd83d5631b9a731e7bc1ad88e9f143763594b4ee145fa44e86cc6d",
+    "parent-perf/real16_loops": "2eabf598a4c68487e81d408e349c97f301a8f6f21b99e1e49f7df4d3de28db4b",
+    "parent-perf/interpreter_store_probe": "d6701c4fc4e0f33b1823f20586db029c4203836aea306010fc65ed002907c20d",
+    "parent-perf/machine32_loops": "053503f977df79d5c34d16e38b65793462a6d51b2753125d1fe9c3f79b683710",
+    "parent-perf/machine_interpreted": "2ff91f969722f3b4c2c0586fbb99da140e11cda4308ce9808c06be7b3c4ac2b3",
+    "regressed-release/real16_loops": "1e75beeb99210c5ab5798837fd4f714b2f4e2e0eaa3d8683406a6a461804e582",
+    "regressed-release/interpreter_store_probe": "5eb4ee9ab76e5e1059cfc260e29ed82b6ea66c0e7dd15dd77079c4903a6f2b29",
+    "regressed-release/machine32_loops": "2e60e4080aae329ce8c0a9174e28ecae0ebea092f3a0c29c61a5f2f12f4b677b",
+    "regressed-release/machine_interpreted": "f85b87e50c31ea63fe65841c115132299de016a5a436d2cd18f2696f8087799f",
+    "regressed-perf/real16_loops": "11954d399a645c0c9444acb66eecb762848e1927f843ed551a849e9280792bf7",
+    "regressed-perf/interpreter_store_probe": "cadd870df62c2d6099ba9f9c1e05f57f01ce986e3ed21b82acfd58002073837e",
+    "regressed-perf/machine32_loops": "a30eac881f2f227e56154ff0f310d68a57ea0328dd722c60079246b62973e85f",
+    "regressed-perf/machine_interpreted": "6e6212f4e37cfbefa51db147134cf0a4a6f49f557858f980ee1b6ba8a76dbbed",
+    "main-release/real16_loops": "aced0d565b53ad05c1000033e8c321a94f751bdd3dd34ed00c887ded771e825f",
+    "main-release/interpreter_store_probe": "e9340c06ca6ea876ebcbf3c97929d769a6f9dffc102bc5105aa73b3e3929cda5",
+    "main-release/machine32_loops": "ad4f457f043b73299ecebc363d286b42072734901bb83819459b762193308313",
+    "main-release/machine_interpreted": "8d3df0da0d52a19c2719f8ffb7bdd82350590232f510547ad8763dbb7b81da20",
+    "main-perf/real16_loops": "6b7252d6ba4ed5f14a07b4db65ddf3bebbbf3c38d927e3ac7c2fd2d62b587bb7",
+    "main-perf/interpreter_store_probe": "06165d3b4d22794db6695a2dfe8c359d9cbdba36ad826a0a1ea0d0b63617892b",
+    "main-perf/machine32_loops": "178dcd2981e12235f481044cace00a2d12b48d138e368301f132899e81a7e624",
+    "main-perf/machine_interpreted": "3826f1ccfafb3f77b995e33466825b919bfb346f67bc1f62ad02a4dd938c4ceb",
+    "candidate-release/real16_loops": "28506efe8283fce1dd13797f54e118ae5dd96a26a946e7809e553aff2a40ec8b",
+    "candidate-release/interpreter_store_probe": "fea9974b4d297cf0f912cef85b957bd66f81e5de7cf3d6f452e1732a90015a11",
+    "candidate-release/machine32_loops": "5f1e494aa5a98cccad9c3ae36fc1e7d55e6685d531819a469226f5fed552b40b",
+    "candidate-release/machine_interpreted": "7cbc834d41d08739ee09af0d2a6967de556dd1208fafe58bedb8f61293350ddc",
+    "candidate-perf/real16_loops": "4d7e1c18a535b48c8acd51e067bf0f68706b886f75c6959f9a438b46c11d580c",
+    "candidate-perf/interpreter_store_probe": "5d34540e6ef235e36332e990bebcc24b807ff00b08062fe79721c8e327369fd2",
+    "candidate-perf/machine32_loops": "9124fa2f73606bbc5e9181cf158f942cbee2d2102e56670176c9f4f9b5ac285a",
+    "candidate-perf/machine_interpreted": "aa20b13b338ab8bb5d997274d6e16ebc216406e10268507e47df46c56c7f4163"
+  },
+  "candidate_rust_diff_sha256": "659962172d4c5abcce47ff89ad8e7388905bedfa05c840e859d5df1dcc26ff11",
+  "extended_to_seven_processes": [
+    [
+      "perf",
+      "smc-next-64"
+    ],
+    [
+      "release",
+      "ip-boundary-64"
+    ],
+    [
+      "release",
+      "smc-next-1"
+    ],
+    [
+      "release",
+      "smc-rmw-64"
+    ],
+    [
+      "release",
+      "straight-line"
+    ]
+  ],
+  "primary_served_rounds": 1,
+  "machine_rounds": 3,
+  "loop_divisor_default": 8,
+  "loop_divisors": {
+    "straight-line": 1
+  },
+  "gate_cells": 232,
+  "additional_gate_cell": "cr3switch/machine-paged32-bg",
+  "served_cells": 12,
+  "inspection": {
+    "function": "Vcpu::run_dispatch::<false, true, false, 2, false, false, 0, false, true>",
+    "release_ordinary_turn_added_instruction": "mov x6, x23 before ctx.ret_stack test",
+    "release_extra_host_instructions_per_three_guest_loop": 1,
+    "held_progress_tail_calls_machine_progress_in_both_profiles": true,
+    "static_instruction_counts_include_cold_paths": true,
+    "dispatcher_static_instructions": {
+      "parent": {
+        "release": 6954,
+        "perf": 6917
+      },
+      "regressed": {
+        "release": 7023,
+        "perf": 6938
+      },
+      "main": {
+        "release": 7023,
+        "perf": 6938
+      },
+      "candidate": {
+        "release": 6989,
+        "perf": 6949
+      }
+    }
+  },
+  "checks_completed": {
+    "format": true,
+    "clippy_all_targets_all_features": true,
+    "core_library": 752,
+    "python": 178,
+    "legacy_debug": 2028,
+    "unit_digests_without_blessing": true,
+    "legacy_release": 2028,
+    "machine_random_classes": 3,
+    "machine_random_seeds_per_class": 2000
+  },
+  "validation_commands": [
+    "cargo fmt --check",
+    "cargo clippy --all-targets --all-features -- -D warnings",
+    "cargo nextest run -p x86jit-tests --test legacy --test-threads 6",
+    "X86JIT_MACHINE_RANDOM_SEEDS=2000 cargo nextest run --release -p x86jit-tests --test legacy --test-threads 6",
+    "cargo nextest run -p x86jit-core --lib --test-threads 6",
+    "python3 -B -m unittest discover -s scripts/tests"
+  ],
+  "build_environment": {
+    "CARGO_BUILD_JOBS": "4",
+    "RUSTC_WRAPPER": ""
+  }
+}

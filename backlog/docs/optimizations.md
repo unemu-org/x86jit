@@ -543,6 +543,44 @@ requires quiet unpaged chaining. Debug tests over three seconds are in the
 synchronized slow list. Digest verification passes with the six additions
 listed above and no changed existing unit hashes.
 
+### Interpreter dispatch cost (xj-to9.161)
+
+Decision-41's second budget let LLVM move a compiled-call argument setup into
+ordinary interpreted turns. AArch64 release disassembly of `run_dispatch`
+shows an extra `mov x6, x23` before the `ctx.ret_stack` test: one host
+instruction per three-instruction served-store loop. The quiet predicate was already behind compiled entry. Keep the quiet budget and its
+compiled call together in out-of-line `held_progress`; its leading arguments
+match `machine_progress` so it tail-calls that entry in both profiles.
+Admission, hook ordering, hold consumption, native unit bodies and
+decision-41's event ordering are unchanged.
+
+[Process medians](../../bench/history/xj-to9.161.csv) and
+[build hashes, controls and disassembly counts](../../bench/history/xj-to9.161.json)
+compare parent `90b722a3`, `7cfc9ef7`, untouched main `349c1335` and this fix
+on AArch64 macOS, Rust 1.98.1. The `machine_interpreted` probe,
+`83900000 1 plain vga 386/real16`, verifies exact retirement and zero compiled
+units while serving stores at A0000h. Host instructions per guest instruction:
+
+- release: 90b722a3 508.735536, 7cfc9ef7 509.072896, fixed 508.743418
+  (+0.0015% against the parent);
+- perf: 90b722a3 496.400290, 7cfc9ef7 495.079696, fixed 496.070863
+  (-0.0664% against the parent).
+
+Release reproduces a +0.0663% cost. Perf had favorable code-generation
+drift at `7cfc9ef7`; the fix is +0.2026% against untouched main there, while
+remaining below the parent's count.
+
+All 232 gate cells (231 plus `cr3switch`) pass against main: largest increases +0.0214% release and +0.0188% perf, within
+sample noise. All eleven served-store model/path cells are recorded.
+Three interleaved processes per side disable ASLR, three rounds (seven
+for straight-line), the gate's divisors/store counts, and 100,000 Machine
+iterations. Gate workloads with an initial increase above 0.02% receive seven
+processes; no cell is bimodal.
+
+Validation: fmt; all-target/all-feature clippy; 752 core and 178 Python tests;
+2,028 legacy tests in debug and release; 2,000 seeds per Machine class. Unit
+digests are unchanged without blessing.
+
 ## Proof image slots (xj-to9.160)
 
 The paged map's key is 56 bytes; `Proof` is 128 bytes and is stored inline.

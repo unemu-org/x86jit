@@ -384,10 +384,52 @@ pub(super) fn paged_entry(
 }
 
 impl Vcpu {
+    // Keep the quiet budget and its compiled call together: otherwise LLVM
+    // carries a second budget through ordinary interpreted turns.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::vm::legacy) fn held_progress<
+        const ROUTED: bool,
+        const ORDER: u8,
+        const DEVICES: bool,
+    >(
+        &mut self,
+        vm: &Vm,
+        ir: &Arc<IrBlock>,
+        walk: BlockWalk,
+        context: MachineContext,
+        remaining: u64,
+        boundary: &mut MachineBoundary,
+        ctx: &mut MemCtx,
+        exit_word: &AtomicU64,
+        hook: Option<&crate::vm::device::InBlock>,
+        options: StepOptions,
+        devices: &mut crate::vm::device::Run<'_>,
+        steps: u64,
+        limit: Option<u64>,
+    ) -> Option<(Compiled, Option<Chain>)> {
+        let remaining = if self.held_block(options, boundary, exit_word) {
+            let remaining = limit.map_or(u64::MAX, |limit| limit - steps);
+            if DEVICES {
+                devices.cap(self, ir, steps, remaining)
+            } else {
+                remaining
+            }
+        } else {
+            remaining
+        };
+        if let Some(hook) = hook {
+            hook.arm_compiled(devices, self, ir, steps);
+        }
+        self.machine_progress::<ROUTED, ORDER>(
+            vm, ir, walk, context, remaining, boundary, ctx, exit_word, hook,
+        )
+    }
+
     /// With no event due after the held instruction, the existing whole-unit
     /// boundary is sufficient. Eventful entries retain their one-step cap.
-    #[inline(never)]
-    pub(in crate::vm::legacy) fn held_block(
+    #[inline(always)]
+    fn held_block(
         &self,
         options: StepOptions,
         boundary: &MachineBoundary,
