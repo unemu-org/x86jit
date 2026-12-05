@@ -375,3 +375,4 @@ x86jit-tests::legacy legacy_seg286::census_against_checked_cpl0
 x86jit-tests::legacy legacy_seg286::census_against_checked_cpl3
 
 x86jit-tests::legacy machine_real_mode::real_mode_stack_wrap_faults_at_every_ordinal
+x86jit-bench::bin/x86jit-bench report::publication_tests::macos_cpu_model_is_available only=macos-*

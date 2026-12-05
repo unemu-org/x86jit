@@ -118,6 +118,18 @@ pub fn run_with_backend_mode(
     features: GuestCpuFeatures,
     mode: CpuMode,
 ) -> RunOutcome {
+    run_with_backend_inspected(input, backend, features, mode, |_| {})
+}
+
+/// Run an oracle input and inspect execution diagnostics before the VM is dropped.
+/// Tests use this to reject interpreter fallback and identify shared semantic helpers.
+pub fn run_with_backend_inspected(
+    input: &VectorInput,
+    backend: Box<dyn Backend>,
+    features: GuestCpuFeatures,
+    mode: CpuMode,
+    inspect: impl FnOnce(&Vm),
+) -> RunOutcome {
     let size = flat_size(&input.mem_init);
     let mut vm = Vm::with_backend(
         VmConfig {
@@ -128,7 +140,9 @@ pub fn run_with_backend_mode(
     );
     vm.set_guest_cpu_features(features);
     vm.set_cpu_mode(mode);
-    run_vm(&mut vm, input)
+    let outcome = run_vm(&mut vm, input);
+    inspect(&vm);
+    outcome
 }
 
 /// Map the input, spawn a vcpu, run to the budget, and snapshot the outcome. Shared by

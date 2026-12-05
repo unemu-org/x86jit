@@ -180,6 +180,9 @@ const FUZZER_COVERED: &[&str] = &[
     "Sqrtsd",
     "Sqrtss",
     "Mpsadbw",
+    // Fuzzer SSE memory pairs plus codegen/jit.rs::pblendw_match_interp (direct
+    // compiled lowering). Independent oracle: isa/sse_memory_forms.rs
+    // ::sse_memory_forms_match_unicorn (Unicorn, legacy SSE forms).
     "Pblendw",
     "Pmaddubsw",
     "Ptest",
@@ -320,7 +323,8 @@ const ALLOWLIST: &[&str] = &[
     "Fxrstor64",
     "Fxsave",
     "Fxsave64",
-    // `lddqu` — differential lddqu_loads_like_movdqu (jit == interp, unaligned source).
+    // lddqu_loads_like_movdqu checks direct compiled lowering on an unaligned source.
+    // GAP: no independent semantic oracle; this is a codegen-only waiver.
     "Lddqu",
     // Address arithmetic and byte-swapping loads: covered many times over by the
     // addressing vectors and the movbe tests.
@@ -667,7 +671,9 @@ const ALLOWLIST: &[&str] = &[
     "Pmovzxwq",
     "Pmulld",
     "Pmuludq", // native+jit tests (native_vpmuludq/vpmuludq_match_interp)
-    // TLS: packed multiplies — jit test packed_muls_match_interp.
+    // packed_muls_match_interp checks direct compiled lowering (no semantic helpers).
+    // GAP: no independent hardware/constant-result oracle for these multiply forms;
+    // the interpreter comparison witnesses codegen only, not the shared lift.
     "Pmuldq",
     "Pmulhuw",
     "Pmulhw",
@@ -688,8 +694,8 @@ const ALLOWLIST: &[&str] = &[
     "Roundsd",
     "Roundss",
     // SAL is the /6 encoding alias of SHL (identical semantics, same lift
-    // path). Covered by `sal_alias_matches_interp` in jit.rs; the fuzzer menu only
-    // emits the /4 SHL form, so credit SAL here rather than in FUZZER_COVERED.
+    // path). sal_alias_matches_interp checks direct compiled lowering; the fuzzer
+    // emits /4 SHL only. GAP: no independent oracle for this particular /6 encoding.
     "Sal",
     // See the "Lahf" entry above — same pair, same reason.
     "Sahf",
@@ -719,6 +725,8 @@ const ALLOWLIST: &[&str] = &[
     // VEX.128 addsub — hand-written differential (vex_eq_sse).
     "Vaddsubpd",
     "Vaddsubps",
+    // Shared valign helper: native.rs::native_lane_ops_matches_interp checks VALIGND
+    // on x86-64 Linux with AVX-512F. GAP: VALIGNQ has no independent oracle.
     "Valignd",
     "Valignq",
     "Vandnpd",
@@ -929,16 +937,23 @@ const ALLOWLIST: &[&str] = &[
     "Vpcmpgtd",
     "Vpcmpgtw",
     "Vpcmpistri",
-    "Vpconflictd", // AVX-512 EVEX misc
-    "Vpconflictq", // AVX-512 EVEX misc
+    // Shared vp_unary_lane helper: native.rs::native_vp_unary_lane_matches_interp
+    // is the semantic oracle (x86-64 Linux, AVX-512CD/F gated; no AArch64 oracle).
+    "Vpconflictd",
+    "Vpconflictq",
     "Vperm2f128", // Memory: v3_memory_forms_match_register_and_jit; exact-width/fault/region and native cases in the same test module.
     "Vperm2i128", // Memory: v3_memory_forms_match_register_and_jit; exact-width/fault/region and native cases in the same test module.
     "Vpermd", // Memory: v3_memory_forms_match_register_and_jit; exact-width/fault/region and native cases in the same test module.
     "Vpermi2d",
     "Vpermi2q",
     "Vpermi2w",
-    "Vpermpd", // imm8 4-qword permute (jit test vpermq_mem_imm_match_interp)
+    // vpermq_mem_imm_match_interp checks direct compiled imm8 lowering.
+    // GAP: no independent semantic oracle for VPERMPD's imm8 form.
+    "Vpermpd",
     "Vpermq",
+    // Shared vpermt2 helper: native.rs::{native_vpopcnt_vpermt2_matches_interp,
+    // native_permute_family_matches_interp} check VPERMT2D on x86-64 Linux.
+    // GAP: VPERMT2Q/W have no independent oracle; shared lift/compute alone is insufficient.
     "Vpermt2d",
     "Vpermt2q",
     "Vpermt2w",
@@ -973,8 +988,10 @@ const ALLOWLIST: &[&str] = &[
     "Vpminuq",
     "Vpmovdb",
     "Vpmovdw",
-    "Vplzcntd", // AVX-512 EVEX misc
-    "Vplzcntq", // AVX-512 EVEX misc
+    // Shared vp_unary_lane helper: native.rs::native_vp_unary_lane_matches_interp
+    // is the semantic oracle (x86-64 Linux, AVX-512CD/F gated; no AArch64 oracle).
+    "Vplzcntd",
+    "Vplzcntq",
     "Vpmovmskb",
     "Vpmovqb",
     "Vpmovqd",
@@ -994,7 +1011,9 @@ const ALLOWLIST: &[&str] = &[
     "Vpmovzxwq", // Memory: v3_memory_forms_match_register_and_jit; exact-width/fault/region and native cases in the same test module.
     "Vpmullq",
     "Vpmuludq", // native+jit tests (native_vpmuludq/vpmuludq_match_interp)
-    // TLS: packed multiplies — jit test packed_muls_match_interp.
+    // packed_muls_match_interp checks direct compiled lowering (no semantic helpers).
+    // GAP: no independent hardware/constant-result oracle for these multiply forms;
+    // the interpreter comparison witnesses codegen only, not the shared lift.
     "Vpmuldq",
     "Vpmulhuw",
     "Vpmulhw",
@@ -1014,10 +1033,15 @@ const ALLOWLIST: &[&str] = &[
     // dpps/dppd) + jit dp_match_interp (jit == interp; native_vex_float_cluster bit-exact).
     "Vdppd",
     "Vdpps",
-    // TLS: EVEX qword compare→mask — jit test blend_and_cmpq_match_interp.
+    // blend_and_cmpq_match_interp checks direct compiled lowering (no semantic helpers).
+    // GAP: no independent semantic oracle for these EVEX qword comparisons;
+    // native_evex_vpcmpeqb_matches_interp covers byte equality only.
     "Vpcmpeqq",
     "Vpcmpgtq",
-    // TLS: per-element variable shifts — jit test variable_shifts_match_interp.
+    // variable_shifts_match_interp explicitly pins var_shift/shift_reg helper calls.
+    // Independent oracle: isa/v3_memory_forms.rs::v3_memory_forms_match_native
+    // (x86-64 Linux, VEX D/Q forms; CPUID-gated). GAP: EVEX W forms and VPSRAVQ
+    // have no independent oracle; native_avx2_shift_all_counts covers uniform counts.
     "Vpsllvd", // Memory: v3_memory_forms_match_register_and_jit; exact-width/fault/region and native cases in the same test module.
     "Vpsllvq", // Memory: v3_memory_forms_match_register_and_jit; exact-width/fault/region and native cases in the same test module.
     "Vpsllvw",
@@ -1041,8 +1065,10 @@ const ALLOWLIST: &[&str] = &[
     "Vpsignb",
     "Vpsignd",
     "Vpsignw",
-    "Vprold", // AVX-512 EVEX misc
-    "Vprolq", // AVX-512 EVEX misc
+    // Shared vp_unary_lane helper: native.rs::native_vp_unary_lane_matches_interp
+    // is the semantic oracle (x86-64 Linux, AVX-512CD/F gated; no AArch64 oracle).
+    "Vprold",
+    "Vprolq",
     "Vpslld", // Memory: v3_memory_forms_match_register_and_jit; exact-width/fault/region and native cases in the same test module.
     "Vpslldq",
     "Vpsllq", // Memory: v3_memory_forms_match_register_and_jit; exact-width/fault/region and native cases in the same test module.
@@ -1058,6 +1084,8 @@ const ALLOWLIST: &[&str] = &[
     "Vpsubd",
     "Vpsubq",
     "Vpsubw",
+    // Direct compiled lowering: native.rs::native_evex_logic_ternlog_matches_interp
+    // checks VPTERNLOGD on x86-64 Linux with AVX-512VL. GAP: no Q-form oracle.
     "Vpternlogd",
     "Vpternlogq",
     "Vptest", // Memory: v3_memory_forms_match_register_and_jit; exact-width/fault/region and native cases in the same test module.
@@ -1089,8 +1117,10 @@ const ALLOWLIST: &[&str] = &[
     // (vrsqrtss_wild_bytes: c5 fa 52 d0); native tolerance test validates the bound.
     "Vrsqrtps",
     "Vrsqrtss",
-    "Vshuff32x4", // AVX-512 EVEX misc
-    "Vshuff64x2", // AVX-512 EVEX misc
+    // Shared vshuf_lane helper: native.rs::native_vshuf_lane_matches_interp
+    // checks semantics on x86-64 Linux with AVX-512F (no AArch64 oracle).
+    "Vshuff32x4",
+    "Vshuff64x2",
     // VEX 3-operand shuffles — differential vshuf_vex_eq_sse + jit vshuf_match_interp
     // + native bit-exact sweep. Register + m128 src2 + dst==src2 alias + VEX upper-zero.
     "Vshufpd",

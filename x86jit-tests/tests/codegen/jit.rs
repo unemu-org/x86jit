@@ -12,7 +12,8 @@ use x86jit_core::{
 use x86jit_cranelift::{HostTarget, JitBackend};
 use x86jit_tests::compare::{check, compare};
 use x86jit_tests::oracle::{
-    run_with_backend, run_with_backend_features, InterpreterOracle, Oracle, VectorInput,
+    run_with_backend, run_with_backend_features, run_with_backend_inspected, InterpreterOracle,
+    Oracle, VectorInput,
 };
 use x86jit_tests::snippets::{
     atomics_body, bit_test_body, bitscan_cdq_body, float_packed_body, float_scalar_body,
@@ -26,7 +27,8 @@ const CODE: u64 = 0x1000;
 const SCRATCH_LEN: usize = 0x1000;
 
 /// Assemble a snippet, run it on the interpreter and the JIT, assert identical
-/// final state (undefined flags masked).
+/// final state (undefined flags masked), HLT completion, and compiled computation.
+/// Shared semantic helpers require an explicit `SharedSemantics` expectation.
 fn jit_eq_interp(
     build: impl FnOnce(&mut CodeAssembler),
     init: impl FnOnce(&mut CpuSnapshot),
@@ -78,13 +80,190 @@ fn jit_eq_interp_features(
     init: impl FnOnce(&mut CpuSnapshot),
     dont_care: &[FlagName],
 ) {
-    let input = vector_input(build, init);
+    compare_snippet(features, build, init, dont_care, None, ExitKind::Hlt);
+}
 
+/// These ops lift, but their computation in compiled code calls the interpreter.
+/// Pin that limitation exactly: a new helper or a new direct lowering needs review.
+/// `oracle` names an independent semantic check, or explicitly records its absence.
+struct SharedSemantics {
+    ops: &'static str,
+    helpers: &'static [(&'static str, u64)],
+    oracle: &'static str,
+}
+
+fn jit_shared_helpers_eq_interp(
+    shared: SharedSemantics,
+    features: GuestCpuFeatures,
+    build: impl FnOnce(&mut CodeAssembler),
+    init: impl FnOnce(&mut CpuSnapshot),
+    dont_care: &[FlagName],
+) {
+    assert!(!shared.ops.is_empty() && !shared.oracle.is_empty());
+    compare_snippet(
+        features,
+        build,
+        init,
+        dont_care,
+        Some(shared),
+        ExitKind::Hlt,
+    );
+}
+
+fn assert_compiled(vm: &Vm) {
+    let stats = vm.cache_stats();
+    assert_eq!(stats.interpreted_entries, 0, "JIT fell back to interpreter");
+    assert!(
+        stats.compiled_entries + stats.region_entries > 0,
+        "JIT compiled no code"
+    );
+}
+
+fn semantic_helpers(vm: &Vm) -> Vec<(&'static str, u64)> {
+    let mut helpers: Vec<_> = vm
+        .backend()
+        .helper_calls()
+        .into_iter()
+        // Store invalidation is bookkeeping, not shared instruction computation.
+        .filter(|(name, _)| *name != "note_write_helper")
+        .collect();
+    helpers.sort_unstable();
+    helpers
+}
+
+fn compare_snippet(
+    features: GuestCpuFeatures,
+    build: impl FnOnce(&mut CodeAssembler),
+    init: impl FnOnce(&mut CpuSnapshot),
+    dont_care: &[FlagName],
+    shared: Option<SharedSemantics>,
+    expected_exit: ExitKind,
+) {
+    let input = vector_input(build, init);
     let interp = run_with_backend_features(&input, Box::new(InterpreterBackend), features);
-    let jit = run_with_backend_features(&input, Box::new(JitBackend::new()), features);
+    assert_eq!(
+        interp.exit, expected_exit,
+        "interpreter did not reach expected terminator"
+    );
+    let mut helpers = Vec::new();
+    let jit = run_with_backend_inspected(
+        &input,
+        Box::new(JitBackend::new()),
+        features,
+        CpuMode::Long64,
+        |vm| {
+            assert_compiled(vm);
+            helpers = semantic_helpers(vm);
+        },
+    );
+
+    assert_eq!(
+        jit.exit, expected_exit,
+        "JIT did not reach expected terminator"
+    );
+    if let Some(shared) = shared {
+        assert_eq!(
+            helpers, shared.helpers,
+            "{}: expected unsupported direct JIT computation changed; semantic oracle: {}",
+            shared.ops, shared.oracle
+        );
+    } else {
+        assert!(helpers.is_empty(), "shared interpreter helpers: {helpers:?}; name the ops and their semantic oracle explicitly");
+    }
     if let Some(d) = compare(&interp, &jit, dont_care) {
         panic!("JIT diverges from interpreter:\n{d}");
     }
+}
+
+#[test]
+#[should_panic(expected = "interpreter did not reach expected terminator")]
+fn comparator_rejects_expected_unsupported_vpmovm2d() {
+    let build = |a: &mut CodeAssembler| {
+        a.vpmovm2d(zmm0, k1).unwrap();
+        a.hlt().unwrap();
+    };
+    let input = vector_input(build, |_| {});
+    let mut vm = Vm::new(VmConfig::flat(0x2000));
+    vm.map(CODE, 0x1000, Prot::RX, RegionKind::Ram).unwrap();
+    vm.write_bytes(CODE, &input.mem_init[0].bytes).unwrap();
+    assert!(
+        matches!(
+            x86jit_core::lift::lift_one(vm.memory(), FetchAddr::flat(CODE), CpuMode::Long64),
+            Err(LiftError::Unsupported { .. })
+        ),
+        "VPMOVM2D is expected unsupported; review this witness if it starts lifting"
+    );
+    for backend in [
+        Box::new(InterpreterBackend) as Box<dyn x86jit_core::Backend>,
+        Box::new(JitBackend::new()),
+    ] {
+        let out = run_with_backend_features(&input, backend, GuestCpuFeatures::v4());
+        assert_eq!(
+            out.exit,
+            ExitKind::UnknownInstruction { addr: CODE },
+            "VPMOVM2D expected unsupported"
+        );
+    }
+    jit_eq_interp_features(GuestCpuFeatures::v4(), build, |_| {}, &[]);
+}
+
+#[test]
+#[should_panic(expected = "interpreter did not reach expected terminator")]
+fn comparator_rejects_matching_exceptions() {
+    jit_eq_interp(
+        |a| {
+            a.ud2().unwrap();
+            a.hlt().unwrap();
+        },
+        |_| {},
+        &[],
+    );
+}
+
+#[test]
+#[should_panic(expected = "shared interpreter helpers")]
+fn comparator_rejects_unacknowledged_shared_semantics() {
+    jit_eq_interp(
+        |a| {
+            a.cpuid().unwrap();
+            a.hlt().unwrap();
+        },
+        |_| {},
+        &[],
+    );
+}
+
+#[test]
+#[should_panic(expected = "JIT fell back to interpreter")]
+fn comparator_rejects_interpreter_fallback() {
+    let mut vm = Vm::with_backend(VmConfig::flat(0x2000), Box::new(JitBackend::new()));
+    // Cold tiered code is interpreted: the execution check must reject it.
+    vm.set_tier_up_after(Some(100));
+    vm.map(CODE, 0x1000, Prot::RX, RegionKind::Ram).unwrap();
+    vm.write_bytes(CODE, &[0xb8, 5, 0, 0, 0, 0xf4]).unwrap();
+    let mut cpu = vm.new_vcpu();
+    cpu.set_reg(Reg::Rip, CODE);
+    assert!(matches!(cpu.run(&vm, Some(10)), Exit::Hlt));
+    assert_compiled(&vm);
+}
+
+#[test]
+#[should_panic(expected = "expected unsupported direct JIT computation changed")]
+fn comparator_rejects_a_stale_shared_helper_expectation() {
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "CPUID",
+            helpers: &[("cpuid_helper", 1)],
+            oracle: "negative control: stand in for a newly inlined CPUID",
+        },
+        GuestCpuFeatures::default(),
+        |a| {
+            a.mov(eax, 5).unwrap();
+            a.hlt().unwrap();
+        },
+        |_| {},
+        &[],
+    );
 }
 
 #[test]
@@ -470,7 +649,18 @@ fn count0_runtime_shift_preserves_flags() {
             run: RunSpec::UntilExit,
         };
         let interp = run_with_backend(&input, Box::new(InterpreterBackend));
-        let jit = run_with_backend(&input, Box::new(JitBackend::new()));
+        let jit = run_with_backend_inspected(
+            &input,
+            Box::new(JitBackend::new()),
+            GuestCpuFeatures::default(),
+            CpuMode::Long64,
+            |vm| {
+                assert_compiled(vm);
+                assert!(semantic_helpers(vm).is_empty());
+            },
+        );
+        assert_eq!(interp.exit, ExitKind::Hlt);
+        assert_eq!(jit.exit, ExitKind::Hlt);
         // jit == interp (differential), but that alone can't prove hardware-correctness.
         if let Some(d) = compare(&interp, &jit, &[]) {
             panic!("JIT diverges from interpreter on count-0 shift:\n{d}");
@@ -605,7 +795,18 @@ fn count0_shift_keeps_prior_flags_live_for_later_read() {
         run: RunSpec::UntilExit,
     };
     let interp = run_with_backend(&input, Box::new(InterpreterBackend));
-    let jit = run_with_backend(&input, Box::new(JitBackend::new()));
+    let jit = run_with_backend_inspected(
+        &input,
+        Box::new(JitBackend::new()),
+        GuestCpuFeatures::default(),
+        CpuMode::Long64,
+        |vm| {
+            assert_compiled(vm);
+            assert!(semantic_helpers(vm).is_empty());
+        },
+    );
+    assert_eq!(interp.exit, ExitKind::Hlt);
+    assert_eq!(jit.exit, ExitKind::Hlt);
     if let Some(d) = compare(&interp, &jit, &[]) {
         panic!("JIT diverges from interpreter on count-0-shift flag read:\n{d}");
     }
@@ -697,7 +898,13 @@ fn mul8_imul8_match_interp() {
 /// RAX[63:16] so "only AX read / AL:AH written" is observable across both tiers.
 #[test]
 fn div8_idiv8_match_interp() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "div/idiv",
+            helpers: &[("div_helper", 4)],
+            oracle: "differential.rs::div8_idiv8_match_unicorn (Unicorn)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.mov(rax, 0x7777_7777_7777_0000u64).unwrap();
             a.mov(ax, 1003i32).unwrap();
@@ -781,7 +988,13 @@ fn idiv8_overflow_raises_de() {
 
 #[test]
 fn div_idiv_match_interp() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "div/idiv",
+            helpers: &[("div_helper", 3)],
+            oracle: "differential.rs::div_idiv_match_unicorn (Unicorn)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.mov(edx, 0i32).unwrap();
             a.mov(eax, 1_000_000i32).unwrap();
@@ -1085,7 +1298,17 @@ fn bitscan_and_cdq_match_interp() {
 
 #[test]
 fn x87_match_interp() {
-    jit_eq_interp(x87_body, |_| {}, &[]);
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "x87 arithmetic/load/store",
+            helpers: &[("x87_helper::<false>", 12), ("x87_helper::<true>", 6)],
+            oracle: "differential.rs::x87_matches_unicorn (Unicorn)",
+        },
+        GuestCpuFeatures::default(),
+        x87_body,
+        |_| {},
+        &[],
+    );
 }
 
 /// `fnstenv m28byte` writes 28 bytes of guest memory through the JIT's raw
@@ -1094,7 +1317,17 @@ fn x87_match_interp() {
 /// post-store control word are compared, so a divergence in either shows up.
 #[test]
 fn x87_fnstenv_match_interp() {
-    jit_eq_interp(x87_fnstenv_body, |_| {}, &[]);
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "fnstenv/fld/fstp",
+            helpers: &[("x87_helper::<false>", 7), ("x87_helper::<true>", 5)],
+            oracle: "differential.rs::x87_fnstenv_env28_matches_unicorn (Unicorn)",
+        },
+        GuestCpuFeatures::default(),
+        x87_fnstenv_body,
+        |_| {},
+        &[],
+    );
 }
 
 fn x87_fnstenv_body(a: &mut CodeAssembler) {
@@ -1136,7 +1369,13 @@ fn x87_fnstenv_body(a: &mut CodeAssembler) {
 /// `fldenv` has restored a control word selecting round-toward-negative-infinity.
 #[test]
 fn x87_fldenv_match_interp() {
-    jit_eq_interp(x87_fldenv_body, |_| {}, &[]);
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "fldenv/fnstenv/fldcw/fistp",
+            helpers: &[("x87_helper::<false>", 9), ("x87_helper::<true>", 16)],
+            oracle: "differential.rs::x87_fldenv_restores_control_word_matches_unicorn (Unicorn); explicit result values below",
+        },
+        GuestCpuFeatures::default(),x87_fldenv_body, |_| {}, &[]);
 
     let input = vector_input(x87_fldenv_body, |_| {});
     let jit = run_with_backend(&input, Box::new(JitBackend::new()));
@@ -1173,7 +1412,17 @@ fn x87_fldenv_match_interp() {
 /// (full 80-bit) and the whole scratch page is compared.
 #[test]
 fn x87_integer_operand_arith_match_interp() {
-    jit_eq_interp(x87_int_arith_body, |_| {}, &[]);
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "fiadd/ficom/ficomp/fisub/fisubr/fimul/fidiv/fidivr",
+            helpers: &[("x87_helper::<true>", 63)],
+            oracle: "differential.rs::x87_integer_operand_arith_matches_unicorn (Unicorn)",
+        },
+        GuestCpuFeatures::default(),
+        x87_int_arith_body,
+        |_| {},
+        &[],
+    );
 }
 
 /// Where [`x87_int_arith_body`] parks its 80-bit results (16-byte stride).
@@ -1265,7 +1514,13 @@ fn sse_string_ops_match_interp() {
 /// JIT == interp on the stored GPRs.
 #[test]
 fn x87_fisttp_truncates_match_interp() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "fld/fisttp",
+            helpers: &[("x87_helper::<true>", 6)],
+            oracle: "GAP: no independent oracle named for FISTTP truncation in this test",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.mov(rax, 0x402B_6666_6666_6666u64).unwrap(); // 13.7
             a.mov(qword_ptr(SCRATCH), rax).unwrap();
@@ -1589,7 +1844,13 @@ fn avx256_ymm_float_sweep_match_interp() {
 /// and results read back into ymm regs so `compare` observes them.
 #[test]
 fn avx1_vmaskmov_match_interp() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vmaskmovpd/vmaskmovps",
+            helpers: &[("vec_maskmov_mem_helper", 8)],
+            oracle: "native.rs::native_vmaskmov_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.mov(rax, SCRATCH).unwrap();
             // Seed load sources: ps data at [rax], pd data at [rax+32].
@@ -1645,7 +1906,13 @@ fn avx1_vmaskmov_match_interp() {
 fn cpuid_match_interp() {
     // cpuid reports engine-chosen features (not the host's), so it's validated
     // interp-vs-JIT only — never against Unicorn/the real CPU.
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "cpuid",
+            helpers: &[("cpuid_helper", 3)],
+            oracle: "isa/cpuid.rs::cpuid_whole_leaves_match_on_interpreter_and_jit (explicit table values)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.mov(eax, 0i32).unwrap();
             a.cpuid().unwrap();
@@ -1669,7 +1936,13 @@ fn cpuid_match_interp() {
 
 #[test]
 fn string_ops_match_interp() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "rep movs/stos/cmps/scas",
+            helpers: &[("string_helper::<true>", 4)],
+            oracle: "differential.rs::string_ops_match_unicorn (Unicorn)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.cld().unwrap();
             a.mov(edi, SCRATCH as i32).unwrap();
@@ -1719,7 +1992,8 @@ fn push_pop_call_ret() {
 #[test]
 fn store_out_of_bounds_traps_like_interp() {
     // A store to an address past the flat buffer must trap identically.
-    jit_eq_interp(
+    compare_snippet(
+        GuestCpuFeatures::default(),
         |a| {
             a.mov(rax, 1u64).unwrap();
             a.mov(qword_ptr(0x9_0000u64), rax).unwrap(); // > flat size (0x9000)
@@ -1727,6 +2001,11 @@ fn store_out_of_bounds_traps_like_interp() {
         },
         |_| {},
         &[],
+        None,
+        ExitKind::UnmappedMemory {
+            addr: 0x9_0000,
+            access: x86jit_tests::vector::Access::Write,
+        },
     );
 }
 
@@ -1911,6 +2190,7 @@ fn run_flat_to_hlt(
     build(&mut asm);
     let code = asm.assemble(CODE).unwrap();
 
+    let expect_compiled = backend.codegen_description() != "interpreter";
     let mut vm = Vm::with_backend(VmConfig::flat(0x1_0000), backend);
     vm.map(0, 0x1_0000, Prot::RW, RegionKind::Ram).unwrap();
     vm.write_bytes(CODE, &code).unwrap();
@@ -1918,6 +2198,10 @@ fn run_flat_to_hlt(
     cpu.set_reg(Reg::Rip, CODE);
     cpu.set_reg(Reg::Rsp, 0x8000);
     assert!(matches!(cpu.run(&vm, Some(1_000_000)), Exit::Hlt));
+    if expect_compiled {
+        assert_compiled(&vm);
+        assert!(semantic_helpers(&vm).is_empty());
+    }
     (vm, cpu)
 }
 
@@ -2185,7 +2469,13 @@ fn deep_recursion_beyond_ring_wraps_correctly() {
 /// exec_fxstate routine), also validated against native by the busybox:glibc tests.
 #[test]
 fn fxsave_fxrstor_round_trips_xmm() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "fxrstor/fxsave",
+            helpers: &[("fxstate_helper", 2)],
+            oracle: "GAP: no independent semantic oracle in this round-trip; shared save/restore can agree incorrectly",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.mov(rax, 0x1122_3344_5566_7788u64).unwrap();
             a.mov(qword_ptr(SCRATCH), rax).unwrap();
@@ -2280,6 +2570,8 @@ fn jit_speedup() {
 
     let t1 = std::time::Instant::now();
     let j = run_with_backend(&input, Box::new(JitBackend::new()));
+    assert_eq!(i.exit, ExitKind::Hlt);
+    assert_eq!(j.exit, ExitKind::Hlt);
     let jit_ms = t1.elapsed().as_secs_f64() * 1e3;
 
     assert!(
@@ -2506,7 +2798,13 @@ fn cpu_features_drive_cpuid_and_xgetbv() {
 /// — JIT == interp; both flagless, so flags stay put.
 #[test]
 fn pdep_pext_mulx_match_interp() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "pdep/pext",
+            helpers: &[("bmi_helper", 2)],
+            oracle: "core interp::bmi_tests::bmi_result_semantics (explicit result constants; limited inputs)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.mov(rax, 0x1234_5678_9ABC_DEF0u64).unwrap();
             a.mov(rbx, 0x0F0F_0F0F_0F0F_0F0Fu64).unwrap(); // mask
@@ -2546,7 +2844,13 @@ fn bmi_flagless_shifts_match_interp() {
 /// pinned separately by the bmi_result unit test.
 #[test]
 fn bmi_family_match_interp() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "andn/bextr/blsi/blsmsk/blsr/bzhi",
+            helpers: &[("bmi_helper", 8)],
+            oracle: "core interp::bmi_tests::bmi_result_semantics (explicit result constants; limited inputs)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.mov(rax, 0x0F0F_0F0Cu64).unwrap();
             a.mov(rbx, 0xFF00_FF00u64).unwrap();
@@ -2632,11 +2936,18 @@ fn baseline_host_target_lowers_guest_avx_to_sse() {
     };
     let f = GuestCpuFeatures::default();
     let interp = run_with_backend_features(&input, Box::new(InterpreterBackend), f);
-    let jit = run_with_backend_features(
+    let jit = run_with_backend_inspected(
         &input,
         Box::new(JitBackend::with_host_target(HostTarget::Baseline)),
         f,
+        CpuMode::Long64,
+        |vm| {
+            assert_compiled(vm);
+            assert!(semantic_helpers(vm).is_empty());
+        },
     );
+    assert_eq!(interp.exit, ExitKind::Hlt);
+    assert_eq!(jit.exit, ExitKind::Hlt);
     assert!(
         compare(&interp, &jit, &[]).is_none(),
         "baseline-pinned JIT diverged from interp:\n{}",
@@ -2673,7 +2984,12 @@ fn avx512_masked_vmovdqu32_merge_and_zero() {
         a.hlt().unwrap();
     };
     // interp == JIT (both route the masked op through the same write_masked helper).
-    jit_eq_interp_features(GuestCpuFeatures::v4(), build, |_| {}, &[]);
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vmovdqu32",
+            helpers: &[("vmaskmov_helper", 2)],
+            oracle: "GAP: no independent oracle for this masked register move; this test checks helper marshalling only",
+        },GuestCpuFeatures::v4(), build, |_| {}, &[]);
 
     // Absolute correctness: run interp, check the blended bytes.
     let mut asm = CodeAssembler::new(64).unwrap();
@@ -2899,7 +3215,12 @@ fn avx512_masked_mem_move_match_interp() {
     const A: u128 = 0x0F0E_0D0C_0B0A_0908_0706_0504_0302_0100;
     const A_HI: u128 = 0x1F1E_1D1C_1B1A_1918_1716_1514_1312_1110;
     const MERGE: u128 = 0xEEEE_EEEE_EEEE_EEEE_EEEE_EEEE_EEEE_EEEE;
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vmovdqu8",
+            helpers: &[("vmaskmov_mem_helper", 3)],
+            oracle: "native.rs::native_masked_mem_move_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.mov(rax, SCRATCH).unwrap();
@@ -2935,7 +3256,12 @@ fn avx512_permute_popcnt_kunpck_match_interp() {
     const L1: u128 = 0x0000_0000_FFFF_FFFF_8080_8080_0101_0101;
     const L2: u128 = 0x1111_2222_3333_4444_5555_6666_7777_8888;
     const L3: u128 = 0x0102_0408_1020_4080_FEFE_FEFE_AAAA_5555;
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vpermt2d",
+            helpers: &[("vpermt2_helper", 1)],
+            oracle: "native.rs::native_vpopcnt_vpermt2_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             // vpopcntq/d over the full 512-bit zmm0 → zmm5 / zmm6.
@@ -3099,7 +3425,12 @@ fn avx512_lane_ops_match_interp() {
         c.zmm_hi[r][0] = tag ^ 0x3333_3333_3333_3333_3333_3333_3333_3333;
         c.zmm_hi[r][1] = tag ^ 0x4444_4444_4444_4444_4444_4444_4444_4444;
     }
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "valignd/valignq",
+            helpers: &[("valign_helper", 2)],
+            oracle: "native.rs::native_lane_ops_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.vinserti32x4(zmm0, zmm1, xmm2, 2).unwrap(); // 128-bit into lane 2
@@ -3127,7 +3458,12 @@ fn avx512_masked_logic_match_interp() {
     const A: u128 = 0xAAAA_AAAA_BBBB_BBBB_CCCC_CCCC_DDDD_DDDD;
     const B: u128 = 0x1111_2222_3333_4444_5555_6666_7777_8888;
     const D: u128 = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10; // merge-dst seed
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vpandd/vpord/vpxord/vpxorq",
+            helpers: &[("vmaskmov_helper", 6)],
+            oracle: "native.rs::native_masked_logic_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.mov(eax, 0b1010i32).unwrap();
@@ -3189,7 +3525,12 @@ fn mmx_bridge_match_interp() {
 fn vp_unary_lane_variants_match_interp() {
     const A: u128 = 0x0000_0002_0000_0002_0000_0100_0000_0002; // dwords w/ repeats for conflict
     const D: u128 = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10; // merge-dst seed
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vpconflictd/vplzcntd/vplzcntq/vprold/vprolq",
+            helpers: &[("vp_unary_lane_helper", 10)],
+            oracle: "native.rs::native_vp_unary_lane_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.mov(eax, 0b1010i32).unwrap();
@@ -3225,7 +3566,12 @@ fn vp_blendm_variants_match_interp() {
     const A: u128 = 0x1111_2222_3333_4444_5555_6666_7777_8888;
     const B: u128 = 0x9999_AAAA_BBBB_CCCC_DDDD_EEEE_FFFF_0000;
     const D: u128 = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10;
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vpblendmd/vpblendmq",
+            helpers: &[("vp_blendm_helper", 4)],
+            oracle: "native.rs::native_vp_blendm_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.mov(eax, 0b1010i32).unwrap();
@@ -3260,7 +3606,12 @@ fn vshuf_lane_variants_match_interp() {
     const B: u128 = 0x9999_9999_AAAA_AAAA_BBBB_BBBB_CCCC_CCCC;
     const BH: u128 = 0xDDDD_DDDD_EEEE_EEEE_FFFF_FFFF_0000_0000;
     const D: u128 = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10;
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vshuff32x4/vshuff64x2",
+            helpers: &[("vshuf_lane_helper", 4)],
+            oracle: "native.rs::native_vshuf_lane_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.mov(eax, 0b1010i32).unwrap();
@@ -3293,7 +3644,12 @@ fn vp_multishift_variants_match_interp() {
     const CTRL: u128 = 0x0038_0030_0028_0020_0018_0010_0008_0000; // per-byte shifts
     const DATA: u128 = 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210;
     const D: u128 = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10;
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vpmultishiftqb",
+            helpers: &[("vp_multishift_helper", 3)],
+            oracle: "native.rs::native_vp_multishift_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.mov(eax, 0b1010_1100_0011_0101i32).unwrap();
@@ -3319,7 +3675,12 @@ fn vp_multishift_variants_match_interp() {
 /// interp (the native oracle validates the fused rounding against real hardware).
 #[test]
 fn fma_all_variants_match_interp() {
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vfmadd132sd/vfmadd132ss/vfmadd213pd/vfmadd213ps/vfmadd213sd/vfmadd231pd/vfmadd231sd/vfmsub132sd/vfnmadd213sd/vfnmsub231sd",
+            helpers: &[("fma_helper", 9), ("fma_mem_helper", 1)],
+            oracle: "native.rs::native_fma_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             // scalar double: three orders
@@ -3357,7 +3718,12 @@ fn fma_all_variants_match_interp() {
 /// rounding + per-lane sign against real hardware). ymm_hi is dirtied to catch stale upper.
 #[test]
 fn fma_addsub_subadd_match_interp() {
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vfmaddsub132pd/vfmaddsub213pd/vfmaddsub213ps/vfmaddsub231pd/vfmaddsub231ps/vfmsubadd132pd/vfmsubadd213ps/vfmsubadd231pd/vfmsubadd231ps",
+            helpers: &[("fma_helper", 7), ("fma_mem_helper", 2)],
+            oracle: "native.rs::native_fma_addsub_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             // packed pd, all three orders (xmm)
@@ -3398,7 +3764,12 @@ fn fma_addsub_subadd_match_interp() {
 /// 128-bit lane; register + m256 source. JIT must match interp bit-for-bit. ymm_hi seeded.
 #[test]
 fn hadd_addsub_ymm_match_interp() {
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vaddsubpd/vaddsubps/vhaddpd/vhaddps/vhsubpd/vhsubps",
+            helpers: &[("vhfloat_helper", 6), ("vhfloat_mem_helper", 3)],
+            oracle: "native.rs::native_hadd_addsub_ymm_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.mov(rax, SCRATCH).unwrap();
@@ -3438,7 +3809,12 @@ fn hadd_addsub_ymm_match_interp() {
 #[test]
 fn broadcast_lane_variants_match_interp() {
     const D: u128 = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10;
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vbroadcasti32x4/vbroadcasti64x2/vbroadcasti64x4",
+            helpers: &[("broadcast_lane_mem_helper", 5)],
+            oracle: "native.rs::native_broadcast_lane_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             // Stage a 32-byte chunk at SCRATCH.
@@ -3480,7 +3856,12 @@ fn fma_masked_variants_match_interp() {
     const A: u128 = 0x4000_0000_0000_0000_3FF8_0000_0000_0000; // [1.5, 2.0]
     const B: u128 = 0xBFE0_0000_0000_0000_400A_0000_0000_0000; // [3.25, -0.5]
     const D: u128 = 0x3FE0_0000_0000_0000_C002_0000_0000_0000; // merge base
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vfmadd132pd/vfmadd213pd/vfmadd231pd/vfmsub231ps/vfnmadd213ps",
+            helpers: &[("fma_helper", 4), ("fma_mem_helper", 1)],
+            oracle: "native.rs::native_fma_masked_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.mov(eax, 0b10i32).unwrap();
@@ -3547,7 +3928,12 @@ fn avx512_permute_family_match_interp() {
     const L3: u128 = 0x0000_000F_0000_000E_0000_000D_0000_000C;
     // qword index (low 3 bits used): reverse-ish selection.
     const QI: u128 = 0x0000_0000_0000_0007_0000_0000_0000_0001;
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vpermd/vpermi2d/vpermq/vpermt2d",
+            helpers: &[("vperm1_helper", 2), ("vpermt2_helper", 1), ("vpermt2_mem_helper", 1)],
+            oracle: "native.rs::native_permute_family_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.vpermq(zmm4, zmm3, zmm0).unwrap(); // single-source qword permute (idx=zmm3)
@@ -3581,7 +3967,12 @@ fn avx512_permute_family_match_interp() {
 fn avx_vinsert_blend_pack_sqrt_match_interp() {
     const A: u128 = 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00;
     const B: u128 = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10;
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vpacksswb/vpackusdw",
+            helpers: &[("vpack_helper", 2)],
+            oracle: "native.rs::native_vinsert_blend_pack_sqrt_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.movdqu(xmmword_ptr(SCRATCH), xmm2).unwrap(); // stage a 128-bit lane
@@ -3644,7 +4035,12 @@ fn avx512_vpshufd_wide_match_interp() {
     const L2: u128 = 0x202122232425262728292A2B2C2D2E2F;
     const L3: u128 = 0x303132333435363738393A3B3C3D3E3F;
     const D: u128 = 0xA0A1A2A3A4A5A6A7A8A9AAABACADAEAF;
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vpshufd",
+            helpers: &[("vmaskmov_helper", 1), ("vshuffle32_wide_helper", 3)],
+            oracle: "GAP: no independent oracle for EVEX wide VPSHUFD; this test checks helper marshalling only",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.mov(eax, 0b1010_0101i32).unwrap();
@@ -3673,7 +4069,12 @@ fn avx512_vpshufd_wide_match_interp() {
 fn avx512_pmov_wide_and_narrow_mem_match_interp() {
     const L0: u128 = 0x8000_0001_7FFF_FFFF_0000_0002_FFFF_FFFE; // dwords incl. sign bits
     const L1: u128 = 0x0000_0003_FFFF_FFFD_1234_5678_9ABC_DEF0;
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vpmovqd/vpmovsxdq/vpmovzxbw",
+            helpers: &[("vpmov_extend_wide_helper", 2), ("vpmov_narrow_mem_helper", 1)],
+            oracle: "native.rs::native_pmov_wide_narrow_mem_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.vpmovsxdq(zmm4, ymm0).unwrap(); // 8 signed dwords → 8 qwords (zmm)
@@ -3697,7 +4098,12 @@ fn avx512_vpmullq_vpabs_match_interp() {
     const A: u128 = 0x8000_0000_0000_0003_FFFF_FFFF_FFFF_FFFE;
     const B: u128 = 0x0000_0000_0000_0007_0000_0000_0000_0005;
     const N: u128 = 0x80FF_7F01_8000_0000_FE02_04F8_1234_ABCD; // mixed signs for abs
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vpabsb/vpabsd/vpabsq",
+            helpers: &[("vpabs_helper", 3)],
+            oracle: "native.rs::native_vpmullq_vpabs_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.vpmullq(zmm3, zmm1, zmm2).unwrap(); // 64-bit multiply-low, full zmm
@@ -3732,7 +4138,12 @@ fn avx512_vpshufb_wide_match_interp() {
     // Control: mix of in-lane indices and MSB-set (→ zero) selectors.
     const C0: u128 = 0x8000010280030405_0680070880090A0B;
     const D: u128 = 0xA0A1A2A3A4A5A6A7A8A9AAABACADAEAF;
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vpshufb",
+            helpers: &[("vpshufb_wide_helper", 3)],
+            oracle: "native.rs::native_vpshufb_wide_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.mov(rax, 0x0F0F_0F0F_0F0F_0F0Fu64 as i64).unwrap();
@@ -3822,7 +4233,12 @@ fn avx512_narrowing_move_match_interp() {
     const L2: u128 = 0x1111_2222_3333_4444_5555_6666_7777_8888;
     const L3: u128 = 0x0102_0408_1020_4080_FEFE_FEFE_AAAA_5555;
     const D: u128 = 0x0A0B_0C0D_0E0F_1011_1213_1415_1617_1819;
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vpmovdw/vpmovqd/vpmovwb",
+            helpers: &[("vpmov_narrow_helper", 5)],
+            oracle: "native.rs::native_vex128_narrow_vrndscale_matches_interp (VPMOVQD only; VPMOVWB/DW oracle gap)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.mov(eax, 0b1010_0110i32).unwrap();
@@ -3855,7 +4271,12 @@ fn avx512_masked_packed_arith_match_interp() {
     const A: u128 = 0xAAAA_AAAA_BBBB_BBBB_CCCC_CCCC_DDDD_DDDD;
     const B: u128 = 0x1111_2222_3333_4444_5555_6666_7777_8888;
     const D: u128 = 0x0102_0304_0506_0708_090A_0B0C_0D0E_0F10;
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vpaddd/vpaddq/vpsubd",
+            helpers: &[("vmaskmov_helper", 1)],
+            oracle: "native.rs::native_masked_packed_arith_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.mov(eax, 0b1010i32).unwrap();
@@ -4016,7 +4437,13 @@ fn pcmpistri_mem_src_match_interp() {
     // "hello\0..." in xmm0; a needle set in xmm2.
     const HAY: u128 = 0x0000_0000_0000_0000_0000_006F_6C6C_6568; // "hello"
     const NEEDLE: u128 = 0x0000_0000_0000_0000_0000_0000_0000_6C6C; // "ll"
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "pcmpistri",
+            helpers: &[("pcmpstr_helper", 1), ("pcmpstr_mem_helper", 1)],
+            oracle:
+                "native.rs::native_pcmpistri_mem_src_matches_interp (x86-64 Linux, CPUID-gated)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.movdqu(xmmword_ptr(SCRATCH), xmm2).unwrap(); // stage src2 in memory
@@ -4066,7 +4493,13 @@ fn avx512_zmm_logic_observable_match_interp() {
 fn sse42_pcmpstr_match_interp() {
     const S1: u128 = 0x00_00_6F_6C_6C_65_48_64_6C_72_6F_77_20_6F_6C_6C; // mixed bytes + nulls
     const S2: u128 = 0x00_00_00_00_00_00_00_00_6C_72_6F_77_20_6F_6C_6C;
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "pcmpestri/pcmpistri",
+            helpers: &[("pcmpstr_helper", 4)],
+            oracle: "native.rs::native_pcmpstr_fuzz_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.pcmpistri(xmm0, xmm1, 0x0C).unwrap(); // equal-ordered, unsigned bytes (substring)
             a.setb(r8b).unwrap();
@@ -4096,7 +4529,13 @@ fn sse42_pcmpstr_match_interp() {
 fn sse42_pcmpstrm_match_interp() {
     const S1: u128 = 0x00_00_6F_6C_6C_65_48_64_6C_72_6F_77_20_6F_6C_6C; // mixed bytes + nulls
     const S2: u128 = 0x00_00_00_00_00_00_00_00_6C_72_6F_77_20_6F_6C_6C;
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "pcmpestrm/pcmpistrm",
+            helpers: &[("pcmpstrm_helper", 2), ("pcmpstrm_mem_helper", 1)],
+            oracle: "native.rs::native_pcmpistrm_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             // Byte-mask form (imm[6]=1): each result bit → a full 0x00/0xFF byte in XMM0.
             a.pcmpistrm(xmm0, xmm1, 0x4C).unwrap(); // equal-ordered, byte mask
@@ -4384,7 +4823,12 @@ fn aes_all_variants_match_interp() {
     const S: u128 = 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100;
     const K: u128 = 0x1032_5476_98ba_dcfe_efcd_ab89_6745_2301;
     const DIRTY: u128 = 0xdead_beef_cafe_babe_0bad_f00d_feed_face;
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "aesdec/aesdeclast/aesenc/aesenclast/aesimc/aeskeygenassist/vaesdec/vaesdeclast/vaesenc/vaesenclast/vaesimc/vaeskeygenassist",
+            helpers: &[("aes_helper", 13), ("aes_mem_helper", 2)],
+            oracle: "native.rs::native_aes_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             // SSE in-place forms (register key).
@@ -4429,7 +4873,12 @@ fn aes_all_variants_match_interp() {
 fn sha_all_variants_match_interp() {
     const S: u128 = 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100;
     const WK: u128 = 0x1032_5476_98ba_dcfe_efcd_ab89_6745_2301;
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "sha1msg1/sha1msg2/sha1nexte/sha1rnds4/sha256msg1/sha256msg2/sha256rnds2",
+            helpers: &[("sha_helper", 10), ("sha_mem_helper", 3)],
+            oracle: "native.rs::native_sha_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             // SHA-256 (register second source; sha256rnds2 uses xmm0 implicitly).
@@ -4512,7 +4961,12 @@ fn gfni_all_variants_match_interp() {
     const X: u128 = 0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100;
     const M: u128 = 0x1032_5476_98ba_dcfe_efcd_ab89_6745_2301;
     const DIRTY: u128 = 0xdead_beef_cafe_babe_0bad_f00d_feed_face;
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "gf2p8affineinvqb/gf2p8affineqb/gf2p8mulb/vgf2p8affineinvqb/vgf2p8affineqb/vgf2p8mulb",
+            helpers: &[("gfni_helper", 7), ("gfni_mem_helper", 3)],
+            oracle: "native.rs::native_gfni_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             // SSE in-place forms (register second source in xmm1).
@@ -4554,7 +5008,12 @@ fn pclmul_all_variants_match_interp() {
     const A: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
     const B: u128 = 0x1032_5476_98ba_dcfe_efcd_ab89_6745_2301;
     const DIRTY: u128 = 0xdead_beef_cafe_babe_0bad_f00d_feed_face;
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "pclmulqdq/vpclmulqdq",
+            helpers: &[("pclmul_helper", 7), ("pclmul_mem_helper", 2)],
+            oracle: "native.rs::native_pclmul_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             // SSE in-place forms: all four imm8 half-selections (register op2 in xmm1).
@@ -4593,7 +5052,12 @@ fn pclmul_all_variants_match_interp() {
 fn masked_shift_512_match_interp() {
     const A: u128 = 0x8001_7FFF_1234_5678_FFFF_0000_ABCD_1234;
     const A_HI: u128 = 0x0FF0_1234_DEAD_BEEF_8000_0001_9999_0000;
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vpslld/vpsrad/vpsraq/vpsrld/vpsrlq",
+            helpers: &[("vmasked_shift_helper", 7)],
+            oracle: "native.rs::native_masked_shift_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.vpsrld(zmm3, zmm0, 0x1fu32).unwrap(); // the exact genrsa trap
@@ -4662,7 +5126,12 @@ fn vpmuludq_match_interp() {
 fn vperm1_mem_match_interp() {
     const IDX: u128 = 0x0000_0003_0000_0006_0000_0001_0000_0004;
     const IDX_HI: u128 = 0x0000_0000_0000_0007_0000_0005_0000_0002;
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vpermd/vpermq",
+            helpers: &[("vperm1_mem_helper", 4)],
+            oracle: "native.rs::native_vperm1_mem_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.mov(rax, SCRATCH).unwrap();
@@ -5043,7 +5512,12 @@ fn packed_muls_match_interp() {
 fn variable_shifts_match_interp() {
     const A: u128 = 0x8000_0001_FEDC_BA98_7654_3210_0F1E_2D3C;
     const CNT: u128 = 0x0000_0021_0000_0003_0000_0011_0000_0007; // per-dword counts (incl over-shift)
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vpslld/vpsllvd/vpsllvq/vpsllvw/vpsrad/vpsravd/vpsravq/vpsravw/vpsrld/vpsrlq/vpsrlvd/vpsrlvq/vpsrlvw",
+            helpers: &[("shift_reg_helper", 4), ("var_shift_helper", 9)],
+            oracle: "isa/v3_memory_forms.rs::v3_memory_forms_match_native (VEX D/Q shifts); GAP: EVEX W shifts and VPSRAVQ have no independent oracle",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.vpsllvd(ymm2, ymm0, ymm1).unwrap();
@@ -5077,7 +5551,12 @@ fn variable_shifts_match_interp() {
 /// openssl TLS: `vpsrlq zmm,[mem],imm` — EVEX imm-shift with a memory source.
 #[test]
 fn shift_imm_mem_src_match_interp() {
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vpslld/vpsrlq",
+            helpers: &[("vmasked_shift_helper", 2)],
+            oracle: "native.rs::native_masked_shift_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.mov(rax, SCRATCH).unwrap();
@@ -5099,7 +5578,12 @@ fn shift_imm_mem_src_match_interp() {
 /// and rip-relative-memory matrix (openssl's vectorized AES).
 #[test]
 fn gfni_wide_match_interp() {
-    jit_eq_interp_features(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vgf2p8affineqb/vgf2p8mulb",
+            helpers: &[("gf2p8_helper", 3), ("gf2p8_mem_helper", 2)],
+            oracle: "native.rs::native_gfni_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
         GuestCpuFeatures::v4(),
         |a| {
             a.mov(rax, SCRATCH).unwrap();
@@ -5469,7 +5953,13 @@ fn sse2_pavg_match_interp() {
 /// signed saturation at each narrower lane's INT_MIN/INT_MAX.
 #[test]
 fn sse2_signed_packs_match_interp() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "packssdw/packsswb",
+            helpers: &[("vpack_helper", 2)],
+            oracle: "native.rs::native_pack_signed_upper_half_preserve_vs_clear_match_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.packsswb(xmm2, xmm3).unwrap();
             a.packssdw(xmm4, xmm5).unwrap();
@@ -5492,7 +5982,14 @@ fn sse2_signed_packs_match_interp() {
 /// which must wrap two's-complement to match hardware.
 #[test]
 fn sse2_pmaddwd_match_interp() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "pmaddwd",
+            helpers: &[("pmaddwd_helper", 1)],
+            oracle:
+                "isa/sse_memory_forms.rs::sse_memory_forms_match_unicorn (Unicorn, legacy PMADDWD)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.pmaddwd(xmm2, xmm3).unwrap();
             a.hlt().unwrap();
@@ -5654,7 +6151,13 @@ fn movmsk_ps_pd_match_interp() {
 /// (with upper-zeroing) including the reported blocker `vpunpckldq [mem], xmm0, xmm0`.
 #[test]
 fn unpack_pack_mem_match_interp() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "packssdw/vpackssdw",
+            helpers: &[("vpack_mem_helper", 2)],
+            oracle: "native.rs::native_pack_signed_upper_half_preserve_vs_clear_match_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.mov(rax, SCRATCH).unwrap();
             a.movdqu(xmmword_ptr(rax), xmm2).unwrap(); // stage src2 in memory
@@ -5684,7 +6187,13 @@ fn unpack_pack_mem_match_interp() {
 /// VEX.128 forms (with upper-zeroing) including the blocker `vhaddpd xmm0, xmm0, xmm0`.
 #[test]
 fn hadd_addsub_mem_match_interp() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "haddpd/hsubps/vaddsubpd/vaddsubps/vhaddpd",
+            helpers: &[("vhfloat_helper", 2), ("vhfloat_mem_helper", 3)],
+            oracle: "native.rs::native_hadd_addsub_ymm_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.mov(rax, SCRATCH).unwrap();
             a.movdqu(xmmword_ptr(rax), xmm1).unwrap(); // f64 src2 in memory
@@ -5738,7 +6247,13 @@ fn movnt_moves_match_interp() {
 /// variants and the VEX.128 forms (upper-zeroing) with the blocker `vphaddd xmm0,xmm0,xmm0`.
 #[test]
 fn phadd_phsub_match_interp() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "phaddsw/phsubd/vphaddd/vphaddw/vphsubsw",
+            helpers: &[("vhint_helper", 2), ("vhint_mem_helper", 3)],
+            oracle: "differential.rs::phadd_phsub_matches_unicorn and phadd_phsub_memory_source_matches_unicorn (legacy SSE; AVX width gap)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.mov(rax, SCRATCH).unwrap();
             a.movdqu(xmmword_ptr(rax), xmm1).unwrap(); // word src2 in memory
@@ -5771,7 +6286,13 @@ fn phadd_phsub_match_interp() {
 /// run the interpreter only; this exercises the JIT side of the same invariant.
 #[test]
 fn vex128_new_ops_zero_ymm_upper_jit_eq_interp() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vaddsubpd/vphaddw",
+            helpers: &[("vhfloat_helper", 1), ("vhint_helper", 1)],
+            oracle: "differential.rs::{hadd_hsub_addsub_matches_unicorn,phadd_phsub_matches_unicorn} (legacy SSE; AVX upper-clear oracle gap)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.mov(rax, SCRATCH).unwrap();
             a.movdqu(xmmword_ptr(rax), xmm1).unwrap();
@@ -6295,7 +6816,13 @@ fn survival_vround() {
 
 #[test]
 fn survival_unpack_pack_mem() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "packssdw/vpackssdw",
+            helpers: &[("vpack_mem_helper", 2)],
+            oracle: "native.rs::native_pack_signed_upper_half_preserve_vs_clear_match_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.mov(rax, SCRATCH).unwrap();
             a.movdqu(xmmword_ptr(rax), xmm1).unwrap();
@@ -6312,7 +6839,13 @@ fn survival_unpack_pack_mem() {
 
 #[test]
 fn survival_hfloat() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "haddpd/vaddsubpd/vhaddpd",
+            helpers: &[("vhfloat_helper", 2), ("vhfloat_mem_helper", 1)],
+            oracle: "differential.rs::hadd_hsub_addsub_matches_unicorn (legacy SSE); native.rs::native_hadd_addsub_ymm_matches_interp",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.mov(rax, SCRATCH).unwrap();
             a.movdqu(xmmword_ptr(rax), xmm1).unwrap();
@@ -6328,7 +6861,13 @@ fn survival_hfloat() {
 
 #[test]
 fn survival_hint() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "phaddw/vphaddd/vphsubsw",
+            helpers: &[("vhint_helper", 2), ("vhint_mem_helper", 1)],
+            oracle: "differential.rs::phadd_phsub_matches_unicorn (legacy SSE; AVX width gap)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.mov(rax, SCRATCH).unwrap();
             a.movdqu(xmmword_ptr(rax), xmm1).unwrap();
@@ -6344,7 +6883,13 @@ fn survival_hint() {
 
 #[test]
 fn survival_psadbw() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "psadbw/vpsadbw",
+            helpers: &[("vhint_helper", 1), ("vhint_mem_helper", 1)],
+            oracle: "differential.rs::psadbw_matches_unicorn and psadbw_memory_source_matches_unicorn (legacy SSE; AVX width gap)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.mov(rax, SCRATCH).unwrap();
             a.movdqu(xmmword_ptr(rax), xmm1).unwrap();
@@ -6416,7 +6961,13 @@ fn survival_addr_reg_variants() {
     // Memory-source forms with the address in a NON-RAX GPR (R11 here), and high
     // XMM/GPR indices, to catch a lowering that trashes the address-holding GPR or a
     // REX-encoded register only under specific operand combos.
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "haddpd/phaddw/psadbw/vaddsubpd/vpackssdw",
+            helpers: &[("vhfloat_mem_helper", 2), ("vhint_mem_helper", 2), ("vpack_mem_helper", 1)],
+            oracle: "differential.rs::{hadd_addsub_memory_source_matches_unicorn,phadd_phsub_memory_source_matches_unicorn,unpack_pack_memory_source_matches_unicorn} (legacy SSE; AVX width gap)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.mov(r11, SCRATCH).unwrap();
             a.movdqu(xmmword_ptr(r11), xmm9).unwrap();
@@ -6460,7 +7011,13 @@ fn avx2_packed_int_sweep_match_interp() {
     const A_HI: u128 = 0x7FFF_8000_FFFF_0001_00FF_FF00_8001_017Fu128;
     const B_LO: u128 = 0x7FFF_8000_FFFF_0002_017F_8001_00FF_FF01u128;
     const B_HI: u128 = 0x8000_7FFF_0002_FFFE_8080_7F7F_FEFE_0202u128;
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vpmaddwd/vpmaddubsw",
+            helpers: &[("vpmadd_helper", 5), ("vpmadd_mem_helper", 6)],
+            oracle: "native.rs::native_packed_int_sweep_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             // Seed a 32-byte src2 in scratch (ymm1 mirrors it) for the memory forms.
             a.vmovdqu(ymmword_ptr(SCRATCH), ymm1).unwrap();
@@ -6769,7 +7326,13 @@ fn vex256_init(c: &mut CpuSnapshot) {
 /// VEX.256 horizontal integer + sign ops widened per 128-bit lane.
 #[test]
 fn vex256_horizontal_sign_match_interp() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vphaddd/vphaddsw/vphaddw/vphsubd/vphsubsw/vphsubw/vpsadbw",
+            helpers: &[("vhint_helper", 7)],
+            oracle: "GAP: no independent oracle for 256-bit horizontal integer ops/SAD; native_psign_matches_interp covers VPSIGN only",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.vphaddw(ymm3, ymm0, ymm1).unwrap();
             a.vphaddd(ymm4, ymm0, ymm1).unwrap();
@@ -6791,7 +7354,13 @@ fn vex256_horizontal_sign_match_interp() {
 /// VEX.256 horizontal/sign with a 256-bit memory source (in-place pre-copy path).
 #[test]
 fn vex256_horizontal_mem_src_match_interp() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vphaddd",
+            helpers: &[("vhint_mem_helper", 1)],
+            oracle: "GAP: no independent oracle for VPHADDD ymm memory source; native_psign_matches_interp covers VPSIGN only",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.vmovdqu(ymmword_ptr(SCRATCH), ymm1).unwrap();
             a.mov(rax, SCRATCH).unwrap();
@@ -6909,7 +7478,13 @@ fn f16c_converts_match_interp() {
     // inf (0x7C00), a subnormal (0x0001), max normal (0x7BFF), 0 (0x0000).
     let halves = 0x0000_7BFF_0001_7C00_3800_BE00_4000_3C00u128;
     let f32s = 0x40490FDB_C0490FDB_3FC00000_BF800000u128;
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "vcvtph2ps/vcvtps2ph",
+            helpers: &[("cvtph2ps_helper", 2), ("cvtps2ph_helper", 3)],
+            oracle: "native.rs::native_f16c_converts_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
+        GuestCpuFeatures::default(),
         move |a| {
             a.vcvtph2ps(xmm3, xmm0).unwrap(); // 4 halves (low 64) -> f32x4 (xmm)
             a.vcvtph2ps(ymm4, xmm0).unwrap(); // 8 halves (128) -> f32x8 (ymm)
@@ -6931,7 +7506,13 @@ fn f16c_converts_match_interp() {
 /// SSE4.1/VEX specialists: phminposuw, mpsadbw (xmm + ymm).
 #[test]
 fn sse41_avx_specialists_match_interp() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "mpsadbw/phminposuw/vmpsadbw/vphminposuw",
+            helpers: &[("mpsadbw_helper", 7), ("phminposuw_helper", 2)],
+            oracle: "native.rs::native_specialists_and_test_matches_interp (x86-64 Linux, CPUID-gated; related forms, not exhaustive)",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.phminposuw(xmm3, xmm0).unwrap();
             a.vphminposuw(xmm4, xmm0).unwrap();
@@ -6956,7 +7537,13 @@ fn sse41_avx_specialists_match_interp() {
 /// REX.W (64-bit) explicit-length string compares pcmpestri64/pcmpestrm64.
 #[test]
 fn pcmpestr64_match_interp() {
-    jit_eq_interp(
+    jit_shared_helpers_eq_interp(
+        SharedSemantics {
+            ops: "pcmpestri64/pcmpestrm64",
+            helpers: &[("pcmpstr_helper", 1), ("pcmpstrm_helper", 1)],
+            oracle: "GAP: native_pcmpstr_fuzz_matches_interp covers 32-bit lengths; no independent 64-bit-length witness",
+        },
+        GuestCpuFeatures::default(),
         |a| {
             a.mov(rax, 6u64).unwrap(); // src1 length
             a.mov(rdx, 5u64).unwrap(); // src2 length
