@@ -366,6 +366,16 @@ fn transfer_mode_case(kind: &str, tier: u8, straddle: bool, readonly: bool, rout
     // SDM Vol 3A §§7.5–7.6: crossing stores preflight before any bytes commit.
     assert_eq!(bytes, expected_prefix);
     protect(&vm, false);
+    if kind == "vector128_store" {
+        // SDM Vol 3A §§7.5–7.6: neither page of a faulting SSE store changes.
+        let mut actual_bytes = [0; 1024];
+        let mut initial_bytes = [0; 1024];
+        vm.read_bytes(guard - 512, &mut actual_bytes).unwrap();
+        reference
+            .read_bytes(guard - 512, &mut initial_bytes)
+            .unwrap();
+        assert_eq!(actual_bytes, initial_bytes);
+    }
     assert!(matches!(actual.run(&vm, None), Exit::Hlt));
     assert!(matches!(expected.run(&reference, None), Exit::Hlt));
     same_cpu(&actual.cpu, &expected.cpu);

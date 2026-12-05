@@ -26,9 +26,9 @@ pub(crate) fn exec_v_load<const ROUTED: bool, const ORDER: u8>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub(crate) fn exec_v_store<const ROUTED: bool, const ORDER: u8>(
+pub(crate) fn exec_v_store<const ROUTED: bool, const ORDER: u8, M: InterpreterMemory>(
     cpu: &mut CpuState,
-    mem: &Access<ROUTED, ORDER, impl InterpreterMemory>,
+    mem: &Access<ROUTED, ORDER, M>,
     temps: &mut [u64],
     cur_addr: u64,
     addr: &Val,
@@ -37,6 +37,28 @@ pub(crate) fn exec_v_store<const ROUTED: bool, const ORDER: u8>(
 ) -> Option<InterpResult> {
     let a = read_val(*addr, &*temps);
     let v = cpu.xmm[*src as usize];
+    if *size == 16 {
+        // SDM Vol 3A §§7.5–7.6: validate the whole destination before writing.
+        // The checked wide copy combines the range check and RAM commit. Recovery
+        // mode keeps vstore's host-page preflight and transfer fault reporting.
+        if !ROUTED && M::WIDE_STORE {
+            let _ordering =
+                ordering::Barrier::<ORDER>::new(Some(ordering::Direction::Write), false);
+            if mem.unordered().write_ram(a, &v.to_le_bytes()).is_ok() {
+                return None;
+            }
+            // vstore reports the actual sub-transfer, including MMIO bytes.
+            let _ = crate::fault::take_fp_fault();
+        }
+        // Keep MMIO acknowledgements for vstore; probes must not consume them.
+        for ea in [a, a.wrapping_add(8)] {
+            if let Err(t @ (MemTrap::Unmapped | MemTrap::NonCanonical | MemTrap::HostFault)) =
+                mem.probe_write_mode::<false>(ea, 8)
+            {
+                return Some(trap_out(cpu, cur_addr, t, ea, 8, AccessKind::Write, 0));
+            }
+        }
+    }
     if let Err(f) = vstore(cpu, mem, cur_addr, a, v, *size) {
         return vec_trap_out_optional(cpu, cur_addr, f, AccessKind::Write, a, u16::from(*size));
     }
@@ -717,6 +739,7 @@ pub(crate) fn exec_v_p_round_m<const DEFAULT: bool, const ROUTED: bool, const OR
     temps: &mut [u64],
     cur_addr: u64,
     dst: &u8,
+    src1: &u8,
     addr: &Val,
     prec: &FPrec,
     mode: &u8,
@@ -727,7 +750,7 @@ pub(crate) fn exec_v_p_round_m<const DEFAULT: bool, const ROUTED: bool, const OR
     // Scalar loads only one element; packed loads 16 bytes per 128-bit lane.
     if *scalar {
         let size = prec.bytes();
-        let d = cpu.xmm[*dst as usize];
+        let d = cpu.xmm[*src1 as usize];
         match vload(cpu, mem, cur_addr, av, size) {
             Ok(s) => {
                 cpu.xmm[*dst as usize] =
@@ -748,16 +771,14 @@ pub(crate) fn exec_v_p_round_m<const DEFAULT: bool, const ROUTED: bool, const OR
     }
     // Fault atomicity (§16) — see `exec_v_logic256_m`. Every lane loads into
     // `out` first; nothing reaches the destination until the last load has succeeded.
-    // `d` is read from `dst` (this is the two-operand SSE shape), so committing lane 0
-    // early would also change what lane 1's own merge base would be on a retry.
     let lanes = (*bytes as usize) / 16;
     let mut out = [0u128; 2];
     for (l, o) in out.iter_mut().enumerate().take(lanes) {
         let ea = av.wrapping_add((l * 16) as u64);
         let d = if l == 0 {
-            cpu.xmm[*dst as usize]
+            cpu.xmm[*src1 as usize]
         } else {
-            cpu.ymm_hi[*dst as usize]
+            cpu.ymm_hi[*src1 as usize]
         };
         match vload(cpu, mem, cur_addr, ea, 16) {
             Ok(s) => {
@@ -1540,13 +1561,14 @@ pub(crate) fn exec_v_packed_bin_m<const ROUTED: bool, const ORDER: u8>(
     temps: &mut [u64],
     cur_addr: u64,
     dst: &u8,
+    src1: &u8,
     addr: &Val,
     lane: &u8,
     op: &PackedBinOp,
 ) -> Option<InterpResult> {
     let a = read_val(*addr, &*temps);
     match vload(cpu, mem, cur_addr, a, 16) {
-        Ok(bv) => cpu.xmm[*dst as usize] = packed_bin(cpu.xmm[*dst as usize], bv, *lane, *op),
+        Ok(bv) => cpu.xmm[*dst as usize] = packed_bin(cpu.xmm[*src1 as usize], bv, *lane, *op),
         Err(f) => return vec_trap_out_optional(cpu, cur_addr, f, AccessKind::Read, a, 16),
     }
     None
@@ -1559,13 +1581,14 @@ pub(crate) fn exec_v_logic_m<const ROUTED: bool, const ORDER: u8>(
     temps: &mut [u64],
     cur_addr: u64,
     dst: &u8,
+    src1: &u8,
     addr: &Val,
     op: &VLogicOp,
 ) -> Option<InterpResult> {
     let a = read_val(*addr, &*temps);
     match vload(cpu, mem, cur_addr, a, 16) {
         Ok(bv) => {
-            cpu.xmm[*dst as usize] = vlogic(cpu.xmm[*dst as usize], bv, *op);
+            cpu.xmm[*dst as usize] = vlogic(cpu.xmm[*src1 as usize], bv, *op);
         }
         Err(f) => return vec_trap_out_optional(cpu, cur_addr, f, AccessKind::Read, a, 16),
     }
@@ -1952,13 +1975,14 @@ pub(crate) fn exec_v_load_half<const ROUTED: bool, const ORDER: u8>(
     temps: &mut [u64],
     cur_addr: u64,
     dst: &u8,
+    src1: &u8,
     addr: &Val,
     high: &bool,
 ) -> Option<InterpResult> {
     let a = read_val(*addr, &*temps);
     match vload(cpu, mem, cur_addr, a, 8) {
         Ok(v) => {
-            let d = cpu.xmm[*dst as usize];
+            let d = cpu.xmm[*src1 as usize];
             cpu.xmm[*dst as usize] = if *high {
                 (d & 0xffff_ffff_ffff_ffffu128) | (v << 64)
             } else {
@@ -2892,11 +2916,12 @@ pub(crate) fn exec_v_pshufb_m<const ROUTED: bool, const ORDER: u8>(
     temps: &mut [u64],
     cur_addr: u64,
     dst: &u8,
+    src1: &u8,
     addr: &Val,
 ) -> Option<InterpResult> {
     let a = read_val(*addr, &*temps);
     match vload(cpu, mem, cur_addr, a, 16) {
-        Ok(iv) => cpu.xmm[*dst as usize] = pshufb(cpu.xmm[*dst as usize], iv),
+        Ok(iv) => cpu.xmm[*dst as usize] = pshufb(cpu.xmm[*src1 as usize], iv),
         Err(f) => return vec_trap_out_optional(cpu, cur_addr, f, AccessKind::Read, a, 16),
     }
     None
@@ -3439,6 +3464,7 @@ pub(crate) fn exec_v_float_bin_m<const DEFAULT: bool, const ROUTED: bool, const 
     temps: &mut [u64],
     cur_addr: u64,
     dst: &u8,
+    src1: &u8,
     addr: &Val,
     op: &FloatBinOp,
     prec: &FPrec,
@@ -3449,7 +3475,7 @@ pub(crate) fn exec_v_float_bin_m<const DEFAULT: bool, const ROUTED: bool, const 
     match vload(cpu, mem, cur_addr, a, size) {
         Ok(bv) => {
             cpu.xmm[*dst as usize] = float_bin_mode::<DEFAULT>(
-                cpu.xmm[*dst as usize],
+                cpu.xmm[*src1 as usize],
                 bv,
                 *op,
                 *prec,
@@ -3836,6 +3862,7 @@ pub(crate) fn exec_v_float_cmp_mask_m<const DEFAULT: bool, const ROUTED: bool, c
     temps: &mut [u64],
     cur_addr: u64,
     dst: &u8,
+    src1: &u8,
     addr: &Val,
     prec: &FPrec,
     scalar: &bool,
@@ -3847,8 +3874,8 @@ pub(crate) fn exec_v_float_cmp_mask_m<const DEFAULT: bool, const ROUTED: bool, c
     match vload(cpu, mem, cur_addr, a, size) {
         Ok(bv) => {
             cpu.xmm[*dst as usize] = float_cmp_mask_mode::<DEFAULT>(
-                cpu.xmm[*dst as usize],
-                cpu.xmm[*dst as usize],
+                cpu.xmm[*src1 as usize],
+                cpu.xmm[*src1 as usize],
                 bv,
                 *prec,
                 *scalar,

@@ -1785,13 +1785,14 @@ impl Translator<'_, '_> {
             } => self.emit_v_p_round(dst, a, src, prec, mode, scalar, bytes),
             IrOp::VPRoundM {
                 dst,
+                a,
                 addr,
                 prec,
                 mode,
                 scalar,
                 bytes,
                 ..
-            } => self.emit_v_p_round_m(dst, addr, prec, mode, scalar, bytes),
+            } => self.emit_v_p_round_m(dst, a, addr, prec, mode, scalar, bytes),
             IrOp::VPTernlog {
                 dst,
                 b,
@@ -2011,12 +2012,15 @@ impl Translator<'_, '_> {
             } => self.emit_v_packed_bin(dst, a, b, lane, op),
             IrOp::VPackedBinM {
                 dst,
+                a,
                 addr,
                 lane,
                 op,
                 ..
-            } => self.emit_v_packed_bin_m(dst, addr, lane, op),
-            IrOp::VLogicM { dst, addr, op, .. } => self.emit_v_logic_m(dst, addr, op),
+            } => self.emit_v_packed_bin_m(dst, a, addr, lane, op),
+            IrOp::VLogicM {
+                dst, a, addr, op, ..
+            } => self.emit_v_logic_m(dst, a, addr, op),
             IrOp::VPackedShift {
                 dst,
                 a,
@@ -2192,8 +2196,8 @@ impl Translator<'_, '_> {
                 ..
             } => self.emit_v_move_half(dst, src, dst_high, src_high),
             IrOp::VLoadHalf {
-                dst, addr, high, ..
-            } => self.emit_v_load_half(dst, addr, high),
+                dst, a, addr, high, ..
+            } => self.emit_v_load_half(dst, a, addr, high),
             IrOp::VStoreHalf {
                 addr, src, high, ..
             } => self.emit_v_store_half(addr, src, high),
@@ -2217,7 +2221,7 @@ impl Translator<'_, '_> {
             IrOp::VZeroUpper { reg, .. } => self.emit_v_zero_upper(reg),
             IrOp::VZeroUpperAll { clear_low } => self.emit_v_zero_upper_all(*clear_low),
             IrOp::VPshufb { dst, a, idx, .. } => self.emit_v_pshufb(dst, a, idx),
-            IrOp::VPshufbM { dst, addr, .. } => self.emit_v_pshufb_m(dst, addr),
+            IrOp::VPshufbM { dst, a, addr, .. } => self.emit_v_pshufb_m(dst, a, addr),
             IrOp::VAlignr {
                 dst, a, src, imm, ..
             } => self.emit_v_alignr(dst, a, src, imm),
@@ -2394,12 +2398,13 @@ impl Translator<'_, '_> {
             } => self.emit_v_float_bin(dst, a, b, op, prec, scalar),
             IrOp::VFloatBinM {
                 dst,
+                a,
                 addr,
                 op,
                 prec,
                 scalar,
                 ..
-            } => self.emit_v_float_bin_m(dst, addr, op, prec, scalar),
+            } => self.emit_v_float_bin_m(dst, a, addr, op, prec, scalar),
             IrOp::VHFloat {
                 dst,
                 a,
@@ -2444,12 +2449,13 @@ impl Translator<'_, '_> {
             } => self.emit_v_float_cmp_mask(dst, a, b, prec, scalar, pred),
             IrOp::VFloatCmpMaskM {
                 dst,
+                a,
                 addr,
                 prec,
                 scalar,
                 pred,
                 ..
-            } => self.emit_v_float_cmp_mask_m(dst, addr, prec, scalar, pred),
+            } => self.emit_v_float_cmp_mask_m(dst, a, addr, prec, scalar, pred),
             IrOp::VFloatCmpMask256 {
                 dst,
                 a,

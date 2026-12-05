@@ -6792,6 +6792,9 @@ pub(crate) trait InterpreterMemory {
     /// either is written (`interp::vstore16_split`); it then also overrides
     /// [`Self::write_preflighted_contained`].
     const SPLIT: bool = false;
+    /// Whether `wide_write` supports a checked whole-span RAM commit. Providers
+    /// that stage scalar transfers (child execution) keep the per-transfer path.
+    const WIDE_STORE: bool = false;
     fn normal(&self) -> &Memory;
     /// The running block's first bus page, when its provider tracks one.
     /// A store there can go straight to the observed path.
@@ -6988,6 +6991,7 @@ pub(crate) struct OperandMemory<'a, M> {
     pub view: &'a crate::jit_abi::machine::OperandView,
 }
 impl<M: InterpreterMemory> InterpreterMemory for OperandMemory<'_, M> {
+    const WIDE_STORE: bool = M::WIDE_STORE;
     const SPLIT: bool = M::SPLIT;
     fn normal(&self) -> &Memory {
         self.memory.normal()
@@ -7137,6 +7141,7 @@ impl<const DEVICE: bool> RunningMemory<'_, DEVICE> {
 }
 
 impl<const DEVICE: bool> InterpreterMemory for RunningMemory<'_, DEVICE> {
+    const WIDE_STORE: bool = true;
     #[inline(always)]
     fn normal(&self) -> &Memory {
         self.memory
@@ -7236,6 +7241,7 @@ impl<const DEVICE: bool> InterpreterMemory for RunningMemory<'_, DEVICE> {
 // delivery, state images): a containment miss over adjacent RAM/ROM regions is
 // performed here, out of line, where the helper already handles its miss.
 impl InterpreterMemory for Memory {
+    const WIDE_STORE: bool = true;
     const SPLIT: bool = true;
     #[inline(always)]
     fn normal(&self) -> &Memory {
@@ -7282,6 +7288,7 @@ impl InterpreterMemory for Memory {
 pub(crate) struct SplitMemory<'a, M>(pub &'a M);
 
 impl<M: InterpreterMemory> InterpreterMemory for SplitMemory<'_, M> {
+    const WIDE_STORE: bool = M::WIDE_STORE;
     const SPLIT: bool = true;
     #[inline(always)]
     fn normal(&self) -> &Memory {

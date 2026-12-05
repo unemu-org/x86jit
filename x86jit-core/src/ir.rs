@@ -585,10 +585,12 @@ pub enum IrOp {
         lane: u8,
         op: PackedBinOp,
     },
-    // Memory-source forms: `dst = op(dst, load128(addr))` (e.g. `paddd xmm,[mem]`).
+    // Memory-source forms: `dst = op(a, load128(addr))` (e.g. `paddd xmm,[mem]`).
     VPackedBinM {
         fault: MemoryAccess,
         dst: u8,
+        /// Source 1 or scalar merge base; committed only after the load succeeds.
+        a: u8,
         addr: Val,
         lane: u8,
         op: PackedBinOp,
@@ -596,6 +598,8 @@ pub enum IrOp {
     VLogicM {
         fault: MemoryAccess,
         dst: u8,
+        /// Source 1 or scalar merge base; committed only after the load succeeds.
+        a: u8,
         addr: Val,
         op: VLogicOp,
     },
@@ -973,6 +977,8 @@ pub enum IrOp {
     VPshufbM {
         fault: MemoryAccess,
         dst: u8,
+        /// Source 1 or scalar merge base; committed only after the load succeeds.
+        a: u8,
         addr: Val,
     },
     /// EVEX `vpshufb`: per-128-bit-lane byte shuffle `dst = pshufb(a, idx)`
@@ -1628,6 +1634,8 @@ pub enum IrOp {
     VPRoundM {
         fault: MemoryAccess,
         dst: u8,
+        /// Source 1 or scalar merge base; committed only after the load succeeds.
+        a: u8,
         addr: Val,
         prec: FPrec,
         mode: u8,
@@ -2201,11 +2209,13 @@ pub enum IrOp {
         prec: FPrec,
         scalar: bool,
     },
-    // Memory-source form: `dst = op(dst, mem)`. Loads `prec` bytes when `scalar`,
+    // Memory-source form: `dst = op(a, mem)`. Loads `prec` bytes when `scalar`,
     // else the full 16.
     VFloatBinM {
         fault: MemoryAccess,
         dst: u8,
+        /// Source 1 or scalar merge base; committed only after the load succeeds.
+        a: u8,
         addr: Val,
         op: FloatBinOp,
         prec: FPrec,
@@ -2288,11 +2298,12 @@ pub enum IrOp {
     },
     // cmp{ss,sd,ps,pd} with a memory second source: identical to `VFloatCmpMask`
     // but the comparand `b` is loaded from `addr` (`prec.bytes()` for the scalar
-    // form, 16 for packed). `dst` is also the first source (`a`), matching the
-    // 2-operand SSE encoding.
+    // form, 16 for packed). `a` is dst for SSE, source 1 for VEX.
     VFloatCmpMaskM {
         fault: MemoryAccess,
         dst: u8,
+        /// Source 1 or scalar merge base; committed only after the load succeeds.
+        a: u8,
         addr: Val,
         prec: FPrec,
         scalar: bool,
@@ -2583,10 +2594,12 @@ pub enum IrOp {
         dst_high: bool,
         src_high: bool,
     },
-    // movhps/movlps load: 8 bytes from memory into the high/low half of `dst`.
+    // movhps/movlps load: replace the high/low half of `a` with 8 memory bytes.
     VLoadHalf {
         fault: MemoryAccess,
         dst: u8,
+        /// Source 1 or scalar merge base; committed only after the load succeeds.
+        a: u8,
         addr: Val,
         high: bool,
     },

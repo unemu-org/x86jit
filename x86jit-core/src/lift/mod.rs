@@ -3235,6 +3235,7 @@ fn lift_insn_inner(
                 |addr| ops.push(IrOp::VPshufbM {
                     fault: Default::default(),
                     dst: d,
+                    a: d,
                     addr
                 })
             );
@@ -3877,15 +3878,11 @@ fn lift_insn_inner(
                 // `idx` before writing `dst`, so an idx that aliases dst is safe. No
                 // pre-copy of op1 into dst.
                 |idx| ops.push(IrOp::VPshufb { dst: d, a, idx }),
-                // Memory idx: `VPshufbM` shuffles `dst` in place, so op1 must be in
-                // dst first. Memory can't alias a register, so this copy is safe.
                 |addr| {
-                    if d != a {
-                        ops.push(IrOp::VMov { dst: d, src: a });
-                    }
                     ops.push(IrOp::VPshufbM {
                         fault: Default::default(),
                         dst: d,
+                        a,
                         addr,
                     });
                 }

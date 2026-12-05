@@ -894,3 +894,230 @@ distinct_vector_read_test!(
     true,
     16
 );
+
+// SDM Vol 3A §§7.5–7.6: faults restore pre-instruction state and save the
+// faulting RIP. MMIO deferral follows the same commit-last contract (spec.md §16).
+fn distinct_memory_source_preserves_state(
+    backend: Box<dyn Backend>,
+    assemble: impl Fn(&mut CodeAssembler),
+    bytes: u64,
+    crossing: bool,
+    mmio: bool,
+) {
+    const MMIO: u64 = 0x4000;
+    const VALID: u64 = 0x8000;
+    let boundary = if mmio { MMIO } else { SPAN };
+    let backed = if crossing { bytes / 2 } else { 0 };
+    let operand = boundary - backed;
+    let mut vm = Vm::with_backend(VmConfig::flat(SPAN), backend);
+    vm.map(0, boundary as usize, Prot::RWX, RegionKind::Ram)
+        .unwrap();
+    if mmio {
+        vm.map(MMIO, 0x1000, Prot::RW, RegionKind::Trap).unwrap();
+        vm.map(VALID, 0x1000, Prot::RW, RegionKind::Ram).unwrap();
+    }
+    let mut a = CodeAssembler::new(64).unwrap();
+    assemble(&mut a);
+    a.hlt().unwrap();
+    vm.write_bytes(CODE, &a.assemble(CODE).unwrap()).unwrap();
+    let sentinel = vec![0xa5; boundary as usize];
+    // Snapshot all data RAM, including both sides of the repaired operand.
+    vm.write_bytes(0x2000, &sentinel[0x2000..]).unwrap();
+    vm.write_bytes(VALID, &[0x40; 16]).unwrap();
+    let mut before = vec![0; boundary as usize];
+    vm.read_bytes(0, &mut before).unwrap();
+    let mut valid_before = [0; 0x1000];
+    if mmio {
+        vm.read_bytes(VALID, &mut valid_before).unwrap();
+    }
+    let mut cpu = vm.new_vcpu();
+    cpu.set_reg(Reg::Rip, CODE);
+    cpu.set_reg(Reg::Rax, operand);
+    let destination = [0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00, u128::MAX];
+    let source = [splat(1.0), splat(3.0)];
+    cpu.set_xmm(0, destination[0]);
+    cpu.set_ymm_hi(0, destination[1]);
+    cpu.set_xmm(1, source[0]);
+    cpu.set_ymm_hi(1, source[1]);
+    for transfer in 0..if mmio { bytes.div_ceil(8) } else { 1 } {
+        let exit = cpu.run(&vm, None);
+        if mmio {
+            assert!(
+                matches!(exit, Exit::MmioRead { addr, size, .. }
+                if addr == operand + transfer * 8 && u64::from(size) == bytes.min(8)),
+                "{exit:?}"
+            );
+        } else {
+            assert!(matches!(exit, Exit::UnmappedMemory { .. }), "{exit:?}");
+        }
+        assert_eq!(cpu.reg(Reg::Rip), CODE);
+        assert_eq!([cpu.xmm(0), cpu.ymm_hi(0)], destination);
+        assert_eq!([cpu.xmm(1), cpu.ymm_hi(1)], source);
+        if mmio {
+            cpu.complete_mmio_read(0x4040_4040_4040_4040);
+        }
+    }
+    assert_eq!(cpu.reg(Reg::Rip), CODE);
+    assert_eq!([cpu.xmm(0), cpu.ymm_hi(0)], destination);
+    assert_eq!([cpu.xmm(1), cpu.ymm_hi(1)], source);
+    let mut after = vec![0; boundary as usize];
+    vm.read_bytes(0, &mut after).unwrap();
+    assert_eq!(after, before, "a deferred read must leave memory intact");
+    if mmio {
+        let mut valid_after = [0; 0x1000];
+        vm.read_bytes(VALID, &mut valid_after).unwrap();
+        assert_eq!(valid_after, valid_before);
+    }
+    {
+        // Retry with a valid operand and compare with a fresh execution from the
+        // same pre-instruction state, including the scalar merge source.
+        if !mmio {
+            cpu.set_reg(Reg::Rax, VALID);
+        }
+        assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
+        let mut control = vm.new_vcpu();
+        control.set_reg(Reg::Rip, CODE);
+        control.set_reg(Reg::Rax, VALID);
+        control.set_xmm(0, destination[0]);
+        control.set_ymm_hi(0, destination[1]);
+        control.set_xmm(1, source[0]);
+        control.set_ymm_hi(1, source[1]);
+        assert!(matches!(control.run(&vm, None), Exit::Hlt));
+        assert_eq!(
+            [cpu.xmm(0), cpu.ymm_hi(0)],
+            [control.xmm(0), control.ymm_hi(0)]
+        );
+    }
+}
+
+macro_rules! distinct_memory_source_tests {
+    ($name:ident, $bytes:expr, $assemble:expr) => {
+        mod $name {
+            use super::*;
+            macro_rules! case {
+                ($test:ident, $backend:expr, $crossing:expr, $mmio:expr) => {
+                    #[test]
+                    fn $test() {
+                        distinct_memory_source_preserves_state(
+                            Box::new($backend),
+                            $assemble,
+                            $bytes,
+                            $crossing,
+                            $mmio,
+                        );
+                    }
+                };
+            }
+            case!(unmapped_interp, InterpreterBackend, false, false);
+            case!(unmapped_jit, JitBackend::new(), false, false);
+            case!(straddling_interp, InterpreterBackend, true, false);
+            case!(straddling_jit, JitBackend::new(), true, false);
+            case!(mmio_interp, InterpreterBackend, false, true);
+            case!(mmio_jit, JitBackend::new(), false, true);
+        }
+    };
+}
+
+distinct_memory_source_tests!(precise_logic, 16, |a| {
+    a.vpxor(xmm0, xmm1, xmmword_ptr(rax)).unwrap();
+});
+distinct_memory_source_tests!(precise_packed, 16, |a| {
+    a.vpaddd(xmm0, xmm1, xmmword_ptr(rax)).unwrap();
+});
+distinct_memory_source_tests!(precise_round_ss, 4, |a| {
+    a.vroundss(xmm0, xmm1, dword_ptr(rax), 0u32).unwrap();
+});
+distinct_memory_source_tests!(precise_round_sd, 8, |a| {
+    a.vroundsd(xmm0, xmm1, qword_ptr(rax), 0u32).unwrap();
+});
+distinct_memory_source_tests!(precise_rndscale_ss, 4, |a| {
+    a.vrndscaless(xmm0, xmm1, dword_ptr(rax), 0u32).unwrap();
+});
+distinct_memory_source_tests!(precise_rndscale_sd, 8, |a| {
+    a.vrndscalesd(xmm0, xmm1, qword_ptr(rax), 0u32).unwrap();
+});
+distinct_memory_source_tests!(precise_movlps, 8, |a| {
+    a.vmovlps_3(xmm0, xmm1, qword_ptr(rax)).unwrap();
+});
+distinct_memory_source_tests!(precise_movhps, 8, |a| {
+    a.vmovhps_3(xmm0, xmm1, qword_ptr(rax)).unwrap();
+});
+distinct_memory_source_tests!(precise_movlpd, 8, |a| {
+    a.vmovlpd_3(xmm0, xmm1, qword_ptr(rax)).unwrap();
+});
+distinct_memory_source_tests!(precise_movhpd, 8, |a| {
+    a.vmovhpd_3(xmm0, xmm1, qword_ptr(rax)).unwrap();
+});
+distinct_memory_source_tests!(precise_float_ps, 16, |a| {
+    a.vaddps(xmm0, xmm1, xmmword_ptr(rax)).unwrap();
+});
+distinct_memory_source_tests!(precise_float_pd, 16, |a| {
+    a.vaddpd(xmm0, xmm1, xmmword_ptr(rax)).unwrap();
+});
+distinct_memory_source_tests!(precise_float_ss, 4, |a| {
+    a.vaddss(xmm0, xmm1, dword_ptr(rax)).unwrap();
+});
+distinct_memory_source_tests!(precise_float_sd, 8, |a| {
+    a.vaddsd(xmm0, xmm1, qword_ptr(rax)).unwrap();
+});
+distinct_memory_source_tests!(precise_cmp_ps, 16, |a| {
+    a.vcmpps(xmm0, xmm1, xmmword_ptr(rax), 0u32).unwrap();
+});
+distinct_memory_source_tests!(precise_cmp_pd, 16, |a| {
+    a.vcmppd(xmm0, xmm1, xmmword_ptr(rax), 0u32).unwrap();
+});
+distinct_memory_source_tests!(precise_cmp_ss, 4, |a| {
+    a.vcmpss(xmm0, xmm1, dword_ptr(rax), 0u32).unwrap();
+});
+distinct_memory_source_tests!(precise_cmp_sd, 8, |a| {
+    a.vcmpsd(xmm0, xmm1, qword_ptr(rax), 0u32).unwrap();
+});
+distinct_memory_source_tests!(precise_pshufb, 16, |a| {
+    a.vpshufb(xmm0, xmm1, xmmword_ptr(rax)).unwrap();
+});
+
+/// SDM Vol 3A §§7.5–7.6: a faulting SSE store leaves memory unchanged.
+fn straddling_xmm_store_is_atomic(backend: Box<dyn Backend>) {
+    let mut vm = Vm::with_backend(VmConfig::flat(SPAN), backend);
+    vm.map(0, SPAN as usize, Prot::RWX, RegionKind::Ram)
+        .unwrap();
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.movdqu(xmmword_ptr(rax), xmm0).unwrap();
+    a.hlt().unwrap();
+    vm.write_bytes(CODE, &a.assemble(CODE).unwrap()).unwrap();
+    for backed in [8, 4, 12] {
+        let operand = SPAN - backed;
+        let sentinel = vec![0xa5; backed as usize];
+        vm.write_bytes(operand, &sentinel).unwrap();
+        let mut cpu = vm.new_vcpu();
+        cpu.set_reg(Reg::Rip, CODE);
+        cpu.set_reg(Reg::Rax, operand);
+        cpu.set_xmm(0, u128::from_le_bytes([1; 16]));
+        let exit = cpu.run(&vm, None);
+        assert!(
+            matches!(
+                exit,
+                Exit::UnmappedMemory {
+                    access: x86jit_core::AccessKind::Write,
+                    ..
+                }
+            ),
+            "{exit:?}"
+        );
+        assert_eq!(cpu.reg(Reg::Rip), CODE);
+        let mut actual = vec![0; backed as usize];
+        vm.read_bytes(operand, &mut actual).unwrap();
+        assert_eq!(
+            actual, sentinel,
+            "no part of a faulting SSE store may commit"
+        );
+    }
+}
+#[test]
+fn precise_xmm_store_interp() {
+    straddling_xmm_store_is_atomic(Box::new(InterpreterBackend));
+}
+#[test]
+fn precise_xmm_store_jit() {
+    straddling_xmm_store_is_atomic(Box::new(JitBackend::new()));
+}

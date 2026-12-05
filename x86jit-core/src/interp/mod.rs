@@ -3445,6 +3445,7 @@ fn walk_ops<
             IrOp::VPRoundM {
                 fault,
                 dst,
+                a,
                 addr,
                 prec,
                 mode,
@@ -3458,6 +3459,7 @@ fn walk_ops<
                     temps,
                     cur_addr.get(),
                     dst,
+                    a,
                     addr,
                     prec,
                     mode,
@@ -3898,13 +3900,14 @@ fn walk_ops<
             IrOp::VPackedBinM {
                 fault,
                 dst,
+                a,
                 addr,
                 lane,
                 op,
             } => {
                 std::hint::cold_path();
                 if let Some(r) =
-                    exec_v_packed_bin_m(cpu, mem, temps, cur_addr.get(), dst, addr, lane, op)
+                    exec_v_packed_bin_m(cpu, mem, temps, cur_addr.get(), dst, a, addr, lane, op)
                 {
                     return walk_classify_access(r, cur_addr.get(), read_val(*addr, temps), *fault);
                 }
@@ -3912,11 +3915,12 @@ fn walk_ops<
             IrOp::VLogicM {
                 fault,
                 dst,
+                a,
                 addr,
                 op,
             } => {
                 std::hint::cold_path();
-                if let Some(r) = exec_v_logic_m(cpu, mem, temps, cur_addr.get(), dst, addr, op) {
+                if let Some(r) = exec_v_logic_m(cpu, mem, temps, cur_addr.get(), dst, a, addr, op) {
                     return walk_classify_access(r, cur_addr.get(), read_val(*addr, temps), *fault);
                 }
             }
@@ -4364,11 +4368,13 @@ fn walk_ops<
             IrOp::VLoadHalf {
                 fault,
                 dst,
+                a,
                 addr,
                 high,
             } => {
                 std::hint::cold_path();
-                if let Some(r) = exec_v_load_half(cpu, mem, temps, cur_addr.get(), dst, addr, high)
+                if let Some(r) =
+                    exec_v_load_half(cpu, mem, temps, cur_addr.get(), dst, a, addr, high)
                 {
                     return walk_classify_access(r, cur_addr.get(), read_val(*addr, temps), *fault);
                 }
@@ -4930,9 +4936,14 @@ fn walk_ops<
                     return r.into();
                 }
             }
-            IrOp::VPshufbM { fault, dst, addr } => {
+            IrOp::VPshufbM {
+                fault,
+                dst,
+                a,
+                addr,
+            } => {
                 std::hint::cold_path();
-                if let Some(r) = exec_v_pshufb_m(cpu, mem, temps, cur_addr.get(), dst, addr) {
+                if let Some(r) = exec_v_pshufb_m(cpu, mem, temps, cur_addr.get(), dst, a, addr) {
                     return walk_classify_access(r, cur_addr.get(), read_val(*addr, temps), *fault);
                 }
             }
@@ -5318,6 +5329,7 @@ fn walk_ops<
             IrOp::VFloatBinM {
                 fault,
                 dst,
+                a,
                 addr,
                 op,
                 prec,
@@ -5330,6 +5342,7 @@ fn walk_ops<
                     temps,
                     cur_addr.get(),
                     dst,
+                    a,
                     addr,
                     op,
                     prec,
@@ -5421,6 +5434,7 @@ fn walk_ops<
             IrOp::VFloatCmpMaskM {
                 fault,
                 dst,
+                a,
                 addr,
                 prec,
                 scalar,
@@ -5433,6 +5447,7 @@ fn walk_ops<
                     temps,
                     cur_addr.get(),
                     dst,
+                    a,
                     addr,
                     prec,
                     scalar,

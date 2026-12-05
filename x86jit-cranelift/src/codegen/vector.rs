@@ -1751,9 +1751,11 @@ impl Translator<'_, '_> {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_v_p_round_m(
         &mut self,
         dst: &u8,
+        src1: &u8,
         addr: &Val,
         prec: &FPrec,
         mode: &u8,
@@ -1772,7 +1774,7 @@ impl Translator<'_, '_> {
                 let e = self.gload(types::I32, host, 0);
                 self.builder.ins().uextend(types::I128, e)
             };
-            let d = self.load_xmm(*dst);
+            let d = self.load_xmm(*src1);
             let r = self.emit_round(d, s, *prec, *mode, true);
             self.store_xmm(*dst, r);
             return false;
@@ -1783,7 +1785,7 @@ impl Translator<'_, '_> {
         let mut results = Vec::with_capacity(n);
         for i in 0..n {
             let s = self.gload(types::I128, host, (i * 16) as i32);
-            let d = self.load_lane(*dst, i);
+            let d = self.load_lane(*src1, i);
             let r = self.emit_round(d, s, *prec, *mode, false);
             results.push(r);
         }
@@ -2369,6 +2371,7 @@ impl Translator<'_, '_> {
     pub(crate) fn emit_v_packed_bin_m(
         &mut self,
         dst: &u8,
+        src1: &u8,
         addr: &Val,
         lane: &u8,
         op: &PackedBinOp,
@@ -2377,7 +2380,7 @@ impl Translator<'_, '_> {
         let host = self.checked_addr(a, 16, 0);
         let memv = self.gload(types::I128, host, 0);
         let vty = vec_ty(*lane);
-        let xd = self.load_xmm(*dst);
+        let xd = self.load_xmm(*src1);
         let vd = self.bitcast_v(xd, vty);
         let vm = self.bitcast_v(memv, vty);
         let r = self.emit_packed_bin(vd, vm, *op);
@@ -2386,11 +2389,17 @@ impl Translator<'_, '_> {
         false
     }
 
-    pub(crate) fn emit_v_logic_m(&mut self, dst: &u8, addr: &Val, op: &VLogicOp) -> bool {
+    pub(crate) fn emit_v_logic_m(
+        &mut self,
+        dst: &u8,
+        src1: &u8,
+        addr: &Val,
+        op: &VLogicOp,
+    ) -> bool {
         let a = self.val(*addr);
         let host = self.checked_addr(a, 16, 0);
         let memv = self.gload(types::I128, host, 0);
-        let vd = self.load_xmm(*dst);
+        let vd = self.load_xmm(*src1);
         let r = self.emit_vlogic(vd, memv, *op);
         self.store_xmm(*dst, r);
         false
@@ -3459,11 +3468,17 @@ impl Translator<'_, '_> {
         false
     }
 
-    pub(crate) fn emit_v_load_half(&mut self, dst: &u8, addr: &Val, high: &bool) -> bool {
+    pub(crate) fn emit_v_load_half(
+        &mut self,
+        dst: &u8,
+        src1: &u8,
+        addr: &Val,
+        high: &bool,
+    ) -> bool {
         let a = self.val(*addr);
         let host = self.checked_addr(a, 8, 0);
         let v = self.gload(types::I64, host, 0);
-        let xd = self.load_xmm(*dst);
+        let xd = self.load_xmm(*src1);
         let dv = self.bitcast_v(xd, types::I64X2);
         let r = self.builder.ins().insertlane(dv, v, *high as u8);
         let r = self.bitcast_i128(r);
@@ -3597,11 +3612,11 @@ impl Translator<'_, '_> {
         false
     }
 
-    pub(crate) fn emit_v_pshufb_m(&mut self, dst: &u8, addr: &Val) -> bool {
+    pub(crate) fn emit_v_pshufb_m(&mut self, dst: &u8, src1: &u8, addr: &Val) -> bool {
         let a = self.val(*addr);
         let host = self.checked_addr(a, 16, 0);
         let iv = self.gload(types::I128, host, 0);
-        let xd = self.load_xmm(*dst);
+        let xd = self.load_xmm(*src1);
         let r = self.emit_pshufb(xd, iv);
         self.store_xmm(*dst, r);
         false
@@ -3877,6 +3892,7 @@ impl Translator<'_, '_> {
     pub(crate) fn emit_v_float_bin_m(
         &mut self,
         dst: &u8,
+        src1: &u8,
         addr: &Val,
         op: &FloatBinOp,
         prec: &FPrec,
@@ -3884,7 +3900,7 @@ impl Translator<'_, '_> {
     ) -> bool {
         let a = self.val(*addr);
         let fty = float_vec_ty(*prec);
-        let xd = self.load_xmm(*dst);
+        let xd = self.load_xmm(*src1);
         let vd = self.bitcast_v(xd, fty);
         let r = if *scalar {
             let host = self.checked_addr(a, prec.bytes(), 0);
@@ -4463,6 +4479,7 @@ impl Translator<'_, '_> {
     pub(crate) fn emit_v_float_cmp_mask_m(
         &mut self,
         dst: &u8,
+        src1: &u8,
         addr: &Val,
         prec: &FPrec,
         scalar: &bool,
@@ -4470,11 +4487,10 @@ impl Translator<'_, '_> {
     ) -> bool {
         let base = self.val(*addr);
         let fty = float_vec_ty(*prec);
-        // `dst` is also the first source (`a`). Load the memory comparand: for the
-        // scalar form only the low element is compared, so load just `prec.bytes()`
+        // The scalar form compares only the low element: load just `prec.bytes()`
         // into lane 0 (upper lanes are don't-care — scalar merges only lane 0 back);
         // packed loads the full 16 bytes. Faults trap at the load.
-        let xd = self.load_xmm(*dst);
+        let xd = self.load_xmm(*src1);
         let va = self.bitcast_v(xd, fty);
         let vb = if *scalar {
             let host = self.checked_addr(base, prec.bytes(), 0);
@@ -4488,7 +4504,7 @@ impl Translator<'_, '_> {
             self.bitcast_v(memv, fty)
         };
         let mask = self.build_float_cmp_mask(va, vb, *pred);
-        let r = self.merge_cmp_mask(*dst, mask, *prec, *scalar);
+        let r = self.merge_cmp_mask(*src1, mask, *prec, *scalar);
         self.store_xmm(*dst, r);
         false
     }

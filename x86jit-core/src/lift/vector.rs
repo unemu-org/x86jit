@@ -743,6 +743,7 @@ pub(crate) fn lift_vlogic(
         |addr| ops.push(IrOp::VLogicM {
             fault: Default::default(),
             dst: d,
+            a: d,
             addr,
             op
         })
@@ -775,6 +776,7 @@ pub(crate) fn lift_vpacked_bin(
         |addr| ops.push(IrOp::VPackedBinM {
             fault: Default::default(),
             dst: d,
+            a: d,
             addr,
             lane,
             op
@@ -802,13 +804,10 @@ pub(crate) fn lift_vlogic_vex(
         2,
         |b| ops.push(IrOp::VLogic { dst: d, a, b, op }),
         |addr| {
-            // `VLogicM` is `dst = op(dst, mem)`; move `a` into `dst` first.
-            if d != a {
-                ops.push(IrOp::VMov { dst: d, src: a });
-            }
             ops.push(IrOp::VLogicM {
                 fault: Default::default(),
                 dst: d,
+                a,
                 addr,
                 op,
             });
@@ -843,12 +842,10 @@ pub(crate) fn lift_vpacked_bin_vex(
             op
         }),
         |addr| {
-            if d != a {
-                ops.push(IrOp::VMov { dst: d, src: a });
-            }
             ops.push(IrOp::VPackedBinM {
                 fault: Default::default(),
                 dst: d,
+                a,
                 addr,
                 lane,
                 op,
@@ -1186,6 +1183,7 @@ pub(crate) fn lift_round(
         |addr| ops.push(IrOp::VPRoundM {
             fault: Default::default(),
             dst,
+            a: dst,
             addr,
             prec,
             mode,
@@ -1226,6 +1224,7 @@ pub(crate) fn lift_vround(
             |addr| ops.push(IrOp::VPRoundM {
                 fault: Default::default(),
                 dst,
+                a: dst,
                 addr,
                 prec,
                 mode,
@@ -1254,6 +1253,7 @@ pub(crate) fn lift_vround(
         |addr| ops.push(IrOp::VPRoundM {
             fault: Default::default(),
             dst,
+            a: dst,
             addr,
             prec,
             mode,
@@ -1294,15 +1294,11 @@ pub(crate) fn lift_vround_scalar(
             scalar: true,
             bytes: 16
         }),
-        // Memory op2: `VPRoundM` merges into `dst` in place, so op1 must be in dst first.
-        // Memory can't alias a register, so this copy is safe.
         |addr| {
-            if dst != a {
-                ops.push(IrOp::VMov { dst, src: a });
-            }
             ops.push(IrOp::VPRoundM {
                 fault: Default::default(),
                 dst,
+                a,
                 addr,
                 prec,
                 mode,
@@ -1639,15 +1635,11 @@ pub(crate) fn lift_vrndscale(
             scalar: true,
             bytes: 16
         }),
-        // Memory op2: `VPRoundM` merges into `dst` in place, so op1 must be in dst
-        // first. Memory can't alias a register, so this copy is safe.
         |addr| {
-            if dst != a {
-                ops.push(IrOp::VMov { dst, src: a });
-            }
             ops.push(IrOp::VPRoundM {
                 fault: Default::default(),
                 dst,
+                a,
                 addr,
                 prec,
                 mode,
@@ -3881,6 +3873,7 @@ pub(crate) fn lift_half_mem(
             ops.push(IrOp::VLoadHalf {
                 fault: Default::default(),
                 dst: d,
+                a: d,
                 addr,
                 high,
             });
@@ -3922,12 +3915,10 @@ pub(crate) fn lift_vhalf_mem(
         return Err(unsupported_insn(insn));
     }
     let addr = effective_address(insn, ops, tg)?;
-    if d != a {
-        ops.push(IrOp::VMov { dst: d, src: a });
-    }
     ops.push(IrOp::VLoadHalf {
         fault: Default::default(),
         dst: d,
+        a,
         addr,
         high,
     });
@@ -4136,6 +4127,7 @@ pub(crate) fn lift_float_bin(
         |addr| ops.push(IrOp::VFloatBinM {
             fault: Default::default(),
             dst: d,
+            a: d,
             addr,
             op,
             prec,
@@ -4209,15 +4201,11 @@ pub(crate) fn lift_vfloat_bin(
             prec,
             scalar
         }),
-        // Memory op2: `VFloatBinM` treats `dst` as op1, so op1 must sit in `dst`
-        // first. Memory can't alias a vector register, so this copy is safe.
         |addr| {
-            if d != a {
-                ops.push(IrOp::VMov { dst: d, src: a });
-            }
             ops.push(IrOp::VFloatBinM {
                 fault: Default::default(),
                 dst: d,
+                a,
                 addr,
                 op,
                 prec,
@@ -4460,6 +4448,7 @@ pub(crate) fn lift_float_cmp_mask(
         |addr| ops.push(IrOp::VFloatCmpMaskM {
             fault: Default::default(),
             dst: d,
+            a: d,
             addr,
             prec,
             scalar,
@@ -4531,14 +4520,10 @@ pub(crate) fn lift_vfloat_cmp_mask(
             pred
         }),
         |addr| {
-            // `VFloatCmpMaskM` compares `dst` (as `a`) against memory, so move the
-            // real first source into `dst` before the compare (op1 may differ).
-            if d != a {
-                ops.push(IrOp::VMov { dst: d, src: a });
-            }
             ops.push(IrOp::VFloatCmpMaskM {
                 fault: Default::default(),
                 dst: d,
+                a,
                 addr,
                 prec,
                 scalar,
