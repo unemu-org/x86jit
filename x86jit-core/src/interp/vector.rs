@@ -25,7 +25,9 @@ pub(crate) fn exec_v_load<const ROUTED: bool, const ORDER: u8>(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
+// Keep vector-store validation out of the scalar walk's frame on x86-64.
+#[cfg_attr(target_arch = "x86_64", inline(never))]
+#[cfg_attr(not(target_arch = "x86_64"), inline(always))]
 pub(crate) fn exec_v_store<const ROUTED: bool, const ORDER: u8, M: InterpreterMemory>(
     cpu: &mut CpuState,
     mem: &Access<ROUTED, ORDER, M>,
