@@ -877,21 +877,10 @@ pub(crate) fn exec_v_extract_lane_wide_m<const ROUTED: bool, const ORDER: u8>(
     let srcl = cpu.vec_lanes(*src as usize);
     let n = *num_lanes as usize;
     let base = *idx as usize * n;
-    // Atomic whole-region semantics, matching the JIT. A real CPU faults the
-    // whole store atomically, committing nothing; the JIT's `emit_v_extract_lane_wide_m`
-    // does one up-front `checked_addr(a, n*16, ..)` which — see `checked_addr` — reports
-    // the fault at the BASE address `a` (it stores `MEMCTX_FAULT_ADDR = addr`) with size
-    // `n*16` and writes nothing. So we pre-probe the entire `[a, a + n*16)` destination
-    // before storing any lane; on any trap we surface it at `a` with size `n*16`, never
-    // committing a partial store that would leak a different faulting address than the JIT.
-    // The probe asks `Memory::probe_write`, which consumes NOTHING. A `vload` probe looks
-    // equivalent — a load shares the region and `Trap` checks with a store — but it takes
-    // from `pending_mmio`, while the embedder answers a `MmioWrite` through
-    // `pending_mmio_write`; the retry then re-probes and the access loops forever.
-    //
-    // Unmapped RAM and host protection faults abort here. An MMIO destination is not a reason to abandon: the store
-    // pass below reports it one transfer at a time and converges through `mmio_parts`,
-    // whereas aborting would reproduce that same loop.
+    // SDM Vol 3A §§7.5–7.6: check every destination lane before committing
+    // RAM. Probes preserve MMIO acknowledgements; the store pass below handles
+    // each device transfer through mmio_parts. An unmapped lane is refined to
+    // its first unavailable byte, as required by §5.2.
     for i in 0..n {
         let ea = a.wrapping_add(i as u64 * 16);
         if let Err(t @ (MemTrap::Unmapped | MemTrap::NonCanonical | MemTrap::HostFault)) =

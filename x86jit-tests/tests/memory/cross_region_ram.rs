@@ -513,10 +513,10 @@ fn real16_pairs() {
     failures.finish("real16");
 }
 
-/// A span with a gap byte or a Trap byte keeps the containment rule. The expected
-/// exits were measured on the revision before split support: the same exit kind,
-/// address and access, and no byte written. Compiled code over a Vec backing has
-/// no gap check and accesses the bytes natively; that result is kept too.
+/// A span with a gap byte or a Trap byte keeps the containment rule. An
+/// unmapped gap names its first unavailable byte (§5.2); a Trap containment miss
+/// retains the transfer address. Neither writes any byte. Compiled code over a
+/// Vec backing has no gap check and accesses the bytes natively.
 #[test]
 fn gap_and_trap_spans_are_unchanged() {
     for tier in TIERS {
@@ -557,13 +557,7 @@ fn gap_and_trap_spans_are_unchanged() {
                         assert_eq!(vm.memory().read(EDGE - 1, 1), Ok(byte), "{what}");
                         continue;
                     }
-                    // A Trap span names the operand base. A gap span names the
-                    // transfer base or its first unmapped byte, as each path did.
-                    let expected = match (trap, width, store) {
-                        (true, _, _) => EDGE - 1,
-                        (false, 2 | 8, false) | (false, 16, true) => EDGE - 1,
-                        (false, _, _) => EDGE,
-                    };
+                    let expected = if trap { EDGE - 1 } else { EDGE };
                     assert!(
                         matches!(exit, Exit::UnmappedMemory { addr, access: a, .. }
                             if addr == expected && a == access),

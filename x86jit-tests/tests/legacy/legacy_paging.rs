@@ -559,6 +559,56 @@ fn span_plan_crosses_directory_and_linear_wrap_before_writing() {
 }
 
 #[test]
+fn paged_straddle_names_first_unavailable_byte() {
+    // SDM Vol 3A §5.7: CR2 names the linear address causing #PF.
+    // A missing physical backing is instead an engine exit and preserves CR2.
+    use x86jit_core::MachineJitMode;
+    use x86jit_cranelift::JitBackend;
+    const TOP: u64 = 0x10000;
+    for mode in [MachineJitMode::Off, MachineJitMode::Forced] {
+        for write in [false, true] {
+            for available in 1..4 {
+                for physical_miss in [false, true] {
+                    let mut vm = Vm::with_backend(VmConfig::flat(TOP), Box::new(JitBackend::new()));
+                    vm.set_machine_jit_for_test(mode);
+                    let mut f = Fixture::with_vm(vm, CpuModel::I80486Dx, true, 0);
+                    f.code_mapping(0, CODE_FRAME);
+                    f.put(f.pte(), 0xf000 | 7);
+                    f.put(f.pte() + 4, if physical_miss { TOP as u32 | 7 } else { 0 });
+                    let code = f.code(write, OFFSET + 0x1000 - available);
+                    f.vm.write_bytes(u64::from(CODE_FRAME) + 0x400, &code)
+                        .unwrap();
+                    let exit = public_step(&mut f);
+                    let m = exit.fault_metadata().unwrap();
+                    assert!(
+                        matches!(m.linear_address(), Knowledge::Known(a)
+                        if a.value() == u64::from(LINEAR + 0x1000)),
+                        "{exit:?}"
+                    );
+                    if physical_miss {
+                        assert!(
+                            matches!(exit, Exit::UnmappedMemory { addr: TOP, .. }),
+                            "{exit:?}"
+                        );
+                        assert_eq!(m.physical_address(), Knowledge::Known(TOP));
+                        assert_eq!(f.cpu.cpu.legacy.cr2, 0xdead_beef);
+                    } else {
+                        assert!(
+                            matches!(exit, Exit::Exception { vector: 14, .. }),
+                            "{exit:?}"
+                        );
+                        assert_eq!(f.cpu.cpu.legacy.cr2, LINEAR + 0x1000);
+                        assert!(matches!(m.linear_address(), Knowledge::Known(a)
+                            if a.precision() == AddressPrecision::ExactByte));
+                    }
+                    assert_eq!(f.cpu.cpu.rip, 0x400);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn scalar_word_and_byte_operands_translate() {
     // 80386 PRM §5.2 pp. 5-7–10: paging translates byte addresses
     // independently of the operand size selected by the instruction.

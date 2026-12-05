@@ -412,6 +412,9 @@ struct NotifyingStrMem<'a> {
 }
 
 impl x86jit_core::interp::StrMem for NotifyingStrMem<'_> {
+    fn is_unmapped(&self, addr: u64) -> bool {
+        self.raw.is_unmapped(addr)
+    }
     fn preflight_store(
         &self,
         base: u64,

@@ -245,11 +245,8 @@ fn split_width(tier: usize) {
         "tail length is not transfer width: {exit:?}"
     );
     assert_eq!(m.operand_size(), Known(8));
-    // Interpreter reports the transfer address, compiled bounds checks its absent tail.
-    assert_eq!(
-        m.linear_address().map_value(),
-        if tier == 0 { HOLE - 4 } else { HOLE }
-    );
+    // Both tiers name the first unbacked byte (spec.md §5.2).
+    assert_eq!(m.linear_address().map_value(), HOLE);
     let (vm, mut cpu, _) = setup(tier, &[0xc5, 0xfe, 0x6f, 0x03]);
     cpu.set_reg(Reg::Rbx, HOLE - 16);
     let exit = run(&vm, &mut cpu, tier);

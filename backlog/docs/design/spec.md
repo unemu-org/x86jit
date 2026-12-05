@@ -464,6 +464,12 @@ pub enum AccessKind { Read, Write, Execute }
 access or an RSP/RBP-based operand. CS/DS/ES/SS overrides are ignored; FS/GS
 references use vector 13 (SDM Vol 1 §3.3.7.1). Canonical misses, including the
 canonical upper half, remain `UnmappedMemory` with the exact failing byte.
+For an operand starting inside the backing and crossing its exclusive top, `addr`
+is that top, irrespective of scalar width or vector transfer boundaries. An access
+starting beyond the backing reports its starting address. This is the engine's
+byte-granular counterpart of CR2 naming the linear address that generated a page
+fault (SDM Vol 3A §5.7, PAGE-FAULT EXCEPTIONS in the pinned manual).
+MMIO exits retain the device transfer's address, width and value.
 For forms with memory fault suppression, only active elements contribute to the
 reference (SDM Vol 1 §15.6.1; Vol 2C, VMASKMOV/VPMASKMOV). Embedded-broadcast
 fault carriers describe the decoded element (SDM Vol 2A §2.7.7); xj-au4.2 owns

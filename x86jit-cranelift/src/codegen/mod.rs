@@ -3532,8 +3532,9 @@ impl Translator<'_, '_> {
         // 32-byte vector operand whose tail crosses the end names an address the
         // embedder has already mapped: it would map it again, retry, fault identically,
         // and loop, with no way to work around it — the information was gone before the
-        // `Exit` was built. The interpreter splits a 256-bit access into 16-byte loads
-        // and already names the failing half; this makes the JIT agree.
+        // `Exit` was built. The interpreter splits vectors into eight-byte transfers
+        // and refines an unmapped transfer to its first unavailable byte (§5.2),
+        // so both tiers name the span top even when it falls inside a transfer.
         //
         // All of it is emitted INSIDE the fault block, which every value here dominates,
         // so the hot path is unchanged.

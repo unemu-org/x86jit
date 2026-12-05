@@ -2557,6 +2557,15 @@ fn walk_ops<
                     )
                 };
                 if let Some(r) = result {
+                    if !MACHINE && !RETRY {
+                        return walk_classify_transfer_access(
+                            r,
+                            mem,
+                            cur_addr.get(),
+                            read_val(*addr, temps),
+                            *fault,
+                        );
+                    }
                     return walk_classify_access(r, cur_addr.get(), read_val(*addr, temps), *fault);
                 }
             }
@@ -2924,7 +2933,13 @@ fn walk_ops<
             } => {
                 std::hint::cold_path();
                 if let Some(r) = exec_v_store(cpu, mem, temps, cur_addr.get(), addr, src, size) {
-                    return walk_classify_access(r, cur_addr.get(), read_val(*addr, temps), *fault);
+                    return walk_classify_transfer_access(
+                        r,
+                        mem,
+                        cur_addr.get(),
+                        read_val(*addr, temps),
+                        *fault,
+                    );
                 }
             }
             IrOp::VMov { dst, src } => {
@@ -2960,7 +2975,13 @@ fn walk_ops<
                 if let Some(r) =
                     exec_v_store_wide(cpu, mem, temps, cur_addr.get(), addr, src, bytes)
                 {
-                    return walk_classify_access(r, cur_addr.get(), read_val(*addr, temps), *fault);
+                    return walk_classify_transfer_access(
+                        r,
+                        mem,
+                        cur_addr.get(),
+                        read_val(*addr, temps),
+                        *fault,
+                    );
                 }
             }
             IrOp::VMovWide { dst, src, bytes } => {
@@ -3542,7 +3563,13 @@ fn walk_ops<
                     idx,
                     num_lanes,
                 ) {
-                    return walk_classify_access(r, cur_addr.get(), read_val(*addr, temps), *fault);
+                    return walk_classify_transfer_access(
+                        r,
+                        mem,
+                        cur_addr.get(),
+                        read_val(*addr, temps),
+                        *fault,
+                    );
                 }
             }
             IrOp::VPcmpStr {
@@ -4388,7 +4415,13 @@ fn walk_ops<
                 std::hint::cold_path();
                 if let Some(r) = exec_v_store_half(cpu, mem, temps, cur_addr.get(), addr, src, high)
                 {
-                    return walk_classify_access(r, cur_addr.get(), read_val(*addr, temps), *fault);
+                    return walk_classify_transfer_access(
+                        r,
+                        mem,
+                        cur_addr.get(),
+                        read_val(*addr, temps),
+                        *fault,
+                    );
                 }
             }
             IrOp::VExtractW { dst, src, index } => {
@@ -5858,7 +5891,7 @@ fn walk_ops<
                     out,
                     size,
                 ) {
-                    return walk_classify_access(
+                    return walk_classify_transfer_access(
                         vec_trap_out(
                             cpu,
                             cur_addr.get(),
@@ -5867,6 +5900,7 @@ fn walk_ops<
                             ea,
                             u16::from(size),
                         ),
+                        mem,
                         cur_addr.get(),
                         ea,
                         *fault,
@@ -9474,6 +9508,21 @@ fn vec_trap_out(
     InterpResult::exit(vec_fault_exit(f, base, width))
 }
 
+/// §5.2: an unavailable byte may lie inside a failing transfer. Consult only
+/// metadata: a provider's sload may invoke an in-pass device handler.
+#[cold]
+#[inline(never)]
+fn transfer_fault_addr(mem: &impl StrMem, trap: MemTrap, at: u64, size: u8) -> u64 {
+    if trap == MemTrap::Unmapped {
+        (0..size)
+            .map(|i| at.wrapping_add(u64::from(i)))
+            .find(|&ea| mem.is_unmapped(ea))
+            .unwrap_or(at)
+    } else {
+        trap.fault_addr(at)
+    }
+}
+
 /// One 8-byte-or-narrower transfer of a vector access, with MMIO resumption.
 ///
 /// `cur_addr` is the faulting instruction's address; it keys the sub-transfers the
@@ -9513,18 +9562,7 @@ fn vpart<M: StrMem>(
             }),
         },
         Err(trap) => {
-            let at = trap.fault_addr(at);
-            // §16: refine only an unavailable transfer, preserving successful and
-            // MMIO access widths. Unlike vpart, sload consumes no MMIO answer and
-            // returns a Trap verdict without producing an MMIO exit.
-            let at = if matches!(trap, MemTrap::Unmapped) {
-                (0..size)
-                    .map(|i| at.wrapping_add(u64::from(i)))
-                    .find(|&ea| matches!(mem.sload(ea, 1), Err(MemTrap::Unmapped)))
-                    .unwrap_or(at)
-            } else {
-                at
-            };
+            let at = transfer_fault_addr(mem, trap, at, size);
             Err(VecFault {
                 at,
                 size,
@@ -9537,6 +9575,9 @@ fn vpart<M: StrMem>(
 
 struct Preflighted<'a, M>(&'a M);
 impl<M: StrMem> StrMem for Preflighted<'_, M> {
+    fn is_unmapped(&self, addr: u64) -> bool {
+        self.0.is_unmapped(addr)
+    }
     fn sload(&self, addr: u64, elem: u8) -> Result<u64, MemTrap> {
         self.0.sload(addr, elem)
     }
@@ -9551,6 +9592,9 @@ impl<M: StrMem> StrMem for Preflighted<'_, M> {
 /// store whose later transfers are not yet checked. Only [`vstore16_split`] uses it.
 struct Contained<'a, M>(&'a M);
 impl<const ROUTED: bool, M: InterpreterMemory> StrMem for Contained<'_, Access<ROUTED, 0, M>> {
+    fn is_unmapped(&self, addr: u64) -> bool {
+        self.0.is_unmapped(addr)
+    }
     fn sload(&self, addr: u64, elem: u8) -> Result<u64, MemTrap> {
         self.0.sload(addr, elem)
     }
@@ -9603,11 +9647,9 @@ fn vpart_store<M: StrMem>(
 
 /// Load a 128-bit vector value (16/8/4 bytes; upper bytes zeroed for <16).
 ///
-/// The error carries the sub-transfer that actually faulted, not the operand base: a
-/// 16-byte access is two 8-byte operations, and naming the base tells
-/// the embedder to map a page it already has — it maps it, retries, faults identically,
-/// and loops, with no way out because the information was gone before the `Exit` was
-/// built.
+/// The error retains the failing eight-byte transfer's width and MMIO address.
+/// An unmapped transfer names its first unavailable byte (§5.2), which may lie
+/// inside that transfer; reporting a mapped byte can make map-and-retry loop.
 fn vload<const ROUTED: bool, const ORDER: u8>(
     cpu: &mut CpuState,
     mem: &Access<ROUTED, ORDER, impl InterpreterMemory>,
@@ -9938,6 +9980,9 @@ fn fused_pop<const RETRY: bool, const ROUTED: bool, const ORDER: u8, const MACHI
         exec_load::<MACHINE, false, ROUTED, ORDER>(cpu, mem, temps, ip, &dst, &at, &bytes)
     };
     if let Some(r) = result {
+        if !MACHINE && !RETRY {
+            return Err(walk_classify_transfer_access(r, mem, ip, address, fault));
+        }
         return Err(walk_classify_access(r, ip, address, fault));
     }
     let sp = cpu.gpr[RSP];
@@ -10099,6 +10144,59 @@ fn walk_classify_access(
         other => other.into(),
     }
 }
+// Refine only after a failed transfer has left its handler, keeping the
+// successful access paths free of extra spills from address refinement.
+#[inline(always)]
+fn walk_classify_transfer_access(
+    result: InterpResult,
+    mem: &impl StrMem,
+    rip: u64,
+    base: u64,
+    fault: crate::ir::MemoryAccess,
+) -> WalkResult {
+    match result {
+        InterpResult::Exit(InterpExit::DetailedUnmapped { addr, access }) => {
+            record_walk_transfer_access(mem, addr, access, rip, base, fault);
+            WalkResult::Fault
+        }
+        other => other.into(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn record_walk_transfer_access(
+    mem: &impl StrMem,
+    addr: u64,
+    access: AccessKind,
+    rip: u64,
+    base: u64,
+    fault: crate::ir::MemoryAccess,
+) {
+    let mut exit = result::consume(result::memory_key(addr, access))
+        .expect("fault return must initialize its cold record");
+    if let Exit::UnmappedMemory {
+        addr,
+        metadata: Some(m),
+        ..
+    } = &mut exit
+    {
+        if m.origin == crate::FaultOrigin::GuestMap {
+            if let crate::Knowledge::Known(size) = m.transfer_size {
+                *addr = transfer_fault_addr(mem, MemTrap::Unmapped, *addr, size as u8);
+                if let crate::Knowledge::Known(a) = m.address {
+                    m.address = crate::Knowledge::Known(crate::FaultAddress::new(
+                        *addr,
+                        a.precision(),
+                        a.space(),
+                    ));
+                }
+            }
+        }
+    }
+    let _ = classify_access(InterpResult::exit(exit), rip, base, fault);
+}
+
 #[cold]
 #[inline(never)]
 fn record_walk_access(
@@ -10396,6 +10494,11 @@ const R11: usize = 11;
 ///   notification through the live `Memory`, fencing each committed transfer
 ///   before checking source tags (§10).
 pub trait StrMem {
+    /// Whether a byte is known unmapped, without reading RAM or invoking devices.
+    /// Providers without map evidence retain the failing transfer's address.
+    fn is_unmapped(&self, _addr: u64) -> bool {
+        false
+    }
     fn sload(&self, addr: u64, elem: u8) -> Result<u64, MemTrap>;
     fn sstore(&self, addr: u64, val: u64, elem: u8) -> Result<(), MemTrap>;
     /// Store after a successful whole-destination preflight, without repeating it.
@@ -10493,6 +10596,9 @@ pub(crate) fn preflight_store_pages(
 }
 
 impl StrMem for Memory {
+    fn is_unmapped(&self, addr: u64) -> bool {
+        self.absent_byte(addr)
+    }
     fn preflight_store(
         &self,
         base: u64,
@@ -10538,6 +10644,9 @@ impl StrMem for Memory {
 impl<const ROUTED: bool, const ORDER: u8, M: InterpreterMemory> StrMem
     for Access<ROUTED, ORDER, M>
 {
+    fn is_unmapped(&self, addr: u64) -> bool {
+        self.absent_byte(addr)
+    }
     #[inline(always)]
     fn preflight_store(
         &self,
@@ -10683,6 +10792,9 @@ impl RawStrMem {
     }
 }
 impl StrMem for RawStrMem {
+    fn is_unmapped(&self, addr: u64) -> bool {
+        self.off(addr, 1).is_none()
+    }
     fn preflight_store(
         &self,
         base: u64,
@@ -10735,6 +10847,9 @@ impl<const ROUTED: bool> RawStrAccess<ROUTED> {
     }
 }
 impl<const ROUTED: bool> StrMem for RawStrAccess<ROUTED> {
+    fn is_unmapped(&self, addr: u64) -> bool {
+        self.0.is_unmapped(addr)
+    }
     #[inline(always)]
     fn sload(&self, addr: u64, elem: u8) -> Result<u64, MemTrap> {
         self.0.load_mode::<ROUTED>(addr, elem)
@@ -11946,6 +12061,18 @@ pub fn masked_broadcast_load_run<M: StrMem>(
     None
 }
 
+#[cold]
+#[inline(never)]
+fn refine_store_fault(
+    cpu: &mut CpuState,
+    mem: &impl StrMem,
+    cur_addr: u64,
+    mut fault: VecFault,
+) -> StrFault {
+    fault.at = transfer_fault_addr(mem, fault.trap, fault.at, fault.size);
+    fault.into_str_fault(cpu, cur_addr, true)
+}
+
 /// EVEX write-masked vector **store** to memory (`vmovdqu{8,16,32,64} [mem]{k}, v`).
 /// Element-wise, in order — active lanes are stored left to right, so a
 /// fault mid-way can leave earlier active lanes committed in default mode (there is no
@@ -11973,7 +12100,7 @@ pub fn masked_store_run<M: StrMem>(
             let ea = base.wrapping_add((i * elem as usize) as u64);
             let v = get_velem(&lanes, i, elem);
             if let Err(f) = vpart_store(cpu, mem, cur_addr, ea, v, elem) {
-                return Some(f.into_str_fault(cpu, cur_addr, true));
+                return Some(refine_store_fault(cpu, mem, cur_addr, f));
             }
         }
     }
@@ -12006,7 +12133,7 @@ pub fn narrow_store_run<M: StrMem>(
         let v = get_velem(&lanes, i, from); // sstore truncates to `to` bytes on write
         let ea = base.wrapping_add((i * to as usize) as u64);
         if let Err(f) = vpart_store(cpu, mem, cur_addr, ea, v, to) {
-            return Some(f.into_str_fault(cpu, cur_addr, true));
+            return Some(refine_store_fault(cpu, mem, cur_addr, f));
         }
     }
     None

@@ -612,7 +612,10 @@ pub(crate) fn exec_load_retry<const ROUTED: bool, const ORDER: u8>(
     } else {
         match mem.read(a, *size) {
             Ok(v) => temps[*dst as usize] = v,
-            Err(t) => return Some(trap_out(cpu, cur_addr, t, a, *size, AccessKind::Read, 0)),
+            Err(t) => {
+                let at = transfer_fault_addr(mem, t, a, *size);
+                return Some(trap_out(cpu, cur_addr, t, at, *size, AccessKind::Read, 0));
+            }
         }
     }
     None

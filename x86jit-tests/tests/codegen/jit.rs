@@ -5212,94 +5212,136 @@ fn extract_lane_mem_dst_match_interp() {
 /// pins both tiers at the atomic-store model: nothing written, and the fault names the
 /// half that is actually unbacked.
 ///
-/// The reported address moved deliberately, and both tiers moved together.
-/// It used to be the operand BASE on both — which is an address the embedder has already
-/// mapped, so answering the fault, retrying and faulting again is a loop it cannot break
-/// out of, because the sub-address was discarded before the `Exit` was built. `base + 16`
-/// is the page it actually has to supply.
-///
-/// A tight, non-page-rounded flat buffer puts the second lane past `memsize` so the JIT's
-/// `checked_addr` bounds check faults it (the interp's `region_at` probe faults the same
-/// lane), rather than an in-span-but-unmapped hole that a Vec-backed JIT can't guard.
-/// Runs both backends manually because the `VectorInput` harness always page-rounds the
-/// buffer.
+/// A non-page-rounded buffer exposes every possible top inside the second
+/// vector lane. Both tiers must name the first unbacked byte and commit no RAM.
 #[test]
 fn extract_lane_mem_dst_straddle_fault_match_interp() {
     const DST: u64 = 0x8000;
-    // Buffer top is exactly the end of lane 0: `[DST, DST+16)` is the last mapped byte,
-    // so lane 1 at `[DST+16, DST+32)` runs off the end of the guest buffer.
-    const TOP: u64 = DST + 16;
+    // Sweep both eight-byte transfers of the second 128-bit lane, including
+    // every off-grid top, while keeping the first lane fully backed.
+    for top in DST + 16..DST + 32 {
+        let mut asm = CodeAssembler::new(64).unwrap();
+        asm.mov(rax, DST).unwrap();
+        asm.vextracti64x4(ymmword_ptr(rax), zmm0, 1u32).unwrap();
+        asm.hlt().unwrap();
+        let code = asm.assemble(CODE).unwrap();
 
-    let mut asm = CodeAssembler::new(64).unwrap();
-    asm.mov(rax, DST).unwrap();
-    asm.vextracti64x4(ymmword_ptr(rax), zmm0, 1u32).unwrap();
-    asm.hlt().unwrap();
-    let code = asm.assemble(CODE).unwrap();
+        // Distinct low/high halves of the source lane so a partial commit would be visible.
+        const LANE0: u128 = 0xAAAA_AAAA_AAAA_AAAA_BBBB_BBBB_BBBB_BBBB;
 
-    // Distinct low/high halves of the source lane so a partial commit would be visible.
-    const LANE0: u128 = 0xAAAA_AAAA_AAAA_AAAA_BBBB_BBBB_BBBB_BBBB;
+        let run = |backend: Box<dyn x86jit_core::Backend>| -> (Exit, u64) {
+            let mut vm = Vm::with_backend(VmConfig::flat(top), backend);
+            vm.set_guest_cpu_features(GuestCpuFeatures::v4());
+            vm.map(CODE, 0x1000, Prot::RWX, RegionKind::Ram).unwrap();
+            vm.map(DST, (top - DST) as usize, Prot::RWX, RegionKind::Ram)
+                .unwrap();
+            vm.write_bytes(CODE, &code).unwrap();
+            // Sentinel in lane 0's slot: a partial store would overwrite it.
+            vm.write_bytes(
+                DST,
+                &0xDEAD_BEEF_DEAD_BEEF_DEAD_BEEF_DEAD_BEEFu128.to_le_bytes(),
+            )
+            .unwrap();
 
-    let run = |backend: Box<dyn x86jit_core::Backend>| -> (Exit, u64) {
-        let mut vm = Vm::with_backend(VmConfig::flat(TOP), backend);
-        vm.set_guest_cpu_features(GuestCpuFeatures::v4());
-        vm.map(CODE, 0x1000, Prot::RWX, RegionKind::Ram).unwrap();
-        vm.map(DST, 16, Prot::RWX, RegionKind::Ram).unwrap();
-        vm.write_bytes(CODE, &code).unwrap();
-        // Sentinel in lane 0's slot: a partial store would overwrite it.
-        vm.write_bytes(
-            DST,
-            &0xDEAD_BEEF_DEAD_BEEF_DEAD_BEEF_DEAD_BEEFu128.to_le_bytes(),
-        )
-        .unwrap();
+            let mut cpu = vm.new_vcpu();
+            cpu.set_reg(Reg::Rip, CODE);
+            // zmm0 lane 1 (idx 1) is what `vextracti64x4 ..,1` extracts — the two 128-bit
+            // chunks above the low 256 bits, i.e. zmm_hi[0][0] and zmm_hi[0][1].
+            cpu.set_zmm_hi(0, 0, LANE0);
+            cpu.set_zmm_hi(0, 1, 0xCCCC_CCCC_CCCC_CCCC_DDDD_DDDD_DDDD_DDDD);
 
-        let mut cpu = vm.new_vcpu();
-        cpu.set_reg(Reg::Rip, CODE);
-        // zmm0 lane 1 (idx 1) is what `vextracti64x4 ..,1` extracts — the two 128-bit
-        // chunks above the low 256 bits, i.e. zmm_hi[0][0] and zmm_hi[0][1].
-        cpu.set_zmm_hi(0, 0, LANE0);
-        cpu.set_zmm_hi(0, 1, 0xCCCC_CCCC_CCCC_CCCC_DDDD_DDDD_DDDD_DDDD);
+            let exit = cpu.run(&vm, Some(16));
+            let committed = vm.memory().read(DST, 8).unwrap();
+            (exit, committed)
+        };
 
-        let exit = cpu.run(&vm, Some(16));
-        let committed = vm.memory().read(DST, 8).unwrap();
-        (exit, committed)
-    };
+        let (interp_exit, interp_mem) = run(Box::new(InterpreterBackend));
+        let (jit_exit, jit_mem) = run(Box::new(JitBackend::new()));
 
-    let (interp_exit, interp_mem) = run(Box::new(InterpreterBackend));
-    let (jit_exit, jit_mem) = run(Box::new(JitBackend::new()));
-
-    // Both must fault at the UNBACKED half with a Write access — no partial commit.
-    match interp_exit {
-        Exit::UnmappedMemory { addr, access, .. } => {
-            assert_eq!(
-                addr, TOP,
-                "interp must name the unbacked half, not the store base"
-            );
-            assert_eq!(access, x86jit_core::AccessKind::Write);
+        // Both must name the first unbacked byte, with no partial commit.
+        match interp_exit {
+            Exit::UnmappedMemory { addr, access, .. } => {
+                assert_eq!(
+                    addr, top,
+                    "interp must name the first unbacked byte at top={top:#x}"
+                );
+                assert_eq!(access, x86jit_core::AccessKind::Write);
+            }
+            other => panic!("interp expected UnmappedMemory, got {other:?}"),
         }
-        other => panic!("interp expected UnmappedMemory, got {other:?}"),
-    }
-    for exit in [&interp_exit, &jit_exit] {
-        let metadata = exit.fault_metadata().unwrap();
-        assert!(
-            matches!(metadata.linear_address(), x86jit_core::Knowledge::Known(address)
+        for exit in [&interp_exit, &jit_exit] {
+            let metadata = exit.fault_metadata().unwrap();
+            assert!(
+                matches!(metadata.linear_address(), x86jit_core::Knowledge::Known(address)
             if address.precision() == x86jit_core::AddressPrecision::ExactByte)
+            );
+            assert_eq!(metadata.operand_size(), x86jit_core::Knowledge::Known(32));
+        }
+        assert!(
+            matches!(jit_exit, Exit::UnmappedMemory { addr, access: x86jit_core::AccessKind::Write, .. } if addr == top),
+            "{jit_exit:?}"
         );
-        assert_eq!(metadata.transfer_size(), x86jit_core::Knowledge::Known(16));
+        // Lane 0's sentinel must be untouched on both backends (atomic store).
+        assert_eq!(
+            interp_mem, 0xDEAD_BEEF_DEAD_BEEF,
+            "interp committed a partial store"
+        );
+        assert_eq!(
+            jit_mem, 0xDEAD_BEEF_DEAD_BEEF,
+            "JIT committed a partial store"
+        );
     }
-    assert_eq!(
-        without_fault_path(&interp_exit),
-        without_fault_path(&jit_exit),
-        "interp and JIT must report the same fault"
-    );
-    // Lane 0's sentinel must be untouched on both backends (atomic store).
-    assert_eq!(
-        interp_mem, 0xDEAD_BEEF_DEAD_BEEF,
-        "interp committed a partial store"
-    );
-    assert_eq!(
-        jit_mem, 0xDEAD_BEEF_DEAD_BEEF,
-        "JIT committed a partial store"
-    );
+}
+
+/// spec.md §5.2: canonical misses name the exact failing byte. SDM Vol 3A
+/// §5.7 (PAGE-FAULT EXCEPTIONS in the pinned SDM) records the faulting linear
+/// address in CR2; a crossing reference faults in the unavailable page.
+#[test]
+fn span_top_fault_address_probe_table() {
+    use x86jit_core::AccessKind::{Read, Write};
+    const TOP: u64 = 0x10000;
+    let rows: &[(&str, &[u8], u64, x86jit_core::AccessKind, u64)] = &[
+        ("word load", &[0x66, 0x8b, 0x03], 0xffff, Read, TOP),
+        ("word store", &[0x66, 0x89, 0x03], 0xffff, Write, TOP),
+        ("dword load", &[0x8b, 0x03], 0xfffe, Read, TOP),
+        ("dword store", &[0x89, 0x03], 0xfffe, Write, TOP),
+        ("scalar load", &[0x48, 0x8b, 0x03], 0xfffc, Read, TOP),
+        ("scalar store", &[0x48, 0x89, 0x03], 0xfffc, Write, TOP),
+        ("xmm load", &[0x0f, 0x10, 0x03], 0xfffc, Read, TOP),
+        ("xmm store", &[0x0f, 0x11, 0x03], 0xfffc, Write, TOP),
+        ("ymm load", &[0xc5, 0xfc, 0x10, 0x03], 0xfff4, Read, TOP),
+        ("ymm store", &[0xc5, 0xfc, 0x11, 0x03], 0xfff4, Write, TOP),
+        ("past end", &[0x8b, 0x03], 0x10100, Read, 0x10100),
+    ];
+    for &(name, code, base, access, expected) in rows {
+        for jit in [false, true] {
+            let backend: Box<dyn x86jit_core::Backend> = if jit {
+                Box::new(JitBackend::new())
+            } else {
+                Box::new(InterpreterBackend)
+            };
+            let mut vm = Vm::with_backend(VmConfig::flat(TOP), backend);
+            vm.map(0, TOP as usize, Prot::RWX, RegionKind::Ram).unwrap();
+            vm.write_bytes(CODE, code).unwrap();
+            let mut cpu = vm.new_vcpu();
+            cpu.set_reg(Reg::Rip, CODE);
+            cpu.set_reg(Reg::Rbx, base);
+            let exit = cpu.run(&vm, Some(1));
+            assert!(
+                matches!(exit, Exit::UnmappedMemory { addr, access: actual, .. }
+                if addr == expected && actual == access),
+                "{name}, jit={jit}: {exit:?}"
+            );
+            assert!(vm.memory().read(expected, 1).is_err());
+            let metadata = exit.fault_metadata().unwrap();
+            assert!(
+                matches!(metadata.linear_address(), x86jit_core::Knowledge::Known(a)
+                if a.value() == expected && a.precision() == x86jit_core::AddressPrecision::ExactByte)
+            );
+            assert_eq!(metadata.operand_base(), x86jit_core::Knowledge::Known(base));
+            assert_eq!(cpu.reg(Reg::Rip), CODE);
+        }
+    }
 }
 
 /// `pop [mem]` is restartable — if the destination store faults, RSP must be
