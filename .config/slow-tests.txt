@@ -385,3 +385,4 @@ x86jit-tests::memory cross_region_ram::aligned_qword_across_ram_regions_never_te
 # Full memory-model matrix and bounded merged-load controls; smoke stays fast.
 x86jit-tests::threads tso::matrix
 x86jit-tests::threads tso::spin_wait_and_merged_negative_control
+x86jit-cranelift::watch_dirty each_published_watch_count_reports_its_first_compiled_store

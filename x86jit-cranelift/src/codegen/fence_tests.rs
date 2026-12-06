@@ -666,3 +666,79 @@ fn guest_memory_helpers_follow_host_and_tier_rule() {
         }
     }
 }
+
+#[test]
+fn watch_probe_fences_after_plain_count_load_on_both_hosts() {
+    for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+        let ctx = compile(
+            &snippet(STORE, None, &[]),
+            target,
+            MemConsistency::Fast,
+            crate::OptLevel::Speed,
+        );
+        let f = &ctx.func;
+        let pointer_load = |offset| {
+            f.layout
+                .blocks()
+                .flat_map(|b| f.layout.block_insts(b))
+                .find(|&inst| {
+                    matches!(f.dfg.insts[inst],
+                    ir::InstructionData::Load { offset: at, .. } if i32::from(at) == offset)
+                })
+                .expect("live publication pointer")
+        };
+        let watch_pointer = pointer_load(MEMCTX_WATCH_COUNT_PTR);
+        let gate = f.layout.inst_block(watch_pointer).unwrap();
+        let pointer = f.dfg.first_result(watch_pointer);
+        assert!(
+            f.layout
+                .block_insts(gate)
+                .any(|inst| matches!(f.dfg.insts[inst],
+            ir::InstructionData::Load { opcode: ir::Opcode::Load, arg, offset, .. }
+                if i32::from(offset) == 0
+                    && f.dfg.resolve_aliases(arg) == f.dfg.resolve_aliases(pointer))),
+            "watch count must use a plain load on {target}"
+        );
+        assert!(!f
+            .layout
+            .block_insts(gate)
+            .any(|inst| f.dfg.insts[inst].opcode() == ir::Opcode::Fence));
+        let branch = f.layout.last_inst(gate).unwrap();
+        let probe = f.dfg.insts[branch]
+            .branch_destination(&f.dfg.jump_tables, &f.dfg.exception_tables)[0]
+            .block(&f.dfg.value_lists);
+        let probe_insts: Vec<_> = f.layout.block_insts(probe).collect();
+        let barrier = probe_insts
+            .iter()
+            .position(|&inst| f.dfg.insts[inst].opcode() == ir::Opcode::Fence)
+            .expect("cold probe fence");
+        let bits = pointer_load(MEMCTX_WATCH_BITS_PTR);
+        assert!(
+            barrier < probe_insts.iter().position(|&inst| inst == bits).unwrap(),
+            "fence must precede bitmap access on {target}"
+        );
+
+        let code_pointer = f.dfg.first_result(pointer_load(MEMCTX_CODE_RANGE_PTR));
+        assert!(
+            f.layout.blocks().flat_map(|b| f.layout.block_insts(b)).any(
+                |inst| matches!(f.dfg.insts[inst], ir::InstructionData::LoadNoOffset {
+                opcode: ir::Opcode::AtomicLoad, arg, .. }
+                if f.dfg.resolve_aliases(arg) == f.dfg.resolve_aliases(code_pointer))
+            ),
+            "code watermark must retain its acquire load on {target}"
+        );
+        let machine_barrier = if target.starts_with("aarch64") {
+            DMB
+        } else {
+            MFENCE
+        };
+        assert!(
+            ctx.compiled_code()
+                .unwrap()
+                .code_buffer()
+                .windows(machine_barrier.len())
+                .any(|w| w == machine_barrier),
+            "cold probe must emit a host barrier on {target}"
+        );
+    }
+}

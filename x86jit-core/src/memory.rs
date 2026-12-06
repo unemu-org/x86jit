@@ -711,8 +711,13 @@ impl WatchPages {
         }
     }
 
+    /// Call after a relaxed nonzero count load; acquire its bitmap publication
+    /// inside the existing watched branch, so the zero-count path pays no fence.
     #[inline]
     fn is_watched(&self, page: u64) -> bool {
+        // A relaxed load followed by an acquire fence synchronizes with the
+        // release increment it observed (and the preceding release sequence).
+        fence(Ordering::Acquire);
         let (w, m) = word_bit(page.wrapping_sub(self.base_page));
         self.watch
             .get(w)
@@ -760,7 +765,10 @@ impl WatchPages {
         let mut words = self.words.lock().unwrap();
         // Count only unwatched->watched transitions, so `count` is exact.
         if word.fetch_or(m, Ordering::Relaxed) & m == 0 {
-            self.count.fetch_add(1, Ordering::Relaxed);
+            // Publish the bit before a store's count gate can admit its probe.
+            // Stores fence after observing a nonzero count, including in generated
+            // code. Later RMWs retain the release sequence when other pages are registered.
+            self.count.fetch_add(1, Ordering::Release);
             words.insert(w as u64);
         }
     }
@@ -2718,6 +2726,16 @@ impl Memory {
         len: usize,
         observer: &impl InterpreterMemory,
     ) {
+        self.note_write_observed_mode::<false>(addr, len, observer);
+    }
+
+    #[inline(always)]
+    fn note_write_observed_mode<const PREFLIGHTED: bool>(
+        &self,
+        addr: u64,
+        len: usize,
+        observer: &impl InterpreterMemory,
+    ) {
         self.source_barrier.writer_fence();
         let host = (self.host_base() as u64).wrapping_add(addr.wrapping_sub(self.guest_base));
         observer.note_host_block_write(host, addr, len);
@@ -2728,7 +2746,13 @@ impl Memory {
             if self.is_code_page(page) {
                 return self.note_code_write_range(addr, len, observer);
             }
-            if watched && self.watch.is_watched(page) {
+            if PREFLIGHTED {
+                if watched {
+                    // Keep the fence and bitmap work out of expanded vector stores.
+                    std::hint::cold_path();
+                    return self.note_code_write_pages::<true>(addr, len, observer);
+                }
+            } else if watched && self.watch.is_watched(page) {
                 self.watch.mark_dirty(page);
             }
         }
@@ -2747,7 +2771,7 @@ impl Memory {
             }
             return;
         }
-        self.note_code_write_pages(addr, len, observer);
+        self.note_code_write_pages::<false>(addr, len, observer);
     }
 
     /// Whether the bytes `[lo, hi)` of one tagged page, just written, need a
@@ -2758,10 +2782,15 @@ impl Memory {
     }
 
     #[inline(never)]
-    fn note_code_write_pages(&self, addr: u64, len: usize, observer: &impl InterpreterMemory) {
+    fn note_code_write_pages<const WATCHED: bool>(
+        &self,
+        addr: u64,
+        len: usize,
+        observer: &impl InterpreterMemory,
+    ) {
         // Finish the whole range here so the non-code path need not preserve
         // addr/len across a cold call. Repeated watch marks are idempotent.
-        let watched = self.watch.count.load(Ordering::Relaxed) != 0;
+        let watched = WATCHED || self.watch.count.load(Ordering::Relaxed) != 0;
         for page in code_page_range(addr, len as u64) {
             if self.is_code_page(page) {
                 let lo = addr.max(page << CODE_PAGE_BITS);
@@ -3158,9 +3187,12 @@ impl Memory {
     /// JIT's inlined store gate loads the count **live** through it — not a run-start
     /// snapshot. A snapshot misses the 0→nonzero transition when another thread installs
     /// the first watch while this vCPU is mid-run in JIT'd code; a live load through this
-    /// pointer sees the new count on the next store (coherence). The pointer is stable
-    /// for the run: `Memory` is heap-pinned behind the embedder's `Arc`. Reading it costs
-    /// one extra L1-cached load on the store fast path (the atomic is uncontended and
+    /// pointer uses a relaxed load, then an acquire fence on the nonzero path
+    /// before reading the bitmap published by the count increment.
+    /// A concurrent registration does not bound when that increment is observed.
+    /// The pointer is stable for the run: `Memory` is heap-pinned behind the
+    /// embedder's `Arc`. Reading it costs one extra L1-cached load on the store
+    /// fast path (the atomic is uncontended and
     /// shared-clean while unwatched), so an unwatched memory still pays ~nothing.
     pub fn watch_count_ptr(&self) -> u64 {
         &self.watch.count as *const AtomicUsize as u64
@@ -3172,8 +3204,9 @@ impl Memory {
     ///
     /// Subtract `guest_base >> CODE_PAGE_BITS` from guest page `p`, then the word
     /// is at `base + (p >> 6) * 8`, bit `p & 63` — the layout `word_bit` uses.
-    /// Read live, like [`Self::watch_count_ptr`]: a watch installed by another
-    /// thread mid-run must be visible to the next store.
+    /// Load [`Self::watch_count_ptr`] relaxed and issue an acquire fence when
+    /// nonzero before reading the bitmap. Observing a registration's count increment
+    /// must also observe its bit; the bitmap probe itself can be relaxed.
     ///
     /// # Safety contract for the caller
     /// Generated code indexes this WITHOUT a bounds check, so the table must cover
@@ -4636,14 +4669,14 @@ impl Memory {
             }
             .map_err(|fault| {
                 if fault.committed != 0 {
-                    self.note_write_observed(addr, fault.committed, observer);
+                    self.note_write_observed_mode::<PREFLIGHTED>(addr, fault.committed, observer);
                 }
                 self.host_fault(fault.at)
             })?;
         } else {
             unsafe { atomic_store_le(ptr, val, size) };
         }
-        self.note_write_observed(addr, size as usize, observer); // SMC: catch a store onto a code page (§10)
+        self.note_write_observed_mode::<PREFLIGHTED>(addr, size as usize, observer); // SMC: catch a store onto a code page (§10)
         Ok(())
     }
 

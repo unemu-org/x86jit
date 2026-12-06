@@ -2,7 +2,8 @@
 
 use iced_x86::code_asm::*;
 use x86jit_core::{
-    Backend, CpuMode, Exit, InterpreterBackend, Prot, Reg, RegionCaps, RegionKind, Vm, VmConfig,
+    Backend, CpuMode, Exit, InterpreterBackend, Prot, Reg, RegionCaps, RegionKind, Vcpu, Vm,
+    VmConfig,
 };
 use x86jit_cranelift::JitBackend;
 
@@ -32,12 +33,18 @@ fn vm_with(backend: Box<dyn Backend>, tier: Option<u32>, background: bool) -> Vm
     a.mov(word_ptr(OUT), ax).unwrap();
     a.hlt().unwrap();
     vm.write_bytes(CODE, &a.assemble(0).unwrap()).unwrap();
+    // A separate CS with the same IP: a mode-neutral block precedes the
+    // Real16-only flag op. SDM Vol 3B §23.1.1: real-address CS base = CS << 4.
+    vm.write_bytes(
+        0x2000,
+        &[0xb8, 0x34, 0x12, 0xeb, 0x00, 0xf9, 0xa3, 0x00, 0x80, 0xf4],
+    )
+    .unwrap();
     vm
 }
 
-fn run(vm: &Vm) -> ([u64; 12], u64, u64, u64) {
-    let mut cpu = vm.new_vcpu();
-    cpu.set_reg(Reg::Cs, 0x100);
+fn run(vm: &Vm, cpu: &mut Vcpu, selector: u64) -> ([u64; 12], u64, u64, u64) {
+    cpu.set_reg(Reg::Cs, selector);
     cpu.set_reg(Reg::Rip, 0);
     let exit = cpu.run(vm, Some(100));
     assert!(matches!(exit, Exit::Hlt), "unexpected exit: {exit:?}");
@@ -65,7 +72,11 @@ fn run(vm: &Vm) -> ([u64; 12], u64, u64, u64) {
 }
 
 fn check(superblocks: bool, tier: Option<u32>, background: bool) {
-    let expected = run(&vm_with(Box::new(InterpreterBackend), tier, background));
+    let reference = vm_with(Box::new(InterpreterBackend), tier, background);
+    let mut reference_cpu = reference.new_vcpu();
+    let expected = [0x100, 0x200].map(|selector| run(&reference, &mut reference_cpu, selector));
+    assert_eq!(expected[0].3, 36);
+    assert_eq!(expected[1].3, 0x1234);
     let jit = if superblocks {
         JitBackend::with_superblocks(RegionCaps {
             max_blocks: 16,
@@ -78,8 +89,11 @@ fn check(superblocks: bool, tier: Option<u32>, background: bool) {
     let vm = vm_with(Box::new(jit), tier, background);
     // A forbidden submission must fail deterministically before its worker can panic.
     let pause = handle.pause_compiler();
+    let mut cpu = vm.new_vcpu();
     for _ in 0..2 {
-        assert_eq!(run(&vm), expected);
+        for (selector, expected) in [0x100, 0x200].into_iter().zip(&expected) {
+            assert_eq!(run(&vm, &mut cpu, selector), *expected);
+        }
         assert_eq!(
             unsafe {
                 // SAFETY: the witness controls publications and invalidation before executing cached code.

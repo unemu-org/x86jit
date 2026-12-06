@@ -178,7 +178,10 @@ pub struct MemCtx {
     /// this pointer then loads the count **through** it — live, never a run-start
     /// snapshot — to gate the watched-range dirty check. A snapshot misses the 0→nonzero
     /// transition when another thread installs the first watch mid-run (a multi-vCPU
-    /// race); the live load sees it on the next store. Zero means nothing is watched, so
+    /// race). The live relaxed load followed by an acquire fence on the nonzero
+    /// path observes the bitmap publication when it sees the increment. Concurrent
+    /// registration has no bounded visibility latency.
+    /// Zero means nothing is watched, so
     /// an unwatched run pays only a pointer load + branch on the inlined store path (the
     /// atomic stays shared-clean in L1).
     pub watch_count_ptr: u64,
@@ -214,8 +217,9 @@ pub struct MemCtx {
     ///
     /// The table starts at the backing's first page: guest page `p` is table index
     /// `i = p - (guest_base >> CODE_PAGE_BITS)`, at word `+ (i >> 6) * 8`, bit
-    /// `i & 63`, and generated code subtracts the same base page. Read live, like
-    /// `watch_count_ptr`, so a mid-run watch is seen by the next store.
+    /// `i & 63`, and generated code subtracts the same base page. Probe after
+    /// a relaxed `watch_count_ptr` load and an acquire fence on its nonzero
+    /// path, which observes registration's bitmap publication.
     /// Indexed WITHOUT a bounds check, which is sound because inlined stores are
     /// bounds-checked against `size` first and the table covers that span —
     /// `Memory::watch_bits_cover_size` asserts it at run start.

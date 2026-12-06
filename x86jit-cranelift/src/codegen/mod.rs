@@ -3875,10 +3875,11 @@ impl Translator<'_, '_> {
     /// Two independent gates decide whether to call out, and neither is precise — the
     /// helper is:
     ///
-    /// - **watch**: a LIVE load of `Memory::watch_count` through `MemCtx.watch_count_ptr`,
-    ///   then a bit probe of this store's page. Live rather than a run-start snapshot so a
-    ///   watch installed by another thread mid-run is seen on the next store, closing the
-    ///   multi-vCPU 0→nonzero race. Unwatched — the normal case — costs a pointer load, a
+    /// - **watch**: a LIVE relaxed load of `Memory::watch_count` through
+    ///   `MemCtx.watch_count_ptr`, then an acquire fence and bit probe on the
+    ///   nonzero path. Observing registration's count increment also observes its
+    ///   bitmap bit. Unwatched
+    ///   — the normal case — costs a pointer load, a
     ///   dependent load of a shared-clean atomic, and a never-taken branch.
     /// - **code**: the `Memory::code_range` watermark, one shift/subtract/unsigned
     ///   compare. No zero-gate exists for it, so this one is always evaluated.
@@ -3938,7 +3939,7 @@ impl Translator<'_, '_> {
         let wc = self
             .builder
             .ins()
-            .load(types::I64, MemFlagsData::trusted(), wcp, 0); // live count
+            .load(types::I64, MemFlagsData::trusted(), wcp, 0);
         let watched = self.builder.ins().icmp_imm_s(IntCC::NotEqual, wc, 0);
         self.builder.ins().brif(watched, probe, &[], cont, &[]);
         self.builder.seal_block(probe);
@@ -3960,6 +3961,10 @@ impl Translator<'_, '_> {
         // every store in the process into a call into Rust, which then walks the store's
         // pages only to find, almost always, that they are not watched.
         self.builder.switch_to_block(probe);
+        // Pair the relaxed count load with WatchPages::watch's release increment
+        // before any bitmap read. Cranelift's full fence supplies acquire ordering
+        // on both hosts while keeping the zero-count path barrier-free.
+        self.builder.ins().fence();
         let page = self
             .builder
             .ins()
@@ -6245,7 +6250,7 @@ mod barrier_tests {
     //! needed. `fence()` lowers to `DMB ISH` (`0xD5033BBF`) on aarch64; count them.
     use super::{translate_block, Helpers};
     use crate::OptLevel;
-    use cranelift::codegen::ir::Signature;
+    use cranelift::codegen::ir::{self, Signature};
     use cranelift::codegen::{isa, settings, Context};
     use cranelift::prelude::*;
     use x86jit_core::jit_abi::cpu_offsets;
@@ -6254,7 +6259,7 @@ mod barrier_tests {
     /// `DMB ISH`, little-endian — what Cranelift `fence()` emits on aarch64.
     const DMB_ISH: [u8; 4] = [0xBF, 0x3B, 0x03, 0xD5];
 
-    /// Compile a one-store/one-load block for aarch64 under `tier`; count `DMB`s.
+    /// Compile two stores and one load; count DMBs outside cold watch probes.
     fn dmb_count(tier: MemConsistency) -> usize {
         let mut fb = settings::builder();
         fb.set("is_pic", "false").unwrap();
@@ -6370,11 +6375,43 @@ mod barrier_tests {
         );
         builder.finalize(isa.frontend_config());
 
+        // Carry block temperature through lowering, so the watch-publication
+        // barriers do not count as guest-memory tier barriers on the hot path.
+        let cold = ir::SourceLoc::new(1);
+        for block in ctx.func.layout.blocks().collect::<Vec<_>>() {
+            let loc = if ctx.func.layout.is_cold(block) {
+                cold
+            } else {
+                ir::SourceLoc::new(0)
+            };
+            for inst in ctx.func.layout.block_insts(block).collect::<Vec<_>>() {
+                ctx.func.set_srcloc(inst, loc);
+            }
+        }
         let code = ctx.compile(&*isa, &mut Default::default()).unwrap();
-        code.code_buffer()
-            .windows(4)
-            .filter(|w| *w == DMB_ISH)
-            .count()
+        let mut hot_count = 0;
+        let mut cold_count = 0;
+        for (index, bytes) in code.code_buffer().as_chunks::<4>().0.iter().enumerate() {
+            if *bytes == DMB_ISH {
+                let offset = (index * 4) as u32;
+                let loc = code
+                    .buffer
+                    .get_srclocs_sorted()
+                    .iter()
+                    .find(|loc| loc.start <= offset && offset < loc.end)
+                    .expect("DMB must retain its block's source location");
+                if loc.loc == cold {
+                    cold_count += 1;
+                } else {
+                    hot_count += 1;
+                }
+            }
+        }
+        assert_eq!(
+            cold_count, 2,
+            "one publication barrier per cold store probe"
+        );
+        hot_count
     }
 
     #[test]
@@ -6470,7 +6507,11 @@ mod barrier_tests {
     #[test]
     fn tiers_emit_the_right_aarch64_barriers() {
         // Two stores + one load. Fast: bare LDR/STR, no barriers.
-        assert_eq!(dmb_count(MemConsistency::Fast), 0, "Fast must emit no DMB");
+        assert_eq!(
+            dmb_count(MemConsistency::Fast),
+            0,
+            "Fast must emit no DMB on the hot path"
+        );
         // AcqRel: release before each store + acquire after the load = 3.
         assert_eq!(
             dmb_count(MemConsistency::AcqRel),

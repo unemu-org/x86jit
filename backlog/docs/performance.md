@@ -5504,3 +5504,142 @@ CARGO_BUILD_JOBS=4; nextest used --test-threads 6.
 
 Build targets, temporary binaries and source snapshots were removed at handoff;
 no extra git worktree was created. History and digest expectations are unchanged.
+
+
+## Watch publication ordering (2026-12-06)
+
+Base: `ae201e55`; candidate: the uncommitted watch-order changes. The watch
+bitmap/count gap remained: registration's count increment was relaxed and the
+generated gate used a plain load. Registration now publishes the count with
+Release, and both Rust store paths and generated gates acquire it before the
+bitmap probe. The generated AArch64 load is LDAR (Arm ARM DDI 0487M.a
+§B2.6.11, [Load-Acquire and Store-Release](https://support.arm.com/documentation/ddi0487/maa/-Part-B-The-AArch64-Application-Level-Architecture/-Chapter-B2-The-AArch64-Application-Level-Memory-Model/-B2-6-Memory-barriers/-B2-6-11-Load-Acquire--Load-AcquirePC--and-Store-Release)).
+Observing registration's increment guarantees its bit; concurrent registration
+has no bounded visibility latency.
+
+The old code-tag claim was partly stale: tags and widened watermarks already
+have Release publications, and the generated watermark load already acquires.
+A tag inside an unchanged watermark supplies no fresh watermark publication.
+No extra store fence was added: the guest's cross-modifying-code handshake
+continues to govern that case (SDM Vol 3A §11.1.3 and
+`x86jit-tests/tests/threads/cross_modifying.rs`). That section specifies a
+modifier/executor synchronization protocol with a serializing instruction;
+execution without that protocol has model-specific behavior.
+
+Real16 already enters the interpreter through the Application alias in
+`Vcpu::run`. The six JIT-guard cases now reuse one vCPU across two code segments
+with IP 0, distinct results, mode-neutral blocks and STC, and assert no inline,
+background or region compilation. The new bounded watch witness checks the
+first compiled store after each of 8,192 count publications, using relaxed
+handshakes; it is in the slow tier. The existing mid-run registration witness
+also passes. A cross-host codegen witness pins both publication gates' atomic
+loads and AArch64 LDAR emission.
+
+### Measurement
+
+ARM64 macOS, Rust 1.98.1, PATH toolchain, `RUSTC_WRAPPER=`, available Nix clang
+linker wrapper, `CARGO_BUILD_JOBS=4`. Identical existing drivers on base and
+candidate; binaries copied aside after each build. Both builds and all tests
+finished before measurement. Three interleaved ASLR-disabled processes per
+side and profile through `scripts/perf_campaign.py::run_process`; medians of
+process medians. `real16_loops 8 3 store` covers nine gate paths;
+`interpreter_store_probe WIDTH PLACEMENT RECOVERY 200000` covers all eight gate
+store probes (3.2 million stores each); `machine32_loops 1000000 3
+application-jit32 memory` adds the compiled store loop. Loop step, retirement
+and warm-up counts matched. The loop drivers report three measured rounds;
+the store probe reports one measured run per process. Counter:
+`proc_pid_rusage` host instructions per guest step, or per store for the probes.
+
+| Cell | Release base | Release candidate | Change | Perf base | Perf candidate | Change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| application-real16 | 368.707 | 368.706 | -0.000% | 366.063 | 366.050 | -0.004% |
+| machine-i8088 | 395.382 | 395.392 | +0.003% | 391.720 | 391.732 | +0.003% |
+| machine-i8086 | 395.385 | 395.388 | +0.001% | 391.723 | 391.741 | +0.005% |
+| machine-nec-v20 | 395.379 | 395.387 | +0.002% | 391.731 | 391.728 | -0.001% |
+| machine-nec-v30 | 395.379 | 395.388 | +0.002% | 391.748 | 391.720 | -0.007% |
+| legacy-i286 | 366.069 | 366.049 | -0.005% | 349.394 | 349.378 | -0.005% |
+| legacy-i386 | 366.047 | 366.053 | +0.002% | 349.396 | 349.404 | +0.002% |
+| legacy-i286-a20-off | 366.045 | 366.045 | +0.000% | 349.398 | 349.393 | -0.001% |
+| legacy-i386-a20-off | 366.043 | 366.034 | -0.002% | 349.381 | 349.395 | +0.004% |
+| probe-8-single-off | 276.525 | 276.543 | +0.007% | 280.332 | 280.328 | -0.001% |
+| probe-8-single-on | 316.530 | 316.553 | +0.007% | 318.165 | 318.016 | -0.047% |
+| probe-8-crossing-off | 312.525 | 312.520 | -0.002% | 319.319 | 319.315 | -0.001% |
+| probe-8-crossing-on | 389.535 | 389.572 | +0.009% | 393.018 | 393.059 | +0.010% |
+| probe-32-single-off | 577.911 | 577.913 | +0.000% | 559.748 | 559.689 | -0.011% |
+| probe-32-single-on | 657.971 | 657.918 | -0.008% | 667.363 | 667.388 | +0.004% |
+| probe-32-crossing-off | 577.970 | 577.918 | -0.009% | 559.685 | 559.691 | +0.001% |
+| probe-32-crossing-on | 564.947 | 564.918 | -0.005% | 569.381 | 569.379 | -0.000% |
+| compiled-memory | 41.810 | 41.804 | -0.014% | 42.002 | 42.004 | +0.005% |
+
+Largest positive cell change, release: +0.009%.
+
+Largest positive cell change, perf: +0.010%.
+
+### Validation
+
+`cargo fmt --all --check`; `cargo clippy --all-targets --all-features -- -D warnings`;
+release codegen/memory/legacy: 3,119 passed, 10 skipped; core library: 752 passed,
+three skipped; watch and publication witnesses: eight passed on AArch64;
+`python3 -B -m unittest discover -s scripts/tests`: 192 passed. Nextest used
+six test threads. Both generated-unit digest checks matched without blessing;
+expectations are unchanged. The slow-tier list and generated profile were
+synchronized with `python3 -B scripts/test-tiers.py sync`.
+
+
+## Watch publication: fence only on the watched path (2026-12-06)
+
+The ARM64 perf gate blocked `b7e0ee5d`: REP MOVSW regressed by +0.61% on
+legacy i286/i386 (including A20 off), +0.52–0.57% on application-real16, and the
+32-byte unwatched single/crossing store probes by +0.70%. These gate results
+supersede the earlier local claim that the acquire-load change was neutral.
+
+Registration retains its Release count increment. Rust store gates now load the
+count Relaxed and execute an Acquire fence only when it is nonzero, before any
+bitmap read. Generated stores use a plain count load and a Cranelift fence at the
+start of the cold bitmap probe. The code watermark's acquire load is unchanged.
+The codegen witness checks the plain count load, barrier-free gate block, fence
+before bitmap access, and emitted DMB/MFENCE on both host ISAs. Both concurrent
+watch publication witnesses pass on the native AArch64 host.
+
+Comparison: `origin/main` resolved to `ae201e550ca3129a55aa678a12587ca5c77ebd50`;
+candidate is the uncommitted changes over `b7e0ee5d`. Identical existing drivers
+were built in release and perf profiles with Rust 1.98.1, the Nix clang linker
+wrapper, `RUSTC_WRAPPER=`, and `CARGO_BUILD_JOBS=4`. All builds and checks finished
+before measurement. Three interleaved ASLR-disabled process pairs per cell and
+profile use `scripts/perf_campaign.py::run_process`, with a 60-second process
+bound. Values are medians of process medians, using macOS `proc_pid_rusage`
+host instructions per step (loops) or store (probes). Loops use divisor 8 and
+three rounds; probes use 200,000 iterations (3.2 million stores), recovery off.
+Loop step, retirement, warmup and round counts matched across both sides.
+
+| Cell | Release main | Release candidate | Change | Perf main | Perf candidate | Change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| probe-8-single | 276.522 | 276.516 | -0.0022% | 280.271 | 280.275 | +0.0014% |
+| probe-8-crossing | 312.527 | 312.519 | -0.0026% | 319.283 | 319.275 | -0.0025% |
+| probe-16-single | 207.888 | 207.890 | +0.0010% | 207.636 | 207.634 | -0.0010% |
+| probe-16-crossing | 225.893 | 225.892 | -0.0004% | 225.647 | 225.638 | -0.0040% |
+| probe-32-single | 577.915 | 577.912 | -0.0005% | 559.652 | 559.656 | +0.0007% |
+| probe-32-crossing | 577.913 | 577.916 | +0.0005% | 559.676 | 559.663 | -0.0023% |
+| probe-64-single | 957.933 | 957.928 | -0.0005% | 917.680 | 917.689 | +0.0010% |
+| probe-64-crossing | 957.941 | 957.924 | -0.0018% | 917.677 | 917.681 | +0.0004% |
+| loop-store-application-real16 | 368.706 | 368.698 | -0.0022% | 366.043 | 366.033 | -0.0027% |
+| loop-store-legacy-i386 | 366.037 | 366.042 | +0.0014% | 349.370 | 349.368 | -0.0006% |
+| loop-store-legacy-i386-a20-off | 366.038 | 366.038 | +0.0000% | 349.375 | 349.367 | -0.0023% |
+| loop-rep-movsw-application-real16 | 175.058 | 175.055 | -0.0017% | 194.051 | 194.053 | +0.0010% |
+| loop-rep-movsw-legacy-i386 | 158.057 | 158.058 | +0.0006% | 162.053 | 162.052 | -0.0006% |
+| loop-rep-movsw-legacy-i386-a20-off | 158.059 | 158.057 | -0.0013% | 162.052 | 162.053 | +0.0006% |
+
+Largest increase: release +0.0014%; perf +0.0014%. All 28 profile/cell
+comparisons are within the +0.2% target. Probe rows all have recovery off.
+Temporary source snapshots, binaries and the worktree `target/` were removed.
+
+Validation: `cargo fmt --all --check`; `cargo clippy --all-targets --all-features
+-- -D warnings`; 15 fence/watch witnesses; 752 core library tests; 1,090 release
+codegen/memory tests; 2,029 legacy release tests. The Nix compiler wrapper was
+first on PATH for direct-rustc linker fixtures. Both native generated-unit digest checks passed
+without blessing; the expectation files are unchanged. Nextest used
+`--test-threads 6`. Perf workspace artifacts were explicitly cleaned before the
+candidate build to prevent Cargo reusing the newer baseline artifacts across
+source directories. Both final profiles recompiled the core after the final
+source edit. Baseline and candidate executable hashes differed in both profiles
+before measurement.

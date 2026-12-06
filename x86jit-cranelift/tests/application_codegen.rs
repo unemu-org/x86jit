@@ -1,8 +1,9 @@
-//! Deterministic application block bytes, captured at main 73ed5d6 with
+//! Deterministic application block bytes, initially captured at main 73ed5d6 with
 //! rustc 1.98.1, Cranelift 0.135.8, native AArch64 Darwin, default backend options.
 //! Address-bearing snapshots expand as crate unit tests with fixed helper, counter
 //! and link-slot targets before lowering. Every emitted byte is compared; these
 //! synthetic targets are never executed. No production API is added.
+//! Store snapshots include the cold watch-publication barriers.
 //! No x86_64 host is available for native capture here. Linux x86_64 snapshots must
 //! be captured from 73ed5d6 by that CI host; cross-compilation is not execution.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

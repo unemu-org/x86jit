@@ -5,7 +5,7 @@
 //! (forced via `set_tier_up_after(Some(0))`, which compiles on first resolve) and assert
 //! identical dirty output. Unhooked, the JIT run reports nothing at all.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use x86jit_core::features::GuestCpuFeatures;
@@ -396,4 +396,68 @@ fn a_store_straddling_a_page_boundary_records_both_pages() {
              loses it"
         );
     }
+}
+
+/// A bounded publication stress witness, also run on the aarch64 CI lanes.
+/// Scheduling cannot deterministically force a weak-memory observation. In
+/// particular, the existing long-loop witness can hide one missed store behind
+/// later successful stores. Here each published count gets exactly one store to
+/// its newly watched page, checked before the next registration.
+#[test]
+fn each_published_watch_count_reports_its_first_compiled_store() {
+    const FIRST: u64 = 0x20000; // outside the compiled code watermark
+    const ROUNDS: usize = 8192;
+    let size = FIRST + ROUNDS as u64 * 0x1000;
+    let mut vm = Vm::with_backend(VmConfig::flat(size), Box::new(JitBackend::new()));
+    vm.set_tier_up_after(None);
+    vm.map(0, size as usize, Prot::RWX, RegionKind::Ram)
+        .unwrap();
+    vm.write_bytes(ENTRY, &[0x89, 0x07, 0xf4]).unwrap(); // mov [rdi],eax; hlt
+    let mut cpu = vm.new_vcpu();
+    cpu.set_reg(Reg::Rip, ENTRY);
+    cpu.set_reg(Reg::Rdi, FIRST);
+    assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
+    assert!(vm.backend().compile_ns() > 0);
+    assert!(vm.take_dirty_ranges().is_empty());
+    drop(cpu);
+
+    // SAFETY: watch_count_ptr names the aligned AtomicUsize in this live,
+    // immutably borrowed Vm. Registration never replaces its allocation.
+    let count = unsafe { &*(vm.memory().watch_count_ptr() as *const AtomicUsize) };
+    let completed = AtomicUsize::new(0);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut cpu = vm.new_vcpu();
+            for i in 0..ROUNDS {
+                // No acquire handshake before the guest store: the generated
+                // gate must load the count relaxed and fence on its nonzero path
+                // before the bitmap probe. A relaxed acknowledgement
+                // keeps the publisher from racing the subsequent dirty drain.
+                while count.load(Ordering::Relaxed) != i + 1 {
+                    assert!(Instant::now() < deadline, "watch publication timed out");
+                    std::hint::spin_loop();
+                }
+                let addr = FIRST + i as u64 * 0x1000;
+                cpu.set_reg(Reg::Rip, ENTRY);
+                cpu.set_reg(Reg::Rdi, addr);
+                cpu.set_reg(Reg::Rax, i as u64 + 1);
+                assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
+                assert_eq!(
+                    vm.take_dirty_ranges(),
+                    vec![(addr, 0x1000)],
+                    "count {}",
+                    i + 1
+                );
+                completed.store(i + 1, Ordering::Relaxed);
+            }
+        });
+        for i in 0..ROUNDS {
+            vm.watch_range(FIRST + i as u64 * 0x1000, 0x1000);
+            while completed.load(Ordering::Relaxed) != i + 1 {
+                assert!(Instant::now() < deadline, "compiled store timed out");
+                std::hint::spin_loop();
+            }
+        }
+    });
 }
