@@ -380,3 +380,4 @@ x86jit-tests::legacy machine_real_mode::real_mode_stack_wrap_faults_at_every_ord
 x86jit-bench::bin/x86jit-bench report::publication_tests::macos_cpu_model_is_available only=macos-*
 
 x86jit-tests::differential fuzz_v4::every_v4_menu_form_matches_interp
+x86jit-tests::memory cross_region_ram::aligned_qword_across_ram_regions_never_tears
