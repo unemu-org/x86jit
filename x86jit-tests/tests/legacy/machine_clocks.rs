@@ -31,7 +31,8 @@
 //! successor links) take their events inside one run instead (`cell_in_run`):
 //! a run boundary refuses every link, so an event between runs would show
 //! nothing of its own. The admission memo's cells run with a Segmented paged
-//! class, whose admission the memo keeps.
+//! class, whose admission the memo keeps, with compiled chaining off and a
+//! consecutive-block loop so memo hits do not depend on allocation addresses.
 use super::machine_j1_lockstep::{asm, live, machine, same, same_memory, Subject, PAGE_TABLE, ROM};
 use super::machine_j34_paged::PAGED;
 use iced_x86::code_asm::*;
@@ -68,7 +69,7 @@ const SPANS: [(u64, u64); 2] = [(0, 0x9000), (ROM + 0x1000, SPARE)];
 /// the port read and `stub` before it returns. The first warms the return
 /// ring: its first `call CALLEE` runs interpreted and pushes no frame, so the
 /// compiled return pops the frame of the call around it.
-fn program(stub: &dyn Fn(&mut CodeAssembler)) -> Vec<u8> {
+fn program(stub: &dyn Fn(&mut CodeAssembler), admission_memo: bool) -> Vec<u8> {
     asm(|a| {
         let mut again = a.create_label();
         let mut pass = a.create_label();
@@ -88,6 +89,16 @@ fn program(stub: &dyn Fn(&mut CodeAssembler)) -> Vec<u8> {
         a.set_label(&mut warm).unwrap();
         a.mov(ecx, 6u32).unwrap();
         a.set_label(&mut body).unwrap();
+        if admission_memo {
+            // Admission precedes memo-victim restoration. With chains off,
+            // consecutive turns of one block guarantee a hit even if every
+            // other block conflicts with its pointer-hashed memo slot.
+            let mut memo = a.create_label();
+            a.mov(edx, 3u32).unwrap();
+            a.set_label(&mut memo).unwrap();
+            a.dec(edx).unwrap();
+            a.jne(memo).unwrap();
+        }
         a.mov(eax, dword_ptr(DATA)).unwrap();
         a.add(dword_ptr(RESULT), eax).unwrap();
         a.call(CALLEE).unwrap();
@@ -222,6 +233,7 @@ fn build(code: &[u8], mode: MachineJitMode, segmented: bool) -> (Vm, Vcpu) {
     cpu.cpu.legacy.cr0 |= 0x10;
     if segmented {
         cpu.cpu.legacy.segments[2].base = 0x1000;
+        vm.set_machine_chains_for_test(false);
     }
     let ram = ROM + 0x1000;
     vm.unmap(ram, (0x120000 - ram) as usize).unwrap();
@@ -261,7 +273,8 @@ fn run(vm: &Vm, cpu: &mut Vcpu, what: &str) -> bool {
 
 fn cell(event: Event, dependent: Dependent) {
     let what = format!("{event:?} x {dependent:?}");
-    let code = program(&*stub(event, dependent));
+    let segmented = dependent == Dependent::AdmissionMemo;
+    let code = program(&*stub(event, dependent), segmented);
     let compiled = matches!(
         dependent,
         Dependent::CompiledView | Dependent::AdmissionMemo
@@ -271,7 +284,6 @@ fn cell(event: Event, dependent: Dependent) {
     } else {
         MachineJitMode::Off
     };
-    let segmented = dependent == Dependent::AdmissionMemo;
     let (mut avm, mut a) = build(&code, mode, segmented);
     let (mut bvm, mut b) = build(&code, MachineJitMode::Off, segmented);
     bvm.set_reference_mode_for_test(true);
@@ -335,7 +347,7 @@ fn in_run(event: Event) -> bool {
 /// same run as the first's, are reached after the event.
 fn cell_in_run(event: Event, dependent: Dependent) {
     let what = format!("{event:?} x {dependent:?} in a run");
-    let mut code = program(&*stub(event, dependent));
+    let mut code = program(&*stub(event, dependent), false);
     let at = code
         .windows(2)
         .position(|w| w == [0xe4, MARKER])
