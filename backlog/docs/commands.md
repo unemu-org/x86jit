@@ -172,6 +172,67 @@ gh run download <run> -R unemu-org/x86jit -D /tmp/digest   # unit-digest-x86_64/
 
 Review the diff of named units, then commit the files.
 
+## Structural lift-effect audit
+
+`cargo nextest run -p x86jit-tests --test codegen lift_effects --test-threads 6`
+classifies each successfully lifted canonical register/memory form as empty,
+constant-only or effectful, splitting IR at `InsnStart` and excluding the probe's
+appended RET. It uses the compat map's scope in Long64, Compat32 and Real16, plus
+the historically silent CET/prefetch/FEMMS/RDTSC forms outside that map's CPUID
+generations. It checks effects independently of the fuzzer-coverage ratchet and
+execution-tier agreement. Loads that can fault and typed state/fence operations
+are effectful; address arithmetic alone cannot hide a constant memory store.
+
+The allowance list in `x86jit-tests/tests/codegen/lift_effects.rs` cites instruction pages in
+the pinned Intel SDM. Empty allowances cover NOP, PAUSE, CET markers with CET
+disabled and prefetch hints. Immediate MOV is the constant-only allowance: its
+written value must match the encoded immediate. It does have an architectural
+effect; the allowance permits that specified constant write, never an empty MOV.
+Template XCHG-accumulator self exchanges can encode as NOP, so the audit checks
+the decoded mnemonic of each instruction, including both parts of waiting x87
+encodings.
+
+`x86jit-tests/compat/lift-effect-defects.json` holds `{ "mnemonic": "...",
+"bead": "xj-..." }` waivers. It is currently empty: explicit fences, EMMS/FEMMS,
+WAIT, MXCSR loads/stores and RDTSC all emit effectful IR. RDTSC samples an
+embedder-provided source at runtime; without one, its documented default remains
+constant. This structural audit cannot validate the runtime source's progression.
+The Rust test rejects duplicate, overlapping and no-longer-silent waivers in CI.
+`python3 -B scripts/check-lift-effect-defects.py` additionally requires each
+waived bead to be `open` or `in_progress`; closed/Done, unknown, missing or
+unreadable beads fail. The `lift-effect-defects` pre-push hook runs this guard
+where the bead database is available. An empty list needs no `bd` process. CI has
+no bead database: it runs the Rust audit and Python tests with stubbed bead
+responses, including a closed-task negative control.
+
+### Verifying the ARM push lane
+
+The existing workflow already runs the full matrix on code pushes (including
+`ci/*`) and pull requests; dispatch always runs it. Docs-only diffs skip the test
+matrix, and main can reuse an identical commit's earlier successful full run.
+The three ARM shards include `codegen::{jit,superblock}`, all `threads` modules
+(including `mt`, `tso`, fences and atomic-store coherence), ISA x87/FP and
+differential suites. New litmus tests join automatically when their module lands.
+
+To measure and negative-control the hosted lane, the supervisor adds a temporary
+test to `x86jit-tests/tests/codegen/main.rs` on an authorized `ci/*` push:
+
+```rust
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn arm_ci_negative_control() {
+    panic!("ARM CI negative control");
+}
+```
+
+Record the run URL, SHA, cache hits, and elapsed time from run start to `gate`
+completion, plus each ARM shard's duration. `gh run view <run-id> --json jobs`
+provides job start/completion times and conclusions. Verify the shard containing
+this test and `gate` both fail, remove the temporary test, push again, and record
+the successful run and its timings. No hosted timing or hosted failure result is
+claimed by local checks; both require these supervisor runs. The cross-repository
+ladder is a separate CI concern.
+
 ## Randomized Machine lockstep
 
 `x86jit-tests/tests/legacy/machine_random.rs` runs generated guests (real and big real,

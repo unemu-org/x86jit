@@ -13,6 +13,7 @@ mod environment_boundary;
 mod guest_trap_sites;
 mod interpreter;
 mod jit;
+mod lift_effects;
 mod lockstep_tool;
 mod pop_mem;
 mod random_cpuid;

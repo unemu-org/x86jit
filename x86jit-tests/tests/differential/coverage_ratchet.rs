@@ -194,8 +194,9 @@ const FUZZER_COVERED: &[&str] = &[
 ];
 
 /// Mnemonics that are LIFTED but lack a fuzzer-menu entry. Each entry is covered by a
-/// hand-written differential/jit snippet, or is intentionally trivial (nops, fences,
-/// `endbr`, `ud2`, pseudo-`Db`/`Dd`/… data directives, …).
+/// hand-written differential/jit snippet, or needs no fuzzer input (NOPs and hints,
+/// `endbr`, explicit traps, pseudo-`Db`/`Dd`/… data directives, …). This waives only
+/// fuzzer-menu coverage; codegen::lift_effects audits successful lifts for effects.
 ///
 /// Adding a fuzzer generator for one of these and removing it here is the way to
 /// ratchet coverage *up*. A NEW lifted op that is neither fuzzed nor listed here fails
@@ -368,7 +369,8 @@ const ALLOWLIST: &[&str] = &[
     "Vmaskmovpd",
     "Vmaskmovps",
     // MXCSR storage: tests/isa/mxcsr.rs witnesses legacy/VEX round trips, reserved-bit
-    // faults and the fenv round trip on both backends. Arithmetic mode is deferred.
+    // faults and the fenv round trip on both backends. isa/mxcsr_modes.rs covers
+    // RC/FTZ/DAZ arithmetic; sticky flags and #XM delivery remain deferred.
     "Ldmxcsr",
     "Stmxcsr",
     "Vldmxcsr",
@@ -425,7 +427,7 @@ const ALLOWLIST: &[&str] = &[
     "Divss",
     "Dq",
     "Dw",
-    "Emms",  // MMX↔x87 bridge; emms is a no-op in our model
+    "Emms",  // MMX↔x87 bridge; isa/mmx.rs checks that EMMS empties all tags
     "F2xm1", // x87 transcendental
     "Fabs",
     "Fadd",

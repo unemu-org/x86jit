@@ -162,13 +162,13 @@ pub fn probe_code_in(code: Code, mode: CpuMode) -> Option<Probe> {
 }
 
 fn probe_instruction(code: Code, mode: CpuMode) -> Option<Probe> {
-    probe_instruction_with(code, mode, &mut |_, _| {})
+    probe_instruction_with(code, mode, &mut |_, _, _, _| {})
 }
 
 fn probe_instruction_with(
     code: Code,
     mode: CpuMode,
-    observe: &mut impl FnMut(&IrBlock, Option<u32>),
+    observe: &mut impl FnMut(&IrBlock, Option<u32>, Probe, &[u8]),
 ) -> Option<Probe> {
     let info = code.op_code();
     let valid_in_mode = match mode {
@@ -184,24 +184,32 @@ fn probe_instruction_with(
     // alternative — the memory form. iced files both under one `Code`, so a probe that
     // only builds the register form reports the whole `Code` as covered even when the
     // lifter rejects `[mem]`.
-    let reg_form = probe_form_with(code, info.op_count(), mode, None, &mut |block| {
-        observe(block, None)
-    })?;
+    let reg_form = probe_form_with(
+        code,
+        info.op_count(),
+        mode,
+        None,
+        &mut |block, result, bytes| observe(block, None, result, bytes),
+    )?;
     let mem_idx = (0..info.op_count()).find(|&i| {
         let mut probe = Instruction::default();
         template_operand(&mut probe, i, info.op_kind(i), mode, true).is_ok()
     });
-    match (reg_form, mem_idx) {
-        (Probe::Lifted, Some(idx)) => {
-            match probe_form_with(code, info.op_count(), mode, Some(idx), &mut |block| {
-                observe(block, Some(idx))
-            }) {
-                // A memory form the encoder rejects is not a gap: this `Code` has none.
-                Some(Probe::Unencodable) | None => Some(Probe::Lifted),
-                Some(Probe::Lifted) => Some(Probe::Lifted),
-                Some(_) => Some(Probe::LiftedRegOnly),
-            }
-        }
+    // Observers audit the memory alternative even if the register form fails.
+    // Keep the coverage map's existing register-first classification unchanged.
+    let mem_form = mem_idx.and_then(|idx| {
+        probe_form_with(
+            code,
+            info.op_count(),
+            mode,
+            Some(idx),
+            &mut |block, result, bytes| observe(block, Some(idx), result, bytes),
+        )
+    });
+    match (reg_form, mem_form) {
+        // A memory form the encoder rejects is not a gap: this `Code` has none.
+        (Probe::Lifted, Some(Probe::Unencodable | Probe::Lifted) | None) => Some(Probe::Lifted),
+        (Probe::Lifted, Some(_)) => Some(Probe::LiftedRegOnly),
         (other, _) => Some(other),
     }
 }
@@ -212,7 +220,7 @@ fn probe_form_with(
     op_count: u32,
     mode: CpuMode,
     mem_at: Option<u32>,
-    observe: &mut impl FnMut(&IrBlock),
+    observe: &mut impl FnMut(&IrBlock, Probe, &[u8]),
 ) -> Option<Probe> {
     let info = code.op_code();
     let mut instr = Instruction::default();
@@ -234,18 +242,20 @@ fn probe_form_with(
         return Some(Probe::Unencodable);
     }
 
-    probe_encoded_with(code, &bytes, mode, observe)
+    probe_encoded_with(code, &bytes, mode, &mut |block, result| {
+        observe(block, result, &bytes)
+    })
 }
 
 fn probe_encoded(code: Code, bytes: &[u8], mode: CpuMode) -> Option<Probe> {
-    probe_encoded_with(code, bytes, mode, &mut |_| {})
+    probe_encoded_with(code, bytes, mode, &mut |_, _| {})
 }
 
 fn probe_encoded_with(
     code: Code,
     bytes: &[u8],
     mode: CpuMode,
-    observe: &mut impl FnMut(&IrBlock),
+    observe: &mut impl FnMut(&IrBlock, Probe),
 ) -> Option<Probe> {
     // Append a `ret` (0xC3) so a non-terminator probe instruction still closes the
     // block; a terminator probe (jmp/ret/…) ends it itself.
@@ -262,7 +272,6 @@ fn probe_encoded_with(
     }
     match lift_block(&mem, FetchAddr::flat(SCRATCH_BASE), mode) {
         Ok(block) => {
-            observe(&block);
             // Descriptor-dependent forms decode to an exact embedder exit;
             // count them as unsupported execution, despite successful lifting.
             if block
@@ -270,6 +279,7 @@ fn probe_encoded_with(
                 .iter()
                 .any(|op| matches!(op, IrOp::Unsupported { .. }))
             {
+                observe(&block, Probe::Unsupported);
                 return Some(Probe::Unsupported);
             }
             // A waiting x87 form can lift FWAIT alone and stop before its remainder.
@@ -286,13 +296,15 @@ fn probe_encoded_with(
                         IrOp::Trap { vector: 6 | 13, .. } | IrOp::IntGate { vector: 6 | 13, .. }
                     )
                 });
-            if block.guest_len < bytes.len() as u32 || decode_exception {
+            let result = if block.guest_len < bytes.len() as u32 || decode_exception {
                 // Preserve the inconclusive classification of the corresponding
                 // decode error or unsupported instruction past the probe's start.
-                Some(Probe::Unencodable)
+                Probe::Unencodable
             } else {
-                Some(Probe::Lifted)
-            }
+                Probe::Lifted
+            };
+            observe(&block, result);
+            Some(result)
         }
         Err(LiftError::Unsupported { addr, .. }) if addr == SCRATCH_BASE => {
             Some(Probe::Unsupported)
@@ -476,6 +488,31 @@ fn add_real16_form(forms: &mut Vec<(Code, Vec<u8>)>, code: Code, insn: &Instruct
     }
 }
 
+/// Visit every successfully lifted canonical register/memory form in the compat
+/// map, plus the hints and historical silent arms outside its CPUID generations.
+/// Partial/unsupported lifts are excluded using the same completeness checks as
+/// coverage. Bytes exclude the appended RET; the block includes it. Consumers
+/// must split InsnStart using decoded instruction addresses, including FWAIT prefixes.
+pub fn visit_lifted_forms_in(
+    mode: CpuMode,
+    mut visit: impl FnMut(Code, Option<u32>, &[u8], &IrBlock),
+) {
+    use iced_x86::Mnemonic::*;
+    for code in Code::values().filter(|&code| {
+        code_gen(code).is_some()
+            || matches!(
+                code.mnemonic(),
+                Endbr32 | Endbr64 | Rdsspd | Rdsspq | Prefetchw | Prefetchwt1 | Femms | Rdtsc
+            )
+    }) {
+        probe_instruction_with(code, mode, &mut |block, mem_at, result, bytes| {
+            if result == Probe::Lifted {
+                visit(code, mem_at, bytes, block);
+            }
+        });
+    }
+}
+
 /// Verify every block synthesized by the ISA probe, including partial lifts.
 /// Register and memory forms use the coverage probe's scope and selection rules.
 #[cfg(debug_assertions)]
@@ -483,7 +520,7 @@ pub fn verify_probe_temp_defs_in(mode: CpuMode) -> Result<usize, Vec<String>> {
     let mut checked = 0;
     let mut failures = Vec::new();
     for code in Code::values().filter(|&code| code_gen(code).is_some()) {
-        probe_instruction_with(code, mode, &mut |block, mem_at| {
+        probe_instruction_with(code, mode, &mut |block, mem_at, _, _| {
             checked += 1;
             if let Err(error) = block.verify_temp_defs() {
                 failures.push(format!(

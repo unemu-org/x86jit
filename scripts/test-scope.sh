@@ -102,7 +102,7 @@ code_dirs=(x86jit-* scripts vendor .github .cargo .config)
 legacy_test_prefixes=(legacy_ real16_ cross_region_)
 legacy_tests=(
     legacy
-    application_codegen boundary cf16 compat coverage_ratchet cpuid
+    application_codegen boundary cf16 compat coverage_ratchet cpuid lift_effects
     environment_boundary evex_modifiers exit_request exit_request_signal fault_metadata
     fences flags_at_exit gathers
     irq_shadow locked_misaligned locked_split_device machine_empty_fpu mmio_binding mmio_rmw mmx

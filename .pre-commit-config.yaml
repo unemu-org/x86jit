@@ -64,6 +64,15 @@ repos:
         files: '\.rs$'
         stages: [pre-push]
 
+      # CI has no bead database; it runs the structural audit and stubbed tests.
+      - id: lift-effect-defects
+        name: silent lift waivers refer to open beads
+        language: system
+        entry: python3 -B scripts/check-lift-effect-defects.py
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]
+
       # aarch64 is the primary target but developed on x86 hosts, and parts of the
       # tree are `cfg(target_arch = "aarch64")` — notably the barrier_tests module,
       # which calls `translate_block` and so breaks whenever its signature changes.
