@@ -356,6 +356,9 @@ impl Vcpu {
                 self.device_cpu().state.external_mmio(false);
             }
         }
+        if KIND == ALIAS_DISPATCH && !self.cpu.mmio_retry_active {
+            self.clear_alias_retry();
+        }
         result
     }
     #[cold]
@@ -461,6 +464,9 @@ impl Vcpu {
     }
     #[cold]
     pub(super) fn abandon_external_mmio(&mut self) {
+        if self.profile == ExecutionProfile::Application(CpuMode::Real16) {
+            self.clear_alias_retry();
+        }
         let binding = &mut self.fault_entry.external;
         binding.answer = None;
         binding.request = None;

@@ -3022,14 +3022,15 @@ impl Vcpu {
     }
 
     fn legacy_memory_in_flight(&self) -> bool {
-        self.legacy_execution.as_ref().is_some_and(|e| {
-            self.cpu.mmio_retry_active
-                || self.cpu.port_string_in.is_some()
-                || self.cpu.mmio_parts_len != 0
-                || self.cpu.pending_mmio.is_some()
-                || self.cpu.pending_mmio_write
-                || e.has_continuation()
-        })
+        self.profile == ExecutionProfile::Machine
+            && self.legacy_execution.as_ref().is_some_and(|e| {
+                self.cpu.mmio_retry_active
+                    || self.cpu.port_string_in.is_some()
+                    || self.cpu.mmio_parts_len != 0
+                    || self.cpu.pending_mmio.is_some()
+                    || self.cpu.pending_mmio_write
+                    || e.has_continuation()
+            })
     }
 
     fn apply_pending_a20(&mut self) {

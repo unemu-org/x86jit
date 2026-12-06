@@ -1,12 +1,212 @@
 //! MMIO answers belong to the request that produced them (spec.md §5.2).
 use iced_x86::code_asm::*;
 use x86jit_core::{
-    Backend, CpuMode, Exit, InterpreterBackend, Prot, Reg, RegionKind, Vm, VmConfig,
+    Backend, CpuMode, CpuModel, CpuState, Exit, InterpreterBackend, Prot, Reg, RegionKind,
+    SegmentClass, SegmentId, StepOptions, StepStop, Vcpu, Vm, VmConfig,
 };
 use x86jit_cranelift::JitBackend;
 
 const CODE: u64 = 0x1000;
 const IO: u64 = 0x4000;
+
+fn frame_fixture(enter: bool, machine_class: Option<SegmentClass>) -> (Vm, Vcpu) {
+    // SDM Vol 2A §3.3, ENTER and CALL, Operation: ENTER saves BP, the display
+    // and frame pointer; a real-mode far CALL saves CS before the return IP.
+    let mut vm = Vm::new(VmConfig::flat(0x10000));
+    if machine_class.is_some() {
+        vm.set_cpu_model(CpuModel::I80386);
+    } else {
+        vm.set_cpu_mode(CpuMode::Real16);
+    }
+    vm.map(0, CODE as usize, Prot::RW, RegionKind::Trap)
+        .unwrap();
+    vm.map(CODE, 0x10000 - CODE as usize, Prot::RWX, RegionKind::Ram)
+        .unwrap();
+    vm.write_bytes(
+        CODE,
+        if enter {
+            &[0xc8, 0, 0, 2]
+        } else {
+            &[0x9a, 0, 0x20, 0, 0]
+        },
+    )
+    .unwrap();
+    vm.write_bytes(0x30f2, &[0x11, 0x11]).unwrap();
+    let mut cpu = vm.new_vcpu();
+    if machine_class.is_some() {
+        cpu.cpu = CpuState::legacy_real_entry([if enter { 0 } else { 0xf4 }, 0, 0, 0, 0, 0]);
+        if machine_class == Some(SegmentClass::Checked) {
+            cpu.cpu.legacy.segments[SegmentId::Ds as usize].limit = 0xfffe;
+        }
+    }
+    cpu.set_reg(Reg::Cs, if enter { 0 } else { 0xf4 });
+    cpu.set_reg(Reg::Rip, if enter { CODE } else { 0xc0 });
+    cpu.set_reg(Reg::Rsp, 0x1002);
+    cpu.set_reg(Reg::Rbp, 0x30f4);
+    (vm, cpu)
+}
+
+fn self_modifying_frame(enter: bool, stepped: bool, machine_class: Option<SegmentClass>) {
+    let (vm, mut cpu) = frame_fixture(enter, machine_class);
+    let run = |cpu: &mut x86jit_core::Vcpu| {
+        if stepped {
+            let result = cpu.run_steps(&vm, 1, StepOptions::default()).unwrap();
+            assert_eq!(
+                result.steps(),
+                u64::from(matches!(
+                    result.stop(),
+                    StepStop::Exit(Exit::BudgetExhausted)
+                )),
+                "{:?}",
+                result.stop()
+            );
+            let StepStop::Exit(exit) = result.stop() else {
+                panic!("unexpected stop: {:?}", result.stop());
+            };
+            exit.clone()
+        } else {
+            cpu.run(&vm, Some(1))
+        }
+    };
+    let store = |exit, addr, value| match exit {
+        Exit::MmioWrite {
+            addr: a,
+            size,
+            value: v,
+            ..
+        } => assert_eq!((a, size, v), (addr, 2, value)),
+        other => panic!("expected frame store, got {other:?}"),
+    };
+    store(run(&mut cpu), 0xffe, if enter { 0x1111 } else { 0xc5 });
+    let mut bytes = [0; 2];
+    vm.read_bytes(CODE, &mut bytes).unwrap();
+    assert_eq!(bytes, if enter { [0xf4, 0x30] } else { [0xf4, 0] });
+    assert_eq!((cpu.reg(Reg::Rsp), cpu.reg(Reg::Rbp)), (0x1002, 0x30f4));
+    if machine_class.is_none() {
+        let a20 = cpu.a20_enabled();
+        cpu.set_a20_enabled(!a20);
+        assert_eq!(cpu.pending_a20_enabled(), None);
+        cpu.set_a20_enabled(a20);
+    }
+    cpu.complete_mmio_write();
+    let probe = cpu.run_steps(&vm, 0, StepOptions::default()).unwrap();
+    assert_eq!(probe.steps(), 0);
+    assert!(matches!(
+        probe.stop(),
+        StepStop::Exit(Exit::BudgetExhausted)
+    ));
+    if enter {
+        store(run(&mut cpu), 0xffc, 0x1000);
+        cpu.complete_mmio_write();
+    }
+    assert!(matches!(run(&mut cpu), Exit::BudgetExhausted));
+    assert_eq!(cpu.reg(Reg::Rip), if enter { 0x1004 } else { 0x2000 });
+    assert_eq!(cpu.reg(Reg::Cs), 0);
+    assert_eq!(cpu.reg(Reg::Rsp), if enter { 0xffc } else { 0xffe });
+    assert_eq!(cpu.reg(Reg::Rbp), if enter { 0x1000 } else { 0x30f4 });
+    assert_eq!(cpu.retired_instructions(), 1);
+}
+
+#[test]
+fn alias_frame_edits_abandon_the_continuation() {
+    for rewrite in [true, false] {
+        let (vm, mut cpu) = frame_fixture(true, None);
+        request(cpu.run(&vm, Some(1)), true, 0xffe, 2);
+        cpu.complete_mmio_write();
+        if rewrite {
+            // Decision-42: an external code edit invalidates Application ownership.
+            vm.write_bytes(CODE, &[0x43]).unwrap(); // inc bx
+        } else {
+            cpu.set_reg(Reg::Ds, 1);
+        }
+        let run = cpu.run_steps(&vm, 1, StepOptions::default()).unwrap();
+        assert_eq!(run.steps(), 1);
+        assert!(matches!(run.stop(), StepStop::Exit(Exit::BudgetExhausted)) == rewrite);
+        if !rewrite {
+            assert!(matches!(run.stop(), StepStop::Exit(Exit::Hlt)));
+        }
+        assert_eq!(cpu.reg(Reg::Rbx), u64::from(rewrite));
+        assert_eq!(cpu.reg(Reg::Rip), CODE + 1);
+        assert_eq!((cpu.reg(Reg::Rsp), cpu.reg(Reg::Rbp)), (0x1002, 0x30f4));
+    }
+}
+
+#[test]
+fn alias_frame_retains_only_the_unfinished_instruction() {
+    for stepped in [true, false] {
+        let (vm, mut cpu) = frame_fixture(true, None);
+        // SDM Vol 2A §3.3, ENTER: at SP=1004h the final saved frame pointer
+        // is 1002h; the preceding stores overwrite both ENTER and its prologue.
+        vm.write_bytes(CODE, &[0x43, 0x90, 0xc8, 0, 0, 2, 0x42, 0xf4])
+            .unwrap(); // inc bx; nop; enter 0,2; inc dx; hlt
+        cpu.set_reg(Reg::Rsp, 0x1004);
+        if stepped {
+            let run = cpu.run_steps(&vm, 64, StepOptions::default()).unwrap();
+            assert_eq!(run.steps(), 2);
+            assert!(matches!(
+                run.stop(),
+                StepStop::Exit(Exit::MmioWrite {
+                    addr: 0xffe,
+                    size: 2,
+                    value: 0x1002,
+                    ..
+                })
+            ));
+        } else {
+            request(cpu.run(&vm, Some(1)), true, 0xffe, 2);
+        }
+        assert_eq!(cpu.reg(Reg::Rbx), 1);
+        cpu.complete_mmio_write();
+        vm.write_bytes(CODE + 6, &[0x41]).unwrap(); // inc cx
+        if stepped {
+            let run = cpu.run_steps(&vm, 1, StepOptions::default()).unwrap();
+            assert_eq!(run.steps(), 1);
+            assert!(matches!(run.stop(), StepStop::Exit(Exit::BudgetExhausted)));
+        } else {
+            assert!(matches!(cpu.run(&vm, Some(1)), Exit::BudgetExhausted));
+        }
+        assert_eq!(cpu.reg(Reg::Rip), CODE + 6);
+        assert_eq!((cpu.reg(Reg::Rsp), cpu.reg(Reg::Rbp)), (0xffe, 0x1002));
+        assert_eq!(cpu.retired_instructions(), 3);
+        assert!(matches!(cpu.run(&vm, Some(2)), Exit::Hlt));
+        assert_eq!(
+            (cpu.reg(Reg::Rbx), cpu.reg(Reg::Rcx), cpu.reg(Reg::Rdx)),
+            (1, 1, 0)
+        );
+    }
+}
+
+#[test]
+fn enter_self_modification_alias() {
+    self_modifying_frame(true, true, None);
+}
+
+#[test]
+fn enter_self_modification_alias_run() {
+    self_modifying_frame(true, false, None);
+}
+
+#[test]
+fn far_call_self_modification_alias() {
+    self_modifying_frame(false, true, None);
+}
+
+#[test]
+fn far_call_self_modification_alias_run() {
+    self_modifying_frame(false, false, None);
+}
+
+#[test]
+fn self_modifying_frames_machine_controls() {
+    for class in [SegmentClass::Direct, SegmentClass::Checked] {
+        for enter in [true, false] {
+            for stepped in [true, false] {
+                self_modifying_frame(enter, stepped, Some(class));
+            }
+        }
+    }
+}
+
 fn fixture(backend: Box<dyn Backend>, code: &[u8]) -> Vm {
     let mut vm = Vm::with_backend(VmConfig::flat(0x10000), backend);
     vm.map(0, 0x4000, Prot::RWX, RegionKind::Ram).unwrap();

@@ -11,7 +11,7 @@ pub(crate) mod legacy;
 mod mmx;
 pub(crate) mod ordering;
 mod result;
-use result::InterpExit;
+pub(crate) use result::InterpExit;
 pub mod softfloat;
 
 use crate::exit::{AccessKind, Exit, PortDir, StepResult};

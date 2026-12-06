@@ -2481,6 +2481,73 @@ impl Vcpu {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn keep_alias_retry(slot: &mut Option<Box<Execution>>, cpu: &CpuState, ir: Arc<IrBlock>) {
+        // Decision-16 §3: a frame's stores can replace its own instruction bytes.
+        // Use the Machine continuation and retain only the unfinished instruction.
+        let model = LegacyCpuModel {
+            generation: CpuGeneration::I286,
+            model_semantics_id: 0,
+        };
+        let execution = slot.get_or_insert_with(|| Box::new(Execution::new()));
+        let ir = if ir.icount > 1 {
+            execution.retry_slice(&ir, cpu.rip)
+        } else {
+            ir
+        };
+        execution.instruction_retry = Some(InstructionRetry {
+            stamp: LegacyContextStamp::new(cpu, model),
+            ip: cpu.rip,
+            mxcsr_mode: cpu.mxcsr & crate::jit_abi::fp::MODE_MASK,
+            ir,
+            walk: BlockWalk::Shared,
+        });
+    }
+
+    #[cold]
+    fn alias_retry(&mut self) -> Option<Arc<IrBlock>> {
+        let model = self.legacy_model.unwrap_or(LegacyCpuModel {
+            generation: CpuGeneration::I286,
+            model_semantics_id: 0,
+        });
+        let retry = self.legacy_execution.as_mut()?.instruction_retry.as_ref()?;
+        if self.cpu.mmio_retry_active
+            && self.cpu.owns_mmio_retry(self.cpu.rip)
+            && retry.ip == self.cpu.rip
+            && retry.stamp == LegacyContextStamp::new(&self.cpu, model)
+            && retry.mxcsr_mode == self.cpu.mxcsr & crate::jit_abi::fp::MODE_MASK
+        {
+            return Some(retry.ir.clone());
+        }
+        self.clear_alias_retry();
+        self.cpu.clear_mmio_parts();
+        None
+    }
+
+    #[cold]
+    pub(super) fn clear_alias_retry(&mut self) {
+        if let Some(execution) = self.legacy_execution.as_mut() {
+            execution.instruction_retry = None;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alias_mmio_exit(
+        slot: &mut Option<Box<Execution>>,
+        cpu: &CpuState,
+        ir: Arc<IrBlock>,
+        steps: u64,
+        exit: crate::interp::InterpExit,
+    ) -> DispatchResult {
+        Self::keep_alias_retry(slot, cpu, ir);
+        DispatchResult::Stepped(StepRun {
+            steps,
+            stop: StepStop::Exit(exit.into_exit()),
+        })
+    }
+
     /// The Real16 alias dispatcher's containment miss: [`Self::split_retry`], then
     /// the dispatcher's handling of the exit that results. `None` continues the
     /// dispatch loop; `Some` is the stop to return.
@@ -2501,6 +2568,13 @@ impl Vcpu {
             SplitRetry::Done { .. } => return None,
             SplitRetry::Exit(exit) => exit,
         };
+        if matches!(exit, Exit::MmioRead { .. } | Exit::MmioWrite { .. }) {
+            Self::keep_alias_retry(
+                &mut self.legacy_execution,
+                &self.cpu,
+                retry_instruction(ir, self.cpu.rip),
+            );
+        }
         Some(StepStop::Exit(match exit {
             Exit::Syscall => self.syscall_interpreted(ir),
             Exit::Interrupted => {
@@ -2610,7 +2684,7 @@ impl RetrySlices {
     }
 }
 
-fn retry_instruction(ir: &Arc<IrBlock>, ip: u64) -> Arc<IrBlock> {
+fn retry_instruction(ir: &IrBlock, ip: u64) -> Arc<IrBlock> {
     let start = ir
         .ops
         .iter()
@@ -4919,6 +4993,14 @@ macro_rules! external_only {
     (false, $($body:tt)*) => {};
     (true, $($body:tt)*) => { $($body)* };
 }
+macro_rules! external_value {
+    (false, $retry:expr, $ordinary:expr) => {
+        $ordinary
+    };
+    (true, $retry:expr, $ordinary:expr) => {
+        $retry
+    };
+}
 macro_rules! machine_dispatch {
     ($name:ident, $bound:tt) => {
     #[inline(never)]
@@ -6344,7 +6426,14 @@ macro_rules! machine_dispatch {
                     });
                 }
                 vm.handle_smc(exit_word);
-                if !STEPPED && self.cpu.mmio_retry_active {
+                external_only!($bound,
+                    let retry_ir = self.alias_retry();
+                    let retrying = retry_ir.is_some();
+                );
+                if external_value!($bound,
+                    !STEPPED && self.cpu.mmio_retry_active && !retrying,
+                    !STEPPED && self.cpu.mmio_retry_active
+                ) {
                     let mut info = crate::interp::RetireInfo {
                         consistency: vm.consistency,
                         sti_shadow: self.sti_shadow,
@@ -6437,13 +6526,17 @@ macro_rules! machine_dispatch {
                     self.record_shared_resolve(shared_reason, self.cpu.rip);
                 }
                 let fetch = FetchAddr::for_mode(CpuMode::Real16, self.cpu.rip, self.cpu.cs);
-                let ir = match resolve_alias::<STEPPED>(
-                    vm,
-                    &mut self.time_dispatch,
-                    exit_word,
-                    &self.engine_sections,
-                    fetch,
-                    self.cpu.mxcsr,
+                let ir = match external_retry!(
+                    $bound,
+                    retry_ir,
+                    resolve_alias::<STEPPED>(
+                        vm,
+                        &mut self.time_dispatch,
+                        exit_word,
+                        &self.engine_sections,
+                        fetch,
+                        self.cpu.mxcsr,
+                    )
                 ) {
                     Ok(ir) => ir,
                     Err(exit) if crate::x87::emulated_esc(&self.cpu, self.mode, &exit) => {
@@ -6530,9 +6623,31 @@ macro_rules! machine_dispatch {
                 } else {
                     steps + 1
                 };
+                external_only!($bound,
+                    if info.retired != 0 {
+                        self.clear_alias_retry();
+                    }
+                    if !STEPPED && retrying {
+                        if let crate::interp::BlockResult::Exit(
+                            exit @ crate::interp::InterpExit::DetailedException { .. }
+                        ) = result {
+                            // Unstepped replay keeps step_one's fault handoff.
+                            return DispatchResult::Stepped(StepRun {
+                                steps,
+                                stop: StepStop::Exit(exit.into_exit()),
+                            });
+                        }
+                    }
+                );
                 match result {
                     crate::interp::BlockResult::Continue
                     | crate::interp::BlockResult::ModeChange => continue,
+                    crate::interp::BlockResult::Exit(exit @ (
+                        crate::interp::InterpExit::MmioRead { .. }
+                        | crate::interp::InterpExit::MmioWrite { .. }
+                    )) => return Self::alias_mmio_exit(
+                        &mut self.legacy_execution, &self.cpu, Arc::clone(&ir), steps, exit
+                    ),
                     crate::interp::BlockResult::Exit(exit) => match exit.into_exit() {
                         Exit::Syscall => {
                             return DispatchResult::Stepped(StepRun {
