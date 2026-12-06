@@ -43,6 +43,8 @@ pub mod snippets;
 pub mod reference;
 // SingleStepTests 80286 corpus loader — the authoritative Real16 oracle (our target CPU).
 pub mod ss286;
+/// Reusable weak-memory qualification for embedders (spec.md §8.2.3).
+pub mod tso;
 pub mod vector;
 
 #[cfg(feature = "unicorn")]

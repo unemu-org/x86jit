@@ -170,6 +170,101 @@ The generated map ([`compat/isa-coverage.md`](compat/isa-coverage.md)) mis-state
   in TASK-324; the exception flags, `#MF` delivery, the stack-fault flag with C1, the condition codes
   and `ficom`/`ficomp` in TASK-328 — which is now closed.
 
+## TSO litmus qualification — aarch64 macOS (2026-12-06)
+
+Measurement for xj-0w3.2 at base `ae201e55`. Each shape used 20,000 independent
+cells. Values below are **relaxed outcomes @ elapsed seconds**, including VM
+setup, compilation, warm-up, execution and readback. All 72 cells ran; IRIW uses
+four workers, the other shapes two. Nextest was limited to eight slots and
+serialized the litmus tests. No x86-64 result or runtime is claimed here; those
+measurements remain for CI. No CI scheduling changes are part of this work.
+
+| backend | tier | SB | SB+mfence | SB+xchg | SB+lock add | MP | LB | 2+2W | IRIW |
+|---|---|---|---|---|---|---|---|---|---|
+| interp | Fast | 0@0.064 | 0@0.061 | 0@0.070 | 0@0.066 | 0@0.064 | 0@0.064 | 0@0.063 | 0@0.145 |
+| interp | AcqRel | 0@0.080 | 0@0.080 | 0@0.085 | 0@0.097 | 0@0.065 | 0@0.066 | 0@0.085 | 0@0.397 |
+| interp | FullTso | 0@0.086 | 0@0.064 | 0@0.096 | 0@0.091 | 0@0.083 | 0@0.077 | 0@0.078 | 0@0.120 |
+| block | Fast | 0@0.025 | 0@0.031 | 0@0.023 | 0@0.039 | 0@0.021 | 0@0.032 | 0@0.025 | 19@0.036 |
+| block | AcqRel | 0@0.018 | 0@0.018 | 0@0.019 | 0@0.019 | 0@0.018 | 0@0.018 | 0@0.018 | 0@0.024 |
+| block | FullTso | 0@0.017 | 0@0.016 | 0@0.017 | 0@0.017 | 0@0.016 | 0@0.017 | 0@0.017 | 0@0.024 |
+| region | Fast | 0@0.024 | 0@0.027 | 0@0.030 | 0@0.031 | 0@0.045 | 0@0.025 | 0@0.044 | 0@0.069 |
+| region | AcqRel | 0@0.034 | 0@0.033 | 0@0.047 | 0@0.064 | 0@0.027 | 0@0.042 | 0@0.037 | 0@0.097 |
+| region | FullTso | 0@0.047 | 0@0.035 | 0@0.042 | 0@0.038 | 0@0.042 | 0@0.033 | 0@0.041 | 0@0.095 |
+
+The production source-publication mode was `Degraded` in every cell: macOS has
+no public process-wide memory-ordering primitive in this engine's source
+publication protocol, so every guest store receives a full writer fence
+(`process_barrier.rs`, `Memory::code_range_ptr`). That suppresses plain SB and
+narrows the MP observation window. **MP under Fast was absent**, consistent with
+these additional store fences and finite sampling; reader-load reordering is
+still possible. Block/Fast IRIW exposed it 19 times. These results qualify this
+engine configuration, not the underlying host hardware without those fences.
+
+The architectural checks follow SDM Vol 3A §11.2.3.4 (plain SB allowed),
+§11.2.5 (MFENCE), §11.2.3.9 (locked operations), §11.2.3.2 (MP and 2+2W),
+§11.2.3.3 (LB), and §11.2.3.7 (IRIW). Explicit fences and locked operations
+are checked in every tier; MP/LB/2+2W/IRIW are strict under AcqRel and FullTso.
+Fast observations and every plain-SB count are reported.
+
+Eight cells retain narrowly scoped anticipated failures owned by **xj-0w3.4**:
+block/region × Fast/AcqRel × SB+XCHG/SB+LOCK ADD. They cover the documented
+compiled aarch64 LL/SC ordering limitation; all eight were XPASS (no forbidden
+outcome observed), with the production writer fences masking that gap here.
+FullTso and every interpreter cell remain strict. The interpreter tier barriers
+and the explicit-fence fix (xj-0w3.1) are already present at the measured base;
+no historical before-fix x86 measurement is fabricated.
+
+**Sensitivity controls.** The immutable-code, precompiled region/Fast control
+uses the existing test-only `with_barrier_success` hook to remove unrelated
+source-publication fences. There were zero uncached executions. The deliberately
+fence-less SB guest produced **3,984 / 100,000** relaxed outcomes in **0.083 s**;
+the corresponding guest with MFENCE produced **0 / 100,000** in **0.049 s**.
+The forbidden-outcome checker rejects the fence-less observation as an MFENCE
+failure. The same separately retried sensitivity assertion runs on x86-64.
+This control is not a production host-TSO qualification result.
+
+The plain-load spin terminated with `budget=None` in every backend/tier.
+Region runs use `with_superblocks`, a tier-up policy selecting `OptLevel::Speed`,
+and a forced compiled loop region; the loop itself has no stores. Positive
+subprocess runtimes were:
+
+| Backend | Fast | AcqRel | FullTso |
+|---|---:|---:|---:|
+| Interpreter | 0.059 s | 0.040 s | 0.043 s |
+| Single block | 0.060 s | 0.059 s | 0.056 s |
+| Speed region | 0.057 s | 0.054 s | 0.043 s |
+
+Deliberately hoisting the load before the loop caused all three region-tier
+controls to time out after flag release (2.011 / 2.005 / 2.006 s). The parent
+requires the release marker before accepting a negative-control timeout and
+kills/reaps the child. Positive hangs fail. Load re-execution participates in
+coherent memory (SDM Vol 3A §11.2.2); a cached loop value cannot observe release.
+
+**Budget and entry point.** The full matrix took **3.865 s**, the spin test
+**6.506 s**, smoke **0.154 s**, and the fence control **0.143 s**. The whole
+nextest run took **10.669 s**; individual matrix cells were **0.016–0.397 s**.
+The full matrix and spin controls are in `.config/slow-tests.txt`, synchronized
+with `scripts/test-tiers.py sync`; smoke and the short fence control stay fast.
+The x86-64 runner must still establish its timings. No timeout budget was raised.
+
+`x86jit_tests::tso::run_suite(factory, trials)` returns per-tier/per-shape counts,
+timings, source-publication mode and compiled-cache witnesses. The factory takes
+a `VmConfig` and returns a fresh VM with the backend/policy to qualify.
+`run_shape` runs one cell. `Counts::violates()` checks tier promises;
+`Counts::violates_tso()` also rejects Fast's architecturally forbidden outcomes
+when qualifying a host-TSO declaration. The library has no expected-failure
+exemptions. See spec.md §8.2.3 and the module rustdoc.
+
+**Validation.** `cargo fmt --check`; clippy with all targets/features and
+`-D warnings`; all four litmus tests; 1,090 codegen/memory tests; 752 core-library
+tests; 192 Python script tests; and both generated-unit digest tests passed.
+Digests were not blessed or edited. Cargo used four build jobs and the PATH
+Rust 1.98.1 toolchain with LLVM's linker to avoid the inherited SDK/linker
+mismatch. The direct-rustc core fixture used the same linker through a temporary
+compiler wrapper, with the already built binaries reused by nextest. No engine
+code changed. Beads was not run; this report preserves the measurements in the
+repository instead of writing task notes through the database.
+
 ## CI — the AArch64 JIT is exercised on real hardware
 
 - *(Current CI: GitHub Actions only, in `.github/workflows` on `origin`, the public GitHub repository — GitHub-hosted x86-64 and aarch64 Linux lanes; macOS is checked locally ([decision-26](../decisions/decision-26%20-%20GitHub-as-the-primary-forge.md)). See [`commands.md`](commands.md) § Git remote and CI. The paragraphs below are the history of the first GitHub ARM lane.)*

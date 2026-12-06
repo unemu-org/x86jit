@@ -1539,6 +1539,19 @@ IrOp::ReadReg { dst, reg } => {
 
 `FullTso` has no leading store fence. x86 hosts use plain loads/stores in every tier. A leaner STLR/LDAPR AcqRel mapping is a future optimization, not the current lowering.
 
+**Host qualification:** `x86jit_tests::tso::run_suite(factory, trials)` is the reusable
+litmus entry point (`x86jit-tests/src/tso.rs`). The factory takes a `VmConfig` and
+returns a fresh empty VM with the backend and tier-up policy being qualified.
+The runner returns per-shape, per-tier relaxed counts and elapsed times for SB,
+SB+MFENCE, SB+XCHG, SB+LOCK ADD, MP, LB, 2+2W and IRIW. An embedder must reject
+host-TSO mode when any returned `Counts::violates_tso()` is true (including
+Fast rows); `Counts::violates()` separately checks the selected tier's promise.
+The library applies no expected-failure exemptions. A zero count is statistical evidence only.
+`tests/threads/tso.rs` exercises the interpreter, single blocks and tiered Speed
+regions, checks compiled-cache witnesses, and separately bounds a budget-free
+spin loop and its deliberately merged-load negative control. SDM Vol 3A
+§§11.2.3.2–11.2.3.4, 11.2.3.7, 11.2.3.9 and 11.2.5 supply the ordering rules.
+
 **Coverage:** JIT guest-memory helpers (string operations, masked stores, x87, FXSAVE and other memory helpers) receive tier barriers through `call_memory_helper`. On aarch64, `AcqRel` fences before write calls and after read calls; `FullTso` fences before read calls and after all memory calls; `Fast` adds none. Post-call barriers precede fault/exit handling, including partial progress. The interpreter honours `MemConsistency` for ordinary accesses and helpers with matching SeqCst fences on aarch64, including cold blocks, fallback execution, MMIO replay and the allocation-free child step; x86-64 execution adds no tier barriers. The child snapshots the VM's tier and selects its ORDER specialization once per step. Each actual transfer in its deferred scalar/vector store batch receives the tier's write guard, in addition to the walk's staging barriers. This conservatively fences both 8-byte halves of a 128-bit vector lane and preserves the normal interpreter's barriers between lanes; Fast and x86-64 add no tier barriers; child code-tag fences remain independent (§10). REP transfers commit directly under direction-specific helper barriers, bypassing the deferred batch. Host-fault classification resumes within the transfer routine and returns through the same Drop guards, retaining post-fences even when a fault leaves partial writes. These boundaries preserve ordering across helper calls (SDM Vol 3A §11.2.2, §11.2.4.1). The locked-op limitation below remains.
 
 **Explicit ordering:** `IrOp::Fence { kind: Full }` carries MFENCE and precedes CPUID and Real16 IRET (SDM Vol 3A §11.3). It executes a SeqCst host fence in the interpreter and a Cranelift full fence in the JIT (`DMB ISH` on aarch64, `MFENCE` on x86-64), in every tier. LFENCE/SFENCE carry `Load`/`Store`; the interpreter uses Acquire/Release fences. The JIT emits DMB ISH for both in **every aarch64 tier**, using a conservative full fence to enforce explicit ordering independently of the ordinary-access tier, and emits no extra barrier for them on x86-64. Guest non-temporal stores currently use ordinary host stores; host non-temporal lowering would require SFENCE on x86 too (SDM Vol 3A §11.2.2, §11.2.5; Vol 2B §4.3 MFENCE/SFENCE; Vol 2A §3.3 LFENCE).

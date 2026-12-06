@@ -79,6 +79,10 @@ that changes.
 | `interp::legacy::tasks` | Machine interpreter hardware task switches, 286/386 TSS images, task gates and descriptor-load continuations (spec.md §17; decision-24 proposal records source conflicts) |
 | `vm` | `Vm` (shared), `Vcpu` (per-thread), `run()` dispatcher loop; 48 KiB two-way private compiled cache with epoch/MXCSR flushes (§2, §9.2) |
 
+`x86jit-tests/src/tso.rs` exposes the host memory-model qualification runner
+(`run_suite` / `run_shape`): guest lockstep litmus programs, per-tier counts and
+timings for an embedder-supplied VM factory (spec.md §8.2.3).
+
 ## Data flow
 
 ```
