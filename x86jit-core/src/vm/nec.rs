@@ -149,7 +149,7 @@ impl Vcpu {
             ip: u64::from(insn),
         };
         if let Some(policy) = &vm.mem.fetch_policy {
-            let verdict = policy.approve(pa >> crate::memory::CODE_PAGE_BITS, &vm.mem);
+            let verdict = policy.check(pa, &vm.mem);
             if verdict != crate::FetchVerdict::Allow {
                 return Err(crate::fault::fetch_exit(
                     &vm.mem,

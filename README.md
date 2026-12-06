@@ -191,7 +191,12 @@ both architectures. macOS is checked locally, not in CI.
   have unknown support and are absent from the missing list. A register-only lift
   does not imply support for its memory alternative (`reg_only`); canonical probes
   also do not establish every address, register choice or modifier.
-- **`Prot` is advisory.** A guest store into an `R` or `RX` region succeeds on both backends
+- **Data `Prot` is advisory.** A guest store into an `R` or `RX` region succeeds on both
+  backends. Instruction fetch is advisory by default; `Vm::set_execute_protection(true)`
+  requires `RX` or `RWX` at translation time on interpreter and JIT. `Vm::protect`
+  changes an exact region and invalidates its translations through SMC. The independent
+  `Vm::set_fetch_policy` callback can also deny fetches. Execute faults report the first
+  denied byte and instruction RIP in exit-owned metadata
   ([deferred.md](backlog/docs/deferred.md)).
 - **FP control is partly modelled.** MXCSR's RC, FTZ and DAZ govern SSE/AVX arithmetic and
   conversions on every tier, including integer-indefinite results for invalid float-to-integer

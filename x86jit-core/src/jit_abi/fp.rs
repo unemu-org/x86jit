@@ -181,6 +181,7 @@ pub(crate) struct DefaultEnvironment {
 }
 
 impl DefaultEnvironment {
+    #[inline(always)]
     pub(crate) fn enter() -> Self {
         let saved = read_control();
         if saved != default_control() {

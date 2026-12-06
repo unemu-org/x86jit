@@ -2413,3 +2413,36 @@ fn a_paged_segmented_proof_checks_the_segments_it_reads() {
     ];
     segment_cases(&cases, true);
 }
+
+#[test]
+fn registered_execute_permissions_revoke_cached_machine_fetches() {
+    // SDM Vol 3A §§5.6.1, 5.7; AMD APM Vol 2 §5.6.3. This is the
+    // embedder's registered-region policy, independent of Machine page tables.
+    use x86jit_core::{AccessKind, Prot};
+    for checked in [false, true] {
+        let (mut vm, mut cpu) = setup(CpuModel::I80386, b"\x40\xeb\xfd", checked);
+        vm.set_execute_protection(true);
+        fixture::steps(&mut cpu, &vm, 3);
+        cpu.cpu.rip = 0x1000;
+        let retired = cpu.retired_instructions();
+        vm.protect(0, 0x240000, Prot::RW).unwrap();
+        let stopped = cpu.run_steps(&vm, 1, StepOptions::default()).unwrap();
+        assert_eq!(stopped.steps(), 0);
+        let StepStop::Exit(
+            exit @ Exit::UnmappedMemory {
+                addr: 0x1000,
+                access: AccessKind::Execute,
+                ..
+            },
+        ) = stopped.stop()
+        else {
+            panic!("expected execute refusal, got {stopped:?}");
+        };
+        assert_eq!(exit.fault_metadata().unwrap().saved_rip(), 0x1000);
+        assert_eq!(cpu.retired_instructions(), retired);
+        assert_eq!(cpu.cpu.rip, 0x1000);
+        vm.protect(0, 0x240000, Prot::RX).unwrap();
+        fixture::steps(&mut cpu, &vm, 1);
+        assert_eq!(cpu.retired_instructions(), retired + 1);
+    }
+}

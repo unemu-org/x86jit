@@ -226,6 +226,12 @@ impl<const CAP: usize> FetchWindow<CAP> {
             }
         };
         if let Some(policy) = &mem.fetch_policy {
+            let verdict = policy.region_verdict(at, mem);
+            if verdict != crate::FetchVerdict::Allow {
+                self.failure = Some(FetchFailure::Policy(verdict));
+                self.stopped = true;
+                return false;
+            }
             let page = at >> crate::memory::CODE_PAGE_BITS;
             if self.approved_page != Some(page) {
                 let verdict = policy.approve(page, mem);

@@ -66,25 +66,24 @@ translation ran). What is still deferred:
 
 ### Memory protection (`Prot`) is advisory
 
-- **What:** a guest store into a region mapped `R` or `RX` succeeds and changes the
-  bytes, on **both** backends. Measured, not assumed. The engine models no permission
-  fault: `MemTrap` distinguishes only mapped/unmapped/MMIO and `Exit` has no
-  protection-fault variant. `Prot` tags the region and bounds-checks; nothing consults it
-  on access.
-- **Why deferred:** not because it is hard in the interpreter — it would be a `region_at`
-  consultation — but because the JIT's inlined accesses bound against `MemCtx.size` alone
-  and have no region map by design (decision-3). Enforcing there means either a lookup on
-  every load and store, or reusing decision-5's guard pages, which requires widening the
-  embedder's `protect` hook from `accessible: bool` to a permission. That is a contract
-  change across repositories, and it still would not cover a `Vec`-backed `Flat` span.
-  Enforcing on the interpreter alone would manufacture exactly the backend divergence the
-  project spends its effort removing.
-- **Revisit when:** an embedder needs `.text` write-protection as a real guarantee, or a
-  guest legitimately depends on `#PF` for a permission violation (a JIT'd guest flipping
-  W^X pages is the realistic trigger). Then widen `ProtectFn` and deliver
-  `Exit::Exception { vector: 14 }` — the variant already exists, so no new `Exit` is
-  needed.
-- **Tracked in:** `TASK-330`.
+- **Implemented for execute, opt-in:** `Vm::set_execute_protection(true)` requires
+  registered regions to be `RX` or `RWX` when fetching instructions on both tiers.
+  The check runs at translation/fetch time, including interpreter stepping, with no
+  added compiled execution lookup. The default remains advisory. An independent
+  `Vm::set_fetch_policy` callback supplies page permissions kept outside the map;
+  both checks must allow when enabled together. `Vm::protect(addr, size, prot)`
+  changes an exact registered region without changing host protections; it uses
+  the SMC path to invalidate the affected pages, links and pending translations
+  before returning. Embedders synchronize protection changes with running vCPUs.
+  Refusal uses `UnmappedMemory { access: Execute }` with decision-14 metadata:
+  instruction RIP, exact first denied byte and the presence projection. See
+  [decision-43](../decisions/decision-43%20-%20Execute-permission-fault-exit.md).
+- **Still advisory for data:** stores into `R` or `RX` RAM succeed on both backends.
+  Enforcing data permissions would require checks in inlined accesses or an
+  extension of the embedder's host `protect` hook (decision-5), which currently
+  accepts only `accessible: bool`; this also needs a solution for `Vec` backing.
+- **Revisit when:** an embedder needs guest data read/write protection independent
+  of host mappings. Execute checks do not model architectural paging controls.
 
 ### Leaner ARM memory barriers
 

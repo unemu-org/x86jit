@@ -1658,6 +1658,16 @@ fn run(&mut self, budget: Option<u64>) -> Exit {
 
 Because guest code lies in a *data* buffer (the guest may modify it), a write to a region from which you have a translated block invalidates that entry. At the start you can ignore it; add it when you hit a game/program that modifies its own code.
 
+Registered-region execute permission is opt-in via
+`Vm::set_execute_protection(true)`, off by default. Both interpreter and JIT
+fetches require `RX`/`RWX`; data reads/writes remain advisory. The independent
+`Vm::set_fetch_policy` callback composes with this check. `Vm::protect` changes an
+exact registered region's tag and drains page-wide SMC invalidation before
+returning, canceling pending translations and invalidating links. Embedders must
+synchronize changes with running vCPUs. Refusals use the existing execute exit
+and decision-14 metadata (proposed decision-43); compiled execution adds no
+permission lookup.
+
 - Track which guest pages have translated blocks (a "code" bit per page).
 - On a write to such a page → remove the affected entries from the cache (with the JIT: also mark the host code as dead).
 - On the next execution → miss → re-lift from the changed bytes.

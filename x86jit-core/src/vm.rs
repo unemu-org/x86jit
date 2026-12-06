@@ -1206,6 +1206,19 @@ impl Vm {
         self.mem.set_fetch_policy(Arc::from(policy));
     }
 
+    /// Enforce registered regions' execute permission when fetching instructions.
+    /// Off by default. Both interpreter and JIT require `RX` or `RWX`; data
+    /// reads/writes remain advisory. An installed fetch callback must also allow.
+    /// Changing this setting flushes translations, links and pending compilation.
+    /// Forks and child views inherit it. Synchronize changes with running vCPUs.
+    pub fn set_execute_protection(&mut self, enabled: bool) {
+        self.cache
+            .invalidate_overlapping(0, u64::MAX, || self.mem.clear_all_code_pages());
+        self.backend.invalidate_links();
+        self.mem.set_execute_protection(enabled);
+        self.cache.invalidate_pending_fetches = self.mem.fetch_policy.is_some();
+    }
+
     /// Opt into write preflight for compiled stores that can cross a host page.
     /// Disabled by default, preserving the existing generated store paths and
     /// their possibly partial RAM effects on a split host-transfer fault.
@@ -1942,6 +1955,24 @@ impl Vm {
                     self.mem.clear_all_code_pages();
                 });
             self.backend.invalidate_links();
+        }
+        Ok(())
+    }
+
+    /// Change the protection tag of an exact registered `(guest_addr, size)` region.
+    /// Returns `OutOfBounds` if no such region exists. Does not change host page
+    /// permissions. Reads/writes remain advisory; execute enforcement is opt-in.
+    /// With fetch checks enabled, invalidate the region's pages through the SMC
+    /// path before returning, including cached links and pending translations.
+    /// Synchronize this operation with running vCPUs, as for code writes (§10).
+    pub fn protect(&mut self, guest_addr: u64, size: usize, prot: Prot) -> Result<(), MapError> {
+        if self.device_mapping_busy(guest_addr, size) {
+            return Err(MapError::DeviceBusy);
+        }
+        self.mem.protect(guest_addr, size, prot)?;
+        if self.mem.fetch_policy.is_some() && size != 0 {
+            self.mem.note_device_write(guest_addr, size);
+            self.handle_smc(&AtomicU64::new(0));
         }
         Ok(())
     }

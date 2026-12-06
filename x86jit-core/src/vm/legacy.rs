@@ -3281,7 +3281,7 @@ fn fetch_bytes<const MASK: u32, const LIMIT: u64>(
         )?;
         let (addr, _) = crate::legacy::physical_span(cpu, MASK, linear, 1);
         if let Some(policy) = &vm.mem.fetch_policy {
-            let verdict = policy.approve(addr >> crate::memory::CODE_PAGE_BITS, &vm.mem);
+            let verdict = policy.check(addr, &vm.mem);
             if verdict != crate::FetchVerdict::Allow {
                 return Err(crate::fault::qualify_legacy_bus(
                     crate::fault::fetch_exit(

@@ -1145,3 +1145,24 @@ fn child_locked_architectural_witnesses() {
     assert_eq!(before, format!("{cpu:?}"));
     assert!(arena.written_pages().is_empty());
 }
+
+#[test]
+fn child_execute_permission_snapshot_retains_subpage_boundary() {
+    // SDM Vol 3A §§5.6.1, 5.7; AMD APM Vol 2 §5.6.3: fetch protection
+    // is distinct from data access. The child retains the parent's map policy.
+    let mut vm = Vm::new(VmConfig::flat(0x5000));
+    vm.map(0x1000, 2, Prot::RX, RegionKind::Ram).unwrap();
+    vm.map(0x1002, 0x1000, Prot::RW, RegionKind::Ram).unwrap();
+    vm.write_bytes(0x1000, &[0xb8, 42]).unwrap();
+    vm.write_bytes(0x1002, &[0, 0, 0]).unwrap();
+    vm.set_execute_protection(true);
+    let view = vm.child_view(CpuMode::Long64);
+    let mut cpu = initial_cpu();
+    let mut arena = ChildArena::new(4);
+    let ChildStep::Fault(fault) = no_alloc(|| child::step(&view, &mut cpu, &mut arena)) else {
+        panic!("child must refuse a straddling instruction");
+    };
+    assert_eq!(fault.instruction_rip, 0x1000);
+    assert_eq!(cpu.rip, 0x1000);
+    assert_eq!(fault.projection.unwrap().error_code().bit(0), Some(true));
+}

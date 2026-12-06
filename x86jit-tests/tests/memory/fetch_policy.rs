@@ -980,3 +980,169 @@ fn fetch_policy_backend_without_cancellation_compiles_inline() {
         Some(CachedBlock::Compiled { .. })
     ));
 }
+
+// SDM Vol 3A §§5.6.1, 5.7 (Fig. 5-12), §7.15 Interrupt 14;
+// AMD APM Vol 2 §5.6.3: enabled XD/NX refuses instruction fetch. The map
+// permission is an embedder policy; architectural paging-control bits stay unknown.
+fn execute_vm(tier: usize, boundary: u64) -> Vm {
+    let mut vm = vm(tier);
+    vm.unmap(0, 0x5000).unwrap();
+    vm.map(0, boundary as usize, Prot::RX, RegionKind::Ram)
+        .unwrap();
+    vm.map(
+        boundary,
+        (0x5000 - boundary) as usize,
+        Prot::RW,
+        RegionKind::Ram,
+    )
+    .unwrap();
+    vm
+}
+
+#[test]
+fn execute_permission_jump_grant_and_revoke_every_tier() {
+    for tier in 0..6 {
+        let mut vm = execute_vm(tier, PAGE);
+        vm.write_bytes(0, &[0xe9, 0xfb, 0x0f, 0, 0]).unwrap(); // jmp 1000h
+        vm.write_bytes(PAGE, &[0xb8, 42, 0, 0, 0, 0xf4]).unwrap();
+        vm.set_execute_protection(true);
+        let mut cpu = vm.new_vcpu();
+        cpu.set_reg(Reg::Rax, 99);
+        refused(&cpu.run(&vm, Some(100)), PAGE, PAGE, true);
+        assert_eq!(cpu.reg(Reg::Rax), 99);
+        vm.protect(PAGE, 0x4000, Prot::RX).unwrap();
+        for _ in 0..4 {
+            cpu.set_reg(Reg::Rip, 0);
+            assert!(matches!(cpu.run(&vm, Some(100)), Exit::Hlt));
+            assert_eq!(cpu.reg(Reg::Rax), 42);
+        }
+        vm.watch_range(PAGE, 0x4000);
+        vm.protect(PAGE, 0x4000, Prot::RW).unwrap();
+        assert!(
+            vm.take_dirty_ranges().is_empty(),
+            "protection changes do not write RAM"
+        );
+        cpu.set_reg(Reg::Rip, 0);
+        cpu.set_reg(Reg::Rax, 99);
+        refused(&cpu.run(&vm, Some(100)), PAGE, PAGE, true);
+        assert_eq!(cpu.reg(Reg::Rax), 99);
+        vm.set_execute_protection(false);
+        assert!(matches!(cpu.run(&vm, Some(100)), Exit::Hlt));
+    }
+}
+
+#[test]
+fn execute_permission_straddles_page_and_subpage_every_tier() {
+    for tier in 0..6 {
+        for boundary in [2 * PAGE, PAGE + 9] {
+            let mut vm = execute_vm(tier, boundary);
+            let rip = boundary - 2;
+            vm.write_bytes(rip - 3, &[0x48, 0xff, 0xc3, 0xb8, 42])
+                .unwrap();
+            vm.write_bytes(boundary, &[0, 0, 0, 0xf4]).unwrap();
+            vm.set_execute_protection(true);
+            let mut cpu = vm.new_vcpu();
+            cpu.set_reg(Reg::Rip, rip - 3);
+            cpu.set_reg(Reg::Rax, 99);
+            refused(&cpu.run(&vm, Some(100)), boundary, rip, true);
+            assert_eq!(cpu.reg(Reg::Rbx), 1, "complete prefix must retire");
+            assert_eq!(cpu.reg(Reg::Rax), 99);
+            cpu.set_reg(Reg::Rip, rip);
+            let StepResult::Exit(exit) = cpu.step_instruction(&vm) else {
+                panic!("straddling step must fault");
+            };
+            refused(&exit, boundary, rip, true);
+        }
+    }
+}
+
+#[test]
+fn execute_permission_default_off_and_data_still_advisory() {
+    for tier in 0..3 {
+        for prot in [Prot::R, Prot::RW, Prot::RX, Prot::RWX] {
+            let mut vm = vm(tier);
+            vm.protect(0, 0x5000, prot).unwrap();
+            // mov dword [3000h],42; hlt
+            vm.write_bytes(PAGE, &[0xc7, 0x04, 0x25, 0, 0x30, 0, 0, 42, 0, 0, 0, 0xf4])
+                .unwrap();
+            let mut cpu = vm.new_vcpu();
+            cpu.set_reg(Reg::Rip, PAGE);
+            assert!(matches!(cpu.run(&vm, Some(100)), Exit::Hlt));
+            assert_eq!(vm.memory().read(0x3000, 4).unwrap(), 42);
+            vm.set_execute_protection(true);
+            cpu.set_reg(Reg::Rip, PAGE);
+            let exit = cpu.run(&vm, Some(100));
+            if matches!(prot, Prot::RX | Prot::RWX) {
+                assert!(matches!(exit, Exit::Hlt));
+                assert_eq!(vm.memory().read(0x3000, 4).unwrap(), 42);
+            } else {
+                refused(&exit, PAGE, PAGE, true);
+            }
+        }
+    }
+}
+
+#[test]
+fn execute_permission_callback_composes_in_both_install_orders() {
+    for tier in 0..3 {
+        for callback_first in [false, true] {
+            let mut vm = execute_vm(tier, PAGE);
+            vm.write_bytes(PAGE, &[0xf4]).unwrap();
+            let policy = Box::new(|page| {
+                if page == PAGE {
+                    FetchVerdict::DenyNotPresent
+                } else {
+                    FetchVerdict::Allow
+                }
+            });
+            if callback_first {
+                vm.set_fetch_policy(policy);
+                vm.set_execute_protection(true);
+            } else {
+                vm.set_execute_protection(true);
+                vm.set_fetch_policy(policy);
+            }
+            let mut cpu = vm.new_vcpu();
+            cpu.set_reg(Reg::Rip, PAGE);
+            refused(&cpu.run(&vm, Some(100)), PAGE, PAGE, true);
+            vm.protect(PAGE, 0x4000, Prot::RX).unwrap();
+            refused(&cpu.run(&vm, Some(100)), PAGE, PAGE, false);
+            vm.set_execute_protection(false);
+            refused(&cpu.run(&vm, Some(100)), PAGE, PAGE, false);
+            vm.set_fetch_policy(Box::new(|_| FetchVerdict::Allow));
+            assert!(matches!(cpu.run(&vm, Some(100)), Exit::Hlt));
+        }
+    }
+}
+
+#[test]
+fn execute_permission_absent_and_protect_mismatch() {
+    let mut vm = execute_vm(0, PAGE);
+    vm.set_execute_protection(true);
+    assert!(matches!(
+        vm.protect(PAGE, 1, Prot::RX),
+        Err(x86jit_core::MapError::OutOfBounds)
+    ));
+    vm.unmap(PAGE, 0x4000).unwrap();
+    let mut cpu = vm.new_vcpu();
+    cpu.set_reg(Reg::Rip, PAGE);
+    refused(&cpu.run(&vm, Some(100)), PAGE, PAGE, false);
+}
+
+#[test]
+fn execute_permission_fork_and_modes() {
+    for mode in [
+        x86jit_core::CpuMode::Long64,
+        x86jit_core::CpuMode::Compat32,
+        x86jit_core::CpuMode::Real16,
+    ] {
+        let mut vm = execute_vm(0, PAGE);
+        vm.set_cpu_mode(mode);
+        vm.write_bytes(PAGE, &[0xf4]).unwrap();
+        vm.set_execute_protection(true);
+        let fork = vm.fork_with_backend(Box::new(InterpreterBackend)).unwrap();
+        let mut cpu = fork.new_vcpu();
+        cpu.set_reg(Reg::Rip, PAGE);
+        refused(&cpu.run(&fork, Some(100)), PAGE, PAGE, true);
+    }
+}

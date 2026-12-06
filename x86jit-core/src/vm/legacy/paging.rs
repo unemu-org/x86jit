@@ -1749,7 +1749,7 @@ fn fetch(
             pages.push((linear as u32, bus));
         }
         if let Some(policy) = &vm.mem.fetch_policy {
-            let verdict = policy.approve(bus >> crate::memory::CODE_PAGE_BITS, &vm.mem);
+            let verdict = policy.check(bus, &vm.mem);
             if verdict != crate::FetchVerdict::Allow {
                 return Err(crate::fault::qualify_legacy_bus(
                     crate::fault::fetch_exit(

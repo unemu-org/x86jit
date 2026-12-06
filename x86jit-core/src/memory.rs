@@ -306,34 +306,16 @@ const HOST_PAGE: u64 = 4096;
 
 /// Access protection for a mapped region (§4.2).
 ///
-/// **ADVISORY. Nothing checks it, on either backend.** A guest store into a
-/// region mapped `R` or `RX` succeeds and changes the bytes — measured, not assumed:
+/// Reads and writes are advisory on both backends: stores into `R` or `RX`
+/// RAM still succeed. Instruction fetch is advisory by default. Opt into
+/// registered-region execute checks with [`crate::Vm::set_execute_protection`];
+/// only `RX` and `RWX` then permit translation, on both interpreter and JIT.
+/// [`crate::Vm::protect`] changes an exact region's tag and invalidates its code
+/// through the SMC path. No permission lookup is added to compiled execution.
 ///
-/// ```text
-/// interp: exit=Hlt ro_page_now=0xdead
-/// jit:    exit=Hlt ro_page_now=0xdead
-/// ```
-///
-/// Recorded here because the name promises otherwise. An embedder that maps its guest's
-/// `.text` read-only and expects a trap gets silent corruption, and this is the only
-/// place it would think to look.
-///
-/// The engine models no permission fault at all: `MemTrap` distinguishes only
-/// mapped/unmapped/MMIO plus an opted-in host fault, and `Exit` has no protection-fault variant. `map` uses this to
-/// tag the region and to bound-check; `RegionKind` — not `Prot` — is what routes RAM
-/// versus MMIO.
-///
-/// **What enforcing it would take**, so the next reader does not have to re-derive it:
-/// not a check in the access path. The interpreter could consult `region_at` cheaply,
-/// but the JIT's inlined accesses bound against `MemCtx.size` alone and have no region
-/// map by design — adding one would put a lookup on every load and store. The mechanism
-/// that already solves this shape is guard pages:
-/// the embedder's [`HostRam::protect`] hook `mprotect`s the host mapping, so an
-/// in-span-unmapped access hardware-faults under the JIT at no hot-path cost. Reusing it
-/// for `Prot` means widening that hook from `accessible: bool`
-/// (`PROT_READ|PROT_WRITE` / `PROT_NONE`) to a permission, which is an embedder contract
-/// change across repositories — and it would still not cover a `Vec`-backed `Flat`
-/// span, which has no host pages to protect.
+/// [`crate::Vm::set_fetch_policy`] independently supplies an embedder's page
+/// permissions; when both checks are enabled, both must allow the fetch.
+/// Host data protection remains the embedder's [`HostRam::protect`] policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prot {
     R,
@@ -393,8 +375,13 @@ impl FetchPermit {
     }
 }
 
+type FetchCallback = Option<Arc<dyn Fn(u64) -> FetchVerdict + Send + Sync>>;
+
 pub(crate) struct FetchPolicy {
-    callback: Arc<dyn Fn(u64) -> FetchVerdict + Send + Sync>,
+    callback: Arc<FetchCallback>,
+    // A thin callback owner plus a full word retain the original inline size
+    // and pointer niche used by existing hot policy-presence checks.
+    enforce_execute: u64,
     approved: Box<[AtomicU64]>,
     generation: Arc<AtomicU64>,
     state: Mutex<FetchPolicyState>,
@@ -406,14 +393,43 @@ struct FetchPolicyState {
     touched_words: BTreeSet<usize>,
 }
 impl FetchPolicy {
-    fn new(callback: Arc<dyn Fn(u64) -> FetchVerdict + Send + Sync>, base: u64, top: u64) -> Self {
+    fn new(
+        callback: Option<Arc<dyn Fn(u64) -> FetchVerdict + Send + Sync>>,
+        enforce_execute: bool,
+        base: u64,
+        top: u64,
+    ) -> Self {
         Self {
-            callback,
+            callback: Arc::new(callback),
+            enforce_execute: u64::from(enforce_execute),
             approved: fresh_code_pages(base, top),
             generation: Arc::new(AtomicU64::new(0)),
             state: Mutex::new(FetchPolicyState::default()),
             wake: Condvar::new(),
         }
+    }
+
+    pub(crate) fn region_verdict(&self, addr: u64, mem: &Memory) -> FetchVerdict {
+        if self.enforce_execute != 0 {
+            match mem.region_at(addr, 1) {
+                // SDM Vol 3A §5.6.1; AMD APM Vol 2 §5.6.3: XD/NX denies
+                // instruction fetch independently of data read/write access.
+                Ok(r) if !matches!(r.prot, Prot::RX | Prot::RWX) => {
+                    return FetchVerdict::DenyProtection;
+                }
+                Err(_) => return FetchVerdict::DenyNotPresent,
+                _ => {}
+            }
+        }
+        FetchVerdict::Allow
+    }
+
+    pub(crate) fn check(&self, addr: u64, mem: &Memory) -> FetchVerdict {
+        let verdict = self.region_verdict(addr, mem);
+        if verdict != FetchVerdict::Allow {
+            return verdict;
+        }
+        self.approve(addr >> CODE_PAGE_BITS, mem)
     }
 
     pub(crate) fn approve(&self, page: u64, mem: &Memory) -> FetchVerdict {
@@ -466,7 +482,12 @@ impl FetchPolicy {
                 let _time = mem
                     .time_enabled
                     .then(crate::time_stats::FetchPhaseTimer::approval);
-                (self.callback)(page << CODE_PAGE_BITS)
+                self.callback
+                    .as_ref()
+                    .as_ref()
+                    .map_or(FetchVerdict::Allow, |callback| {
+                        callback(page << CODE_PAGE_BITS)
+                    })
             };
             let mut state = self.state.lock().unwrap();
             if self.generation.load(Ordering::Acquire) != generation {
@@ -562,9 +583,6 @@ pub enum MemError {
 struct Region {
     start: u64,
     size: usize,
-    // `prot` is advisory — nothing consults it on any access path (see [`Prot`]).
-    // `kind` routes RAM vs Trap (MMIO). (§4.2)
-    #[allow(dead_code)]
     prot: Prot,
     kind: RegionKind,
 }
@@ -1665,7 +1683,13 @@ impl Memory {
                         let _time = self
                             .time_enabled
                             .then(crate::time_stats::FetchPhaseTimer::approval);
-                        (policy.callback)(page << CODE_PAGE_BITS)
+                        policy
+                            .callback
+                            .as_ref()
+                            .as_ref()
+                            .map_or(FetchVerdict::Allow, |callback| {
+                                callback(page << CODE_PAGE_BITS)
+                            })
                     };
                     (page, verdict)
                 })
@@ -1675,7 +1699,36 @@ impl Memory {
             vm,
             mode,
             regions,
-            fetch.map(crate::child::FrozenFetch::Pages),
+            fetch.map(|pages: Vec<(u64, FetchVerdict)>| {
+                if self
+                    .fetch_policy
+                    .as_ref()
+                    .is_some_and(|p| p.enforce_execute != 0)
+                {
+                    let mut ranges = Vec::new();
+                    for r in &self.regions {
+                        let end = r.start + r.size as u64;
+                        let mut at = r.start;
+                        while at < end {
+                            let hi = end.min((at | (CODE_PAGE_SIZE - 1)).saturating_add(1));
+                            let verdict = if matches!(r.prot, Prot::RX | Prot::RWX) {
+                                pages
+                                    .binary_search_by_key(&(at >> CODE_PAGE_BITS), |&(p, _)| p)
+                                    .ok()
+                                    .map_or(FetchVerdict::DenyNotPresent, |i| pages[i].1)
+                            } else {
+                                FetchVerdict::DenyProtection
+                            };
+                            ranges.push((at..hi, verdict));
+                            at = hi;
+                        }
+                    }
+                    ranges.sort_unstable_by_key(|(r, _)| r.start);
+                    crate::child::FrozenFetch::Ranges(ranges)
+                } else {
+                    crate::child::FrozenFetch::Pages(pages)
+                }
+            }),
             || {
                 // Only the widened code extent can contain set bits. Retain nonzero
                 // words instead of copying the full sparse address-space bitmap.
@@ -2081,7 +2134,12 @@ impl Memory {
             .with_regions(self.regions.clone());
         child.recover_host_faults = self.recover_host_faults;
         if let Some(policy) = &self.fetch_policy {
-            child.set_fetch_policy(policy.callback.clone());
+            child.fetch_policy = Some(FetchPolicy::new(
+                policy.callback.as_ref().clone(),
+                policy.enforce_execute != 0,
+                child.guest_base,
+                child.size(),
+            ));
         }
         Some(child)
     }
@@ -2101,7 +2159,44 @@ impl Memory {
         &mut self,
         callback: Arc<dyn Fn(u64) -> FetchVerdict + Send + Sync>,
     ) {
-        self.fetch_policy = Some(FetchPolicy::new(callback, self.guest_base, self.size()));
+        let enforce = self
+            .fetch_policy
+            .as_ref()
+            .is_some_and(|p| p.enforce_execute != 0);
+        self.fetch_policy = Some(FetchPolicy::new(
+            Some(callback),
+            enforce,
+            self.guest_base,
+            self.size(),
+        ));
+    }
+
+    pub(crate) fn set_execute_protection(&mut self, enabled: bool) {
+        let callback = self
+            .fetch_policy
+            .as_ref()
+            .and_then(|p| p.callback.as_ref().clone());
+        self.fetch_policy = if enabled || callback.is_some() {
+            Some(FetchPolicy::new(
+                callback,
+                enabled,
+                self.guest_base,
+                self.size(),
+            ))
+        } else {
+            None
+        };
+    }
+
+    pub(crate) fn protect(&mut self, addr: u64, size: usize, prot: Prot) -> Result<(), MapError> {
+        let region = self
+            .regions
+            .iter_mut()
+            .find(|r| r.start == addr && r.size == size)
+            .ok_or(MapError::OutOfBounds)?;
+        region.prot = prot;
+        self.mapping_identity = Arc::new(());
+        Ok(())
     }
 
     pub(crate) fn fetch_permit(&self) -> Option<FetchPermit> {
