@@ -4,6 +4,8 @@
 //! Host instructions around each measured region: proc_pid_rusage on macOS,
 //! perf_event_open on Linux, zero elsewhere.
 use std::time::Instant;
+#[path = "dispatch_support/cachegrind.rs"]
+mod cachegrind;
 use x86jit_core::{
     BlockKey, CachedBlock, CpuMode, CpuModel, CpuState, ExecutionProfile, Exit, IrBlock, IrOp,
     Prot, Reg, RegionKind, StepOptions, StepStop, Vcpu, Vm, VmConfig,
@@ -358,8 +360,15 @@ fn summary(mut values: Vec<f64>) -> (f64, f64, f64) {
     (median, values[0], values[values.len() - 1])
 }
 
-fn bench(work: &Workload, scale: u64, rounds: usize) {
-    let paths = work.paths();
+fn bench(work: &Workload, scale: u64, rounds: usize, selected_path: Option<&str>) {
+    let software = cachegrind::enabled();
+    let paths: Vec<_> = work
+        .paths()
+        .iter()
+        .copied()
+        .filter(|p| selected_path.is_none_or(|s| p.name() == s))
+        .collect();
+    assert!(!paths.is_empty(), "unknown path");
     let count = (work.count / scale).max(1);
     let warmup = (work.warmup / scale).max(1);
     let mut samples: [Vec<(f64, f64)>; PATHS.len()] = std::array::from_fn(|_| Vec::new());
@@ -379,11 +388,17 @@ fn bench(work: &Workload, scale: u64, rounds: usize) {
             let (vm, mut cpu) = work.setup(path);
             let warmed = steps(&vm, &mut cpu, warmup, work.slices);
             let warmup_retired = cpu.retired_instructions();
-            let before = instructions();
+            let before = if software { 0 } else { instructions() };
+            if software {
+                cachegrind::start();
+            }
             let start = Instant::now();
             let guest_steps = steps(&vm, &mut cpu, count, work.slices);
             let elapsed = start.elapsed();
-            let host_instructions = instructions() - before;
+            if software {
+                cachegrind::stop();
+            }
+            let host_instructions = if software { 0 } else { instructions() - before };
             let retired = cpu.retired_instructions() - warmup_retired;
             let ns = elapsed.as_secs_f64() * 1e9 / guest_steps as f64;
             let inst = host_instructions as f64 / guest_steps as f64;
@@ -486,13 +501,19 @@ fn main() {
     let scale: u64 = args.next().map(|s| s.parse().unwrap()).unwrap_or(1);
     let rounds: usize = args.next().map(|s| s.parse().unwrap()).unwrap_or(5);
     let workload = args.next();
+    let selected_path = args.next();
     assert!(
         args.next().is_none(),
-        "usage: real16_loops [divisor] [rounds] [workload]"
+        "usage: real16_loops [divisor] [rounds] [workload] [path]"
     );
     assert_ne!(scale, 0);
-    assert!(rounds >= 3, "at least three serial rounds are required");
-    if !cfg!(target_os = "macos") {
+    assert!(
+        rounds >= 3 || (cachegrind::enabled() && rounds == 1),
+        "at least three serial rounds are required unless using Cachegrind"
+    );
+    if cachegrind::enabled() {
+        eprintln!("software counter: cachegrind Ir (counts in Cachegrind output)");
+    } else if !cfg!(any(target_os = "macos", target_os = "linux")) {
         eprintln!("host instruction counter unavailable: instruction columns are zero");
     }
     println!(
@@ -615,7 +636,7 @@ fn main() {
     );
     for work in workloads {
         if workload.as_ref().is_none_or(|name| work.name == name) {
-            bench(&work, scale, rounds);
+            bench(&work, scale, rounds, selected_path.as_deref());
         }
     }
 }

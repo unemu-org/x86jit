@@ -37,6 +37,8 @@
 //! MACHINE32_DELIVERY_LOG=1 enables the vCPU's delivery log (64 entries), as
 //! an embedder's harness may (the sliced workloads disable it each slice).
 use std::sync::Arc;
+#[path = "dispatch_support/cachegrind.rs"]
+mod cachegrind;
 use std::time::Instant;
 use x86jit_core::{
     BlockKey, CachedBlock, CpuMode, CpuModel, CpuState, ExceptionDelivery, Exit, Prot, Reg,
@@ -701,9 +703,16 @@ fn main() {
                     cpu.enable_segment_census_for_test();
                     vm.relift_diagnostics(true);
                 }
+                let software = cachegrind::enabled();
                 let host_before = instructions();
                 let start = Instant::now();
+                if software {
+                    cachegrind::start();
+                }
                 execute(&vm, &mut cpu, real, n, sliced, cr3);
+                if software {
+                    cachegrind::stop();
+                }
                 let seconds = start.elapsed().as_secs_f64();
                 let host = instructions() - host_before;
                 let retired = cpu.retired_instructions() - retired_before;

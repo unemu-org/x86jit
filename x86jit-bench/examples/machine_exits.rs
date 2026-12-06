@@ -78,6 +78,8 @@ fn host_instructions() -> u64 {
 }
 
 const CODE: u64 = 0x10000;
+#[path = "dispatch_support/cachegrind.rs"]
+mod cachegrind;
 const DEVICE: u64 = 0xa000;
 const MODES: [&str; 7] = [
     "real16",
@@ -455,9 +457,13 @@ fn main() {
                             handler,
                         );
                         let retired = cpu.retired_instructions();
+                        let software = cachegrind::enabled();
                         let host = host_instructions();
                         let allocations = ALLOCATIONS.load(Ordering::Relaxed);
                         let start = Instant::now();
+                        if software {
+                            cachegrind::start();
+                        }
                         let counts = execute(
                             &vm,
                             &mut cpu,
@@ -469,6 +475,9 @@ fn main() {
                             completion_budget,
                             handler,
                         );
+                        if software {
+                            cachegrind::stop();
+                        }
                         let seconds = start.elapsed().as_secs_f64();
                         #[cfg(feature = "test-hooks")]
                         if std::env::var_os("EXIT_COUNTERS").is_some() {

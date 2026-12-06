@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import perf_campaign as pc  # noqa: E402
@@ -64,6 +66,126 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(cells, {("data-next-to-code", "legacy-i286"): [10.0, 11.0]})
         self.assertEqual(counts[("data-next-to-code", "legacy-i286")], {("1000", "2000", "100")})
         self.assertEqual(sorted(store["8 single off"]), [5.0, 6.0, 7.0])
+
+
+class CachegrindTests(unittest.TestCase):
+    def test_ir_is_selected_by_event_name(self):
+        fixture = Path(__file__).parent / "fixtures" / "cachegrind.out"
+        self.assertEqual(pc.parse_cachegrind(fixture.read_text()), 1234567)
+        self.assertEqual(pc.parse_cachegrind("events: Dr Ir Dw\nsummary: 3 9001 8\n"), 9001)
+
+    def test_missing_malformed_and_zero_counts_are_problems(self):
+        for text in ("", "events: Dr\nsummary: 5\n", "events: Ir\nsummary: 0\n",
+                     "events: Ir\nsummary: -1\n", "events: Ir Dr\nsummary: 5\n",
+                     "events: Ir\nsummary: x\n", "events: Ir\nsummary: 1\nsummary: 2\n"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                pc.parse_cachegrind(text)
+
+    def test_backend_selection_keeps_hardware_plan_and_covers_all_cells_in_software(self):
+        args = SimpleNamespace(counter="hardware", processes=3, no_store=False)
+        sides = [("base", "B"), ("cand", "C")]
+        tasks, meta = pc.campaign_plan(args, sides)
+        self.assertEqual(tasks, pc.plan(sides, range(1, 4)))
+        self.assertEqual(meta, {})
+        args.counter = "cachegrind"
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            tasks, meta = pc.campaign_plan(args, sides)
+        self.assertEqual(len(tasks), 316)
+        self.assertEqual([t["side"] for t in tasks], ["base"] * 158 + ["cand"] * 158)
+        self.assertEqual((meta["processes"], meta["rounds"]), (1, 1))
+        self.assertEqual(meta["dropped_cells"], [])
+        real16 = {(w, p): argv for b, w, p, argv in pc.SOFTWARE_CELLS if b == "real16_loops"}
+        self.assertEqual(set(real16), {(w, p) for w in pc.WORKLOADS for p in pc.PATH_LABELS})
+        for (w, p), argv in real16.items():
+            self.assertEqual(argv, [str(pc.divisor(w)), "1", w, p])
+        stores = [argv for b, _, _, argv in pc.SOFTWARE_CELLS if b == "interpreter_store_probe"]
+        self.assertEqual(stores, [[str(w), p, r, str(pc.STORE_ITERATIONS)] for w, p, r in pc.STORE_CELLS])
+        self.assertIn("software counter: cachegrind Ir", out.getvalue())
+        self.assertIn("dropped cells: none", out.getvalue())
+
+    def test_software_no_store_reports_each_omission_with_its_reason(self):
+        args = SimpleNamespace(counter="cachegrind", processes=3, no_store=True)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            tasks, meta = pc.campaign_plan(args, [("base", "B"), ("cand", "C")])
+        self.assertEqual(len(tasks), 300)
+        self.assertEqual(len(meta["dropped_cells"]), 8)
+        for cell in pc.STORE_CELLS:
+            reason = f"store {pc.store_key(cell)}: --no-store requested"
+            self.assertIn(reason, meta["dropped_cells"])
+            self.assertIn(reason, out.getvalue())
+
+    def test_counter_cli_selection(self):
+        with mock.patch.object(pc, "cmd_campaign", return_value=0) as campaign:
+            self.assertEqual(pc.main(["campaign", "--counter", "cachegrind", "--base", "B",
+                                      "--cand", "C", "--out", "O"]), 0)
+            self.assertEqual(campaign.call_args.args[0].counter, "cachegrind")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+            pc.main(["campaign", "--counter", "unknown", "--base", "B", "--cand", "C", "--out", "O"])
+        self.assertEqual(exc.exception.code, 2)
+
+    def test_software_run_uses_scoped_ir_and_rejects_missing_or_multiple_regions(self):
+        for binary, workload, path, argv in (
+                next(c for c in pc.SOFTWARE_CELLS if c[0] == name)
+                for name in ("real16_loops", "machine32_loops", "machine_exits")):
+            with self.subTest(binary=binary), tempfile.TemporaryDirectory() as d:
+                task = {"kind": "cachegrind", "side": "base", "bin": "/b",
+                        "cell": (binary, workload, path, argv)}
+                def run(command, stdout, stderr, **kw):
+                    self.assertIn("--instr-at-start=no", command)
+                    self.assertIn("--cache-sim=no", command)
+                    self.assertIn("--smc-check=all-non-file", command)
+                    self.assertIn("X86JIT_CACHEGRIND=1", command)
+                    self.assertIn("EXIT_PATH=handler", command)
+                    self.assertEqual(kw, {"aslr": False})
+                    cg = next(c.split("=", 1)[1] for c in command if c.startswith("--cachegrind-out-file="))
+                    Path(cg).write_text("events: Ir\nsummary: 200000\n")
+                    Path(stdout).write_text("steps,instructions,retired,retired_counter,retired_instructions,warmup_steps\n100,100,100,100,100,10\n")
+                    return 0
+                with mock.patch.object(pc, "run_process", side_effect=run):
+                    stem, rc = pc.run_task(task, d, False)
+                self.assertEqual(rc, 0)
+                rows = pc.parse_loops_csv(Path(d, stem + ".csv").read_text())
+                self.assertEqual(rows[0]["value"], 2000)
+                with mock.patch.object(pc, "run_process", return_value=2):
+                    self.assertEqual(pc.run_task(task, d, False)[1], 2)
+
+    def test_software_store_counts_are_normalized_per_store_and_use_the_store_gate(self):
+        for cell in (c for c in pc.SOFTWARE_CELLS if c[0] == "interpreter_store_probe"):
+            with self.subTest(cell=cell), tempfile.TemporaryDirectory() as d:
+                task = {"kind": "cachegrind", "side": "base", "bin": "/b", "cell": cell}
+                args = cell[3]
+                stores = pc.STORE_ITERATIONS * 16
+                def run(command, stdout, stderr, **kw):
+                    cg = next(c.split("=", 1)[1] for c in command if c.startswith("--cachegrind-out-file="))
+                    Path(cg).write_text(f"events: Ir\nsummary: {stores * 200}\n")
+                    Path(stdout).write_text(f"{','.join(args[:3])},{stores},1.0,0.0\n")
+                    return 0
+                with mock.patch.object(pc, "run_process", side_effect=run):
+                    stem, rc = pc.run_task(task, d, False)
+                self.assertEqual(rc, 0)
+                self.assertTrue(stem.startswith("store-base-"))
+                cells, _, measured = pc.load_side(d, "base")
+                self.assertEqual(cells, {})
+                w, p, r = args[:3]
+                self.assertEqual(measured, {pc.store_key((int(w), p, r)): [200.0]})
+
+    def test_bad_software_output_is_an_infrastructure_error(self):
+        for count, rows in (("0", "100\n"), ("bad", "100\n"), ("1000", ""),
+                            ("1000", "100\n100\n"), (None, "100\n")):
+            with self.subTest(count=count, rows=rows), tempfile.TemporaryDirectory() as d:
+                task = {"kind": "cachegrind", "side": "base", "bin": "/b",
+                        "cell": pc.SOFTWARE_CELLS[0]}
+                def run(command, stdout, stderr, **kw):
+                    cg = next(c.split("=", 1)[1] for c in command if c.startswith("--cachegrind-out-file="))
+                    if count is not None:
+                        Path(cg).write_text(f"events: Ir\nsummary: {count}\n")
+                    Path(stdout).write_text("steps\n" + rows)
+                    return 0
+                with mock.patch.object(pc, "run_process", side_effect=run):
+                    stem, rc = pc.run_task(task, d, False)
+                self.assertEqual(rc, 2)
+                self.assertIn("Cachegrind measurement problem", Path(d, stem + ".log").read_text())
+                self.assertFalse(Path(d, stem + ".csv").exists())
 
 
 class StatisticsTests(unittest.TestCase):
@@ -349,6 +471,28 @@ class CombineTests(unittest.TestCase):
             self.assertEqual(json.loads(Path(d, "combined.json").read_text())["verdict"], "BLOCK")
             self.assertIn("COMBINED VERDICT: BLOCK", Path(d, "combined.txt").read_text())
 
+    def test_advisory_verdicts_pass_but_problems_still_fail(self):
+        for release, perf, problems, verdict, status in (
+                (0.1, 0.2, [], "PASS", 0), (0.7, 0.2, [], "DRIFT", 0),
+                (0.7, 0.8, [], "BLOCK", 0), (0.7, 0.8, ["counter failed"], "PROBLEM", 2)):
+            with self.subTest(verdict=verdict), tempfile.TemporaryDirectory() as d:
+                paths = []
+                for name, delta in (("release", release), ("perf", perf)):
+                    path = Path(d, f"{name}.json")
+                    path.write_text(json.dumps(profile_result({"alu|p": delta},
+                                                              problems=problems)))
+                    paths.append(f"{name}={path}")
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(pc.main(["combine", "--advisory-label", "x86-64",
+                                              "--out", d] + paths), status)
+                self.assertIn(f"x86-64 ADVISORY VERDICT: {verdict}", out.getvalue())
+                self.assertNotIn("COMBINED VERDICT", out.getvalue())
+                self.assertEqual(json.loads(Path(d, "combined.json").read_text())["verdict"],
+                                 verdict)
+                self.assertEqual(Path(d, "combined.txt").read_text(), out.getvalue())
+                if verdict == "BLOCK":
+                    self.assertIn("alu|p: over in release+perf", out.getvalue())
+
 
 class SnapshotTests(unittest.TestCase):
     def test_snapshot_copies_tracked_and_untracked_files_only(self):
@@ -387,7 +531,7 @@ done
 start=$(python3 -c 'import time; print(time.time())')
 sleep 1
 mkdir -p "$CARGO_TARGET_DIR/$profile/examples"
-for n in real16_loops interpreter_store_probe; do
+for n in real16_loops interpreter_store_probe machine32_loops machine_exits; do
   printf '#!/bin/sh\\n' > "$CARGO_TARGET_DIR/$profile/examples/$n"
   chmod +x "$CARGO_TARGET_DIR/$profile/examples/$n"
 done
@@ -436,9 +580,13 @@ class ShellTests(unittest.TestCase):
         (self.repo / "scripts").mkdir(parents=True)
         for name in ("perf-campaign.sh", "perf_campaign.py"):
             (self.repo / "scripts" / name).write_bytes((SCRIPTS / name).read_bytes())
-        probe = self.repo / "x86jit-bench" / "examples" / "interpreter_store_probe.rs"
-        probe.parent.mkdir(parents=True)
-        probe.write_text("// instructions_per_store\n")
+        for name in ("build.rs", "examples/real16_loops.rs", "examples/interpreter_store_probe.rs", "examples/machine32_loops.rs",
+                     "examples/machine_exits.rs", "examples/dispatch_support/cachegrind.rs",
+                     "examples/dispatch_support/cachegrind.c"):
+            path = self.repo / "x86jit-bench" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((SCRIPTS.parent / "x86jit-bench" / name).read_bytes())
+        (self.repo / "x86jit-bench" / "Cargo.toml").write_text("[features]\n")
         subprocess.run(git + ["init", "-q"], check=True, env=self.env)
         shas = []
         for i in range(commits):
@@ -526,6 +674,77 @@ class ShellTests(unittest.TestCase):
         self.assertEqual(json.loads(Path(out, "combined.json").read_text())["verdict"], "PASS")
         self.assertIn("aaaa1111", Path(out, "release", "report.txt").read_text())
 
+    def test_advisory_shell_labels_a_block_without_failing(self):
+        self.make_repo(commits=1)
+        prebuilt = self.prebuilt()
+        for profile in ("release", "perf"):
+            write_exe(prebuilt / f"candidate-{profile}" / "real16_loops",
+                      FAKE_LOOPS.replace("100.000", "101.000"))
+        out = Path(self.temp.name, "out")
+        r = self.campaign("--advisory-label", "x86-64", "--prebuilt", str(prebuilt),
+                          "--out", str(out), "--processes", "1", "--parallel", "8",
+                          "aaaa1111", "bbbb2222")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("x86-64 ADVISORY VERDICT: BLOCK", r.stdout)
+        self.assertNotIn("COMBINED VERDICT", r.stdout)
+        self.assertEqual(json.loads(Path(out, "combined.json").read_text())["verdict"], "BLOCK")
+
+    def test_advisory_shell_rejects_a_single_profile(self):
+        self.make_repo(commits=1)
+        r = self.campaign("--advisory-label", "x86-64", "--profile", "perf", "HEAD")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("requires the two-profile campaign", r.stderr)
+
+    def test_software_build_overlays_identical_harness_and_isolates_cache(self):
+        [sha] = self.make_repo(commits=1)
+        r = self.campaign("--counter", "cachegrind", "--build-only", "--cache", str(self.cache), sha, sha)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        dirs = list(self.cache.glob(f"bin/{sha}-*-cachegrind-*"))
+        self.assertEqual(len(dirs), 2)
+        for d in dirs:
+            self.assertTrue((d / "machine32_loops").exists())
+            self.assertTrue((d / "machine_exits").exists())
+            self.assertIn("counter=cachegrind", (d / "meta.txt").read_text())
+        self.assertEqual(len(self.builds()), 2)
+
+    def test_software_campaign_end_to_end_without_hardware_counter(self):
+        self.make_repo(commits=1)
+        prebuilt = self.prebuilt()
+        for d in prebuilt.iterdir():
+            for name in ("machine32_loops", "machine_exits"):
+                write_exe(d / name, "#!/bin/sh\nexit 99\n")
+        write_exe(self.tools / "valgrind", '''#!/usr/bin/env python3
+import pathlib, sys
+args = sys.argv[1:]
+cg = next(a.split("=", 1)[1] for a in args if a.startswith("--cachegrind-out-file="))
+count = 1010000 if "cand-" in cg else 1000000
+pathlib.Path(cg).write_text(f"events: Ir\\nsummary: {count}\\n")
+probe = next((i for i, a in enumerate(args) if pathlib.Path(a).name == "interpreter_store_probe"), None)
+if probe is not None:
+    w, p, r, iterations = args[probe + 1:]
+    print(f"{w},{p},{r},{int(iterations) * 16},1.0,0.0")
+else:
+    print("steps,instructions,retired,retired_counter,retired_instructions,warmup_steps")
+    print("1000,1000,1000,1000,1000,100")
+''')
+        out = Path(self.temp.name, "out")
+        r = self.campaign("--counter", "cachegrind", "--advisory-label", "x86-64",
+                          "--prebuilt", str(prebuilt), "--out", str(out), "--parallel", "4",
+                          "aaaa1111", "bbbb2222")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("x86-64 ADVISORY VERDICT: BLOCK", r.stdout)
+        self.assertIn("software counter: cachegrind Ir", r.stdout)
+        for profile in ("release", "perf"):
+            result = json.loads(Path(out, profile, "analysis.json").read_text())
+            self.assertEqual(len(result["cells"]), 150)
+            self.assertEqual(set(result["store"]), {pc.store_key(c) for c in pc.STORE_CELLS})
+            self.assertEqual(set(result["store_misses"]), set(result["store"]))
+            self.assertEqual(result["processes"], [[1, 1]])
+            self.assertEqual(len(list(Path(out, profile, "raw").glob("*.cg"))), 316)
+        with contextlib.redirect_stdout(io.StringIO()) as summary:
+            pc.main(["summary", "--advisory-label", "x86-64", str(out)])
+        self.assertIn("software counter: cachegrind Ir", summary.getvalue())
+
     def test_prebuilt_binaries_of_another_commit_are_a_problem(self):
         self.make_repo(commits=1)
         r = self.campaign("--prebuilt", str(self.prebuilt(cand="cccc3333")),
@@ -572,6 +791,21 @@ class SummaryTests(unittest.TestCase):
             self.assertIn("No cell is over the gate in any profile.", out.getvalue())
         with tempfile.TemporaryDirectory() as d:
             self.assertIn("## Perf gate: no verdict", pc.summary_markdown(d))
+
+    def test_advisory_summary_labels_verdict_and_keeps_over_limit_cells(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.write(d, {"alu|legacy-i286": 0.8}, {"alu|legacy-i286": 0.6},
+                       {"8 single off": 0.9}, {"8 single off": 0.1})
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(pc.main(["summary", "--advisory-label", "x86-64", d]), 0)
+            text = out.getvalue()
+        self.assertIn("## x86-64 ADVISORY VERDICT: BLOCK", text)
+        self.assertIn("| BLOCK | `alu` I286 | release+perf | +0.800% | +0.600% |", text)
+        self.assertIn("| DRIFT | store 8 single off | release | +0.900% | +0.100% |", text)
+        self.assertIn("arm64 verdict determines the performance gate", text)
+        self.assertNotIn("COMBINED VERDICT", text)
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIn("x86-64 ADVISORY VERDICT: PROBLEM", pc.summary_markdown(d, "x86-64"))
 
 
 class CounterCheckTests(unittest.TestCase):

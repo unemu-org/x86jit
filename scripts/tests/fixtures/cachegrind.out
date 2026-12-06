@@ -1,0 +1,7 @@
+desc: fixture with cache and branch simulation disabled
+cmd: real16_loops 64 1 alu application-real16
+events: Ir
+fl=benchmark.rs
+fn=measured_loop
+1 1234567
+summary: 1234567

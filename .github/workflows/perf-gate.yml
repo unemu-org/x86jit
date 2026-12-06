@@ -1,10 +1,10 @@
 name: perf gate
 
 # The decision-23 performance campaign, scripts/perf-campaign.sh BASE CANDIDATE, on
-# GitHub-hosted aarch64 Linux runners (backlog/docs/commands.md § Performance campaign in
-# CI). real16_loops and the store probe read host instructions through perf_event_open;
-# of the hosted runners only ubuntu-24.04-arm gives its VM a hardware PMU (the x86-64
-# Linux and the macOS runners count nothing). Started by hand (`gh workflow run
+# GitHub-hosted aarch64 Linux runners, with an advisory x86-64 leg
+# (backlog/docs/commands.md § Performance campaign in CI). real16_loops and the store
+# probe use a hardware PMU through perf_event_open on arm64; the x86-64 leg uses
+# scoped Cachegrind Ir on the full gate cell set. Started by hand (`gh workflow run
 # perf-gate.yml -f base=<sha> -f candidate=<sha>`) or by a push to a ci/perf-* branch,
 # which measures the pushed commit against its merge base with origin/main.
 #
@@ -12,7 +12,8 @@ name: perf gate
 # profile, each on its own runner, build (or restore from the cache) one side's
 # binaries and upload them; `measure` downloads the four and only measures, with no
 # build beside it. The run fails on BLOCK and on a problem, and passes with a warning
-# on DRIFT.
+# on DRIFT. The independent x86-64 job cannot change the arm64 verdict or run result;
+# infrastructure failures remain visible in its steps, summary and logs.
 on:
   workflow_dispatch:
     inputs:
@@ -226,6 +227,93 @@ jobs:
           path: ${{ runner.temp }}/perf-cache/build-*.log
           if-no-files-found: ignore
           retention-days: 30
+
+  advisory-x86-64:
+    name: perf campaign (Linux x86-64, advisory)
+    needs: sides
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    # Even an infrastructure problem must leave arm64 in control of the run result.
+    # Failed steps remain visible and the final failure step labels the summary.
+    continue-on-error: true
+    env:
+      XJ_DEVSHELL: default
+      VALGRIND_INCLUDE: /usr/include
+      BASE: ${{ needs.sides.outputs.base }}
+      CANDIDATE: ${{ needs.sides.outputs.candidate }}
+    steps:
+      - name: Prepare reports
+        run: |
+          mkdir -p "$RUNNER_TEMP/perf-out-x86-64"
+          echo "PERF_OUT=$RUNNER_TEMP/perf-out-x86-64" >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Install software instruction counter
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends valgrind
+          valgrind --version | tee "$PERF_OUT/counter-check.log"
+
+      # Match ci.yml's x86_64 runner, pinned Nix and default dev shell cache.
+      - name: Install Nix
+        uses: nixbuild/nix-quick-install-action@2c9db80fb984ceb1bcaa77cdda3fdf8cfba92035 # v34
+        with:
+          nix_version: "2.29.2"
+          github_access_token: ""
+          enable_kvm: false
+
+      - name: Restore Nix store
+        uses: nix-community/cache-nix-action/restore@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-v1-${{ runner.os }}-x86_64-default-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-v1-${{ runner.os }}-x86_64-default-
+
+      - name: Dev shell
+        run: bash scripts/ci-gate.sh devshell
+
+      - name: Fetch base and candidate
+        run: git fetch --quiet --no-tags --depth 1 origin "$BASE" "$CANDIDATE"
+
+      # All builds finish before measuring. Deterministic Cachegrind Ir uses a
+      # full gate cell set and one sample per side in both profiles.
+      - name: Campaign
+        run: |
+          mkdir -p "$PERF_OUT"
+          nix develop ".#$XJ_DEVSHELL" --no-update-lock-file --command \
+            scripts/perf-campaign.sh --advisory-label x86-64 --counter cachegrind \
+            --cache "$RUNNER_TEMP/perf-cache-x86-64" --out "$PERF_OUT" \
+            --parallel "$(nproc)" "$BASE" "$CANDIDATE" 2>&1 | tee "$PERF_OUT/campaign.log"
+
+      - name: Advisory verdict
+        run: |
+          python3 -B scripts/perf_campaign.py summary --advisory-label x86-64 "$PERF_OUT" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload advisory raw data and reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: perf-gate-x86-64-advisory-${{ needs.sides.outputs.base }}-${{ needs.sides.outputs.candidate }}
+          path: |
+            ${{ runner.temp }}/perf-out-x86-64
+            ${{ runner.temp }}/perf-cache-x86-64/build-*.log
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Report infrastructure problem
+        if: ${{ failure() }}
+        run: |
+          echo '::error title=x86-64 advisory infrastructure::x86-64 ADVISORY VERDICT: PROBLEM; see the failed step. The arm64 verdict determines the performance gate.'
+          {
+            echo '## x86-64 ADVISORY VERDICT: PROBLEM'
+            echo
+            echo 'Infrastructure failed; see the failed step and available artifact (counter, setup, build, measurement or reporting). The arm64 verdict determines the performance gate.'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
   # Measuring only, no build. The binaries come from the build jobs; they are linked
   # against the dev shell's glibc in the Nix store, so they run inside the dev shell.

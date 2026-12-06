@@ -7,6 +7,8 @@
 //! `scripts/perf-campaign.sh` runs it as the counted store probe.
 use iced_x86::code_asm::*;
 use std::time::Instant;
+#[path = "dispatch_support/cachegrind.rs"]
+mod cachegrind;
 use x86jit_core::{Exit, InterpreterBackend, Prot, Reg, RegionKind, Vm, VmConfig};
 
 #[cfg(target_os = "macos")]
@@ -178,11 +180,18 @@ fn main() {
     cpu.set_reg(Reg::Rip, 0x1000);
     assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
     cpu.set_reg(Reg::Rip, 0x1000);
-    let before = instructions();
+    let software = cachegrind::enabled();
+    let before = if software { 0 } else { instructions() };
+    if software {
+        cachegrind::start();
+    }
     let start = Instant::now();
     assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
     let elapsed = start.elapsed();
-    let host_instructions = instructions() - before;
+    if software {
+        cachegrind::stop();
+    }
+    let host_instructions = if software { 0 } else { instructions() - before };
     assert_eq!(
         vm.memory().read(address as u64, 8).unwrap(),
         0x3535_3535_3535_3535

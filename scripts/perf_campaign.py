@@ -31,6 +31,9 @@ Subcommands:
 
 Exit status of campaign and analyze (one profile): 0 pass, 1 a cell misses the gate, 2 a
 problem. Exit status of combine (two profiles): 0 pass, 1 block, 2 a problem, 3 drift only.
+With combine --advisory-label, PASS/BLOCK/DRIFT exit 0 and problems still exit 2.
+campaign --counter cachegrind uses the full gate suite with one warmed region per
+process, one sample per side, no interleaving and no bimodal top-up.
 """
 
 import argparse
@@ -78,6 +81,8 @@ STORE_CELLS = [
 ]
 STORE_ITERATIONS = 200000
 
+SOFTWARE_COUNTER = "software counter: cachegrind Ir"
+
 PATH_LABELS = {
     "application-real16": "Alias",
     "machine-i8088": "I8088",
@@ -89,6 +94,18 @@ PATH_LABELS = {
     "legacy-i286-a20-off": "I286 A20 off",
     "legacy-i386-a20-off": "I386 A20 off",
 }
+
+# Full arm64 cells and the supplemental JIT/device cells, one warmed region per process.
+SOFTWARE_CELLS = (
+    [("real16_loops", w, p, [str(DIVISORS.get(w, DEFAULT_DIVISOR)), "1", w, p])
+     for w in WORKLOADS for p in PATH_LABELS]
+    + [("interpreter_store_probe", str(w), f"{p}-{r}", [str(w), p, r, str(STORE_ITERATIONS)])
+       for w, p, r in STORE_CELLS]
+    + [("machine32_loops", w, p, ["100000", "1", p, w])
+       for w in ("register", "memory") for p in ("application-interp32", "application-jit32")]
+    + [("machine_exits", "store8", f"handler-{m}", ["10000", "1", m, "store8"])
+       for m in ("flat32", "paged32")]
+)
 
 GATE = 0.5
 # Two clusters whose medians differ by more than this many percent are two modes.
@@ -140,6 +157,20 @@ def parse_store_csv(text):
             continue
         rows.append(((int(fields[0]), fields[1], fields[2]), float(fields[5])))
     return rows
+
+
+def parse_cachegrind(text):
+    """Valgrind manual §5.9.2: summary columns follow the events declaration."""
+    events = [line.split()[1:] for line in text.splitlines() if line.startswith("events:")]
+    totals = [line.split()[1:] for line in text.splitlines() if line.startswith("summary:")]
+    if len(events) != 1 or len(totals) != 1 or events[0].count("Ir") != 1:
+        raise ValueError("Cachegrind needs one events/summary pair with Ir")
+    if len(events[0]) != len(totals[0]) or not all(v.isdecimal() for v in totals[0]):
+        raise ValueError("malformed Cachegrind summary")
+    count = int(totals[0][events[0].index("Ir")])
+    if count <= 0:
+        raise ValueError("Cachegrind Ir is zero; measured region was not instrumented")
+    return count
 
 
 def store_key(cell):
@@ -342,10 +373,11 @@ def report(result, meta=None):
     gate = result["gate"]
     cells = result["cells"]
     out = []
-    title = "Host instructions per guest step (real16_loops), change from base to candidate"
+    title = ("Host instructions per guest step, change from base to candidate" if meta.get("counter")
+             else "Host instructions per guest step (real16_loops), change from base to candidate")
     out.append(title)
-    for k in ("base", "candidate", "profile", "divisors", "rounds", "aslr", "processes", "parallel",
-              "measuring_seconds"):
+    for k in ("base", "candidate", "profile", "counter", "selected_cells", "dropped_cells",
+              "divisors", "rounds", "aslr", "processes", "parallel", "measuring_seconds"):
         if k in meta:
             out.append(f"  {k}: {meta[k]}")
     paths = ordered_paths(cells)
@@ -479,7 +511,7 @@ def combined_status(combined):
     return COMBINED_STATUS[combined["verdict"]]
 
 
-def combined_report(combined):
+def combined_report(combined, advisory_label=None):
     profiles = combined["profiles"]
     gate = combined["gate"]
     lines = [f"TWO-PROFILE GATE ({' and '.join(profiles)}): a cell blocks when it is over "
@@ -498,7 +530,9 @@ def combined_report(combined):
     if combined["problems"]:
         lines.append("PROBLEMS:")
         lines.extend(f"  {p}" for p in combined["problems"])
-    lines.append(f"COMBINED VERDICT: {combined['verdict']} (exit {combined_status(combined)})")
+    label = f"{advisory_label} ADVISORY VERDICT" if advisory_label else "COMBINED VERDICT"
+    status_text = "" if advisory_label else f" (exit {combined_status(combined)})"
+    lines.append(f"{label}: {combined['verdict']}{status_text}")
     return "\n".join(lines)
 
 
@@ -511,14 +545,15 @@ def cmd_combine(args):
         with open(path) as f:
             results[profile] = json.load(f)
     c = combine(results, args.gate)
-    text = combined_report(c)
+    text = combined_report(c, args.advisory_label)
     print(text)
     if args.out:
         with open(os.path.join(args.out, "combined.txt"), "w") as f:
             f.write(text + "\n")
         with open(os.path.join(args.out, "combined.json"), "w") as f:
             json.dump(c, f, indent=1)
-    return combined_status(c)
+    status = combined_status(c)
+    return 0 if args.advisory_label and status in (1, 3) else status
 
 
 def cell_label(key, store=False):
@@ -529,11 +564,15 @@ def cell_label(key, store=False):
     return f"`{workload}` {PATH_LABELS.get(path, path)}"
 
 
-def summary_markdown(out):
+def summary_markdown(out, advisory_label=None):
     """Markdown for a CI job summary from a campaign's --out directory: the combined verdict,
     the blocking and drift cells, the problems, the path means and each profile's report."""
     combined_path = os.path.join(out, "combined.json")
     if not os.path.exists(combined_path):
+        if advisory_label:
+            return (f"## {advisory_label} ADVISORY VERDICT: PROBLEM\n\n"
+                    "The campaign stopped before the two-profile verdict; see the job log "
+                    "and the artifact. The arm64 verdict determines the performance gate.\n")
         return ("## Perf gate: no verdict\n\nThe campaign stopped before the two-profile verdict "
                 "(a usage, build or measuring problem); see the job log and the artifact.\n")
     with open(combined_path) as f:
@@ -550,8 +589,14 @@ def summary_markdown(out):
     def name(value):  # "abc123 (/path/to/bin)" -> "abc123"
         return str(value).split(" (", 1)[0]
 
-    lines = [f"## Perf gate: {combined['verdict']} (exit {combined_status(combined)})", ""]
+    if advisory_label:
+        lines = [f"## {advisory_label} ADVISORY VERDICT: {combined['verdict']}", "",
+                 "Advisory only; the arm64 verdict determines the performance gate.", ""]
+    else:
+        lines = [f"## Perf gate: {combined['verdict']} (exit {combined_status(combined)})", ""]
     if meta:
+        if meta.get("counter"):
+            lines.append(meta["counter"])
         lines.append(f"Base `{name(meta.get('base', '?'))}`, candidate "
                      f"`{name(meta.get('candidate', '?'))}`; {meta.get('processes', '?')} "
                      f"processes per cell and side, randomization {meta.get('aslr', '?')}.")
@@ -591,7 +636,7 @@ def summary_markdown(out):
 
 
 def cmd_summary(args):
-    sys.stdout.write(summary_markdown(args.out))
+    sys.stdout.write(summary_markdown(args.out, args.advisory_label))
     return 0
 
 
@@ -804,6 +849,8 @@ def plan(sides, indices, workloads=WORKLOADS, store=True, divisors=None):
 
 
 def run_task(task, raw, aslr):
+    if task["kind"] == "cachegrind":
+        return run_cachegrind_task(task, raw, aslr)
     if task["kind"] == "loops":
         stem = f"{task['side']}-{task['workload']}-{task['index']}"
         argv = [os.path.join(task["bin"], "real16_loops"), str(task["divisor"]),
@@ -816,6 +863,68 @@ def run_task(task, raw, aslr):
     rc = run_process(argv, os.path.join(raw, stem + ".csv"), os.path.join(raw, stem + ".log"),
                      aslr=aslr)
     return stem, rc
+
+
+def run_cachegrind_task(task, raw, aslr):
+    binary, workload, path, args = task["cell"]
+    store = binary == "interpreter_store_probe"
+    stem = (f"store-{task['side']}-{workload}-{path}-1" if store
+            else f"{task['side']}-{binary}-{workload}-{path}-1")
+    output = os.path.join(raw, stem)
+    argv = [shutil.which("env") or "/usr/bin/env", "X86JIT_CACHEGRIND=1", "EXIT_PATH=handler", "valgrind",
+            "--tool=cachegrind", "--cache-sim=no", "--branch-sim=no", "--instr-at-start=no",
+            "--smc-check=all-non-file", "--error-exitcode=2",
+            f"--cachegrind-out-file={output}.cg", os.path.join(task["bin"], binary)] + args
+    rc = run_process(argv, output + ".stdout", output + ".log", aslr=aslr)
+    if rc != 0:
+        return stem, rc
+    try:
+        with open(output + ".cg") as f:
+            count = parse_cachegrind(f.read())
+        with open(output + ".stdout") as f:
+            fields = (["width", "placement", "recovery", "stores", "ns_per_store",
+                       "instructions_per_store"] if store else None)
+            rows = list(csv.DictReader(f, fieldnames=fields))
+        if len(rows) != 1:
+            raise ValueError(f"expected one measured cell, got {len(rows)}")
+        row = rows[0]
+        if store and [row["width"], row["placement"], row["recovery"]] != args[:3]:
+            raise ValueError("store probe returned a different cell")
+        steps = int(row[{"real16_loops": "steps", "machine32_loops": "instructions",
+                         "machine_exits": "retired", "interpreter_store_probe": "stores"}[binary]])
+        if steps <= 0:
+            raise ValueError("guest step count must be positive")
+        with open(output + ".csv", "w") as f:
+            writer = csv.writer(f)
+            if store:
+                writer.writerow([*args[:3], steps, row["ns_per_store"], count / steps])
+            else:
+                writer.writerow(["name", "path", "steps", "retired_instructions", "warmup_steps",
+                                 "instructions_per_step"])
+                writer.writerow([f"{binary}/{workload}", path, steps,
+                                 row.get("retired_instructions", row.get("retired_counter", steps)),
+                                 row.get("warmup_steps", 0), count / steps])
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        with open(output + ".log", "a") as f:
+            f.write(f"Cachegrind measurement problem: {e}\n")
+        return stem, 2
+    return stem, 0
+
+
+def campaign_plan(args, sides):
+    if args.counter == "hardware":
+        return plan(sides, range(1, args.processes + 1), store=not args.no_store), {}
+    cells = [c for c in SOFTWARE_CELLS if not (args.no_store and c[0] == "interpreter_store_probe")]
+    selected = [f"{b}/{w}|{p}" for b, w, p, _ in cells]
+    dropped = [f"store {store_key(c)}: --no-store requested" for c in STORE_CELLS] if args.no_store else []
+    print(SOFTWARE_COUNTER + "; one sample/side, one round, no interleaving or bimodal top-up")
+    print("selected cells: " + ", ".join(selected))
+    print("dropped cells: " + (", ".join(dropped) if dropped else "none"))
+    return ([{"kind": "cachegrind", "side": side, "bin": binary, "cell": cell}
+             for side, binary in sides for cell in cells],
+            {"counter": SOFTWARE_COUNTER, "selected_cells": selected, "dropped_cells": dropped,
+             "processes": 1, "rounds": 1,
+             "divisors": f"real16 default={DEFAULT_DIVISOR}, overrides={DIVISORS}; stores={STORE_ITERATIONS} iterations; machine32=100000 iterations; devices=10000 iterations"})
 
 
 def execute(tasks, raw, parallel, aslr=False, log=sys.stderr):
@@ -861,15 +970,21 @@ def cmd_campaign(args):
         "rounds": f"{DEFAULT_ROUNDS}, " + ", ".join(f"{k} {v}" for k, v in ROUNDS.items()),
         "aslr": aslr, "processes": args.processes, "parallel": args.parallel,
     }
-    binaries = {f"{s}/{n}": sha256(os.path.join(b, n)) for s, b in sides
-                for n in ("real16_loops", "interpreter_store_probe")}
+    tasks, backend_meta = campaign_plan(args, sides)
+    meta.update(backend_meta)
+    names = (("real16_loops", "interpreter_store_probe") if args.counter == "hardware"
+             else sorted({c[0] for c in SOFTWARE_CELLS}))
+    binaries = {f"{s}/{n}": sha256(os.path.join(b, n)) for s, b in sides for n in names}
     start = time.time()
-    failures = execute(plan(sides, range(1, args.processes + 1), store=not args.no_store),
-                       raw, args.parallel, aslr=args.aslr)
+    failures = []
+    groups = ([tasks] if args.counter == "hardware"
+              else [[t for t in tasks if t["side"] == s] for s, _ in sides])
+    for group in groups:
+        failures += execute(group, raw, args.parallel, aslr=args.aslr)
     result = analyze(raw, gate=args.gate)
     # Bimodal fallback: top a two-mode cell's workload up to seven processes per side.
     topped = sorted({k.split("|", 1)[0] for k in result["bimodal_short"]})
-    if topped and not failures:
+    if topped and not failures and args.counter == "hardware":
         print(f"perf-campaign: two modes in {', '.join(result['bimodal_short'])}; "
               f"running {', '.join(topped)} to {BIMODAL_MIN_PROCESSES} processes per side",
               file=sys.stderr)
@@ -1049,6 +1164,7 @@ def main(argv=None):
     p.add_argument("--base-name", default="base")
     p.add_argument("--cand-name", default="candidate")
     p.add_argument("--profile", default="?")
+    p.add_argument("--counter", choices=("hardware", "cachegrind"), default="hardware")
     p.add_argument("--processes", type=int, default=3)
     p.add_argument("--parallel", type=int, default=4)
     p.add_argument("--gate", type=float, default=GATE)
@@ -1089,10 +1205,12 @@ def main(argv=None):
     p.add_argument("analysis", nargs="+", help="PROFILE=path/to/analysis.json, one per profile")
     p.add_argument("--gate", type=float, default=GATE)
     p.add_argument("--out", help="directory for combined.txt and combined.json")
+    p.add_argument("--advisory-label", help="label the verdict and exit 0 on BLOCK/DRIFT; problems still exit 2")
     p.set_defaults(func=cmd_combine)
 
     p = sub.add_parser("summary", help="Markdown job summary of a two-profile campaign")
     p.add_argument("out", help="the campaign's --out directory")
+    p.add_argument("--advisory-label", help="label the summary as advisory")
     p.set_defaults(func=cmd_summary)
 
     p = sub.add_parser("counter-check", help="check that the host instruction counter counts")

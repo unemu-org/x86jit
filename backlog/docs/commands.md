@@ -287,6 +287,8 @@ scripts/perf-campaign.sh --profile release --processes 10 BASE CAND # the shippe
 scripts/perf-campaign.sh --build-only BASE                          # fill the cache only
 scripts/perf-campaign.sh --build-qos background BASE                # builds on lowered priority
 scripts/perf-campaign.sh --prebuilt DIR BASE CAND                   # measure prebuilt binaries only
+scripts/perf-campaign.sh --advisory-label x86-64 BASE CAND          # advisory verdict; problems still fail
+scripts/perf-campaign.sh --counter cachegrind --advisory-label x86-64 BASE CAND # Linux x86-64, software Ir
 python3 scripts/perf_campaign.py analyze <out>/perf/raw             # analyse kept raw data again
 python3 scripts/perf_campaign.py combine release=<out>/release/analysis.json perf=<out>/perf/analysis.json
 python3 scripts/perf_campaign.py summary <out>                      # the verdict as Markdown (CI job summary)
@@ -384,11 +386,12 @@ under `taskpolicy -c background`.
 ### Performance campaign in CI
 
 `.github/workflows/perf-gate.yml` runs the campaign on GitHub-hosted aarch64 Linux runners
-(`ubuntu-24.04-arm`), the only hosted runners whose VM has a hardware PMU: the benchmarks
-count host instructions with `perf_event_open` there, while the x86-64 Linux runner has no
-PMU and the macOS runner's `proc_pid_rusage` `ri_instructions` reads 0. It starts by hand or
-on a push to a `ci/perf-*` branch; it is not part of `ci.yml` and does not gate `main` by
-itself.
+(`ubuntu-24.04-arm`), with an independent advisory x86-64 Linux leg (`ubuntu-24.04`). The
+arm64 leg determines the performance gate and the workflow result, using a hardware PMU
+through `perf_event_open`. Hosted x86-64 runners lack that counter; the advisory leg uses
+Valgrind Cachegrind's software instruction count (`Ir`). It starts by hand or on a push to
+a `ci/perf-*` branch; it is not part of
+`ci.yml` and does not gate `main` by itself.
 
 ```sh
 gh workflow run perf-gate.yml -f base=<sha> -f candidate=<sha>   # any two commits or refs
@@ -416,6 +419,51 @@ git push origin HEAD:ci/perf-<name>                              # pushed commit
   (the binaries are linked against its glibc in the Nix store), the four artifacts, and
   `perf-campaign.sh --prebuilt` with `--parallel` = the runner's CPUs, otherwise the
   defaults. No build runs on the measuring runner.
+- **Advisory x86-64 job.** `advisory-x86-64` needs only `sides` and uses those exact resolved
+  base and candidate commits. It reuses `ci.yml`'s `ubuntu-24.04`, pinned Nix installation,
+  `default` dev shell and `nix-v1-Linux-x86_64-default-<flake hash>` store cache. The pinned
+  shell has no Valgrind, so the job installs it with `apt-get install valgrind`, logs its
+  version and fetches both commits. It runs `perf-campaign.sh --counter cachegrind
+  --advisory-label x86-64`, building all binaries before measuring. Both profiles and the
+  +0.5% rule match arm64. `--parallel` is the CPU count; timeout is 120 minutes including builds.
+- **Software counter region.** The harness uses the optional bench-only `cachegrind`
+  feature, `VALGRIND_INCLUDE=/usr/include` and a C shim including the installed
+  `valgrind/cachegrind.h` (no new Rust dependencies). Without `VALGRIND_INCLUDE`, ordinary
+  `--all-features` checks use no-op hooks and require no Valgrind installation.
+  `--instr-at-start=no --cache-sim=no --branch-sim=no` leaves instrumentation
+  off during setup, cache warming and JIT compilation. START/STOP client requests bracket
+  the warmed `steps`/`execute` call at the existing counter boundaries; Machine32 waits for
+  compile workers before measurement. Each process runs one cell and one measured round;
+  its Cachegrind `summary:` Ir is divided by the harness's validated guest-step count.
+  `--smc-check=all-non-file` covers generated JIT code. Missing, malformed or zero Ir and
+  missing/multiple output rows are infrastructure problems. See the
+  [Valgrind manual §5.3, §5.7 and §5.9.2](https://valgrind.org/docs/manual/cg-manual.html).
+  The campaign overlays this checkout's identical instrumented harness on both revisions,
+  retaining each revision's core/backend. Its local binary cache includes the backend and
+  harness hash. Prebuilt inputs must already contain the instrumented binaries.
+- **Software cells and runtime.** One sample per side, no side interleaving, repetitions
+  or bimodal top-up. Base cells finish before candidate cells start. The software backend
+  measures the full arm64 gate set and retains its six supplemental JIT/device cells:
+
+  | Harness | Workloads | Paths | Size |
+  |---|---|---|---|
+  | `real16_loops` | all 16 arm64 workloads | all nine arm64 paths | arm64 divisors: default 8, straight-line 1 |
+  | `interpreter_store_probe` | widths 8/32, single/crossing, recovery off/on | all eight arm64 store cells | 200,000 iterations × 16 stores |
+  | `machine32_loops` | register, memory | application-interp32, application-jit32 | 100,000 iterations |
+  | `machine_exits` | store8 | handler, flat32 and paged32 | 10,000 iterations |
+
+  There are 144 Real16 cells, eight store cells, and six supplemental cells per profile:
+  two profiles × two sides × 158 cells = 632 Valgrind processes, with `--parallel "$(nproc)"`.
+  The store probe brackets its warmed run with the same START/STOP requests and bypasses
+  the PMU; Ir is normalized per store and feeds the existing two-profile store gate.
+  Selected/dropped lists are logged and saved in reports and analysis JSON. No cells are
+  currently excluded as unsupported. Any future unsupported cell must be listed with its
+  reason; unexpected execution/counting failures remain infrastructure problems. Explicit
+  `--no-store` omissions are also listed with that reason.
+  Hosted trials of the earlier twelve-cell suite measured each profile in about five
+  seconds; the full set is expected to take a few minutes. Builds dominate wall time:
+  the four builds took about 650 seconds each in those trials. The full-suite measuring
+  estimate awaits a Linux dispatch.
 - **Randomization** is off as on any Linux host: `setarch <machine> -R`, which needs no
   privilege.
 - **Caches.** Each build job caches its binaries with `actions/cache`, key
@@ -437,6 +485,17 @@ git push origin HEAD:ci/perf-<name>                              # pushed commit
   `combined.json`, `campaign.log`) and each binary's `meta.txt` and build log. The run fails
   on BLOCK (exit 1) and on a problem (exit 2); DRIFT (exit 3) passes with a warning
   annotation; PASS adds a notice.
+- **Advisory result.** The x86-64 logs and job summary show
+  `x86-64 ADVISORY VERDICT: PASS`, `DRIFT` or `BLOCK`, with the over-limit cells and each
+  profile's change. Only arm64 prints `COMBINED VERDICT`; x86-64 results never enter that
+  combination. Reports name `software counter: cachegrind Ir`; Ir comparisons are within
+  that backend, not against arm64 hardware counts. `--advisory-label` makes BLOCK and DRIFT exit 0 while preserving the verdict
+  in reports and JSON; usage, build and measuring problems still fail. The advisory job
+  uses `continue-on-error: true` to leave the workflow result determined by arm64, including
+  when infrastructure fails: failed steps remain visible, and an error annotation, logs and
+  job summary explicitly mark `x86-64 ADVISORY VERDICT: PROBLEM`. The separate artifact
+  `perf-gate-x86-64-advisory-<base>-<candidate>` keeps available raw data, reports, campaign
+  and build logs for 30 days, including each process's `.cg`, `.stdout`, `.log` and normalized `.csv`.
 - **Duration**, measured on a smoke run (base = candidate, every cell +0.000 %, PASS): with
   nothing cached about 14 min — two build jobs at once, each 1–2 min of Nix setup then the
   build (release about 5.5 min, `perf` about 7.5 min, on every CPU of the runner), then `measure`
@@ -723,8 +782,8 @@ only on GitHub Actions, and the workflow publishes nothing.
   `ci-<workflow>-<ref>`), except on `main`: a `main` run classifies only the paths
   since the previous push, so each one finishes.
 - **Perf gate**: `.github/workflows/perf-gate.yml` runs the decision-23 performance campaign
-  on a hosted aarch64 Linux runner, on dispatch or a push to a `ci/perf-*` branch
-  (§ Performance campaign in CI).
+  on hosted aarch64 Linux runners with an advisory x86-64 Linux leg, on dispatch or a push
+  to a `ci/perf-*` branch (§ Performance campaign in CI).
 - **Local macOS**: `cargo nextest`, clippy and fmt additionally cover
   aarch64-apple-darwin. The Linux hosted lanes do not replace checks of Darwin-specific
   code. The native x86-64 Linux oracle and the real-program ladder do not run on macOS.

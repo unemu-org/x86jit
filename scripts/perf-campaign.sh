@@ -16,6 +16,7 @@
 # measuring starts only after every build has finished, so no build runs beside it.
 #
 # Exit status: 0 pass, 1 block, 2 a usage, build or measuring problem, 3 drift only.
+# With --advisory-label: 0 for PASS/BLOCK/DRIFT, 2 for a problem.
 # With --profile NAME (one profile, for exploration): 0 pass, 1 a cell misses, 2 problem. backlog/docs/commands.md § Performance campaign has the
 # protocol; scripts/perf_campaign.py has the measuring and the analysis.
 set -euo pipefail
@@ -44,6 +45,9 @@ options:
   --processes N     processes per cell and side (default 3)
   --parallel N      processes at once (default 4)
   --gate PCT        per-cell gate in percent (default 0.5)
+  --counter NAME    hardware (default) or cachegrind (full gate cells, one sample/side)
+  --advisory-label NAME  label the two-profile verdict as advisory; BLOCK and DRIFT
+                    exit 0, while usage, build and measuring problems still fail
   --jobs N          CARGO_BUILD_JOBS of each build (default: the CPUs divided by the
                     number of builds that run at once, rounded up)
   --build-qos MODE  default (the default) or background: background lowers the builds'
@@ -77,6 +81,8 @@ build_qos=default
 store=1
 build_only=0
 prebuilt=
+advisory_args=()
+counter=hardware
 
 while [ $# -gt 0 ]; do
   case $1 in
@@ -87,6 +93,8 @@ while [ $# -gt 0 ]; do
     --processes) processes=$2; shift 2 ;;
     --parallel) parallel=$2; shift 2 ;;
     --gate) gate=$2; shift 2 ;;
+    --counter) counter=$2; shift 2 ;;
+    --advisory-label) advisory_args=(--advisory-label "$2"); shift 2 ;;
     --jobs) jobs=$2; shift 2 ;;
     --build-qos) build_qos=$2; shift 2 ;;
     --no-store) store=0; shift ;;
@@ -112,9 +120,16 @@ for profile in "${profile_list[@]}"; do
     *) die "profiles are perf and release, not '$profile'" ;;
   esac
 done
+if [ "$single" = 1 ] && [ ${#advisory_args[@]} != 0 ]; then
+  die "--advisory-label requires the two-profile campaign, not --profile"
+fi
 case $build_qos in
   background | default) ;;
   *) die "--build-qos must be background or default" ;;
+esac
+case $counter in
+  hardware | cachegrind) ;;
+  *) die "--counter must be hardware or cachegrind" ;;
 esac
 case $jobs in
   '') ;;
@@ -162,6 +177,14 @@ else
   toolchain=$(rustc -vV | shasum -a 256 | cut -c1-12)
 fi
 
+software_files=(build.rs examples/real16_loops.rs examples/interpreter_store_probe.rs examples/machine32_loops.rs
+  examples/machine_exits.rs examples/dispatch_support/cachegrind.rs
+  examples/dispatch_support/cachegrind.c)
+if [ "$counter" = cachegrind ] && [ -z "$prebuilt" ]; then
+  harness=$(cd "$ROOT/x86jit-bench" && shasum -a 256 "${software_files[@]}" | shasum -a 256 | cut -c1-12)
+  toolchain=$toolchain-cachegrind-$harness
+fi
+
 qos=()
 if [ "$build_qos" = background ]; then
   if command -v taskpolicy >/dev/null 2>&1; then
@@ -172,7 +195,10 @@ if [ "$build_qos" = background ]; then
 fi
 
 has_bins() {
-  [ -x "$1/real16_loops" ] && [ -x "$1/interpreter_store_probe" ]
+  [ -x "$1/real16_loops" ] && [ -x "$1/interpreter_store_probe" ] || return 1
+  if [ "$counter" = cachegrind ]; then
+    [ -x "$1/machine32_loops" ] && [ -x "$1/machine_exits" ]
+  fi
 }
 
 lock=$cache/lock
@@ -201,13 +227,30 @@ build_side() {
   local label=$1 profile=$2 side_commit=$3 side_git=$4 side_tree=$5 dest=$6 jobs=$7
   local slot=$label-$profile
   local snap=$cache/src-$slot target=$cache/target-$slot log=$cache/build-$slot.log
-  local cfg=() overlay=no start end
+  local cfg=() extra=() overlay=no start end
   rm -rf "$snap"
   mkdir -p "$snap"
   if [ -n "$side_tree" ]; then
     python3 -I "$PY" snapshot "$side_tree" "$snap"
   else
     git -C "$side_git" archive "$side_commit" | tar -x -C "$snap"
+  fi
+  if [ "$counter" = cachegrind ]; then
+    # Both revisions use this checkout's identical instrumented harness. Core and
+    # backend code still come from their respective commits; isolate the cache above.
+    for file in "${software_files[@]}"; do
+      mkdir -p "$(dirname "$snap/x86jit-bench/$file")"
+      cp "$ROOT/x86jit-bench/$file" "$snap/x86jit-bench/$file"
+    done
+    python3 - "$snap/x86jit-bench/Cargo.toml" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+t = p.read_text()
+if '\ncachegrind = ' not in t:
+    t = t.replace('[features]\n', '[features]\ncachegrind = []\n')
+p.write_text(t)
+PY
+    extra=(--features cachegrind --example machine32_loops --example machine_exits)
   fi
   # Extracted files keep old modification times; a kept target directory would then
   # reuse an earlier build's artifacts. Make every source newer than any earlier build.
@@ -228,7 +271,7 @@ build_side() {
   start=$(date +%s)
   if ! (cd "$snap" && env CARGO_TARGET_DIR="$target" CARGO_BUILD_JOBS="$jobs" \
     CARGO_INCREMENTAL=0 RUSTC_WRAPPER= ${qos[@]+"${qos[@]}"} cargo build --locked --profile "$profile" \
-    -p x86jit-bench --example real16_loops --example interpreter_store_probe ${cfg[@]+"${cfg[@]}"}) \
+    -p x86jit-bench --example real16_loops --example interpreter_store_probe ${extra[@]+"${extra[@]}"} ${cfg[@]+"${cfg[@]}"}) \
     >"$log" 2>&1; then
     tail -30 "$log" | sed "s/^/[$slot] /" >&2
     die "build of $label ($profile) failed; log: $log"
@@ -238,11 +281,16 @@ build_side() {
   rm -rf "$tmp"
   mkdir -p "$tmp"
   cp "$target/$profile/examples/real16_loops" "$target/$profile/examples/interpreter_store_probe" "$tmp/"
+  if [ "$counter" = cachegrind ]; then
+    cp "$target/$profile/examples/machine32_loops" "$target/$profile/examples/machine_exits" "$tmp/"
+  fi
   {
     echo "source=${side_commit:-tree $side_tree}"
     echo "profile=$profile"
     echo "profile_from_command_line=$([ ${#cfg[@]} -gt 0 ] && echo yes || echo no)"
     echo "store_probe_overlay=$overlay"
+    echo "counter=$counter"
+    echo "harness=${harness:-commit}"
     echo "toolchain=$(rustc -V)"
     echo "build_jobs=$jobs"
     echo "build_seconds=$((end - start))"
@@ -418,6 +466,7 @@ measure() { # INDEX OUTDIR
   python3 -I "$PY" campaign --base "${base_bins[$1]}" --cand "${cand_bins[$1]}" --out "$2" \
     --base-name "$base_name" --cand-name "$cand_name${cand_tree:+ ($cand_tree)}" \
     --profile "${profile_list[$1]}" \
+    --counter "$counter" \
     --processes "$processes" --parallel "$parallel" --gate "$gate" ${store_args[@]+"${store_args[@]}"}
 }
 if [ "$single" = 1 ]; then
@@ -440,7 +489,8 @@ for i in "${!profile_list[@]}"; do
 done
 echo "==================== both profiles ===================="
 set +e
-python3 -I "$PY" combine --gate "$gate" --out "$out" "${combine_args[@]}"
+python3 -I "$PY" combine --gate "$gate" --out "$out" \
+  ${advisory_args[@]+"${advisory_args[@]}"} "${combine_args[@]}"
 status=$?
 set -e
 echo "raw data and reports: $out"

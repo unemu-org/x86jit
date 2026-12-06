@@ -8,6 +8,7 @@ description = "Per-commit native vs interpreter vs JIT benchmark harness for x86
 publish = false
 
 [features]
+cachegrind = []
 test-hooks = ["x86jit-core/test-hooks"]
 
 [dependencies]
