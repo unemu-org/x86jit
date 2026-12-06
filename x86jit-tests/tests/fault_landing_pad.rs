@@ -34,6 +34,44 @@ unsafe impl std::alloc::GlobalAlloc for ClassifierAllocator {
 #[global_allocator]
 static ALLOCATOR: ClassifierAllocator = ClassifierAllocator;
 
+#[test]
+fn classifier_allocation_counter_ignores_other_threads() {
+    assert_eq!(
+        child(|| {
+            let phase = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    phase.store(1, Ordering::Release);
+                    while phase.load(Ordering::Acquire) != 2 {
+                        std::hint::spin_loop();
+                    }
+                    drop(std::hint::black_box(Box::new(42u64)));
+                    phase.store(3, Ordering::Release);
+                });
+                while phase.load(Ordering::Acquire) != 1 {
+                    std::hint::spin_loop();
+                }
+                CLASSIFIER_ALLOCS.store(0, Ordering::Relaxed);
+                IN_CLASSIFIER.with(|flag| flag.set(true));
+                // Force the maintenance-thread allocation race without relying
+                // on scheduling a real signal during thread startup.
+                phase.store(2, Ordering::Release);
+                while phase.load(Ordering::Acquire) != 3 {
+                    std::hint::spin_loop();
+                }
+                let other_thread = CLASSIFIER_ALLOCS.load(Ordering::Relaxed);
+                drop(std::hint::black_box(Box::new(42u64)));
+                let this_thread = CLASSIFIER_ALLOCS.load(Ordering::Relaxed);
+                IN_CLASSIFIER.with(|flag| flag.set(false));
+                worker.join().unwrap();
+                assert_eq!(other_thread, 0, "another thread's allocation counted");
+                assert_eq!(this_thread, 1, "classifier-thread allocation missed");
+            });
+        }),
+        0
+    );
+}
+
 #[path = "../../x86jit-cranelift/src/unwind_test_signal.rs"]
 mod signal;
 use signal::*;
@@ -238,6 +276,7 @@ fn same_cpu(a: &CpuState, b: &CpuState) {
     assert_eq!(a.flags.to_rflags(), b.flags.to_rflags());
     assert_eq!(a.xmm, b.xmm);
     assert_eq!(a.ymm_hi, b.ymm_hi);
+    assert_eq!(a.mxcsr, b.mxcsr);
 }
 
 fn case(kind: &str, region: bool, straddle: bool, mapped: bool) {
@@ -339,11 +378,15 @@ fn case_mxcsr(kind: &str, region: bool, straddle: bool, mapped: bool, routed: bo
     let actual_exit = actual.run(&jit, None);
     let after_run_fp = fp_control();
     COMPILER_FP.store(u64::MAX, Ordering::Relaxed);
-    assert_eq!(after_run_fp, before_run_fp);
+    assert_eq!(after_run_fp, before_run_fp, "host FP control changed");
     assert_eq!(FAULTS.load(Ordering::Relaxed), 1);
     assert_eq!(ACCESS_FAULTS.load(Ordering::Relaxed), 1);
     assert_eq!(ALIGNMENTS.load(Ordering::Relaxed), 0);
-    assert_eq!(CLASSIFIER_ALLOCS.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        CLASSIFIER_ALLOCS.load(Ordering::Relaxed),
+        0,
+        "fault classifier allocated"
+    );
     assert_eq!(jit.cache_stats().regions > 0, region);
     assert!(WIDTH.load(Ordering::Relaxed) > 0);
     assert_eq!(actual.reg(Reg::Rip), fault_rip);
