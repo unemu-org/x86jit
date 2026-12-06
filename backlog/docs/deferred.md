@@ -52,9 +52,9 @@ M6 delivered per-page code tracking and invalidation on write, and task-329 exte
 to stores executed by *compiled* code (which had reached no SMC hook at all — the stale
 translation ran). What is still deferred:
 
-- **Same-block SMC.** A block writing into the page it is itself executing runs to the
-  end of that block on the old bytes. Making it faithful means bounding blocks at
-  write-detected boundaries. §10 records it; QEMU makes the same deviation.
+- **Same-block SMC is implemented** on both tiers (spec.md §10). The compiled
+  Application cold continuation finishes the storing instruction and publishes
+  its completed prefix before refetch; Machine uses its existing STOP boundary.
 - **A zero-cost write barrier.** The current one is an inline range test on every
   compiled store, measured at ~+9 hot instructions per store and ~10% on the store-heavy
   bench. Host page protection (what Box64/FEX/QEMU use) would cost nothing in the steady

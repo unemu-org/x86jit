@@ -8,6 +8,7 @@
 #![allow(clippy::duplicate_mod)]
 
 mod bg_tier;
+mod compiled_same_block_smc;
 mod cross_modifying;
 mod fences;
 mod interp_ordering;

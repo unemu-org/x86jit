@@ -13,8 +13,8 @@
 //! guest never takes. A one-backend assertion on a two-backend property is how that
 //! hides; hence `both_backends!`.
 //!
-//! Compiled same-block modification remains deferred (§10). Interpreter witnesses
-//! for refetching later instructions in the current block live in same_block_smc.rs.
+//! Same-block refetch witnesses live in same_block_smc.rs (interpreter) and
+//! compiled_same_block_smc.rs (compiled blocks, regions and Machine; spec.md §10).
 
 use iced_x86::code_asm::*;
 use x86jit_core::{Backend, Exit, InterpreterBackend, Prot, Reg, RegionKind, Vm, VmConfig};
@@ -1570,7 +1570,7 @@ fn declared_alias_concurrent_registration_reaches_next_compiled_store() {
                     vm.consistency,
                 )
             },
-            StepResult::Exit(Exit::Hlt)
+            StepResult::Continue
         ));
         assert_eq!(
             unsafe {
@@ -1697,7 +1697,7 @@ fn alias_registration_widens_precompiled_store_gate(early: bool) {
                     vm.consistency,
                 )
             },
-            StepResult::Exit(Exit::Hlt)
+            StepResult::Continue
         ));
         assert!(vm.memory().has_dirty_code());
         cpu.set_reg(Reg::Rip, 0x4000);

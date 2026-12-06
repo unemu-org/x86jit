@@ -108,7 +108,7 @@ legacy_tests=(
     irq_shadow locked_misaligned locked_split_device machine_empty_fpu mmio_binding mmio_rmw mmx
     paged_allocations port_string
     retired_count run_steps
-    same_block_smc sealed_api smc smc_coverage sparse_backing ss286 string_mmio time_stats vcpu_reset
+    compiled_same_block_smc same_block_smc sealed_api smc smc_coverage sparse_backing ss286 string_mmio time_stats vcpu_reset
     x87_pointers
 )
 

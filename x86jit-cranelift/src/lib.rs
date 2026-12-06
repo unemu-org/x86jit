@@ -788,10 +788,28 @@ unsafe extern "C" fn xgetbv_helper(
 ///
 /// # Safety
 /// `mem_self` is the live `*const Memory` for this run (set by `MemCtx::for_memory`).
-unsafe extern "C" fn note_write_helper(mem_self: u64, addr: u64, len: u64, time_enabled: u64) {
-    account_helper!(time_enabled, note_write_helper(mem_self, addr, len, 0));
-    let mem = &*(mem_self as *const x86jit_core::memory::Memory);
-    mem.note_write(addr, len as usize);
+unsafe extern "C" fn note_write_helper(
+    mem_self: u64,
+    addr: u64,
+    len: u64,
+    next: u64,
+    end: u64,
+    time_enabled: u64,
+) -> u64 {
+    if time_enabled != 0 {
+        return timed_note_write(mem_self, addr, len, next, end);
+    }
+    // SAFETY: the store's MemCtx retains Memory throughout this call.
+    let mem = unsafe { &*(mem_self as *const x86jit_core::memory::Memory) };
+    mem.note_compiled_write(addr, len as usize, next, end)
+}
+
+#[cold]
+#[inline(never)]
+fn timed_note_write(mem_self: u64, addr: u64, len: u64, next: u64, end: u64) -> u64 {
+    let _timer = x86jit_core::time_stats::HelperTimer::enter();
+    // SAFETY: reached only from the compiled-store helper with its live Memory.
+    unsafe { note_write_helper(mem_self, addr, len, next, end, 0) }
 }
 
 /// `crc32` helper: CRC-32C folding via the shared `crc32c` so both backends agree.
@@ -4930,7 +4948,9 @@ impl Shared {
         let xstate_sig = params(6, true);
         let fx_sig = params(5, true); // fxstate(cpu, mem, addr, restore, cur_addr) -> i64
         let crc_sig = params(3, true); // crc32(crc, src, bytes) -> i64
-        let note_watch_sig = params(3, false); // note_watch(mem_self, addr, len) -> ()
+                                       // Keep the unused Machine signature stable; Application's store
+                                       // lowering imports its extended barrier signature on first use.
+        let note_watch_sig = params(3, false);
         let cpuid_sig = params(1, false); // cpuid(cpu) -> ()
         let tsc_sig = params(2, false); // tsc(cpu, aux) -> ()
         let random_sig = params(4, true); // random(cpu, mem, config, out) -> status
@@ -6819,22 +6839,32 @@ mod tests {
     // Taking the hook makes later loop iterations run without another handshake.
     thread_local! {
         static STORE_NOTICES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        static STORE_REFETCH_REQUESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         static SMC_PAUSE: std::cell::RefCell<Option<(
             std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>
         )>> = const { std::cell::RefCell::new(None) };
     }
 
-    unsafe extern "C" fn paused_store(mem: u64, addr: u64, len: u64, time_enabled: u64) {
+    unsafe extern "C" fn paused_store(
+        mem: u64,
+        addr: u64,
+        len: u64,
+        next: u64,
+        end: u64,
+        time_enabled: u64,
+    ) -> u64 {
         // SAFETY: the generated store passes the same live Memory pointer and
         // checked range as the normal note_write helper.
-        unsafe { note_write_helper(mem, addr, len, time_enabled) };
+        let code = unsafe { note_write_helper(mem, addr, len, next, end, time_enabled) };
         STORE_NOTICES.with(|count| count.set(count.get() + 1));
+        STORE_REFETCH_REQUESTS.with(|count| count.set(count.get() + u64::from(code != 0)));
         SMC_PAUSE.with(|slot| {
             if let Some((entered, resume)) = slot.borrow_mut().take() {
                 let _ = entered.send(());
                 let _ = resume.recv();
             }
         });
+        code
     }
 
     struct PausedStoreBackend {
@@ -7028,6 +7058,93 @@ mod tests {
             assert_eq!(stats.source_barrier_ns, 0);
             assert!(stats.source_barrier_tagged_pages > 0);
         }
+    }
+
+    #[test]
+    fn application_memory_cell_watermark_false_positive() {
+        use x86jit_core::{Exit, Reg, Vm, VmConfig};
+        let mut vm = Vm::with_backend(
+            VmConfig::flat(0x20000),
+            Box::new(PausedStoreBackend {
+                jit: JitBackend::new(),
+                regions: false,
+            }),
+        );
+        vm.set_cpu_mode(CpuMode::Compat32);
+        vm.map(0, 0x20000, Prot::RWX, RegionKind::Ram).unwrap();
+        // machine32_loops memory/application-jit32: one data store per iteration.
+        vm.write_bytes(
+            0x10000,
+            &[
+                0x8b, 0x06, 0x83, 0xc0, 1, 0x89, 0x06, 0x4f, 0x75, 0xf6, 0xf4,
+            ],
+        )
+        .unwrap();
+        let mut cpu = vm.new_vcpu();
+        cpu.set_reg(Reg::Rip, 0x10000);
+        cpu.set_reg(Reg::Rsi, 0x4000);
+        cpu.set_reg(Reg::Rdi, 1024);
+        STORE_NOTICES.with(|count| count.set(0));
+        STORE_REFETCH_REQUESTS.with(|count| count.set(0));
+        // One block per loop iteration plus HLT, with no budget for a refetch cut.
+        assert!(matches!(cpu.run(&vm, Some(1025)), Exit::Hlt));
+        assert_eq!(cpu.reg(Reg::Rax), 1024);
+        let notices = STORE_NOTICES.with(|count| count.get());
+        let refetches = STORE_REFETCH_REQUESTS.with(|count| count.get());
+        assert_eq!(notices, 1024);
+        assert_eq!(refetches, 0);
+        assert!(!vm.memory().is_code_page(4));
+        println!("1024 stores: {notices} cold store helpers, {refetches} refetch requests, no block cuts");
+    }
+
+    #[test]
+    fn same_block_refetch_survives_other_vcpu_clearing_tag() {
+        use std::{sync::mpsc, time::Duration};
+        use x86jit_core::{Exit, Reg, Vm, VmConfig};
+        // SDM Vol 3A §14.6: the direct patch must invalidate decoded later
+        // instructions even after another dispatcher removed the shared tag.
+        let mut vm = Vm::with_backend(
+            VmConfig::flat(0x10000),
+            Box::new(PausedStoreBackend {
+                jit: JitBackend::new(),
+                regions: false,
+            }),
+        );
+        vm.set_tier_up_after(None);
+        vm.map(0, 0x10000, Prot::RWX, RegionKind::Ram).unwrap();
+        // MOV byte [RBX],0; MOV byte [RIP+1],42h; MOV AL,0; HLT.
+        vm.write_bytes(
+            0x1000,
+            &[0xc6, 3, 0, 0xc6, 5, 1, 0, 0, 0, 0x42, 0xb0, 0, 0xf4],
+        )
+        .unwrap();
+        vm.write_bytes(0x4000, &[0xf4]).unwrap();
+        vm.watch_range(0x8000, 1);
+        let vm = Arc::new(vm);
+        let mut a = vm.new_vcpu();
+        a.set_reg(Reg::Rip, 0x1000);
+        a.set_reg(Reg::Rbx, 0x8000);
+        let (entered_tx, entered_rx) = mpsc::sync_channel(0);
+        let (resume_tx, resume_rx) = mpsc::sync_channel(0);
+        let running = vm.clone();
+        let worker = std::thread::spawn(move || {
+            SMC_PAUSE.with(|slot| *slot.borrow_mut() = Some((entered_tx, resume_rx)));
+            let exit = a.run(&running, Some(16));
+            (exit, a)
+        });
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Expire the running translation without altering its instructions.
+        vm.memory().write(0x1002, 0, 1).unwrap();
+        let mut b = vm.new_vcpu();
+        b.set_reg(Reg::Rip, 0x4000);
+        let exit = b.run(&vm, None);
+        let tagged = vm.memory().is_code_page(1);
+        resume_tx.send(()).unwrap();
+        let (a_exit, a) = worker.join().unwrap();
+        assert!(matches!(exit, Exit::Hlt));
+        assert!(!tagged);
+        assert!(matches!(a_exit, Exit::Hlt));
+        assert_eq!(a.reg(Reg::Rax), 0x42);
     }
 
     fn smc_notice_survives_other_vcpu_drain(regions: bool) {

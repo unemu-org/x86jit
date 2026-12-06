@@ -186,7 +186,7 @@ unsafe extern "C" fn exercise(f: *mut Fixture) {
                 mpsadbw_helper(cpu, 0, 1, 0x807fff0123456789, 0x12345678, 3, 0, f.timing);
             }
             "note_write_helper" => {
-                note_write_helper(f.ctx.mem_self, 0x8000, 8, f.timing);
+                note_write_helper(f.ctx.mem_self, 0x8000, 8, 0, 0, f.timing);
             }
             "pclmul_helper" => {
                 pclmul_helper(cpu, 0, 1, 2, 3, f.timing);

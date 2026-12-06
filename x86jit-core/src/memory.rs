@@ -2758,6 +2758,60 @@ impl Memory {
         }
     }
 
+    /// Compiled-store barrier result: whether later instruction bytes need refetch.
+    /// A backend uses this only on its existing cold notification path (spec §10).
+    #[doc(hidden)]
+    #[inline(never)]
+    pub fn note_compiled_write(&self, addr: u64, len: usize, next: u64, end: u64) -> u64 {
+        // Generated stores have already passed the wrapping/bounds checks.
+        // Exclude the common below-unit store before loading notification state.
+        if let Some(lower) = next.checked_sub(len as u64) {
+            if addr <= lower {
+                return self.note_compiled_data_write(addr, len);
+            }
+        }
+        if addr >= end {
+            return self.note_compiled_data_write(addr, len);
+        }
+        // Preserve the saturated-end comparison for ranges ending at u64::MAX.
+        if next == u64::MAX {
+            return self.note_compiled_data_write(addr, len);
+        }
+        self.note_compiled_own_write(addr, len)
+    }
+
+    #[inline(never)]
+    fn note_compiled_data_write(&self, addr: u64, len: usize) -> u64 {
+        self.source_barrier.writer_fence();
+        let host = (self.host_base() as u64).wrapping_add(addr.wrapping_sub(self.guest_base));
+        self.note_host_block_write(host, addr, len);
+        let watched = self.watch.count.load(Ordering::Relaxed) != 0;
+        for page in code_page_range(addr, len as u64) {
+            if self.is_code_page(page) {
+                return self.note_compiled_code_write(addr, len);
+            }
+            if watched && self.watch.is_watched(page) {
+                self.watch.mark_dirty(page);
+            }
+        }
+        0
+    }
+
+    // Keep ownership and alias work out of ordinary data-store notifications.
+    #[cold]
+    #[inline(never)]
+    fn note_compiled_own_write(&self, addr: u64, len: usize) -> u64 {
+        self.note_write(addr, len);
+        1
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_compiled_code_write(&self, addr: u64, len: usize) -> u64 {
+        self.note_code_write_range(addr, len, self);
+        u64::from(self.has_code_aliases())
+    }
+
     #[cold]
     #[inline(never)]
     fn note_code_write_range(&self, addr: u64, len: usize, observer: &impl InterpreterMemory) {
@@ -6468,6 +6522,30 @@ mod tests {
         assert!(!m.is_code_page((TOP - CODE_PAGE_SIZE) >> CODE_PAGE_BITS));
         assert_eq!(m.watch.watch.len() * 8, 4usize << 30);
         assert_eq!(m.watch.dirty.len() * 8, 4usize << 30);
+    }
+
+    #[test]
+    fn compiled_write_refetch_span_edges() {
+        let m = Memory::new(MemoryModel::Flat { size: 0x20000 });
+        // SDM Vol 3A §14.6: a direct patch of later instruction bytes must
+        // request refetch even when a running unit's precise tag was cleared.
+        for (addr, len, next, end, expected) in [
+            (0x4000, 4, 0x10007, 0x1000a, 0),
+            (0x10003, 4, 0x10007, 0x1000a, 0),
+            (0x10004, 4, 0x10007, 0x1000a, 1),
+            (0x10007, 1, 0x10007, 0x1000a, 1),
+            (0x10009, 4, 0x10007, 0x1000a, 1),
+            (0x1000a, 4, 0x10007, 0x1000a, 0),
+            (0, 4, 2, 8, 1),
+            (u64::MAX - 1, 4, u64::MAX, u64::MAX, 0),
+            (u64::MAX - 1, 4, u64::MAX - 2, u64::MAX, 1),
+        ] {
+            assert_eq!(
+                m.note_compiled_write(addr, len, next, end),
+                expected,
+                "{addr:x}+{len} against [{next:x},{end:x})"
+            );
+        }
     }
 
     #[test]

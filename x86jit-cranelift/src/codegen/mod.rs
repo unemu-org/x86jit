@@ -8,6 +8,7 @@ mod gpr_sync;
 mod integer;
 mod memory;
 mod mmx;
+mod smc;
 mod vector;
 
 #[cfg(test)]
@@ -427,6 +428,7 @@ pub(super) fn translate_block_for_target(
         machine: None,
         flag_values: None,
         flag_seeds: Vec::new(),
+        smc: None,
     };
     if let Some(config) = machine {
         t.machine = Some(machine::MachineLowering::new(&mut *t.builder, config, ir));
@@ -450,7 +452,7 @@ pub(super) fn translate_block_for_target(
     let mut narrowed = ir.ops.clone();
     let masks =
         x86jit_core::lift::elide_dead_flags_with_options(&mut narrowed, helpers.flag_elision);
-    for (index, (original, op)) in masks.into_iter().zip(&narrowed).enumerate() {
+    for (index, (original, op)) in masks.iter().copied().zip(&narrowed).enumerate() {
         // Decision-29 §4: a Machine block stops at an instruction start after a
         // store that set the dispatch word, and defers an instruction it does
         // not lower.
@@ -458,12 +460,14 @@ pub(super) fn translate_block_for_target(
             terminated = true;
             break;
         }
+        t.smc_position(&narrowed, &masks, index);
         t.prepare_instruction_flags(&narrowed[index..], index == 0);
         if t.op_with_flags(original, op) {
             terminated = true;
             break;
         }
         t.finish_instruction_access(op);
+        t.smc_helper_exit();
     }
     if !terminated {
         // Straight-line block with no control-flow terminator: flow on past it.
@@ -580,6 +584,7 @@ pub fn translate_region(
         machine: None,
         flag_values: None,
         flag_seeds: Vec::new(),
+        smc: None,
     };
 
     if helpers.mxcsr_mode != 0
@@ -696,6 +701,7 @@ struct ExitTail {
     flush_entry: Option<Block>,
 }
 
+#[derive(Clone)]
 struct InstructionFlags {
     vars: [Variable; 6],
     stores_left: usize,
@@ -804,6 +810,8 @@ struct Translator<'a, 'b> {
     /// The entry loads that define `flag_values`; the unused ones are removed
     /// once the function is complete (`remove_unused_flag_seeds`).
     flag_seeds: Vec<ir::Inst>,
+    /// Compile-time continuation only; no per-vCPU state or hot store poll.
+    smc: Option<smc::Position>,
 }
 
 impl Translator<'_, '_> {
@@ -4012,8 +4020,24 @@ impl Translator<'_, '_> {
         let len = self.iconst(size as u64);
         // note_write only records dirty pages; it cannot change protections.
         let preflighted = std::mem::take(&mut self.preflighted_stores);
-        self.call_helper(self.helpers.note_watch, &[mem_self, guest_addr, len]);
+        let next = self.iconst(self.smc.as_ref().map_or(0, |p| p.next));
+        let end = self.iconst(self.smc.as_ref().map_or(0, |_| self.guest_end));
+        let mut helper = self.helpers.note_watch;
+        if self.builder.func.dfg.signatures[helper.0].params.len() == 4 {
+            // Application alone calls this barrier. Import its extension lazily
+            // so unused declarations do not change Machine unit digests.
+            let mut signature = self.builder.func.dfg.signatures[helper.0].clone();
+            signature.params.extend([AbiParam::new(types::I64); 2]);
+            signature.returns = vec![AbiParam::new(types::I64)];
+            helper.0 = self.builder.import_signature(signature);
+            self.helpers.note_watch = helper;
+        }
+        let call = self.call_helper(helper, &[mem_self, guest_addr, len, next, end]);
         self.preflighted_stores = preflighted;
+        if self.smc.is_some() {
+            let code = self.builder.inst_results(call)[0];
+            self.smc_store_exit(code);
+        }
         self.builder.ins().jump(cont, &[]);
 
         self.builder.seal_block(cont);
@@ -4185,6 +4209,11 @@ impl Translator<'_, '_> {
             access,
             Some(GuestAccessKind::Write | GuestAccessKind::ReadWrite)
         );
+        if stores {
+            if let Some(position) = &mut self.smc {
+                position.helper_store = true;
+            }
+        }
         let (before, after) = match self.consistency {
             MemConsistency::Fast => (false, false),
             MemConsistency::AcqRel => (stores, loads),
@@ -5980,12 +6009,14 @@ impl Translator<'_, '_> {
             &mut narrowed,
             self.helpers.flag_elision,
         );
-        for (index, (original, op)) in masks.into_iter().zip(&narrowed).enumerate() {
+        for (index, (original, op)) in masks.iter().copied().zip(&narrowed).enumerate() {
+            self.smc_position(&narrowed, &masks, index);
             self.prepare_instruction_flags(&narrowed[index..], index == 0);
             if self.op_with_flags(original, op) {
                 return; // a normal terminator handled the exit
             }
             self.finish_instruction_access(op);
+            self.smc_helper_exit();
         }
         match block.ops.last() {
             Some(IrOp::Branch {
@@ -6319,7 +6350,7 @@ mod barrier_tests {
 
         // `note_store` emits a real call to `note_watch` for EVERY store, so unlike the
         // never-called dummies below its signature must match the actual helper:
-        // note_watch(mem_self, addr, len, time_enabled) -> () — 4 params, no return.
+        // note_watch(mem_self, addr, len, time_enabled) -> ().
         let note_watch = {
             let mut sig = Signature::new(isa.default_call_conv());
             for _ in 0..4 {
@@ -6550,9 +6581,9 @@ mod barrier_tests {
 /// ```
 #[cfg(test)]
 mod density_tests {
-    use super::{translate_block, Helpers};
+    use super::{translate_block_for_target, Helpers};
     use cranelift::codegen::ir::Signature;
-    use cranelift::codegen::{settings, Context};
+    use cranelift::codegen::{isa, settings, Context};
     use cranelift::prelude::*;
     use x86jit_core::jit_abi::cpu_offsets;
     use x86jit_core::lift::{lift_block, FetchAddr};
@@ -6581,6 +6612,10 @@ mod density_tests {
     /// Lift `code`, compile it, return (guest instructions, host instructions total,
     /// bytes, host instructions in the HOT stream up to the first `ret`).
     fn measure(code: &[u8]) -> (u32, usize, usize, usize) {
+        measure_for_target(code, None)
+    }
+
+    fn measure_for_target(code: &[u8], target: Option<&str>) -> (u32, usize, usize, usize) {
         let mut mem = Memory::new(MemoryModel::Flat { size: 0x10000 });
         mem.map(0, 0x10000, Prot::RWX, RegionKind::Ram).unwrap();
         mem.write_bytes(BASE, code).unwrap();
@@ -6590,10 +6625,12 @@ mod density_tests {
         fb.set("is_pic", "false").unwrap();
         fb.set("opt_level", "speed").unwrap();
         fb.set("enable_verifier", "false").unwrap();
-        let isa = cranelift_native::builder()
-            .expect("host isa")
-            .finish(settings::Flags::new(fb))
-            .expect("isa");
+        let isa = match target {
+            Some(target) => isa::lookup(target.parse().unwrap()).expect("target isa"),
+            None => cranelift_native::builder().expect("host isa"),
+        }
+        .finish(settings::Flags::new(fb))
+        .expect("isa");
 
         let mut ctx = Context::new();
         ctx.set_disasm(true);
@@ -6633,7 +6670,7 @@ mod density_tests {
             slot += 1;
             slot
         };
-        translate_block(
+        translate_block_for_target(
             &mut builder,
             &ir,
             &cpu_offsets(),
@@ -6643,6 +6680,8 @@ mod density_tests {
             None,
             0,
             false,
+            isa.name() == "aarch64",
+            None,
         );
         builder.finalize(isa.frontend_config());
 
@@ -6763,17 +6802,19 @@ mod density_tests {
     #[test]
     fn store_write_barrier_stays_within_its_measured_budget() {
         let store = &[0x89u8, 0x07]; // mov [rdi], eax
-        let (_, _, _, h1) = measure(&block_of(store, 1));
-        let (_, _, _, hn) = measure(&block_of(store, 16));
-        let marginal_hot = (hn - h1) as f64 / 15.0;
-        // 21 is ~19.5 plus headroom for allocator noise. Raising it again wants the
-        // same treatment this one got: a measurement, and a reason in the table above.
-        assert!(
-            marginal_hot < 21.0,
-            "hot instructions per store rose to {marginal_hot:.1}, past the recorded \
-             budget; either the SMC code-range test grew or the watch-bit probe leaked \
-             out of its cold block"
-        );
+        for target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            let (_, _, _, h1) = measure_for_target(&block_of(store, 1), Some(target));
+            let (_, _, _, hn) = measure_for_target(&block_of(store, 16), Some(target));
+            let marginal_hot = (hn - h1) as f64 / 15.0;
+            // 21 is ~19.5 plus headroom for allocator noise. Raising it again wants the
+            // same treatment this one got: a measurement, and a reason in the table above.
+            assert!(
+                marginal_hot < 21.0,
+                "{target}: hot instructions per store rose to {marginal_hot:.1}, past the recorded \
+                 budget; either the SMC code-range test grew or the watch-bit probe leaked \
+                 out of its cold block"
+            );
+        }
     }
 
     /// Keep packed arithmetic guards small and their repairs past the return.

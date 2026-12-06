@@ -56,6 +56,7 @@ fn cmpxchg_pair_semantics() {
                     cpu.cpu.flags.af_src = if wide { 0x10 } else { 0 };
                     cpu.cpu.flags.sf = true;
                     let initial = cpu.cpu.flags;
+                    let invalidations = vm.cache_stats().invalidation_calls;
                     assert!(matches!(cpu.run(&vm, None), Exit::Hlt));
                     let mut expected_flags = initial;
                     expected_flags.zf = equal;
@@ -67,7 +68,12 @@ fn cmpxchg_pair_semantics() {
                     let new: u128 = if wide { (11 << 64) | 9 } else { (11 << 32) | 9 };
                     assert_eq!(u128::from_le_bytes(got), if equal { new } else { old });
                     assert!(!vm.take_dirty_ranges().is_empty());
-                    assert!(vm.memory().has_dirty_code());
+                    // A compiled instruction-boundary refetch can already have
+                    // drained the notice before HLT (spec.md §10).
+                    assert!(
+                        vm.memory().has_dirty_code()
+                            || vm.cache_stats().invalidation_calls > invalidations
+                    );
                 }
             }
         }

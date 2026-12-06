@@ -2047,15 +2047,38 @@ Real16 converts CS:IP to linear addresses for overlap while retaining IP for
 retirement and refetch. `same_block_smc.rs` pins these properties without Unicorn,
 including deterministic two-vCPU invalidation and shared host alias views.
 
-> **Compiled same-block SMC remains deferred to the next dispatch.** A compiled
-> block keeps executing old translations through its end, including the remainder
-> of a region sub-block. A follow-up needs per-vcpu pending refetch state set by
-> inline and helper stores, then an exit at the next instruction marker after all
-> register/flag updates. That exit must flush region state, save the next RIP and
-> account for the completed prefix instead of charging the whole block's instruction
-> count. Returning directly from the store notification would skip part of the
-> storing instruction. The existing watermark and non-code store gates must stay
-> unchanged.
+**Compiled instruction-boundary refetch.** Application stores reuse the existing
+watermark/watch gate. Its helper first excludes stores below the remaining
+instruction span, then stores at or above its end, before loading notification
+state. An excluded store tail-calls a notification-only path, without keeping
+span bounds live through its page walk; only declared aliases can request
+refetch there. A direct overlap uses the ordinary notification path and requests
+refetch independently of the precise tag. A hit branches to a cold copy of the storing
+instruction's remaining IR, completes all its transfers, register writes and flag
+updates, then saves the next instruction RIP and returns `RET_CONTINUE`. This
+continuation uses the ordinary exit tail to recover flags and flush region GPRs
+and fuel. It subtracts the unexecuted sub-block suffix from the opt-in executed
+instruction count; earlier region iterations remain charged. The partial block
+consumes one block of fuel, just as an interpreter block cut does. Application
+`retired_instructions` retains its interpreter-only contract; no public Exit or
+counter contract changes. Memory-writing helpers check the dispatch notice after
+completing their IR operation and use the same continuation. A helper that has
+already returned a fault or partial REP result retains its existing exit.
+
+Machine compiled stores already carry `ACCESS_STOP` to the next instruction
+marker and return `RET_MACHINE_STOP` with the completed ordinal. Their live
+code-tag/store barrier, register/flag commits and dispatcher retirement accounting
+are reused unchanged. Machine regions are not currently compiled.
+
+Direct inline stores to earlier or unrelated bytes of a tagged page do not cut
+the block. A direct patch still cuts after another dispatcher has invalidated the
+running translation and cleared its tag. Declared aliases retain conservative code-page granularity through
+the existing tags and alias expansion; memory-writing helpers and Machine also
+retain conservative notification boundaries. The unsynchronized
+cross-vCPU contract above is unchanged. Stores missing the existing
+watermark/watch gate acquire no new generated checks. Witnesses in
+`compiled_same_block_smc.rs` cover flat Application blocks, regions (including a
+loop body), instruction-length changes, storing-instruction state and Machine.
 
 ---
 

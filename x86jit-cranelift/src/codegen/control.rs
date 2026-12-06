@@ -318,8 +318,8 @@ impl Translator<'_, '_> {
         }
         let host = self.checked_addr(sp, size, 1);
         self.store_guest(host, image, size);
-        self.note_store(sp, size);
         self.write_gpr(RSP, sp, if wrap_sp { 4 } else { 8 });
+        self.note_store(sp, size);
         false
     }
 
