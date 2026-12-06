@@ -14,4 +14,5 @@ mod differential32;
 mod disasm_matches_objdump;
 mod fuzz;
 mod fuzz_avx;
+mod fuzz_v4;
 mod ss286;

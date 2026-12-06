@@ -9,6 +9,7 @@ mod evex_modifiers;
 mod flag_stack;
 mod fp_special_cases;
 mod gathers;
+mod kortest;
 mod machine_empty_fpu;
 mod mmx;
 mod mxcsr;

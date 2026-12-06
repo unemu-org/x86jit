@@ -1,4 +1,4 @@
-//! `cargo xfuzz` — VEX and MMX differential fuzzing.
+//! `cargo xfuzz` — VEX, MMX and AVX-512 differential fuzzing.
 //!
 //! Point it at a specific instruction (or family, or the whole pool) without env-var
 //! incantations or editing source. Every leg (JIT-vs-interp, native-vs-interp) runs from a
@@ -11,6 +11,7 @@
 //! cargo xfuzz --family convert,fma         # subset by family
 //! cargo xfuzz --class vex --secs 3600 --len 12
 //! cargo xfuzz --class mmx --mem --seed 1 --len 102
+//! cargo xfuzz --class v4 --ops kortestb,kortestw,kortestd,kortestq --seed 1
 //! cargo xfuzz --seed 1964 --ops vcvtps2ph  # replay one program deterministically
 //! cargo xfuzz                              # bounded 60s smoke over everything
 //! ```
@@ -26,7 +27,7 @@ use x86jit_tests::fuzz::{
 };
 
 const USAGE: &str = "\
-cargo xfuzz — VEX and MMX differential fuzz CLI
+cargo xfuzz — VEX, MMX and AVX-512 differential fuzz CLI
 
 USAGE:
   cargo xfuzz [OPTIONS]
@@ -34,7 +35,7 @@ USAGE:
 POOL SELECTION (subsets the pool BEFORE generation):
   --ops <a,b,..>      only these op names (see --list)
   --family <f,g,..>   only these families (see --list)
-  --class <vex|mmx>   instruction class (default vex)
+  --class <vex|mmx|v4>   instruction class (default vex)
 
 RUN:
   --secs <N>          time budget in seconds (default 60)
@@ -120,7 +121,7 @@ fn main() -> ExitCode {
         }
     }
 
-    // MMX has an independent encoding-level menu.
+    // MMX and v4 have independent encoding-level menus.
     if let Some(c) = &class_arg {
         if c == "mmx" {
             if family_arg.is_some() || log_arg.is_some() {
@@ -129,8 +130,17 @@ fn main() -> ExitCode {
             }
             return run_mmx(secs, len, start, seed, mem_forms, ops_arg.as_deref());
         }
+        if c == "v4" {
+            if family_arg.is_some() || log_arg.is_some() || mem_forms {
+                eprintln!(
+                    "v4 uses --ops for selection, canonical operand forms, and stderr findings"
+                );
+                return ExitCode::from(2);
+            }
+            return run_v4(secs, len, start, seed, ops_arg.as_deref());
+        }
         if c != "vex" {
-            eprintln!("error: unknown --class {c:?} (supported: 'vex', 'mmx')");
+            eprintln!("error: unknown --class {c:?} (supported: 'vex', 'mmx', 'v4')");
             return ExitCode::from(2);
         }
     }
@@ -235,6 +245,13 @@ fn print_list() {
         V_VEX.len(),
         Family::ALL.len()
     );
+    println!(
+        "v4 encoding menu (--class v4): {} forms",
+        x86jit_tests::fuzz::v4::CODES.len()
+    );
+    for code in x86jit_tests::fuzz::v4::CODES {
+        println!("  {code:?}");
+    }
     for fam in Family::ALL {
         let ops: Vec<&str> = V_VEX
             .iter()
@@ -300,6 +317,57 @@ fn run_mmx(
         "MMX: {checked} programs, {} forms, memory={memory}, native={}",
         pool.len(),
         x86jit_tests::fuzz::native_available()
+    );
+    ExitCode::SUCCESS
+}
+
+fn run_v4(secs: u64, len: usize, start: u64, single: Option<u64>, ops: Option<&str>) -> ExitCode {
+    use x86jit_tests::fuzz::v4;
+    let pool: Vec<_> = v4::CODES
+        .iter()
+        .copied()
+        .filter(|code| {
+            ops.is_none_or(|names| {
+                names.split(',').any(|n| {
+                    format!("{code:?}").eq_ignore_ascii_case(n)
+                        || format!("{:?}", code.mnemonic()).eq_ignore_ascii_case(n)
+                })
+            })
+        })
+        .collect();
+    if len == 0 {
+        eprintln!("v4 program length must be positive");
+        return ExitCode::from(2);
+    }
+    if pool.is_empty() {
+        eprintln!("no matching v4 forms");
+        return ExitCode::from(2);
+    }
+    if !v4::native_available() {
+        eprintln!("native skipped: needs Linux x86-64 AVX-512F/BW/DQ/VL; Unicorn cannot decode opmask/EVEX forms");
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let mut seed = single.unwrap_or(start);
+    let mut checked = 0;
+    loop {
+        let codes: Vec<_> = (0..len)
+            .map(|n| pool[(seed as usize + n) % pool.len()])
+            .collect();
+        let input = v4::input(&codes, seed);
+        if let Err(diff) = v4::check(&input) {
+            eprintln!("v4 seed {seed}, codes {codes:?}: {diff}");
+            return ExitCode::FAILURE;
+        }
+        checked += 1;
+        if single.is_some() || std::time::Instant::now() >= deadline {
+            break;
+        }
+        seed = seed.wrapping_add(1);
+    }
+    println!(
+        "v4: {checked} programs, {} forms, native={}",
+        pool.len(),
+        v4::native_available()
     );
     ExitCode::SUCCESS
 }

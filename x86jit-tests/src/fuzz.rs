@@ -8,6 +8,7 @@
 //! are reproducible. Memory operands are confined to a mapped scratch region.
 
 pub mod mmx;
+pub mod v4;
 
 use std::collections::HashSet;
 use std::io::Write as _;

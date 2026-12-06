@@ -577,3 +577,28 @@ fn every_probed_block_defines_temps_before_use() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// A VEX lift of the same mnemonic must not hide an unsupported EVEX mask result.
+#[test]
+fn mask_and_zmm_operands_are_probed() {
+    use iced_x86::Code::*;
+    use x86jit_tests::compat::{probe_code, Probe};
+    for code in [
+        VEX_Vcmpps_ymm_ymm_ymmm256_imm8,
+        VEX_Kandw_kr_kr_kr,
+        VEX_Kmovq_kr_km64,
+        VEX_Kortestb_kr_kr,
+        VEX_Kortestw_kr_kr,
+        VEX_Kortestd_kr_kr,
+        VEX_Kortestq_kr_kr,
+    ] {
+        assert_eq!(probe_code(code), Some(Probe::Lifted), "{code:?}");
+    }
+    for code in [
+        EVEX_Vcmpps_kr_k1_zmm_zmmm512b32_imm8_sae,
+        EVEX_Vpmovb2m_kr_zmm,
+        EVEX_Vfpclassps_kr_k1_zmmm512b32_imm8,
+    ] {
+        assert_eq!(probe_code(code), Some(Probe::Unsupported), "{code:?}");
+    }
+}

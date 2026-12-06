@@ -143,7 +143,8 @@ pub(crate) fn template_operand(
         return match kind {
             r8_or_mem | r16_or_mem | r16_reg_mem | r16_rm | r32_or_mem | r32_or_mem_mpx
             | r32_reg_mem | r32_rm | r64_or_mem | r64_or_mem_mpx | r64_reg_mem | r64_rm
-            | xmm_rm | xmm_or_mem | ymm_rm | ymm_or_mem | mm_rm | mm_or_mem => {
+            | xmm_rm | xmm_or_mem | ymm_rm | ymm_or_mem | zmm_or_mem | k_or_mem | mm_rm
+            | mm_or_mem => {
                 as_mem(instr);
                 Ok(())
             }
@@ -207,6 +208,22 @@ pub(crate) fn template_operand(
                 i,
             ),
         ),
+        zmm_reg | zmm_rm | zmm_vvvv | zmm_or_mem => reg(
+            instr,
+            nth(
+                [
+                    Register::ZMM0,
+                    Register::ZMM1,
+                    Register::ZMM2,
+                    Register::ZMM3,
+                ],
+                i,
+            ),
+        ),
+        k_reg | k_rm | k_vvvv | k_or_mem => reg(
+            instr,
+            nth([Register::K1, Register::K2, Register::K3, Register::K4], i),
+        ),
         mm_reg | mm_rm | mm_or_mem => reg(
             instr,
             nth(
@@ -261,8 +278,7 @@ pub(crate) fn template_operand(
                 instr.set_immediate8(1);
             }
         }
-        // Anything else (mask regs, zmm, seg/cr/dr/tr/bnd, moffs, rel, wider
-        // immediates, is4 for legacy) — exotic or out of our v1..v3 focus.
+        // Remaining operand shapes are not synthesized by this probe.
         _ => return Err(()),
     }
     Ok(())

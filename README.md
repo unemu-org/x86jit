@@ -186,7 +186,11 @@ both architectures. macOS is checked locally, not in CI.
   `Exit::UnknownInstruction`. AVX-512 is partial: some EVEX handlers ignore the write mask, and
   embedded broadcast is not yet read. Implicit-memory MASKMOVQ remains unsupported.
   The tests validate what is lifted, not
-  what is missing; read the [coverage map][coverage] as an upper bound.
+  what is missing; read the [coverage map][coverage] as an upper bound. Its operand
+  templater cannot synthesize every encoding (the `unencodable` column); those forms
+  have unknown support and are absent from the missing list. A register-only lift
+  does not imply support for its memory alternative (`reg_only`); canonical probes
+  also do not establish every address, register choice or modifier.
 - **`Prot` is advisory.** A guest store into an `R` or `RX` region succeeds on both backends
   ([deferred.md](backlog/docs/deferred.md)).
 - **FP control is partly modelled.** MXCSR's RC, FTZ and DAZ govern SSE/AVX arithmetic and

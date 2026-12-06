@@ -1200,6 +1200,11 @@ fn every_lifted_op_has_correctness_coverage() {
                 .iter()
                 .map(|c| format!("{:?}", c.mnemonic())),
         )
+        .chain(
+            x86jit_tests::fuzz::v4::CODES
+                .iter()
+                .map(|c| format!("{:?}", c.mnemonic())),
+        )
         // Every lifted modifier template is executed by evex_modifiers.rs with
         // random masks, register contents and broadcast values, on both tiers.
         .chain(x86jit_tests::compat::evex_lifted_modifier_mnemonics())
@@ -1256,4 +1261,29 @@ fn every_lifted_mmx_form_has_correctness_coverage() {
         "MMX forms without differential coverage: {missing:?}"
     );
     assert_eq!(fuzzed.len(), 102);
+}
+
+/// The v4 menu covers encodings, so a narrower vector width cannot hide a gap.
+#[test]
+fn every_lifted_v4_menu_encoding_is_exercised() {
+    use iced_x86::Code;
+    use x86jit_tests::compat::{probe_code, Probe};
+    let codes: BTreeSet<_> = x86jit_tests::fuzz::v4::CODES.iter().copied().collect();
+    let mnemonics: BTreeSet<_> = codes.iter().map(|c| c.mnemonic()).collect();
+    assert_eq!(codes.len(), x86jit_tests::fuzz::v4::CODES.len());
+    assert_eq!(mnemonics.len(), 71);
+    for &code in &codes {
+        assert!(
+            matches!(probe_code(code), Some(Probe::Lifted | Probe::LiftedRegOnly)),
+            "unprobed menu entry: {code:?}"
+        );
+    }
+    for code in Code::values().filter(|c| mnemonics.contains(&c.mnemonic())) {
+        if matches!(probe_code(code), Some(Probe::Lifted | Probe::LiftedRegOnly)) {
+            assert!(
+                codes.contains(&code),
+                "v4 encoding without differential coverage: {code:?}"
+            );
+        }
+    }
 }
