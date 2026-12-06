@@ -48,6 +48,41 @@ macro_rules! copies {
                     STR_MMIO,
                     DIRECT20,
                     DEVICE,
+                    false,
+                >(ir, cpu, mem, scratch, info, steps)
+            }
+
+            pub(in crate::interp) fn bound_block<
+                const RETRY: bool,
+                const ROUTED: bool,
+                const DEFAULT: bool,
+                const ORDER: u8,
+                const STEPPED: bool,
+                const STOP_WHEN_IRQ_READY: bool,
+                const MACHINE: bool,
+                const STR_MMIO: bool,
+                const DIRECT20: bool,
+                const DEVICE: bool,
+            >(
+                ir: &IrBlock,
+                cpu: &mut CpuState,
+                mem: &Access<ROUTED, ORDER>,
+                scratch: &mut impl ScratchBuffer,
+                info: &mut RetireInfo,
+                steps: &mut StepContext,
+            ) -> BlockResult {
+                interpret_block_body::<
+                    RETRY,
+                    ROUTED,
+                    DEFAULT,
+                    ORDER,
+                    STEPPED,
+                    STOP_WHEN_IRQ_READY,
+                    MACHINE,
+                    STR_MMIO,
+                    DIRECT20,
+                    DEVICE,
+                    true,
                 >(ir, cpu, mem, scratch, info, steps)
             }
 

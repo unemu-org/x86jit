@@ -306,6 +306,7 @@ pub(crate) fn interpret_block_steps<
     const ROUTED: bool,
     const DEFAULT: bool,
     const STOP_WHEN_IRQ_READY: bool,
+    const BOUND: bool,
 >(
     ir: &IrBlock,
     cpu: &mut CpuState,
@@ -317,18 +318,18 @@ pub(crate) fn interpret_block_steps<
     #[cfg(target_arch = "aarch64")]
     match info.consistency {
         crate::MemConsistency::AcqRel => {
-            return interpret_steps_ordered::<ROUTED, DEFAULT, 1, STOP_WHEN_IRQ_READY, true>(
+            return interpret_steps_ordered::<ROUTED, DEFAULT, 1, STOP_WHEN_IRQ_READY, true, BOUND>(
                 ir, cpu, mem, scratch, info, steps,
             )
         }
         crate::MemConsistency::FullTso => {
-            return interpret_steps_ordered::<ROUTED, DEFAULT, 2, STOP_WHEN_IRQ_READY, true>(
+            return interpret_steps_ordered::<ROUTED, DEFAULT, 2, STOP_WHEN_IRQ_READY, true, BOUND>(
                 ir, cpu, mem, scratch, info, steps,
             )
         }
         crate::MemConsistency::Fast => {}
     }
-    interpret_steps_ordered::<ROUTED, DEFAULT, 0, STOP_WHEN_IRQ_READY, true>(
+    interpret_steps_ordered::<ROUTED, DEFAULT, 0, STOP_WHEN_IRQ_READY, true, BOUND>(
         ir, cpu, mem, scratch, info, steps,
     )
 }
@@ -339,6 +340,7 @@ fn interpret_steps_ordered<
     const ORDER: u8,
     const STOP_WHEN_IRQ_READY: bool,
     const STR_MMIO: bool,
+    const BOUND: bool,
 >(
     ir: &IrBlock,
     cpu: &mut CpuState,
@@ -366,6 +368,7 @@ fn interpret_steps_ordered<
             STR_MMIO,
             false,
             false,
+            BOUND,
         >(ir, cpu, mem, scratch, info, steps)
     } else {
         interpret_block_inner::<
@@ -379,6 +382,7 @@ fn interpret_steps_ordered<
             STR_MMIO,
             false,
             false,
+            false,
         >(ir, cpu, mem, scratch, info, steps)
     }
 }
@@ -390,6 +394,7 @@ pub(crate) fn interpret_direct_steps<
     const ORDER: u8,
     const DIRECT20: bool,
     const DEVICE: bool,
+    const BOUND: bool,
 >(
     ir: &IrBlock,
     cpu: &mut CpuState,
@@ -402,13 +407,33 @@ pub(crate) fn interpret_direct_steps<
     // An MMIO retry walk is never armed for the in-block path
     // (`device::InBlock::arm`), so it keeps the provider without the hook.
     if cpu.mmio_retry_active {
-        interpret_block_inner::<true, ROUTED, true, ORDER, true, false, true, true, DIRECT20, false>(
-            ir, cpu, mem, scratch, info, steps,
-        )
+        interpret_block_inner::<
+            true,
+            ROUTED,
+            true,
+            ORDER,
+            true,
+            false,
+            true,
+            true,
+            DIRECT20,
+            false,
+            BOUND,
+        >(ir, cpu, mem, scratch, info, steps)
     } else {
-        interpret_block_inner::<false, ROUTED, true, ORDER, true, false, true, true, DIRECT20, DEVICE>(
-            ir, cpu, mem, scratch, info, steps,
-        )
+        interpret_block_inner::<
+            false,
+            ROUTED,
+            true,
+            ORDER,
+            true,
+            false,
+            true,
+            true,
+            DIRECT20,
+            DEVICE,
+            false,
+        >(ir, cpu, mem, scratch, info, steps)
     }
 }
 
@@ -427,13 +452,13 @@ pub fn step_one(
 ) -> StepResult {
     let _fp_mode = crate::jit_abi::fp::RunMode::new();
     if mem.host_fault_recovery() {
-        step_one_mode::<true>(mem, cpu, mode, scratch, info)
+        step_one_mode::<true, false>(mem, cpu, mode, scratch, info)
     } else {
-        step_one_mode::<false>(mem, cpu, mode, scratch, info)
+        step_one_mode::<false, false>(mem, cpu, mode, scratch, info)
     }
 }
 
-pub(crate) fn step_one_mode<const ROUTED: bool>(
+pub(crate) fn step_one_mode<const ROUTED: bool, const BOUND: bool>(
     mem: &Memory,
     cpu: &mut CpuState,
     mode: crate::lift::CpuMode,
@@ -443,6 +468,11 @@ pub(crate) fn step_one_mode<const ROUTED: bool>(
     if cpu.mmio_retry_active && !cpu.owns_mmio_retry(cpu.rip) {
         cpu.clear_mmio_parts();
     }
+    if !BOUND && (cpu.pending_mmio.is_some() || cpu.pending_mmio_write) {
+        if let Some(result) = crate::vm::mmio::standalone::<ROUTED>(mem, cpu, mode, scratch, info) {
+            return result;
+        }
+    }
     // §17.6: in Real16 `cpu.rip` is the 16-bit IP; code is fetched from
     // `cs_base + IP`. `FetchAddr::for_mode` forms the physical fetch address while the
     // decoder still resolves against the IP (Long64/Compat32 are flat: pa == ip).
@@ -451,7 +481,7 @@ pub(crate) fn step_one_mode<const ROUTED: bool>(
     let mut fetch_failure = None;
     let result = match crate::lift::lift_one_with_fault(mem, at, mode, &mut fetch_failure) {
         Ok(ir) => {
-            return match interpret_block_mode::<ROUTED>(&ir, cpu, mem, scratch, info) {
+            return match interpret_block_mode::<ROUTED, BOUND>(&ir, cpu, mem, scratch, info) {
                 StepResult::Exit(exit @ Exit::Exception { .. }) => {
                     let exit = qualify_lifted_exit(exit, &ir);
                     StepResult::Exit(if mode == crate::CpuMode::Real16 {
@@ -504,9 +534,9 @@ pub fn interpret_block(
     }
     let _fp_mode = crate::jit_abi::fp::RunMode::new();
     if mem.host_fault_recovery() {
-        interpret_block_mode::<true>(ir, cpu, mem, scratch, info)
+        interpret_block_mode::<true, false>(ir, cpu, mem, scratch, info)
     } else {
-        interpret_block_mode::<false>(ir, cpu, mem, scratch, info)
+        interpret_block_mode::<false, false>(ir, cpu, mem, scratch, info)
     }
 }
 
@@ -588,7 +618,7 @@ impl BlockResult {
     }
 }
 
-pub(crate) fn interpret_block_mode<const ROUTED: bool>(
+pub(crate) fn interpret_block_mode<const ROUTED: bool, const BOUND: bool>(
     ir: &IrBlock,
     cpu: &mut CpuState,
     mem: &Memory,
@@ -596,15 +626,15 @@ pub(crate) fn interpret_block_mode<const ROUTED: bool>(
     info: &mut RetireInfo,
 ) -> StepResult {
     let result = if cpu.mxcsr & softfloat::MODE_MASK == 0 {
-        interpret_block_fp::<ROUTED, true>(ir, cpu, mem, scratch, info)
+        interpret_block_fp::<ROUTED, true, BOUND>(ir, cpu, mem, scratch, info)
     } else {
-        interpret_block_fp::<ROUTED, false>(ir, cpu, mem, scratch, info)
+        interpret_block_fp::<ROUTED, false, BOUND>(ir, cpu, mem, scratch, info)
     };
     // `step_one` and `interpret_block` callers handle the miss here, out of the
     // dispatchers' hot walks.
     match result {
         BlockResult::Exit(exit @ InterpExit::DetailedUnmapped { .. }) => {
-            match split_application::<ROUTED, false, false>(
+            match split_application::<ROUTED, false, false, BOUND>(
                 exit.into_exit(),
                 ir,
                 cpu,
@@ -623,7 +653,7 @@ pub(crate) fn interpret_block_mode<const ROUTED: bool>(
 
 // Decide once per block: the default specialization contains the original host
 // arithmetic, with no MXCSR load or mode branch in any floating-point arm.
-pub(crate) fn interpret_block_fp<const ROUTED: bool, const DEFAULT: bool>(
+pub(crate) fn interpret_block_fp<const ROUTED: bool, const DEFAULT: bool, const BOUND: bool>(
     ir: &IrBlock,
     cpu: &mut CpuState,
     mem: &Memory,
@@ -632,15 +662,15 @@ pub(crate) fn interpret_block_fp<const ROUTED: bool, const DEFAULT: bool>(
 ) -> BlockResult {
     #[cfg(target_arch = "aarch64")]
     if info.consistency != crate::MemConsistency::Fast {
-        return interpret_block_nonfast::<ROUTED, DEFAULT>(ir, cpu, mem, scratch, info);
+        return interpret_block_nonfast::<ROUTED, DEFAULT, BOUND>(ir, cpu, mem, scratch, info);
     }
-    interpret_block_ordered::<ROUTED, DEFAULT, 0>(ir, cpu, mem, scratch, info)
+    interpret_block_ordered::<ROUTED, DEFAULT, 0, BOUND>(ir, cpu, mem, scratch, info)
 }
 
 // Keep ordered-tier setup out of the Fast block wrapper.
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-fn interpret_block_nonfast<const ROUTED: bool, const DEFAULT: bool>(
+fn interpret_block_nonfast<const ROUTED: bool, const DEFAULT: bool, const BOUND: bool>(
     ir: &IrBlock,
     cpu: &mut CpuState,
     mem: &Memory,
@@ -649,16 +679,21 @@ fn interpret_block_nonfast<const ROUTED: bool, const DEFAULT: bool>(
 ) -> BlockResult {
     match info.consistency {
         crate::MemConsistency::AcqRel => {
-            interpret_block_ordered::<ROUTED, DEFAULT, 1>(ir, cpu, mem, scratch, info)
+            interpret_block_ordered::<ROUTED, DEFAULT, 1, BOUND>(ir, cpu, mem, scratch, info)
         }
         crate::MemConsistency::FullTso => {
-            interpret_block_ordered::<ROUTED, DEFAULT, 2>(ir, cpu, mem, scratch, info)
+            interpret_block_ordered::<ROUTED, DEFAULT, 2, BOUND>(ir, cpu, mem, scratch, info)
         }
         crate::MemConsistency::Fast => unreachable!(),
     }
 }
 
-fn interpret_block_ordered<const ROUTED: bool, const DEFAULT: bool, const ORDER: u8>(
+fn interpret_block_ordered<
+    const ROUTED: bool,
+    const DEFAULT: bool,
+    const ORDER: u8,
+    const BOUND: bool,
+>(
     ir: &IrBlock,
     cpu: &mut CpuState,
     mem: &Memory,
@@ -673,14 +708,19 @@ fn interpret_block_ordered<const ROUTED: bool, const DEFAULT: bool, const ORDER:
     }
     let mem = Access::<ROUTED, ORDER>::new(mem);
     if cpu.mmio_retry_active {
-        interpret_block_inner::<true, ROUTED, DEFAULT, ORDER, false, false, false, true, false, false>(
-            ir,
-            cpu,
-            mem,
-            scratch,
-            info,
-            &mut StepContext::default(),
-        )
+        interpret_block_inner::<
+            true,
+            ROUTED,
+            DEFAULT,
+            ORDER,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            BOUND,
+        >(ir, cpu, mem, scratch, info, &mut StepContext::default())
     } else {
         interpret_block_inner::<
             false,
@@ -691,6 +731,7 @@ fn interpret_block_ordered<const ROUTED: bool, const DEFAULT: bool, const ORDER:
             false,
             false,
             true,
+            false,
             false,
             false,
         >(ir, cpu, mem, scratch, info, &mut StepContext::default())
@@ -722,6 +763,7 @@ fn interpret_block_inner<
     const STR_MMIO: bool,
     const DIRECT20: bool,
     const DEVICE: bool,
+    const BOUND: bool,
 >(
     ir: &IrBlock,
     cpu: &mut CpuState,
@@ -735,18 +777,33 @@ fn interpret_block_inner<
             copy!($copies, DEFAULT, STOP_WHEN_IRQ_READY)
         };
         ($copies:ident, $default:tt, $stop:tt) => {
-            walk_copies::$copies::block::<
-                RETRY,
-                ROUTED,
-                $default,
-                ORDER,
-                STEPPED,
-                $stop,
-                MACHINE,
-                STR_MMIO,
-                DIRECT20,
-                DEVICE,
-            >(ir, cpu, mem, scratch, info, steps)
+            if BOUND {
+                walk_copies::$copies::bound_block::<
+                    RETRY,
+                    ROUTED,
+                    $default,
+                    ORDER,
+                    STEPPED,
+                    $stop,
+                    MACHINE,
+                    STR_MMIO,
+                    DIRECT20,
+                    DEVICE,
+                >(ir, cpu, mem, scratch, info, steps)
+            } else {
+                walk_copies::$copies::block::<
+                    RETRY,
+                    ROUTED,
+                    $default,
+                    ORDER,
+                    STEPPED,
+                    $stop,
+                    MACHINE,
+                    STR_MMIO,
+                    DIRECT20,
+                    DEVICE,
+                >(ir, cpu, mem, scratch, info, steps)
+            }
         };
     }
     // An application retry walk (an MMIO resume, or the re-execution of
@@ -826,6 +883,7 @@ fn interpret_block_body<
     const STR_MMIO: bool,
     const DIRECT20: bool,
     const DEVICE: bool,
+    const BOUND: bool,
 >(
     ir: &IrBlock,
     cpu: &mut CpuState,
@@ -950,7 +1008,14 @@ fn interpret_block_body<
     // see `split_block`) performs a miss over adjacent RAM/ROM regions through
     // `SplitMemory`. A first attempt keeps the containment-only provider: its walk
     // is the one compiled without split support.
-    let result = if RETRY {
+    let result = if BOUND {
+        let running = crate::memory::BoundMemory(&running);
+        if RETRY {
+            walk!(Access::<ROUTED, ORDER, _>::new(&SplitMemory(&running)))
+        } else {
+            walk!(Access::<ROUTED, ORDER, _>::new(&running))
+        }
+    } else if RETRY {
         walk!(Access::<ROUTED, ORDER, _>::new(&SplitMemory(&running)))
     } else {
         walk!(mem)
@@ -1110,6 +1175,7 @@ fn split_block<
     const MACHINE: bool,
     const STR_MMIO: bool,
     const DIRECT20: bool,
+    const BOUND: bool,
 >(
     first: Exit,
     ir: &IrBlock,
@@ -1145,6 +1211,7 @@ fn split_block<
         STR_MMIO,
         DIRECT20,
         false,
+        BOUND,
     >(
         &rest,
         cpu,
@@ -1197,6 +1264,7 @@ pub(crate) fn split_application<
     const ROUTED: bool,
     const STEPPED: bool,
     const STOP_WHEN_IRQ_READY: bool,
+    const BOUND: bool,
 >(
     first: Exit,
     ir: &IrBlock,
@@ -1217,6 +1285,7 @@ pub(crate) fn split_application<
                 false,
                 true,
                 false,
+                BOUND,
             >(first, ir, cpu, memory, scratch, info, steps)
         };
     }
@@ -1242,7 +1311,12 @@ pub(crate) fn split_application<
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn split_direct<const ROUTED: bool, const ORDER: u8, const DIRECT20: bool>(
+pub(crate) fn split_direct<
+    const ROUTED: bool,
+    const ORDER: u8,
+    const DIRECT20: bool,
+    const BOUND: bool,
+>(
     first: Exit,
     ir: &IrBlock,
     cpu: &mut CpuState,
@@ -1251,7 +1325,7 @@ pub(crate) fn split_direct<const ROUTED: bool, const ORDER: u8, const DIRECT20: 
     info: &mut RetireInfo,
     steps: &mut StepContext,
 ) -> Result<BlockResult, Exit> {
-    split_block::<ROUTED, true, ORDER, true, false, true, true, DIRECT20>(
+    split_block::<ROUTED, true, ORDER, true, false, true, true, DIRECT20, BOUND>(
         first, ir, cpu, memory, scratch, info, steps,
     )
 }
@@ -1828,12 +1902,13 @@ fn walk_ops<
                 | L::Coprocessor20 { .. })
                     if MACHINE && DIRECT20 =>
                 {
-                    if let Err(exit) = i8086::primitive::<ROUTED, ORDER>(
+                    if let Err(exit) = i8086::primitive_policy::<ROUTED, ORDER>(
                         op,
                         cpu,
                         mem.0.normal(),
                         temps,
                         cur_addr.get(),
+                        mem.0.bound_mmio(),
                     ) {
                         return WalkResult::exit(exit);
                     }
@@ -1880,9 +1955,12 @@ fn walk_ops<
                     }
                 }
                 op @ L::Interrupt20 { .. } if MACHINE && DIRECT20 => {
-                    if let Err(exit) =
-                        i8086::software_interrupt::<ROUTED, ORDER>(op, cpu, mem.0.normal(), temps)
-                    {
+                    if let Err(exit) = i8086::software_interrupt::<ROUTED, ORDER, false>(
+                        op,
+                        cpu,
+                        mem.0.normal(),
+                        temps,
+                    ) {
                         return WalkResult::exit(exit);
                     }
                     return WalkResult::Continue;
@@ -1896,12 +1974,13 @@ fn walk_ops<
                 | L::Fpo2Escape20 { .. })
                     if MACHINE && DIRECT20 =>
                 {
-                    match i8086::nec::<ROUTED, ORDER>(
+                    match i8086::nec_policy::<ROUTED, ORDER>(
                         op,
                         cpu,
                         mem.0.normal(),
                         temps,
                         cur_addr.get(),
+                        mem.0.bound_mmio(),
                     ) {
                         Err(exit) => return WalkResult::exit(exit),
                         Ok(i8086::Nec::Fallthrough) => {}
@@ -2535,7 +2614,7 @@ fn walk_ops<
                 size,
             } => {
                 let result = if !MACHINE && RETRY {
-                    exec_load_retry::<ROUTED, ORDER>(
+                    exec_load_retry_policy::<ROUTED, ORDER>(
                         cpu,
                         mem,
                         temps,
@@ -2546,7 +2625,7 @@ fn walk_ops<
                         size,
                     )
                 } else {
-                    exec_load::<MACHINE, DIRECT20, ROUTED, ORDER>(
+                    exec_load_policy::<MACHINE, DIRECT20, ROUTED, ORDER>(
                         cpu,
                         mem,
                         temps,
@@ -2591,7 +2670,7 @@ fn walk_ops<
                     let result = cpu.flags;
                     cpu.flags = entry_flags;
                     let stored = if MACHINE && !DIRECT20 {
-                        exec_store::<ROUTED, ORDER>(
+                        exec_store_policy::<ROUTED, ORDER>(
                             cpu,
                             mem,
                             temps,
@@ -9541,17 +9620,18 @@ fn vpart<M: StrMem>(
     size: u8,
 ) -> Result<u64, VecFault> {
     debug_assert!((1..=8).contains(&size));
-    if let Some(v) = cpu.mmio_part(cur_addr, at) {
+    if let Some(v) = crate::vm::mmio::part(cpu, cur_addr, at, at, size, false, mem.external_mmio())
+    {
         return Ok(v);
     }
     match mem.sload(at, size) {
         Ok(v) => Ok(v),
-        Err(MemTrap::Mmio) => match cpu.pending_mmio.take() {
+        Err(MemTrap::Mmio) => match crate::vm::mmio::read(cpu, at, size, mem.external_mmio()) {
             // The embedder answered THIS transfer since the last attempt. Record it so
             // the transfers after it can trap in turn without losing this one.
             Some(v) => {
                 let v = v & mask(size);
-                cpu.record_mmio_part(cur_addr, at, v);
+                crate::vm::mmio::record(cpu, cur_addr, at, at, size, false, v, mem.external_mmio());
                 Ok(v)
             }
             None => Err(VecFault {
@@ -9575,6 +9655,10 @@ fn vpart<M: StrMem>(
 
 struct Preflighted<'a, M>(&'a M);
 impl<M: StrMem> StrMem for Preflighted<'_, M> {
+    #[inline(always)]
+    fn external_mmio(&self) -> bool {
+        self.0.external_mmio()
+    }
     fn is_unmapped(&self, addr: u64) -> bool {
         self.0.is_unmapped(addr)
     }
@@ -9592,6 +9676,10 @@ impl<M: StrMem> StrMem for Preflighted<'_, M> {
 /// store whose later transfers are not yet checked. Only [`vstore16_split`] uses it.
 struct Contained<'a, M>(&'a M);
 impl<const ROUTED: bool, M: InterpreterMemory> StrMem for Contained<'_, Access<ROUTED, 0, M>> {
+    #[inline(always)]
+    fn external_mmio(&self) -> bool {
+        M::BOUND
+    }
     fn is_unmapped(&self, addr: u64) -> bool {
         self.0.is_unmapped(addr)
     }
@@ -9617,15 +9705,17 @@ fn vpart_store<M: StrMem>(
     size: u8,
 ) -> Result<(), VecFault> {
     debug_assert!((1..=8).contains(&size));
-    if cpu.mmio_part(cur_addr, at).is_some() {
+    if crate::vm::mmio::part(cpu, cur_addr, at, at, size, true, mem.external_mmio()).is_some() {
         return Ok(());
     }
     match mem.sstore(at, v, size) {
         Ok(()) => Ok(()),
         Err(MemTrap::Mmio) => {
-            if cpu.pending_mmio_write {
+            if cpu.pending_mmio_write
+                && crate::vm::mmio::matching(cpu, at, size, true, mem.external_mmio())
+            {
                 cpu.pending_mmio_write = false;
-                cpu.record_mmio_part(cur_addr, at, 0);
+                crate::vm::mmio::record(cpu, cur_addr, at, at, size, true, 0, mem.external_mmio());
                 Ok(())
             } else {
                 Err(VecFault {
@@ -9932,7 +10022,7 @@ fn fused_push<const ROUTED: bool, const ORDER: u8, const MACHINE: bool>(
         let result = cpu.flags;
         cpu.flags = entry_flags;
         if let Some(r) =
-            exec_store::<ROUTED, ORDER>(cpu, mem, temps, ip, move |_| address, &src, &bytes)
+            exec_store_policy::<ROUTED, ORDER>(cpu, mem, temps, ip, move |_| address, &src, &bytes)
         {
             return Err(walk_classify_access(r, ip, address, fault));
         }
@@ -9975,9 +10065,9 @@ fn fused_pop<const RETRY: bool, const ROUTED: bool, const ORDER: u8, const MACHI
     let dst = first + 3;
     let at = Val::Imm(address);
     let result = if !MACHINE && RETRY {
-        exec_load_retry::<ROUTED, ORDER>(cpu, mem, temps, ip, ir, &dst, &at, &bytes)
+        exec_load_retry_policy::<ROUTED, ORDER>(cpu, mem, temps, ip, ir, &dst, &at, &bytes)
     } else {
-        exec_load::<MACHINE, false, ROUTED, ORDER>(cpu, mem, temps, ip, &dst, &at, &bytes)
+        exec_load_policy::<MACHINE, false, ROUTED, ORDER>(cpu, mem, temps, ip, &dst, &at, &bytes)
     };
     if let Some(r) = result {
         if !MACHINE && !RETRY {
@@ -10033,7 +10123,14 @@ fn fused_push20<const ROUTED: bool, const ORDER: u8>(
         size: bytes,
         word_bus,
     };
-    i8086::primitive::<ROUTED, ORDER>(&store, cpu, mem.0.normal(), temps, ip)?;
+    i8086::primitive_policy::<ROUTED, ORDER>(
+        &store,
+        cpu,
+        mem.0.normal(),
+        temps,
+        ip,
+        mem.0.bound_mmio(),
+    )?;
     for i in 0..bytes {
         mem.0.note_block_write(i8086::physical(tag, i), 1);
     }
@@ -10077,7 +10174,14 @@ fn fused_pop20<const ROUTED: bool, const ORDER: u8>(
         size: bytes,
         word_bus,
     };
-    i8086::primitive::<ROUTED, ORDER>(&load, cpu, mem.0.normal(), temps, ip)?;
+    i8086::primitive_policy::<ROUTED, ORDER>(
+        &load,
+        cpu,
+        mem.0.normal(),
+        temps,
+        ip,
+        mem.0.bound_mmio(),
+    )?;
     let sp = cpu.gpr[RSP];
     let sum = sp.wrapping_add(u64::from(adjust));
     let offset = sum & 0xffff;
@@ -10494,6 +10598,11 @@ const R11: usize = 11;
 ///   notification through the live `Memory`, fencing each committed transfer
 ///   before checking source tags (§10).
 pub trait StrMem {
+    #[doc(hidden)]
+    #[inline(always)]
+    fn external_mmio(&self) -> bool {
+        false
+    }
     /// Whether a byte is known unmapped, without reading RAM or invoking devices.
     /// Providers without map evidence retain the failing transfer's address.
     fn is_unmapped(&self, _addr: u64) -> bool {
@@ -10644,6 +10753,10 @@ impl StrMem for Memory {
 impl<const ROUTED: bool, const ORDER: u8, M: InterpreterMemory> StrMem
     for Access<ROUTED, ORDER, M>
 {
+    #[inline(always)]
+    fn external_mmio(&self) -> bool {
+        M::BOUND
+    }
     fn is_unmapped(&self, addr: u64) -> bool {
         self.absent_byte(addr)
     }
@@ -11559,15 +11672,17 @@ fn string_load<const MMIO: bool, const WRAPPED: bool, const BUS_KEYS: bool, M: S
     }
     let key = if BUS_KEYS { addr | (slot << 32) } else { slot };
     if MMIO {
-        if let Some(v) = cpu.mmio_part(rip, key) {
+        if let Some(v) =
+            crate::vm::mmio::part(cpu, rip, key, addr, elem, false, mem.external_mmio())
+        {
             return Ok(v);
         }
     }
     match mem.sload(addr, elem) {
         Err(MemTrap::Mmio) if MMIO => {
-            if let Some(v) = cpu.pending_mmio.take() {
+            if let Some(v) = crate::vm::mmio::read(cpu, addr, elem, mem.external_mmio()) {
                 let v = v & mask(elem);
-                cpu.record_mmio_part(rip, key, v);
+                crate::vm::mmio::record(cpu, rip, key, addr, elem, false, v, mem.external_mmio());
                 Ok(v)
             } else {
                 Err(MemTrap::Mmio)
@@ -11594,13 +11709,27 @@ fn string_store<const MMIO: bool, const WRAPPED: bool, const BUS_KEYS: bool, M: 
     } else {
         (1, 0)
     };
-    if MMIO && cpu.mmio_part(rip, key).is_some() {
+    if MMIO && crate::vm::mmio::part(cpu, rip, key, addr, elem, true, mem.external_mmio()).is_some()
+    {
         return Ok(());
     }
     match mem.sstore(addr, value, elem) {
-        Err(MemTrap::Mmio) if MMIO && cpu.pending_mmio_write => {
+        Err(MemTrap::Mmio)
+            if MMIO
+                && cpu.pending_mmio_write
+                && crate::vm::mmio::matching(cpu, addr, elem, true, mem.external_mmio()) =>
+        {
             cpu.pending_mmio_write = false;
-            cpu.record_mmio_part(rip, key, recorded);
+            crate::vm::mmio::record(
+                cpu,
+                rip,
+                key,
+                addr,
+                elem,
+                true,
+                recorded,
+                mem.external_mmio(),
+            );
             Ok(())
         }
         other => other,

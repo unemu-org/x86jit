@@ -2860,7 +2860,7 @@ impl Vcpu {
             machine_jit::completed(0)
         } else {
             let execution = self.legacy_execution.as_mut().unwrap();
-            crate::interp::legacy::execute_instructions::<ROUTED, ORDER>(
+            crate::interp::legacy::execute_instructions::<ROUTED, ORDER, false>(
                 ir,
                 &mut self.cpu,
                 &vm.mem,

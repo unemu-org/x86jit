@@ -1400,7 +1400,7 @@ pub(crate) fn execute_suffix<const ROUTED: bool, const ORDER: u8>(
     task_switch: &mut tasks::SwitchState,
     from: usize,
 ) -> Progress {
-    execute_instructions_from::<ROUTED, ORDER>(
+    execute_instructions_from::<ROUTED, ORDER, false>(
         ir,
         cpu,
         memory,

@@ -17,6 +17,7 @@ mod fetch_policy;
 mod locked_misaligned;
 mod locked_mmio;
 mod locked_split_device;
+mod mmio_binding;
 mod mmio_rmw;
 mod port_io;
 mod port_string;

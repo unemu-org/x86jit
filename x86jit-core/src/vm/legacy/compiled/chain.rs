@@ -1022,14 +1022,14 @@ impl Vcpu {
             let suffix = if context.paging_enabled {
                 // A compiled string resumes after filling its missing view
                 // entry; only the deferred element belongs to this suffix.
-                self.execute_paged::<ROUTED, ORDER>(vm, ir, context, 1, false)
+                self.execute_paged::<ROUTED, ORDER, false>(vm, ir, context, 1, false)
             } else {
                 let model = self.legacy_model.unwrap();
                 let retired = self.retired;
                 self.legacy_execution
                     .as_mut()
                     .unwrap()
-                    .execute_protected_block::<ROUTED, ORDER>(
+                    .execute_protected_block::<ROUTED, ORDER, false>(
                         ir,
                         &mut self.cpu,
                         &vm.mem,
@@ -1051,7 +1051,7 @@ impl Vcpu {
         // Decision-32 §3: a paged block's rest takes the paged walk, which
         // walks, sets A and D, raises #PF and publishes CR2 itself.
         let suffix = if self.cpu.legacy.cr0 & (1 << 31) != 0 {
-            self.execute_paged_from::<ROUTED, ORDER>(vm, ir, remaining - c, from)
+            self.execute_paged_from::<ROUTED, ORDER, false>(vm, ir, remaining - c, from)
         } else {
             let execution = self.legacy_execution.as_mut().unwrap();
             machine_jit::execute_suffix::<ROUTED, ORDER>(
@@ -1154,7 +1154,7 @@ impl Vcpu {
             suffix
         };
         self.want_port(vm, &suffix.ops);
-        let progress = crate::interp::legacy::execute_shared::<ROUTED, ORDER, false, true>(
+        let progress = crate::interp::legacy::execute_shared::<ROUTED, ORDER, false, true, false>(
             &suffix,
             &mut self.cpu,
             &vm.mem,

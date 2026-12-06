@@ -1987,7 +1987,7 @@ impl Vcpu {
         // A snapshot without a proof gets one interpreted iteration, outside
         // the continuation loop. Dispatch resolves the next iteration afresh.
         if !state.holds(ir) {
-            return self.execute_paged::<ROUTED, ORDER>(vm, ir, context, 1, ordinary);
+            return self.execute_paged::<ROUTED, ORDER, false>(vm, ir, context, 1, ordinary);
         }
         let generation = state.tlb.borrow().generation;
         let mut steps = 0;
@@ -2002,7 +2002,8 @@ impl Vcpu {
                     .holds(ir),
                 "a REP continuation must retain its source proof"
             );
-            let mut progress = self.execute_paged::<ROUTED, ORDER>(vm, ir, context, 1, ordinary);
+            let mut progress =
+                self.execute_paged::<ROUTED, ORDER, false>(vm, ir, context, 1, ordinary);
             steps += progress.steps;
             let continuing = progress.outcome.as_ref().is_some_and(|result| {
                 result.as_ref().is_ok_and(|o| {
@@ -2037,7 +2038,7 @@ impl Vcpu {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn execute_paged<const ROUTED: bool, const ORDER: u8>(
+    pub(super) fn execute_paged<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
         &mut self,
         vm: &Vm,
         ir: &Arc<IrBlock>,
@@ -2052,7 +2053,7 @@ impl Vcpu {
             execution.rep_flags = None;
             let state = paging_state(&mut execution.paging);
             let (insns, transaction, tlb) = state.lanes_for(ir);
-            let progress = crate::interp::legacy::paging::execute_flat32::<ROUTED, ORDER>(
+            let progress = crate::interp::legacy::paging::execute_flat32::<ROUTED, ORDER, BOUND>(
                 ir,
                 insns,
                 &mut self.cpu,
@@ -2133,7 +2134,7 @@ impl Vcpu {
         let result = if let Some(result) = fast {
             result.map(|outcome| (outcome, None))
         } else if v86 {
-            crate::interp::legacy::paging::execute_retained::<ROUTED, ORDER, true>(
+            crate::interp::legacy::paging::execute_retained::<ROUTED, ORDER, true, BOUND>(
                 ir,
                 insn,
                 &mut self.cpu,
@@ -2144,7 +2145,7 @@ impl Vcpu {
                 &state.tlb,
             )
         } else {
-            execute_retained::<ROUTED, ORDER>(
+            execute_retained::<ROUTED, ORDER, BOUND>(
                 ir,
                 insn,
                 &mut self.cpu,
@@ -2207,7 +2208,7 @@ impl Vcpu {
     /// walk `execute_paged` gives the whole block, entered at that boundary.
     #[cold]
     #[inline(never)]
-    pub(super) fn execute_paged_from<const ROUTED: bool, const ORDER: u8>(
+    pub(super) fn execute_paged_from<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
         &mut self,
         vm: &Vm,
         ir: &Arc<IrBlock>,
@@ -2221,7 +2222,7 @@ impl Vcpu {
         // compiled entry's block is held by its proof (E10), so its slot is
         // normally filled.
         let (insns, transaction, tlb) = state.lanes_for(ir);
-        let progress = crate::interp::legacy::paging::execute_flat32_from::<ROUTED, ORDER>(
+        let progress = crate::interp::legacy::paging::execute_flat32_from::<ROUTED, ORDER, BOUND>(
             ir,
             insns,
             &mut self.cpu,
@@ -2388,7 +2389,7 @@ impl Vcpu {
             execution.rep_flags = None;
         }
         let outcome = if context.paging_enabled {
-            crate::interp::legacy::paging::execute_retained::<false, 0, V86>(
+            crate::interp::legacy::paging::execute_retained::<false, 0, V86, false>(
                 &ir,
                 state.lanes_for(&ir).0[0],
                 &mut self.cpu,
@@ -2763,7 +2764,7 @@ impl Vcpu {
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn execute_retained<const ROUTED: bool, const ORDER: u8>(
+fn execute_retained<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     ir: &IrBlock,
     insn: Insn,
     cpu: &mut CpuState,
@@ -2779,7 +2780,7 @@ fn execute_retained<const ROUTED: bool, const ORDER: u8>(
     ),
     Exit,
 > {
-    crate::interp::legacy::paging::execute_retained::<ROUTED, ORDER, false>(
+    crate::interp::legacy::paging::execute_retained::<ROUTED, ORDER, false, BOUND>(
         ir,
         insn,
         cpu,
@@ -3149,7 +3150,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .holds(&ir));
-            let progress = cpu.execute_paged::<false, 0>(&vm, &ir, context, 4, false);
+            let progress = cpu.execute_paged::<false, 0, false>(&vm, &ir, context, 4, false);
             assert_eq!(
                 progress.steps, 1,
                 "an unpublished snapshot serves only its first iteration"

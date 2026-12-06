@@ -20,6 +20,7 @@ mod i8086;
 #[doc(hidden)]
 pub mod invalidation;
 mod legacy;
+pub(crate) mod mmio;
 #[cfg(feature = "test-hooks")]
 pub(crate) mod port_census;
 pub(crate) use legacy::compiled_string_state;
@@ -2706,6 +2707,8 @@ struct VcpuCold {
     devices: device::Cpu,
     // Non-owning address into the vCPU's retained Machine execution box.
     operand_view: usize,
+    // Append private binding storage so all existing cold-field offsets stay fixed.
+    external: mmio::Binding,
 }
 impl std::ops::Deref for VcpuCold {
     type Target = crate::jit_abi::fault::EntryRecord;
@@ -2848,6 +2851,8 @@ impl Vcpu {
     /// and fault handles remain valid. An exit request racing with this call is
     /// discarded if it precedes the atomic request clear; later requests remain pending.
     pub fn reset_execution_state(&mut self, options: ResetOptions) {
+        self.fault_entry.external = Default::default();
+        self.device_cpu().state.external_mmio(false);
         self.device_cpu().state.set_pending(false);
         self.device_cpu_mut().published = false;
         self.device_cpu_mut().fault = None;
@@ -3347,6 +3352,9 @@ impl Vcpu {
             Some(i) => self.cpu.gpr[i] = val,
             None => match reg {
                 Reg::Rip => {
+                    if self.cpu.mmio_retry_active || self.device_cpu().mmio {
+                        self.abandon_external_mmio();
+                    }
                     self.cpu.clear_mmio_parts();
                     self.cpu.port_string_in = None;
                     self.cpu.pending_port_in = None;
@@ -3555,14 +3563,16 @@ impl Vcpu {
         self.cpu.mxcsr = mxcsr;
     }
 
-    /// Deliver an MMIO read result after `Exit::MmioRead`, then resume (§5.2). The
-    /// block re-executes from the faulting instruction (RIP was left there), and its
-    /// first load consumes this value instead of re-trapping; the retry ledger keeps
-    /// it across the instruction's own device stops (spec.md §5.2). Stored on `CpuState`,
-    /// not a temp (temps die when the block returns). Interpreter path today —
-    /// JIT-side MMIO trap/resume is deferred, and the JIT never emits an
-    /// `Exit::MmioRead` for an inlined load, so this is only reached under the interp.
+    /// Deliver an answer for the outstanding external `Exit::MmioRead` (§5.2).
+    /// Unsolicited, duplicate, wrong-direction and redirected-owner completions
+    /// are ignored. Only the matching resumed Trap transfer consumes the answer;
+    /// a changed address, width, decode mode or instruction asks again. The retry
+    /// ledger preserves completed transfers across the instruction's own stops.
     pub fn complete_mmio_read(&mut self, value: u64) {
+        self.accept_external_mmio(value, false);
+    }
+
+    fn complete_mmio_read_unbound(&mut self, value: u64) {
         if let Some(Exit::Device(crate::DeviceStop::Fault { .. })) =
             self.device_cpu().fault.as_ref()
         {
@@ -3604,6 +3614,10 @@ impl Vcpu {
     /// operand inside one Trap region; Long64 and Compat32 return
     /// `Exit::UnknownInstruction` for those (spec.md §5.2).
     pub fn complete_mmio_write(&mut self) {
+        self.accept_external_mmio(0, true);
+    }
+
+    fn complete_mmio_write_unbound(&mut self) {
         if let Some(Exit::Device(crate::DeviceStop::Fault { .. })) =
             self.device_cpu().fault.as_ref()
         {
@@ -3703,6 +3717,10 @@ impl Vcpu {
     /// attempts its pending store and returns without executing another element.
     /// Legacy real execution performs one run_steps unit, including one REP iteration.
     pub fn step_instruction(&mut self, vm: &Vm) -> StepResult {
+        self.step_instruction_inner::<false>(vm)
+    }
+    #[inline(always)]
+    fn step_instruction_inner<const BOUND: bool>(&mut self, vm: &Vm) -> StepResult {
         if self.profile == ExecutionProfile::Machine {
             if vm.devices().poisoned() {
                 return StepResult::Exit(Exit::Device(crate::DeviceStop::Poisoned));
@@ -3718,6 +3736,9 @@ impl Vcpu {
                     self.unsupported_legacy(UnsupportedSystemOperation::LegacyStepping),
                 ),
             };
+        }
+        if !BOUND && self.cpu.mmio_retry_active && self.fault_entry.external.has_request() {
+            return self.step_external_mmio(vm);
         }
         if self.mode == CpuMode::Real16 {
             crate::legacy::REAL16_ALIAS.derive_caches(&mut self.cpu);
@@ -3743,13 +3764,23 @@ impl Vcpu {
             ss_shadow: self.ss_shadow & SS_HOLD != 0,
             ..Default::default()
         };
-        let r = crate::interp::step_one(
-            &vm.mem,
-            &mut self.cpu,
-            self.mode,
-            &mut self.interp_scratch,
-            &mut info,
-        );
+        let r = if vm.mem.host_fault_recovery() {
+            crate::interp::step_one_mode::<true, BOUND>(
+                &vm.mem,
+                &mut self.cpu,
+                self.mode,
+                &mut self.interp_scratch,
+                &mut info,
+            )
+        } else {
+            crate::interp::step_one_mode::<false, BOUND>(
+                &vm.mem,
+                &mut self.cpu,
+                self.mode,
+                &mut self.interp_scratch,
+                &mut info,
+            )
+        };
         self.retired += info.retired;
         self.sti_shadow = info.sti_shadow;
         self.ss_shadow = u8::from(info.ss_shadow);
@@ -3792,6 +3823,9 @@ impl Vcpu {
             StepResult::Exit(exit) => Some(exit),
             StepResult::Continue => None,
         });
+        if let StepResult::Exit(exit @ (Exit::MmioRead { .. } | Exit::MmioWrite { .. })) = &result {
+            self.offer_external_mmio::<false>(Some(vm), exit);
+        }
         result
     }
 
@@ -3975,10 +4009,15 @@ impl Vcpu {
         budget: Option<u64>,
         options: StepOptions,
     ) -> Result<StepRun, StepRunError> {
+        if KIND < MACHINE_DISPATCH && self.cpu.mmio_retry_active && budget != Some(0) {
+            return self
+                .run_owned_external_mmio::<KIND, STEPPED, false, false>(vm, budget, options);
+        }
+
         if KIND >= MACHINE_DISPATCH && self.device_cpu().state.observed() {
             return self.run_observed_engine::<KIND, STEPPED>(vm, budget, options);
         }
-        self.run_engine_devices::<KIND, STEPPED, false, false>(
+        self.run_engine_devices_body::<KIND, STEPPED, false, false, false>(
             vm,
             budget,
             options,
@@ -3994,15 +4033,22 @@ impl Vcpu {
         budget: Option<u64>,
         options: StepOptions,
     ) -> Result<StepRun, StepRunError> {
+        if self.cpu.mmio_retry_active && budget != Some(0) {
+            if self.device_cpu().intr || self.device_cpu().invalidate {
+                return self
+                    .run_owned_external_mmio::<KIND, STEPPED, true, true>(vm, budget, options);
+            }
+            return self.run_owned_external_mmio::<KIND, STEPPED, false, true>(vm, budget, options);
+        }
         if self.device_cpu().intr || self.device_cpu().invalidate {
-            self.run_engine_devices::<KIND, STEPPED, true, true>(
+            self.run_engine_devices_body::<KIND, STEPPED, true, true, false>(
                 vm,
                 budget,
                 options,
                 &mut device::Run::unhandled(),
             )
         } else {
-            self.run_engine_devices::<KIND, STEPPED, false, true>(
+            self.run_engine_devices_body::<KIND, STEPPED, false, true, false>(
                 vm,
                 budget,
                 options,
@@ -4017,6 +4063,31 @@ impl Vcpu {
         const STEPPED: bool,
         const DEVICES: bool,
         const OBSERVED: bool,
+        const BOUND: bool,
+    >(
+        &mut self,
+        vm: &Vm,
+        budget: Option<u64>,
+        options: StepOptions,
+        devices: &mut device::Run<'_>,
+    ) -> Result<StepRun, StepRunError> {
+        if !BOUND && self.cpu.mmio_retry_active && budget != Some(0) {
+            return self.run_external_mmio::<KIND, STEPPED, DEVICES, OBSERVED>(
+                vm, budget, options, devices,
+            );
+        }
+        self.run_engine_devices_body::<KIND, STEPPED, DEVICES, OBSERVED, BOUND>(
+            vm, budget, options, devices,
+        )
+    }
+
+    #[inline(always)]
+    fn run_engine_devices_body<
+        const KIND: u8,
+        const STEPPED: bool,
+        const DEVICES: bool,
+        const OBSERVED: bool,
+        const BOUND: bool,
     >(
         &mut self,
         vm: &Vm,
@@ -4047,8 +4118,9 @@ impl Vcpu {
         // at the end of `run_engine_attempt` (xj-50w.15).
         #[cfg(feature = "test-hooks")]
         let census = port_census::enter(&mut self.port_census);
-        let result = self
-            .run_engine_attempt::<KIND, STEPPED, DEVICES, OBSERVED>(vm, budget, options, devices);
+        let result = self.run_engine_attempt::<KIND, STEPPED, DEVICES, OBSERVED, BOUND>(
+            vm, budget, options, devices,
+        );
         #[cfg(feature = "test-hooks")]
         if let Some(census) = census {
             let exit = match &result {
@@ -4072,6 +4144,7 @@ impl Vcpu {
         const STEPPED: bool,
         const DEVICES: bool,
         const OBSERVED: bool,
+        const BOUND: bool,
     >(
         &mut self,
         vm: &Vm,
@@ -4130,7 +4203,11 @@ impl Vcpu {
             } else if let Some(context) = self.warm_machine_context(budget, false) {
                 context
             } else {
-                match self.prepare_machine_entry_cold(budget) {
+                match if BOUND {
+                    self.prepare_machine_entry_bound(budget)
+                } else {
+                    self.prepare_machine_entry_cold(budget)
+                } {
                     Ok(context) => context,
                     Err(exit) => {
                         return Ok(StepRun {
@@ -4170,9 +4247,9 @@ impl Vcpu {
         let guard = FaultRunGuard(&mut cpu.fault_entry.record);
         let mut result = if KIND == APPLICATION_DISPATCH {
             let exit = if vm.mem.host_fault_recovery() {
-                cpu.run_inner::<true>(vm, budget, &mut fp_mode)
+                cpu.run_inner::<true, BOUND>(vm, budget, &mut fp_mode)
             } else {
-                cpu.run_inner::<false>(vm, budget, &mut fp_mode)
+                cpu.run_inner::<false, BOUND>(vm, budget, &mut fp_mode)
             };
             StepRun {
                 steps: 0,
@@ -4181,7 +4258,7 @@ impl Vcpu {
         } else if KIND == ALIAS_DISPATCH {
             macro_rules! alias {
                 ($routed:literal, $bounded:literal, $stop:literal) => {
-                    cpu.run_dispatch::<$routed, true, $bounded, ALIAS_DISPATCH, STEPPED, $stop, 0, false, false>(
+                    cpu.run_dispatch_policy::<$routed, true, $bounded, ALIAS_DISPATCH, STEPPED, $stop, 0, false, false, BOUND>(
                         vm,
                         budget.unwrap_or(u64::MAX),
                         &mut fp_mode,
@@ -4209,7 +4286,7 @@ impl Vcpu {
         } else {
             macro_rules! enter {
                 ($routed:literal, $order:literal, $single:literal) => {
-                    cpu.run_dispatch::<$routed, true, false, KIND, false, false, $order, $single, DEVICES>(
+                    cpu.run_dispatch_policy::<$routed, true, false, KIND, false, false, $order, $single, DEVICES, BOUND>(
                         vm,
                         if $single {
                             1
@@ -4263,9 +4340,12 @@ impl Vcpu {
             result.stop = StepStop::Exit(cpu.fault_entry.finish_transfer_fault(exit, &vm.mem));
         }
         if KIND >= MACHINE_DISPATCH {
-            cpu.finish_machine_run(&mut result);
+            cpu.finish_machine_run::<true>(&mut result);
         } else if let StepStop::Exit(exit) = &result.stop {
             cpu.cpu.finish_mmio_retry(Some(exit));
+            if matches!(exit, Exit::MmioRead { .. } | Exit::MmioWrite { .. }) {
+                cpu.offer_external_mmio::<false>(Some(vm), exit);
+            }
         }
         if let StepStop::Exit(Exit::Interrupted) = &result.stop {
             if cpu.interruption_evidence.is_none() {
@@ -4417,14 +4497,19 @@ impl Vcpu {
     }
 
     #[inline(never)]
-    fn run_application_dispatch<const ROUTED: bool, const DEFAULT: bool, const BOUNDED: bool>(
+    fn run_application_dispatch<
+        const ROUTED: bool,
+        const DEFAULT: bool,
+        const BOUNDED: bool,
+        const BOUND: bool,
+    >(
         &mut self,
         vm: &Vm,
         budget: u64,
         fp_mode: &mut crate::jit_abi::fp::RunMode,
         origin: SharedReason,
     ) -> Result<Exit, u64> {
-        self.run_dispatch::<ROUTED, DEFAULT, BOUNDED, APPLICATION_DISPATCH, false, false, 0, false, false>(
+        self.run_dispatch_policy::<ROUTED, DEFAULT, BOUNDED, APPLICATION_DISPATCH, false, false, 0, false, false, BOUND>(
             vm,
             budget,
             fp_mode,
@@ -4436,7 +4521,7 @@ impl Vcpu {
         .application()
     }
 
-    fn run_inner<const ROUTED: bool>(
+    fn run_inner<const ROUTED: bool, const BOUND: bool>(
         &mut self,
         vm: &Vm,
         budget: Option<u64>,
@@ -4454,17 +4539,18 @@ impl Vcpu {
             }
             let limit = remaining.unwrap_or(u64::MAX);
             let result = match (mode == 0, remaining.is_some()) {
-                (true, true) => {
-                    self.run_application_dispatch::<ROUTED, true, true>(vm, limit, fp_mode, origin)
-                }
-                (true, false) => {
-                    self.run_application_dispatch::<ROUTED, true, false>(vm, limit, fp_mode, origin)
-                }
-                (false, true) => {
-                    self.run_application_dispatch::<ROUTED, false, true>(vm, limit, fp_mode, origin)
-                }
-                (false, false) => self
-                    .run_application_dispatch::<ROUTED, false, false>(vm, limit, fp_mode, origin),
+                (true, true) => self.run_application_dispatch::<ROUTED, true, true, BOUND>(
+                    vm, limit, fp_mode, origin,
+                ),
+                (true, false) => self.run_application_dispatch::<ROUTED, true, false, BOUND>(
+                    vm, limit, fp_mode, origin,
+                ),
+                (false, true) => self.run_application_dispatch::<ROUTED, false, true, BOUND>(
+                    vm, limit, fp_mode, origin,
+                ),
+                (false, false) => self.run_application_dispatch::<ROUTED, false, false, BOUND>(
+                    vm, limit, fp_mode, origin,
+                ),
             };
             match result {
                 Ok(exit) => return exit,

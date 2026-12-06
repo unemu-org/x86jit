@@ -59,7 +59,7 @@ fn an_op_outside_the_walk_is_refused_at_its_instruction() {
     let mut scratch = Vec::new();
     let mut tasks = tasks::SwitchState::default();
     let mut run = |ir: &IrBlock, cpu: &mut CpuState| {
-        execute_block::<false, 0, false>(
+        execute_block::<false, 0, false, false>(
             BlockWalk::for_flat32(ir),
             ir,
             cpu,

@@ -505,8 +505,13 @@ impl PagingStorage for PagingMode<true> {
 // cursor restarts with the instruction, including reads served from the ledger.
 // Writes retain their separate bit-63 namespace; descriptor snapshots use bit 62.
 // `physical_mask` is the context model's bus mask (`legacy::physical_mask`).
-struct LegacyAccess<'a, const ROUTED: bool, const ORDER: u8, const PAGED: bool = false>
-where
+struct LegacyAccess<
+    'a,
+    const ROUTED: bool,
+    const ORDER: u8,
+    const PAGED: bool = false,
+    const BOUND: bool = false,
+> where
     PagingMode<PAGED>: PagingStorage,
 {
     access: &'a Access<ROUTED, ORDER>,
@@ -519,8 +524,8 @@ where
     prepared_view: bool,
     paging: <PagingMode<PAGED> as PagingStorage>::State<'a>,
 }
-impl<'a, const ROUTED: bool, const ORDER: u8, const PAGED: bool>
-    LegacyAccess<'a, ROUTED, ORDER, PAGED>
+impl<'a, const ROUTED: bool, const ORDER: u8, const PAGED: bool, const BOUND: bool>
+    LegacyAccess<'a, ROUTED, ORDER, PAGED, BOUND>
 where
     PagingMode<PAGED>: PagingStorage,
 {
@@ -552,8 +557,8 @@ where
         Ok(())
     }
 }
-impl<const ROUTED: bool, const ORDER: u8, const PAGED: bool> std::ops::Deref
-    for LegacyAccess<'_, ROUTED, ORDER, PAGED>
+impl<const ROUTED: bool, const ORDER: u8, const PAGED: bool, const BOUND: bool> std::ops::Deref
+    for LegacyAccess<'_, ROUTED, ORDER, PAGED, BOUND>
 where
     PagingMode<PAGED>: PagingStorage,
 {
@@ -574,6 +579,11 @@ struct Supervisor<'a, M>(&'a M);
 // stages, whose existing transfers retain address-based retry keys. Every
 // view carries its model's physical-address mask (`legacy::physical_mask`).
 trait LegacyMemory<const ROUTED: bool, const ORDER: u8> {
+    const BOUND: bool = false;
+    #[inline(always)]
+    fn bound_mmio(&self) -> bool {
+        Self::BOUND
+    }
     const PAGED: bool = false;
     fn prepared_view(&self) -> bool {
         false
@@ -623,6 +633,7 @@ trait LegacyMemory<const ROUTED: bool, const ORDER: u8> {
 impl<const ROUTED: bool, const ORDER: u8, M: LegacyMemory<ROUTED, ORDER>>
     LegacyMemory<ROUTED, ORDER> for AddressKeyed<'_, M>
 {
+    const BOUND: bool = M::BOUND;
     const PAGED: bool = M::PAGED;
     fn prepared_view(&self) -> bool {
         self.memory.prepared_view()
@@ -675,6 +686,7 @@ impl<const ROUTED: bool, const ORDER: u8, M: LegacyMemory<ROUTED, ORDER>>
 impl<const ROUTED: bool, const ORDER: u8, M: LegacyMemory<ROUTED, ORDER>>
     LegacyMemory<ROUTED, ORDER> for Supervisor<'_, M>
 {
+    const BOUND: bool = M::BOUND;
     const PAGED: bool = M::PAGED;
     // Windows carry their privilege; a supervisor access finds only a
     // supervisor-proved window (`paging::FastOperand`). Only strict lanes
@@ -725,11 +737,12 @@ impl<const ROUTED: bool, const ORDER: u8, M: LegacyMemory<ROUTED, ORDER>>
         self.0.note_write(addr, size);
     }
 }
-impl<const ROUTED: bool, const ORDER: u8, const PAGED: bool> LegacyMemory<ROUTED, ORDER>
-    for LegacyAccess<'_, ROUTED, ORDER, PAGED>
+impl<const ROUTED: bool, const ORDER: u8, const PAGED: bool, const BOUND: bool>
+    LegacyMemory<ROUTED, ORDER> for LegacyAccess<'_, ROUTED, ORDER, PAGED, BOUND>
 where
     PagingMode<PAGED>: PagingStorage,
 {
+    const BOUND: bool = BOUND;
     const PAGED: bool = PAGED;
     fn prepared_view(&self) -> bool {
         self.prepared_view
@@ -897,7 +910,7 @@ fn read_slow<const ROUTED: bool, const ORDER: u8>(
     size: u8,
 ) -> Result<u64, Exit> {
     let (physical, part) = legacy::physical_span(cpu, mem.physical_mask(), addr, size);
-    let low = read_physical(cpu, mem, addr, physical, part)?;
+    let low = read_physical_policy(cpu, mem, addr, physical, part)?;
     if part == size {
         return Ok(low);
     }
@@ -921,6 +934,54 @@ fn read_physical<const ROUTED: bool, const ORDER: u8>(
         // belonging to a later MMIO transfer of this instruction.
         if trap == MemTrap::Mmio {
             if let Some(value) = cpu.pending_mmio.take() {
+                let value = value & mask(size);
+                cpu.record_mmio_part(cpu.rip, key, value);
+                return Ok(value);
+            }
+        }
+        Err(
+            match trap_out(cpu, cpu.rip, trap, addr, size, AccessKind::Read, 0).into_step() {
+                StepResult::Exit(exit) => crate::fault::qualify_legacy_bus(exit, linear, addr),
+                _ => unreachable!(),
+            },
+        )
+    })?;
+    Ok(value & mask(size))
+}
+
+#[inline(always)]
+fn read_physical_policy<const ROUTED: bool, const ORDER: u8>(
+    cpu: &mut CpuState,
+    mem: &impl LegacyMemory<ROUTED, ORDER>,
+    linear: u64,
+    addr: u64,
+    size: u8,
+) -> Result<u64, Exit> {
+    if mem.bound_mmio() {
+        read_physical_bound(cpu, mem, linear, addr, size)
+    } else {
+        read_physical(cpu, mem, linear, addr, size)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn read_physical_bound<const ROUTED: bool, const ORDER: u8>(
+    cpu: &mut CpuState,
+    mem: &impl LegacyMemory<ROUTED, ORDER>,
+    linear: u64,
+    addr: u64,
+    size: u8,
+) -> Result<u64, Exit> {
+    let key = mem.read_key(addr);
+    if let Some(value) = cpu.mmio_part(cpu.rip, key) {
+        return Ok(value & mask(size));
+    }
+    let value = mem.raw().read(addr, size).or_else(|trap| {
+        // Decision-16 §3: replayed RAM accesses cannot consume the answer
+        // belonging to a later MMIO transfer of this instruction.
+        if trap == MemTrap::Mmio {
+            if let Some(value) = crate::vm::mmio::read(cpu, addr, size, mem.bound_mmio()) {
                 let value = value & mask(size);
                 cpu.record_mmio_part(cpu.rip, key, value);
                 return Ok(value);
@@ -1203,7 +1264,7 @@ fn write_slow<const ROUTED: bool, const ORDER: u8>(
     let value = value & mask(size);
     let (physical, part) = legacy::physical_span(cpu, mem.physical_mask(), addr, size);
     if part == size {
-        return write_physical(cpu, mem, addr, physical, size, value);
+        return write_physical_policy(cpu, mem, addr, physical, size, value);
     }
     // Validate both destinations before committing the split RAM store.
     probe(cpu, mem, addr, size)?;
@@ -1215,9 +1276,9 @@ fn write_slow<const ROUTED: bool, const ORDER: u8>(
         // order is an engine choice for restartability; no pinned manual gives
         // the order of the two bus cycles.
         write_slow(cpu, mem, next, size - part, value >> (part * 8))?;
-        return write_physical(cpu, mem, addr, physical, part, value);
+        return write_physical_policy(cpu, mem, addr, physical, part, value);
     }
-    write_physical(cpu, mem, addr, physical, part, value)?;
+    write_physical_policy(cpu, mem, addr, physical, part, value)?;
     write_slow(cpu, mem, next, size - part, value >> (part * 8))
 }
 
@@ -1259,6 +1320,70 @@ fn write_physical<const ROUTED: bool, const ORDER: u8>(
     }
     if let Err(trap) = mem.raw().write(addr, value, size) {
         if trap == MemTrap::Mmio && cpu.pending_mmio_write {
+            cpu.pending_mmio_write = false;
+            cpu.record_mmio_part(cpu.rip, key, value);
+        } else {
+            return Err(
+                match trap_out(
+                    cpu,
+                    cpu.rip,
+                    trap,
+                    store_fault_address(mem, trap, addr, size),
+                    size,
+                    AccessKind::Write,
+                    value,
+                )
+                .into_step()
+                {
+                    StepResult::Exit(exit) => crate::fault::qualify_legacy_bus(exit, linear, addr),
+                    _ => unreachable!(),
+                },
+            );
+        }
+    }
+    mem.note_write(addr, size);
+    Ok(())
+}
+
+#[inline(always)]
+fn write_physical_policy<const ROUTED: bool, const ORDER: u8>(
+    cpu: &mut CpuState,
+    mem: &impl LegacyMemory<ROUTED, ORDER>,
+    linear: u64,
+    addr: u64,
+    size: u8,
+    value: u64,
+) -> Result<(), Exit> {
+    if mem.bound_mmio() {
+        write_physical_bound(cpu, mem, linear, addr, size, value)
+    } else {
+        write_physical(cpu, mem, linear, addr, size, value)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn write_physical_bound<const ROUTED: bool, const ORDER: u8>(
+    cpu: &mut CpuState,
+    mem: &impl LegacyMemory<ROUTED, ORDER>,
+    linear: u64,
+    addr: u64,
+    size: u8,
+    value: u64,
+) -> Result<(), Exit> {
+    let value = value & mask(size);
+    // The retry ledger is engine storage. Bit 63 distinguishes answered writes
+    // from reads at the same physical bus address; it is never a guest address.
+    let key = addr | (1 << 63);
+    if cpu.mmio_part(cpu.rip, key).is_some() {
+        mem.note_write(addr, size);
+        return Ok(());
+    }
+    if let Err(trap) = mem.raw().write(addr, value, size) {
+        if trap == MemTrap::Mmio
+            && cpu.pending_mmio_write
+            && crate::vm::mmio::matching(cpu, addr, size, true, mem.bound_mmio())
+        {
             cpu.pending_mmio_write = false;
             cpu.record_mmio_part(cpu.rip, key, value);
         } else {
@@ -2540,9 +2665,9 @@ struct InstructionView<'a> {
 // no region faults before any transfer (`integer::locked_pieces`).
 #[cold]
 #[inline(never)]
-fn locked_split<const ROUTED: bool, const ORDER: u8, const PAGED: bool>(
+fn locked_split<const ROUTED: bool, const ORDER: u8, const PAGED: bool, const BOUND: bool>(
     cpu: &mut CpuState,
-    mem: &LegacyAccess<'_, ROUTED, ORDER, PAGED>,
+    mem: &LegacyAccess<'_, ROUTED, ORDER, PAGED, BOUND>,
     ir: &InstructionView<'_>,
     linear: u64,
     src: u64,
@@ -2597,7 +2722,7 @@ where
         read,
         |old| update.apply(old, src, size),
         |cpu, piece| {
-            read_physical(cpu, mem, at(piece.first), piece.addr, piece.len)
+            read_physical_policy(cpu, mem, at(piece.first), piece.addr, piece.len)
                 .map_err(|exit| locked_piece_exit(exit, size, piece))
         },
         |cpu, piece| {
@@ -2606,10 +2731,12 @@ where
                 .map_err(|trap| fault(cpu, trap, piece, false, 0))
         },
         |cpu, piece, value| {
-            write_physical(cpu, mem, at(piece.first), piece.addr, piece.len, value)
+            write_physical_policy(cpu, mem, at(piece.first), piece.addr, piece.len, value)
                 .map_err(|exit| locked_piece_exit(exit, size, piece))
         },
-        |cpu, piece, value| write_physical(cpu, mem, at(piece.first), piece.addr, piece.len, value),
+        |cpu, piece, value| {
+            write_physical_policy(cpu, mem, at(piece.first), piece.addr, piece.len, value)
+        },
     )
 }
 
@@ -2703,7 +2830,7 @@ pub(crate) fn supported(op: &IrOp) -> bool {
 }
 
 /// One completed instruction or one REP iteration; incomplete work costs zero.
-pub(crate) fn execute<const ROUTED: bool, const ORDER: u8>(
+pub(crate) fn execute<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     ir: &IrBlock,
     cpu: &mut CpuState,
     memory: &Memory,
@@ -2717,7 +2844,7 @@ pub(crate) fn execute<const ROUTED: bool, const ORDER: u8>(
         ir.verify_temp_defs()
     );
     let context = ir.legacy_context.expect("legacy interpreter context");
-    execute_instruction::<ROUTED, ORDER, false, false>(
+    execute_instruction::<ROUTED, ORDER, false, false, BOUND>(
         ir,
         &InstructionView {
             guest_start: ir.guest_start,
@@ -2733,11 +2860,17 @@ pub(crate) fn execute<const ROUTED: bool, const ORDER: u8>(
     )
 }
 
-fn execute_instruction<const ROUTED: bool, const ORDER: u8, const PAGED: bool, const V86: bool>(
+fn execute_instruction<
+    const ROUTED: bool,
+    const ORDER: u8,
+    const PAGED: bool,
+    const V86: bool,
+    const BOUND: bool,
+>(
     block: &IrBlock,
     ir: &InstructionView<'_>,
     cpu: &mut CpuState,
-    mem: &LegacyAccess<'_, ROUTED, ORDER, PAGED>,
+    mem: &LegacyAccess<'_, ROUTED, ORDER, PAGED, BOUND>,
     temps: &mut [u64],
     context: MachineContext,
     task_switch: &mut tasks::SwitchState,
@@ -2746,7 +2879,7 @@ where
     PagingMode<PAGED>: PagingStorage,
 {
     if PAGED && mem.transaction().is_none() && mem.fast_operand().is_none() {
-        return paging::execute::<ROUTED, ORDER, PAGED, V86>(
+        return paging::execute::<ROUTED, ORDER, PAGED, V86, BOUND>(
             block,
             ir,
             cpu,
@@ -2782,7 +2915,7 @@ where
         })
     } else {
         count_walk();
-        let mut execution = InstructionExecution::<ROUTED, ORDER, PAGED, V86> {
+        let mut execution = InstructionExecution::<ROUTED, ORDER, PAGED, V86, BOUND> {
             ir,
             mem,
             context,
@@ -2838,11 +2971,11 @@ fn enter_instruction(
 /// with its evidence, a retired one clears RF, and a page fault publishes CR2.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn leave_instruction<const ROUTED: bool, const ORDER: u8, const PAGED: bool>(
+fn leave_instruction<const ROUTED: bool, const ORDER: u8, const PAGED: bool, const BOUND: bool>(
     mut result: Result<Outcome, Exit>,
     ir: &InstructionView<'_>,
     cpu: &mut CpuState,
-    mem: &LegacyAccess<'_, ROUTED, ORDER, PAGED>,
+    mem: &LegacyAccess<'_, ROUTED, ORDER, PAGED, BOUND>,
     temps: &mut [u64],
     context: MachineContext,
     task_switch: &tasks::SwitchState,
@@ -2888,11 +3021,11 @@ where
 
 #[cold]
 #[inline(never)]
-fn roll_back<const ROUTED: bool, const ORDER: u8, const PAGED: bool>(
+fn roll_back<const ROUTED: bool, const ORDER: u8, const PAGED: bool, const BOUND: bool>(
     exit: Exit,
     ir: &InstructionView<'_>,
     cpu: &mut CpuState,
-    mem: &LegacyAccess<'_, ROUTED, ORDER, PAGED>,
+    mem: &LegacyAccess<'_, ROUTED, ORDER, PAGED, BOUND>,
     temps: &mut [u64],
     context: MachineContext,
     before: Option<Rollback>,
@@ -3239,7 +3372,7 @@ impl Progress {
 /// instruction bodies use the shared opcode walk (spec.md §8.1), in one pass
 /// over the block ([`BlockPass`]).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_instructions<const ROUTED: bool, const ORDER: u8>(
+pub(crate) fn execute_instructions<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     ir: &IrBlock,
     cpu: &mut CpuState,
     memory: &Memory,
@@ -3248,7 +3381,7 @@ pub(crate) fn execute_instructions<const ROUTED: bool, const ORDER: u8>(
     exit_word: &std::sync::atomic::AtomicU64,
     task_switch: &mut tasks::SwitchState,
 ) -> Progress {
-    execute_instructions_from::<ROUTED, ORDER>(
+    execute_instructions_from::<ROUTED, ORDER, BOUND>(
         ir,
         cpu,
         memory,
@@ -3264,7 +3397,7 @@ pub(crate) fn execute_instructions<const ROUTED: bool, const ORDER: u8>(
 /// `from` (decision-29: the walk after a compiled block deferred it).
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub(crate) fn execute_instructions_from<const ROUTED: bool, const ORDER: u8>(
+pub(crate) fn execute_instructions_from<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     ir: &IrBlock,
     cpu: &mut CpuState,
     memory: &Memory,
@@ -3279,7 +3412,7 @@ pub(crate) fn execute_instructions_from<const ROUTED: bool, const ORDER: u8>(
         .legacy_context
         .is_some_and(|c| c.regime == legacy::MachineRegime::Virtual8086)
     {
-        return execute_virtual8086_instructions::<ROUTED, ORDER>(
+        return execute_virtual8086_instructions::<ROUTED, ORDER, BOUND>(
             ir,
             cpu,
             memory,
@@ -3290,7 +3423,7 @@ pub(crate) fn execute_instructions_from<const ROUTED: bool, const ORDER: u8>(
             from,
         );
     }
-    pass_from::<ROUTED, ORDER, false>(
+    pass_from::<ROUTED, ORDER, false, BOUND>(
         ir,
         cpu,
         memory,
@@ -3307,7 +3440,7 @@ pub(crate) fn execute_instructions_from<const ROUTED: bool, const ORDER: u8>(
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn execute_virtual8086_instructions<const ROUTED: bool, const ORDER: u8>(
+fn execute_virtual8086_instructions<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     ir: &IrBlock,
     cpu: &mut CpuState,
     memory: &Memory,
@@ -3317,7 +3450,7 @@ fn execute_virtual8086_instructions<const ROUTED: bool, const ORDER: u8>(
     task_switch: &mut tasks::SwitchState,
     from: usize,
 ) -> Progress {
-    pass_from::<ROUTED, ORDER, true>(
+    pass_from::<ROUTED, ORDER, true, BOUND>(
         ir,
         cpu,
         memory,
@@ -3331,7 +3464,7 @@ fn execute_virtual8086_instructions<const ROUTED: bool, const ORDER: u8>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn pass_from<const ROUTED: bool, const ORDER: u8, const V86: bool>(
+fn pass_from<const ROUTED: bool, const ORDER: u8, const V86: bool, const BOUND: bool>(
     ir: &IrBlock,
     cpu: &mut CpuState,
     memory: &Memory,
@@ -3350,7 +3483,7 @@ fn pass_from<const ROUTED: bool, const ORDER: u8, const V86: bool>(
         .with(|view| view.prepare_unpaged(cpu, legacy::physical_mask(context.generation)));
     let temps = scratch.reused(ir.temp_count as usize);
     let mask = legacy::physical_mask(context.generation);
-    let mut pass = BlockPass::<ROUTED, ORDER, false, V86>::new(
+    let mut pass = BlockPass::<ROUTED, ORDER, false, V86, BOUND>::new(
         ir,
         &[],
         context,
@@ -3430,13 +3563,14 @@ pub(super) struct BlockPass<
     const ORDER: u8,
     const LANES: bool,
     const V86: bool,
+    const BOUND: bool = false,
 > {
     ir: &'a IrBlock,
     context: MachineContext,
     memory: &'a Memory,
-    registers: LegacyAccess<'a, ROUTED, ORDER>,
+    registers: LegacyAccess<'a, ROUTED, ORDER, false, BOUND>,
     /// The paged lanes' adapter; the unpaged walk has none.
-    paged: Option<LegacyAccess<'a, ROUTED, ORDER, true>>,
+    paged: Option<LegacyAccess<'a, ROUTED, ORDER, true, BOUND>>,
     task_switch: &'a mut tasks::SwitchState,
     exit_word: &'a std::sync::atomic::AtomicU64,
     limit: u64,
@@ -3466,8 +3600,14 @@ pub(super) struct BlockPass<
     flow: Option<Flow>,
 }
 
-impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool>
-    BlockPass<'a, ROUTED, ORDER, LANES, V86>
+impl<
+        'a,
+        const ROUTED: bool,
+        const ORDER: u8,
+        const LANES: bool,
+        const V86: bool,
+        const BOUND: bool,
+    > BlockPass<'a, ROUTED, ORDER, LANES, V86, BOUND>
 {
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
@@ -3476,8 +3616,8 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
         insns: &'a [paging::Insn],
         context: MachineContext,
         memory: &'a Memory,
-        registers: LegacyAccess<'a, ROUTED, ORDER>,
-        paged: Option<LegacyAccess<'a, ROUTED, ORDER, true>>,
+        registers: LegacyAccess<'a, ROUTED, ORDER, false, BOUND>,
+        paged: Option<LegacyAccess<'a, ROUTED, ORDER, true, BOUND>>,
         task_switch: &'a mut tasks::SwitchState,
         exit_word: &'a std::sync::atomic::AtomicU64,
         limit: u64,
@@ -3810,7 +3950,7 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
             self.fast = Some(operand);
             self.paged.as_mut().expect("paged walk").paging.fast_operand = self.fast;
         }
-        let result = execute_op::<ROUTED, ORDER, true, V86>(
+        let result = execute_op::<ROUTED, ORDER, true, V86, BOUND>(
             op,
             &self.view,
             cpu,
@@ -4167,7 +4307,7 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
             let index = &self.registers.read_index;
             index.set(index.get() - 1);
         }
-        let result = execute_op::<ROUTED, ORDER, false, V86>(
+        let result = execute_op::<ROUTED, ORDER, false, V86, BOUND>(
             op,
             &self.view,
             cpu,
@@ -4282,7 +4422,7 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
     ) -> Result<Outcome, Exit> {
         let (ir, view, context) = (self.ir, &self.view, self.context);
         match self.lane {
-            Lane::Registers => execute_instruction::<ROUTED, ORDER, false, V86>(
+            Lane::Registers => execute_instruction::<ROUTED, ORDER, false, V86, BOUND>(
                 ir,
                 view,
                 cpu,
@@ -4293,7 +4433,7 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
             ),
             Lane::Fast => {
                 self.paged.as_mut().expect("paged walk").paging.fast_operand = self.fast;
-                execute_instruction::<ROUTED, ORDER, true, V86>(
+                execute_instruction::<ROUTED, ORDER, true, V86, BOUND>(
                     ir,
                     view,
                     cpu,
@@ -4306,7 +4446,7 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
             Lane::Lazy { .. } => unreachable!("a lane on its own is proved before it runs"),
             Lane::Strict => {
                 self.paged.as_mut().expect("paged walk").paging.fast_operand = self.fast;
-                paging::strict_instruction::<ROUTED, ORDER, V86>(
+                paging::strict_instruction::<ROUTED, ORDER, V86, BOUND>(
                     ir,
                     view,
                     self.tlb.expect("paged walk").2[self.start],
@@ -4323,8 +4463,10 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
                 // did not hold (`abandon`): the TLB lane walks for it.
                 if let Some((tlb, _, insns)) = self.tlb {
                     let class = insns[self.start].class;
-                    if class == paging::Class::Tlb
-                        || (matches!(class, paging::Class::Fast { .. }) && insns[self.start].tlb)
+                    if !BOUND
+                        && (class == paging::Class::Tlb
+                            || (matches!(class, paging::Class::Fast { .. })
+                                && insns[self.start].tlb))
                     {
                         if let Some(result) = paging::execute_tlb_fast::<ROUTED, ORDER, V86>(
                             ir,
@@ -4343,7 +4485,7 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
                     }
                 }
                 self.paged.as_mut().expect("paged walk").paging.fast_operand = None;
-                paging::execute_with_retry::<ROUTED, ORDER, true, V86>(
+                paging::execute_with_retry::<ROUTED, ORDER, true, V86, BOUND>(
                     ir,
                     view,
                     cpu,
@@ -4449,8 +4591,13 @@ impl<'a, const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool
     }
 }
 
-impl<const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool>
-    super::InstructionExecutor<'_> for &mut BlockPass<'_, ROUTED, ORDER, LANES, V86>
+impl<
+        const ROUTED: bool,
+        const ORDER: u8,
+        const LANES: bool,
+        const V86: bool,
+        const BOUND: bool,
+    > super::InstructionExecutor<'_> for &mut BlockPass<'_, ROUTED, ORDER, LANES, V86, BOUND>
 {
     fn enabled(&self) -> bool {
         true
@@ -4473,7 +4620,7 @@ impl<const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool>
             return self.lazy(op, cpu, temps);
         }
         let result = if LANES && self.lane == Lane::Fast {
-            execute_op::<ROUTED, ORDER, true, V86>(
+            execute_op::<ROUTED, ORDER, true, V86, BOUND>(
                 op,
                 &self.view,
                 cpu,
@@ -4484,7 +4631,7 @@ impl<const ROUTED: bool, const ORDER: u8, const LANES: bool, const V86: bool>
                 &mut self.outcome,
             )
         } else {
-            execute_op::<ROUTED, ORDER, false, V86>(
+            execute_op::<ROUTED, ORDER, false, V86, BOUND>(
                 op,
                 &self.view,
                 cpu,
@@ -4696,6 +4843,7 @@ pub(crate) fn execute_shared<
     const ORDER: u8,
     const DIRECT20: bool,
     const DEVICE: bool,
+    const BOUND: bool,
 >(
     ir: &IrBlock,
     cpu: &mut CpuState,
@@ -4724,7 +4872,7 @@ pub(crate) fn execute_shared<
         sti_shadow,
         ..Default::default()
     };
-    let result = super::interpret_direct_steps::<ROUTED, ORDER, DIRECT20, DEVICE>(
+    let result = super::interpret_direct_steps::<ROUTED, ORDER, DIRECT20, DEVICE, BOUND>(
         ir, cpu, memory, scratch, &mut info, &mut steps,
     );
     if info.retired != 0 {
@@ -4779,7 +4927,7 @@ pub(crate) fn execute_shared<
             // locked operand). So this arm keeps its pre-split shape.
             exit if DIRECT20 => Err(qualify_shared_exit(exit)),
             exit => {
-                let exit = match split_shared::<ROUTED, ORDER, DIRECT20>(
+                let exit = match split_shared::<ROUTED, ORDER, DIRECT20, BOUND>(
                     exit, ir, cpu, memory, scratch, &mut info, &mut steps,
                 ) {
                     Ok(progress) => return progress,
@@ -4815,7 +4963,7 @@ fn qualify_shared_exit(exit: Exit) -> Exit {
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn split_shared<const ROUTED: bool, const ORDER: u8, const DIRECT20: bool>(
+fn split_shared<const ROUTED: bool, const ORDER: u8, const DIRECT20: bool, const BOUND: bool>(
     first: Exit,
     ir: &IrBlock,
     cpu: &mut CpuState,
@@ -4824,7 +4972,7 @@ fn split_shared<const ROUTED: bool, const ORDER: u8, const DIRECT20: bool>(
     info: &mut RetireInfo,
     steps: &mut StepContext,
 ) -> Result<Progress, Exit> {
-    let result = super::split_direct::<ROUTED, ORDER, DIRECT20>(
+    let result = super::split_direct::<ROUTED, ORDER, DIRECT20, BOUND>(
         first, ir, cpu, memory, scratch, info, steps,
     )?;
     if info.retired != 0 {
@@ -4864,7 +5012,12 @@ fn split_shared<const ROUTED: bool, const ORDER: u8, const DIRECT20: bool>(
 // Keep the new operation shapes out of existing walks while sharing their source.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_shared20<const ROUTED: bool, const ORDER: u8, const DEVICE: bool>(
+pub(crate) fn execute_shared20<
+    const ROUTED: bool,
+    const ORDER: u8,
+    const DEVICE: bool,
+    const BOUND: bool,
+>(
     ir: &IrBlock,
     cpu: &mut CpuState,
     memory: &Memory,
@@ -4876,7 +5029,7 @@ pub(crate) fn execute_shared20<const ROUTED: bool, const ORDER: u8, const DEVICE
     pending_irq: bool,
     nmi_blocked: bool,
 ) -> Progress {
-    execute_shared::<ROUTED, ORDER, true, DEVICE>(
+    execute_shared::<ROUTED, ORDER, true, DEVICE, BOUND>(
         ir,
         cpu,
         memory,
@@ -4894,7 +5047,12 @@ pub(crate) fn execute_shared20<const ROUTED: bool, const ORDER: u8, const DEVICE
 #[allow(clippy::too_many_arguments)]
 /// `DEVICE` selects the Shared walk whose memory provider may complete a
 /// registered MMIO transfer in its block (`RunningMemory`).
-pub(crate) fn execute_block<const ROUTED: bool, const ORDER: u8, const DEVICE: bool>(
+pub(crate) fn execute_block<
+    const ROUTED: bool,
+    const ORDER: u8,
+    const DEVICE: bool,
+    const BOUND: bool,
+>(
     walk: BlockWalk,
     ir: &IrBlock,
     cpu: &mut CpuState,
@@ -4909,7 +5067,7 @@ pub(crate) fn execute_block<const ROUTED: bool, const ORDER: u8, const DEVICE: b
     nmi_blocked: bool,
 ) -> Progress {
     match walk {
-        BlockWalk::Shared => execute_shared::<ROUTED, ORDER, false, DEVICE>(
+        BlockWalk::Shared => execute_shared::<ROUTED, ORDER, false, DEVICE, BOUND>(
             ir,
             cpu,
             memory,
@@ -4921,7 +5079,7 @@ pub(crate) fn execute_block<const ROUTED: bool, const ORDER: u8, const DEVICE: b
             pending_irq,
             nmi_blocked,
         ),
-        BlockWalk::Direct => execute_instructions::<ROUTED, ORDER>(
+        BlockWalk::Direct => execute_instructions::<ROUTED, ORDER, BOUND>(
             ir,
             cpu,
             memory,
@@ -4931,20 +5089,20 @@ pub(crate) fn execute_block<const ROUTED: bool, const ORDER: u8, const DEVICE: b
             task_switch,
         ),
         BlockWalk::Checked | BlockWalk::Protected | BlockWalk::Paged => {
-            execute_checked::<ROUTED, ORDER>(ir, cpu, memory, scratch, task_switch)
+            execute_checked::<ROUTED, ORDER, BOUND>(ir, cpu, memory, scratch, task_switch)
         }
     }
 }
 
 #[inline(always)]
-pub(crate) fn execute_checked<const ROUTED: bool, const ORDER: u8>(
+pub(crate) fn execute_checked<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     ir: &IrBlock,
     cpu: &mut CpuState,
     memory: &Memory,
     scratch: &mut impl ScratchBuffer,
     task_switch: &mut tasks::SwitchState,
 ) -> Progress {
-    let outcome = execute::<ROUTED, ORDER>(ir, cpu, memory, scratch, task_switch);
+    let outcome = execute::<ROUTED, ORDER, BOUND>(ir, cpu, memory, scratch, task_switch);
     Progress {
         sti_shadow: false,
         ss_shadow: 0,
@@ -5004,7 +5162,7 @@ pub(super) fn execute_shared_op<const ROUTED: bool, const ORDER: u8>(
         retired: true,
         ..Outcome::default()
     };
-    let result = execute_op::<ROUTED, ORDER, false, false>(
+    let result = execute_op::<ROUTED, ORDER, false, false, false>(
         &ops[0],
         &InstructionView {
             guest_start: ip,
@@ -5167,9 +5325,9 @@ fn loop_ip(
 /// ENTER (SDM Vol 2A §3.3 ENTER pp. 3-295–297), out of `execute_op`, whose
 /// frame its display buffers would otherwise grow for every op.
 #[inline(never)]
-fn enter<const ROUTED: bool, const ORDER: u8, const PAGED: bool>(
+fn enter<const ROUTED: bool, const ORDER: u8, const PAGED: bool, const BOUND: bool>(
     cpu: &mut CpuState,
-    mem: &LegacyAccess<'_, ROUTED, ORDER, PAGED>,
+    mem: &LegacyAccess<'_, ROUTED, ORDER, PAGED, BOUND>,
     context: MachineContext,
     size: u8,
     alloc: u16,
@@ -5324,11 +5482,17 @@ fn load_paged_flags(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn execute_op<const ROUTED: bool, const ORDER: u8, const PAGED: bool, const V86: bool>(
+fn execute_op<
+    const ROUTED: bool,
+    const ORDER: u8,
+    const PAGED: bool,
+    const V86: bool,
+    const BOUND: bool,
+>(
     op: &IrOp,
     ir: &InstructionView<'_>,
     cpu: &mut CpuState,
-    mem: &LegacyAccess<'_, ROUTED, ORDER, PAGED>,
+    mem: &LegacyAccess<'_, ROUTED, ORDER, PAGED, BOUND>,
     temps: &mut [u64],
     context: MachineContext,
     task_switch: &mut tasks::SwitchState,
@@ -5923,7 +6087,7 @@ where
                     }
                 }
                 L::Enter { size, alloc, level } => {
-                    enter::<ROUTED, ORDER, PAGED>(cpu, mem, context, *size, *alloc, *level)?
+                    enter::<ROUTED, ORDER, PAGED, BOUND>(cpu, mem, context, *size, *alloc, *level)?
                 }
                 L::Table {
                     addr,
@@ -7017,18 +7181,24 @@ struct InstructionExecution<
     const ORDER: u8,
     const PAGED: bool,
     const V86: bool,
+    const BOUND: bool = false,
 > where
     PagingMode<PAGED>: PagingStorage,
 {
     ir: &'a InstructionView<'a>,
-    mem: &'a LegacyAccess<'memory, ROUTED, ORDER, PAGED>,
+    mem: &'a LegacyAccess<'memory, ROUTED, ORDER, PAGED, BOUND>,
     context: MachineContext,
     task_switch: &'b mut tasks::SwitchState,
     outcome: Outcome,
 }
-impl<const ROUTED: bool, const ORDER: u8, const PAGED: bool, const V86: bool>
-    super::InstructionExecutor<'_>
-    for &mut InstructionExecution<'_, '_, '_, ROUTED, ORDER, PAGED, V86>
+impl<
+        const ROUTED: bool,
+        const ORDER: u8,
+        const PAGED: bool,
+        const V86: bool,
+        const BOUND: bool,
+    > super::InstructionExecutor<'_>
+    for &mut InstructionExecution<'_, '_, '_, ROUTED, ORDER, PAGED, V86, BOUND>
 where
     PagingMode<PAGED>: PagingStorage,
 {
@@ -7042,7 +7212,7 @@ where
             & 0xffff_ffff
     }
     fn execute(&mut self, op: &IrOp, cpu: &mut CpuState, temps: &mut [u64]) -> Option<WalkResult> {
-        match execute_op::<ROUTED, ORDER, PAGED, V86>(
+        match execute_op::<ROUTED, ORDER, PAGED, V86, BOUND>(
             op,
             self.ir,
             cpu,

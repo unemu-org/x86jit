@@ -1502,7 +1502,7 @@ fn nine_slot_entry_and_return_resume_each_mmio_read_and_write_exactly_once() {
                     before
                 );
                 assert_eq!(cpu.retired_instructions(), 0);
-                cpu.cpu.pending_mmio = Some(u64::from(value));
+                cpu.complete_mmio_read(u64::from(value));
                 zero_probe_preserves_answer(&mut cpu, &vm);
             }
             transfer_steps(&mut cpu, &vm, 1);
@@ -1544,7 +1544,7 @@ fn nine_slot_entry_and_return_resume_each_mmio_read_and_write_exactly_once() {
                 );
                 assert!(cpu.delivery_log().unwrap().is_empty());
                 assert_eq!(cpu.retired_instructions(), 1);
-                cpu.cpu.pending_mmio_write = true;
+                cpu.complete_mmio_write();
                 zero_probe_preserves_answer(&mut cpu, &vm);
             }
             transfer_steps(&mut cpu, &vm, 1);
@@ -1563,7 +1563,7 @@ fn nine_slot_entry_and_return_resume_each_mmio_read_and_write_exactly_once() {
                     result.stop()
                 );
                 assert_eq!(cpu.cpu.legacy.cpl, 0);
-                cpu.cpu.pending_mmio = Some(u64::from(value));
+                cpu.complete_mmio_read(u64::from(value));
                 zero_probe_preserves_answer(&mut cpu, &vm);
             }
             transfer_steps(&mut cpu, &vm, 1);
@@ -1764,7 +1764,7 @@ fn hardware_delivery_continuations_keep_the_source_and_do_not_consume_the_next_i
                 if index == 0 {
                     cpu.inject_irq(0x41);
                 }
-                cpu.cpu.pending_mmio_write = true;
+                cpu.complete_mmio_write();
                 zero_probe_preserves_answer(&mut cpu, &vm);
                 assert!(cpu.delivery_log().unwrap().is_empty());
             }
@@ -1785,7 +1785,7 @@ fn hardware_delivery_continuations_keep_the_source_and_do_not_consume_the_next_i
                     "{:?}",
                     result.stop()
                 );
-                cpu.cpu.pending_mmio = Some(u64::from(value));
+                cpu.complete_mmio_read(u64::from(value));
             }
             transfer_steps(&mut cpu, &vm, 1); // IRETD to the interrupted V86 IP.
                                               // The queued successor enters on the next boundary, with its own frame.

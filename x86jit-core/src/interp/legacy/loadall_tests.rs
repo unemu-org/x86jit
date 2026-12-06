@@ -25,7 +25,7 @@ fn loadall_outside_privilege_level_zero_faults_before_reading_the_table() {
         .unwrap();
         let ir = crate::lift::legacy::instruction(b"\x0f\x05", 0x1000, context).unwrap();
         let before = format!("{cpu:?}");
-        let exit = execute::<false, 0>(
+        let exit = execute::<false, 0, false>(
             &ir,
             &mut cpu,
             &vm.mem,

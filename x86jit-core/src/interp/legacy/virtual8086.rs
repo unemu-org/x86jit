@@ -117,7 +117,7 @@ pub(crate) fn execute_block<const ROUTED: bool, const ORDER: u8>(
     cpu.machine_operand_view
         .token()
         .with(|view| view.prepare_unpaged(cpu, legacy::physical_mask(context.generation)));
-    let outcome = execute_instruction::<ROUTED, ORDER, false, true>(
+    let outcome = execute_instruction::<ROUTED, ORDER, false, true, false>(
         ir,
         &InstructionView {
             guest_start: ir.guest_start,

@@ -545,7 +545,7 @@ impl Vcpu {
 > **MMIO-read resume mechanism — pending value, NOT "write into the temp".** A naive contract ("the value lands in the destination temp, then run() resumes") cannot work: temps live in the executing block's local storage and **die the moment the block returns** with `Exit::MmioRead` — and a compiled JIT block cannot be re-entered mid-way at all. The working design, consistent with the RIP convention (§8):
 >
 > 1. On a load from a Trap region, the backend sets **RIP = the faulting instruction** and returns `Exit::MmioRead { addr, size }`. Per the instruction-atomicity rule (§7 pitfall 3), nothing of that instruction has committed yet.
-> 2. `complete_mmio_read(value)` stores `(addr, size, value)` as a **pending MMIO value** on the `Vcpu`.
+> 2. `complete_mmio_read(value)` attaches a **pending MMIO value** to the outstanding request generation on the `Vcpu`. With no outstanding read request, it does nothing.
 > 3. The next `run()` resumes at the faulting instruction — the dispatcher lifts a block starting there (any address can start a block, so partial-block progress is fine). The re-executed `Load` hits the Trap region again, the memory layer sees a matching pending value, **consumes it and returns it as the load result** instead of trapping. Execution flows on.
 >
 > This works identically in the interpreter and the JIT (the retried load is a fresh execution in both), costs one `Option` check on the Trap-slow-path only, and never requires resuming a half-executed block.
@@ -563,9 +563,9 @@ instruction with a Trap operand to the interpreter.
 
 The retry after each completion re-executes the instruction. In the application
 walks (the Real16 alias, Long64, Compat32) the answer it consumes is recorded in
-the retry ledger, bound to its request: the owning instruction (RIP, CS and a
-fingerprint of its lifted operations) and the access's address, size and
-direction. The retry after the write acknowledgement takes the recorded answer
+the retry ledger, bound to its request: the owning instruction (RIP, CS, decode
+mode and instruction-byte image) and the access's address, size and direction.
+Directly supplied IR without a byte image retains its lifted-operation fingerprint. The retry after the write acknowledgement takes the recorded answer
 instead of reading the device again. A different instruction at the same RIP
 (code written between the exits) does not match the fingerprint and reads the
 device itself, and a recorded answer stands only while its access still stops at
@@ -579,9 +579,46 @@ delivered exception — ends it, as a fault aborts the instruction on the
 processor, and the re-execution reads the device again; it is not reported as an
 acknowledged transfer. The Machine walks keep their existing
 ledger (decision-16 §3), and the alias's multi-read families share it (U3). The
-pending answer of `complete_mmio_read` is still taken by the first load of the
-retry that has no recorded answer; binding the pending answer itself to its
-request is xj-ir6.13.
+pending completion is bound to the outstanding request as described below.
+
+**Completion protocol.** Each externally handed-off MMIO request has an internal,
+monotonically increasing generation, its byte address, transfer width and direction,
+and the instruction owner (RIP, CS and decode mode). Application retries also retain
+an exact instruction-byte image, independent of temporary numbering in a lifted
+block. `complete_mmio_read(value)` and `complete_mmio_write()` retain their existing
+signatures and the exits retain their existing fields. They accept one completion
+only for an outstanding request of the corresponding direction and owner; calls
+without one, after an explicit RIP redirect, of the wrong direction, or repeated
+before consumption are no-ops. They never create a request or a new instruction
+owner. Budget stops and host stops before a retry preserve unanswered requests,
+including requests with no completed transfers yet.
+
+A completion records the generation it answers. A retry consumes it only at a
+matching Trap access: same generation, instruction, address, width and direction.
+Changing the decode mode, code bytes, address register or active mask cannot
+redirect an answer or write acknowledgement to another transfer. A mismatch drops
+the completion and the actual access returns its own MMIO exit with a fresh
+request generation. A remap to RAM performs the RAM access instead; retirement
+clears the unused completion. Code changes drop the retained Application ledger.
+Vector and string records also bind each ledger slot to the completed transfer's
+address, width and direction, and are reused only when that transfer still traps.
+Binding state lives in the vCPU's existing cold allocation, outside `CpuState`;
+its public layout and JIT ABI offsets are unchanged. A transient descriptor in
+the existing Application ledger lets standalone replay validate an accepted
+completion, including decode mode; zero-budget probes preserve it. Machine
+completions leave the existing ledger unchanged, preserving sealed continuation
+owners and read-only entry refusals. Transfer metadata is allocated only for
+external multi-transfer retries.
+
+This remains a synchronous, one-outstanding-request protocol per vCPU. A completion
+call answers the currently outstanding exit; it is not an asynchronous response
+channel for older exits. The generation is internal, so embedders must serialize
+exit handling and completion on a vCPU. Borrowed handlers that finish a locally
+checked access inside the same interpreter pass retain that local proof and do
+not record, check or clear external binding state. Request recording occurs only
+on the cold handoff to the embedder; completion validation occurs in `complete_*`
+and the checked access that consumes the answer. Ordinary RAM, served MMIO and
+port paths retain their original transfer operations (decision-42).
 
 **Accesses of several transfers.** A vector operand wider than eight bytes is one
 8-byte transfer per quadword, and a masked form one transfer per active element.

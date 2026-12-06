@@ -350,9 +350,8 @@ fn shared_strings_preserve_mmio_iteration_ownership() {
 }
 
 #[test]
-fn application_ram_selection_keeps_active_string_transfer_slots() {
-    // Decision-16 §3: a completed device read belongs to the interrupted
-    // iteration, including when mappings change before its write completes.
+fn application_ram_remap_discards_active_string_transfer_slots() {
+    // Spec §5.2: a remapped RAM source no longer matches a completed Trap read.
     let mut vm = Vm::new(VmConfig::flat(0x10000));
     vm.set_cpu_mode(CpuMode::Real16);
     vm.map(0x1000, 0x1000, Prot::RWX, RegionKind::Ram).unwrap();
@@ -383,7 +382,7 @@ fn application_ram_selection_keeps_active_string_transfer_slots() {
     assert_eq!(cpu.retired_instructions(), 2);
     let mut data = [0; 4];
     vm.read_bytes(0x4000, &mut data).unwrap();
-    assert_eq!(data, [0xcd, 0xab, 0x33, 0x44]);
+    assert_eq!(data, [0x11, 0x22, 0x33, 0x44]);
 }
 
 #[test]

@@ -2323,7 +2323,7 @@ impl Execution {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn execute_protected_block<const ROUTED: bool, const ORDER: u8>(
+    fn execute_protected_block<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
         &mut self,
         ir: &Arc<IrBlock>,
         cpu: &mut CpuState,
@@ -2372,7 +2372,7 @@ impl Execution {
                 &mut self.task_switch,
             )
         } else {
-            crate::interp::legacy::execute_checked::<ROUTED, ORDER>(
+            crate::interp::legacy::execute_checked::<ROUTED, ORDER, BOUND>(
                 ir,
                 cpu,
                 memory,
@@ -2440,7 +2440,7 @@ impl Vcpu {
     /// interpreted block; otherwise `exit` is returned unchanged.
     #[cold]
     #[inline(never)]
-    fn split_retry<const ROUTED: bool, const STEPPED: bool, const STOP: bool>(
+    fn split_retry<const ROUTED: bool, const STEPPED: bool, const STOP: bool, const BOUND: bool>(
         &mut self,
         vm: &Vm,
         ir: &IrBlock,
@@ -2458,7 +2458,7 @@ impl Vcpu {
             trace: vm.lockstep_trace.as_deref(),
             ..Default::default()
         };
-        let result = match crate::interp::split_application::<ROUTED, STEPPED, STOP>(
+        let result = match crate::interp::split_application::<ROUTED, STEPPED, STOP, BOUND>(
             exit,
             ir,
             &mut self.cpu,
@@ -2486,7 +2486,7 @@ impl Vcpu {
     /// dispatch loop; `Some` is the stop to return.
     #[cold]
     #[inline(never)]
-    fn split_alias<const ROUTED: bool, const STEPPED: bool, const STOP: bool>(
+    fn split_alias<const ROUTED: bool, const STEPPED: bool, const STOP: bool, const BOUND: bool>(
         &mut self,
         vm: &Vm,
         ir: &IrBlock,
@@ -2496,7 +2496,7 @@ impl Vcpu {
     ) -> Option<StepStop> {
         let code_base = u64::from(self.cpu.cs) << 4;
         let exit = match self
-            .split_retry::<ROUTED, STEPPED, STOP>(vm, ir, exit, code_base, exit_word, steps)
+            .split_retry::<ROUTED, STEPPED, STOP, BOUND>(vm, ir, exit, code_base, exit_word, steps)
         {
             SplitRetry::Done { .. } => return None,
             SplitRetry::Exit(exit) => exit,
@@ -2542,7 +2542,7 @@ impl Vcpu {
     /// whether the completed block changed the MXCSR mode.
     #[cold]
     #[inline(never)]
-    fn split_application<const ROUTED: bool>(
+    fn split_application<const ROUTED: bool, const BOUND: bool>(
         &mut self,
         vm: &Vm,
         ir: &IrBlock,
@@ -2550,7 +2550,7 @@ impl Vcpu {
         code_base: u64,
         exit_word: &AtomicU64,
     ) -> Result<bool, Exit> {
-        match self.split_retry::<ROUTED, false, false>(
+        match self.split_retry::<ROUTED, false, false, BOUND>(
             vm,
             ir,
             exit,
@@ -3819,6 +3819,21 @@ impl Vcpu {
         &mut self,
         limit: Option<u64>,
     ) -> Result<MachineContext, Exit> {
+        self.prepare_machine_entry::<false>(limit)
+    }
+    #[cold]
+    #[inline(never)]
+    pub(super) fn prepare_machine_entry_bound(
+        &mut self,
+        limit: Option<u64>,
+    ) -> Result<MachineContext, Exit> {
+        self.prepare_machine_entry::<true>(limit)
+    }
+    #[inline(always)]
+    fn prepare_machine_entry<const BOUND: bool>(
+        &mut self,
+        limit: Option<u64>,
+    ) -> Result<MachineContext, Exit> {
         self.validate_legacy_debug_state()?;
         if limit != Some(0) && self.cpu.mmio_retry_active {
             self.abandon_edited_paged_retry();
@@ -3878,6 +3893,30 @@ impl Vcpu {
                 .instruction_retry
                 .is_some()
         {
+            if BOUND {
+                // The retry's full stamp was checked above, including the inputs
+                // of a paged transaction. Its retained instruction keeps the
+                // selected decode context. Do not compare the older entry stamp
+                // again: selection is checked before a subsequent instruction.
+                let execution = self.legacy_execution.as_mut().unwrap();
+                if !execution.shutdown
+                    && execution.event_retry.is_none()
+                    && execution.task_switch.context().is_none()
+                    && self.cpu.task_debug_trap == 0
+                    && self.cpu.rip <= u64::from(u32::MAX)
+                {
+                    if let Some((_, context, epoch)) = execution.validated.as_ref() {
+                        if *epoch == execution.context_epoch {
+                            let context = *context;
+                            if context.segment_class == crate::SegmentClass::Direct {
+                                execution.task_switch.committed = false;
+                                execution.task_switch.completed = false;
+                            }
+                            return Ok(context);
+                        }
+                    }
+                }
+            }
             if let Some(context) = self.warm_machine_context(limit, true) {
                 return Ok(context);
             }
@@ -3946,7 +3985,7 @@ impl Vcpu {
     // has nothing to finish: tested at the run's return, the rest out of
     // line (xj-to9.66).
     #[inline(always)]
-    pub(super) fn finish_machine_run(&mut self, result: &mut StepRun) {
+    pub(super) fn finish_machine_run<const EXTERNAL: bool>(&mut self, result: &mut StepRun) {
         if matches!(result.stop, StepStop::Exit(Exit::BudgetExhausted))
             && !self.cpu.mmio_retry_active
         {
@@ -3958,18 +3997,31 @@ impl Vcpu {
                 return;
             }
         }
-        self.finish_machine_exit(result);
+        if EXTERNAL {
+            self.finish_external_machine_exit(result);
+        } else {
+            self.finish_machine_exit(result);
+        }
     }
 
-    // `finish_machine_run` past its fast return.
+    // Preserve the ordinary exit helper's identity and optimize its fixed policy.
     #[inline(never)]
     fn finish_machine_exit(&mut self, result: &mut StepRun) {
+        self.finish_machine_exit_body::<false>(result);
+    }
+    #[cold]
+    #[inline(never)]
+    fn finish_external_machine_exit(&mut self, result: &mut StepRun) {
+        self.finish_machine_exit_body::<true>(result);
+    }
+    #[inline(always)]
+    fn finish_machine_exit_body<const EXTERNAL: bool>(&mut self, result: &mut StepRun) {
         if let StepStop::Exit(Exit::Device(crate::DeviceStop::Fault { .. })) = &result.stop {
             let mut underlying = StepRun {
                 steps: result.steps,
                 stop: StepStop::Exit(self.device_request().expect("fault request").handoff()),
             };
-            self.finish_machine_run(&mut underlying);
+            self.finish_machine_run::<EXTERNAL>(&mut underlying);
             return;
         }
         if matches!(
@@ -3977,6 +4029,12 @@ impl Vcpu {
             StepStop::Exit(Exit::MmioRead { .. } | Exit::MmioWrite { .. })
         ) {
             self.device_cpu_mut().mmio = true;
+            if EXTERNAL {
+                let StepStop::Exit(exit) = &result.stop else {
+                    unreachable!()
+                };
+                self.offer_external_mmio::<true>(None, exit);
+            }
         }
         // The Machine bus handoff exposes only this transfer's bytes, including
         // stores whose source register or split operand contains higher bits.
@@ -4725,7 +4783,7 @@ impl Vcpu {
         direct_bus: &mut bool,
     ) -> Result<(), Exit> {
         if KIND == super::DIRECT20_DISPATCH {
-            crate::interp::i8086::finish_port_input::<ROUTED, ORDER>(
+            crate::interp::i8086::finish_port_input::<ROUTED, ORDER, false>(
                 &mut self.cpu,
                 &vm.mem,
                 self.cpu_model,
@@ -4811,10 +4869,61 @@ impl Vcpu {
         std::ptr::from_mut(view)
     }
 
-    // Profile constants keep compiled chaining free of interpreted context checks.
+    // Fix the completion policy before optimizing the large dispatch body.
+    // Ordinary entries retain main's function identity and call graph.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_dispatch_policy<
+        const ROUTED: bool,
+        const DEFAULT: bool,
+        const BOUNDED: bool,
+        const KIND: u8,
+        const STEPPED: bool,
+        const STOP: bool,
+        const ORDER: u8,
+        const SINGLE: bool,
+        const DEVICES: bool,
+        const BOUND: bool,
+    >(
+        &mut self,
+        vm: &Vm,
+        budget: u64,
+        fp_mode: &mut crate::jit_abi::fp::RunMode,
+        origin: SharedReason,
+        options: StepOptions,
+        initial_context: Option<(MachineContext, Option<u64>)>,
+        devices: &mut super::device::Run<'_>,
+    ) -> DispatchResult {
+        if BOUND {
+            self.run_dispatch_bound::<ROUTED, DEFAULT, BOUNDED, KIND, STEPPED, STOP, ORDER, SINGLE, DEVICES>(vm, budget, fp_mode, origin, options, initial_context, devices)
+        } else {
+            self.run_dispatch::<ROUTED, DEFAULT, BOUNDED, KIND, STEPPED, STOP, ORDER, SINGLE, DEVICES>(vm, budget, fp_mode, origin, options, initial_context, devices)
+        }
+    }
+}
+
+// A literal policy lets ordinary dispatch compile with the same control flow
+// as the unbound engine; completion-only borrows exist solely in its cold copy.
+macro_rules! external_retry {
+    (false, $retry:expr, $ordinary:expr) => {
+        $ordinary
+    };
+    (true, $retry:expr, $ordinary:expr) => {
+        match $retry {
+            Some(found) => Ok(found),
+            None => $ordinary,
+        }
+    };
+}
+macro_rules! external_only {
+    (false, $($body:tt)*) => {};
+    (true, $($body:tt)*) => { $($body)* };
+}
+macro_rules! machine_dispatch {
+    ($name:ident, $bound:tt) => {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_dispatch<
+    pub(super) fn $name<
         const ROUTED: bool,
         const DEFAULT: bool,
         const BOUNDED: bool,
@@ -4951,6 +5060,7 @@ impl Vcpu {
                     0
                 };
         }
+        external_only!($bound, let mut binding_reselected = false;);
         let mut boundary = MachineBoundary::default();
         let mut refresh_boundary = true;
         // Decision-28 stage 3: a handled MMIO transfer of a shared walk can
@@ -5009,7 +5119,7 @@ impl Vcpu {
                             steps,
                             stop: StepStop::Exit(exit),
                         };
-                        self.finish_machine_run(&mut run);
+                        self.finish_machine_run::<false>(&mut run);
                         let StepStop::Exit(exit) = run.stop else {
                             unreachable!()
                         };
@@ -5104,6 +5214,15 @@ impl Vcpu {
                         stop: StepStop::Exit(Exit::BudgetExhausted),
                     });
                 }
+                external_only!($bound,
+                if !binding_reselected && !self.cpu.mmio_retry_active {
+                    if let Err(exit) = self.reselect_after_handoff(&mut context) {
+                        machine_exit!(exit);
+                    }
+                    direct_bus = direct20 || raw_direct(&self.cpu);
+                    binding_reselected = true;
+                }
+                );
                 // `ctx.ret_stack` holds the compiled TLB view exactly when this
                 // run compiles (decision-30 §4), so the loop keeps no flag.
                 if KIND == MACHINE_DISPATCH && ctx.ret_stack != 0 && vm.cache.machine_inflight() {
@@ -5414,7 +5533,14 @@ impl Vcpu {
                 } else {
                     None
                 };
-                let resolved = if let Some(found) = followed {
+                let resolved = external_retry!(
+                    $bound,
+                    { if !direct20 && boundary.instruction_retry {
+                        // As in the ordinary resolver, a retained REP owns one iteration.
+                        boundary.one_step = true;
+                        execution.instruction_retry.as_ref().map(|retry| (Arc::clone(&retry.ir), retry.walk))
+                    } else { None } },
+                    { if let Some(found) = followed {
                     Ok(found)
                 } else if direct20 {
                     if retained20 {
@@ -5472,7 +5598,8 @@ impl Vcpu {
                         },
                         exit_word,
                     )
-                };
+                } }
+                );
                 if record {
                     self.legacy_execution
                         .as_mut()
@@ -5666,7 +5793,7 @@ impl Vcpu {
                 } else if direct20 {
                     macro_rules! execute_shared20 {
                         ($device:literal) => {
-                            crate::interp::legacy::execute_shared20::<ROUTED, ORDER, $device>(
+                            crate::interp::legacy::execute_shared20::<ROUTED, ORDER, $device, $bound>(
                                 &ir,
                                 &mut self.cpu,
                                 &vm.mem,
@@ -5690,7 +5817,7 @@ impl Vcpu {
                     && matches!(walk, BlockWalk::Protected | BlockWalk::Paged)
                 {
                     if context.paging_enabled {
-                        self.execute_paged::<ROUTED, ORDER>(
+                        self.execute_paged::<ROUTED, ORDER, $bound>(
                             vm,
                             &ir,
                             context,
@@ -5701,7 +5828,7 @@ impl Vcpu {
                         self.legacy_execution
                             .as_mut()
                             .unwrap()
-                            .execute_protected_block::<ROUTED, ORDER>(
+                            .execute_protected_block::<ROUTED, ORDER, $bound>(
                                 &ir,
                                 &mut self.cpu,
                                 &vm.mem,
@@ -5745,7 +5872,7 @@ impl Vcpu {
                     macro_rules! execute_block {
                         ($device:literal) => {{
                             let execution = self.legacy_execution.as_mut().unwrap();
-                            crate::interp::legacy::execute_block::<ROUTED, ORDER, $device>(
+                            crate::interp::legacy::execute_block::<ROUTED, ORDER, $device, $bound>(
                                 walk,
                                 &ir,
                                 &mut self.cpu,
@@ -6226,7 +6353,7 @@ impl Vcpu {
                         ..Default::default()
                     };
                     let ip = self.cpu.rip;
-                    let result = crate::interp::step_one_mode::<ROUTED>(
+                    let result = crate::interp::step_one_mode::<ROUTED, $bound>(
                         &vm.mem,
                         &mut self.cpu,
                         self.mode,
@@ -6359,7 +6486,7 @@ impl Vcpu {
                 alias_steps.pending_irq = self.pending_irq.is_some();
                 let result = if STEPPED {
                     if self.cpu.mxcsr & crate::jit_abi::fp::MODE_MASK == 0 {
-                        crate::interp::interpret_block_steps::<ROUTED, true, STOP>(
+                        crate::interp::interpret_block_steps::<ROUTED, true, STOP, $bound>(
                             &ir,
                             &mut self.cpu,
                             &vm.mem,
@@ -6368,7 +6495,7 @@ impl Vcpu {
                             &mut alias_steps,
                         )
                     } else {
-                        crate::interp::interpret_block_steps::<ROUTED, false, STOP>(
+                        crate::interp::interpret_block_steps::<ROUTED, false, STOP, $bound>(
                             &ir,
                             &mut self.cpu,
                             &vm.mem,
@@ -6378,7 +6505,7 @@ impl Vcpu {
                         )
                     }
                 } else if self.cpu.mxcsr & crate::jit_abi::fp::MODE_MASK == 0 {
-                    crate::interp::interpret_block_fp::<ROUTED, true>(
+                    crate::interp::interpret_block_fp::<ROUTED, true, $bound>(
                         &ir,
                         &mut self.cpu,
                         &vm.mem,
@@ -6386,7 +6513,7 @@ impl Vcpu {
                         &mut info,
                     )
                 } else {
-                    crate::interp::interpret_block_fp::<ROUTED, false>(
+                    crate::interp::interpret_block_fp::<ROUTED, false, $bound>(
                         &ir,
                         &mut self.cpu,
                         &vm.mem,
@@ -6452,7 +6579,7 @@ impl Vcpu {
                             }
                         }
                         exit @ Exit::UnmappedMemory { .. } => {
-                            let split = self.split_alias::<ROUTED, STEPPED, STOP>(
+                            let split = self.split_alias::<ROUTED, STEPPED, STOP, $bound>(
                                 vm,
                                 &ir,
                                 exit,
@@ -6546,7 +6673,7 @@ impl Vcpu {
                         ..Default::default()
                     };
                     let instruction_rip = self.cpu.rip;
-                    let r = crate::interp::step_one_mode::<ROUTED>(
+                    let r = crate::interp::step_one_mode::<ROUTED, $bound>(
                         &vm.mem,
                         &mut self.cpu,
                         self.mode,
@@ -6662,7 +6789,7 @@ impl Vcpu {
                             trace: vm.lockstep_trace.as_deref(),
                             ..Default::default()
                         };
-                        let r = crate::interp::interpret_block_fp::<ROUTED, DEFAULT>(
+                        let r = crate::interp::interpret_block_fp::<ROUTED, DEFAULT, $bound>(
                             &ir,
                             &mut self.cpu,
                             &vm.mem,
@@ -6713,7 +6840,7 @@ impl Vcpu {
                                         ))
                                     }
                                     exit @ Exit::UnmappedMemory { .. } => {
-                                        match self.split_application::<ROUTED>(
+                                        match self.split_application::<ROUTED, $bound>(
                                             vm,
                                             &ir,
                                             exit,
@@ -7137,7 +7264,7 @@ impl Vcpu {
                                     let r = crate::time_stats::HelperTimer::measure(
                                         vm.time_enabled,
                                         || {
-                                            crate::interp::step_one_mode::<ROUTED>(
+                                            crate::interp::step_one_mode::<ROUTED, $bound>(
                                                 &vm.mem,
                                                 &mut self.cpu,
                                                 self.mode,
@@ -7211,7 +7338,7 @@ impl Vcpu {
                                     let r = crate::time_stats::HelperTimer::measure(
                                         vm.time_enabled,
                                         || {
-                                            crate::interp::step_one_mode::<ROUTED>(
+                                            crate::interp::step_one_mode::<ROUTED, $bound>(
                                                 &vm.mem,
                                                 &mut self.cpu,
                                                 self.mode,
@@ -7283,6 +7410,12 @@ impl Vcpu {
             }
         }
     }
+    };
+}
+
+impl Vcpu {
+    machine_dispatch!(run_dispatch, false);
+    machine_dispatch!(run_dispatch_bound, true);
 }
 
 impl Vcpu {
@@ -7372,7 +7505,7 @@ impl Vcpu {
             // NEC V20/V30 UM §6 p. 6-1, §8 p. 8-4: an interrupt taken in 8080
             // mode pushes the PSW with MD = 0, then sets MD = 1; standby ends.
             let emulation = self.cpu.legacy.reserved & crate::legacy::NEC_EMULATION != 0;
-            let flags = match crate::interp::i8086::interrupt::<ROUTED, ORDER>(
+            let flags = match crate::interp::i8086::interrupt::<ROUTED, ORDER, false>(
                 &mut self.cpu,
                 &vm.mem,
                 vector,

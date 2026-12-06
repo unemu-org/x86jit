@@ -45,9 +45,21 @@ fn cached_and_stepped_walks_refuse_before_scratch_or_bookkeeping() {
         let bookkeeping = format!("{info:?}");
         let mut steps = StepContext::new(1);
         for result in [
-            interpret_block_fp::<false, true>(&ir, &mut cpu, &mem, &mut NoScratch, &mut info),
-            interpret_block_fp::<true, false>(&ir, &mut cpu, &mem, &mut NoScratch, &mut info),
-            interpret_block_steps::<false, true, false>(
+            interpret_block_fp::<false, true, false>(
+                &ir,
+                &mut cpu,
+                &mem,
+                &mut NoScratch,
+                &mut info,
+            ),
+            interpret_block_fp::<true, false, false>(
+                &ir,
+                &mut cpu,
+                &mem,
+                &mut NoScratch,
+                &mut info,
+            ),
+            interpret_block_steps::<false, true, false, false>(
                 &ir,
                 &mut cpu,
                 &mem,
@@ -55,7 +67,7 @@ fn cached_and_stepped_walks_refuse_before_scratch_or_bookkeeping() {
                 &mut info,
                 &mut steps,
             ),
-            interpret_block_steps::<true, false, true>(
+            interpret_block_steps::<true, false, true, false>(
                 &ir,
                 &mut cpu,
                 &mem,

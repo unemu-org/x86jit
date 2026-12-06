@@ -1887,7 +1887,7 @@ fn transfer_read<const ROUTED: bool, const ORDER: u8>(
     f: &Fragment,
 ) -> Result<u64, Exit> {
     let Some(cell) = mem.transaction() else {
-        return read_physical(cpu, mem, u64::from(f.linear), f.bus, f.bytes);
+        return read_physical_policy(cpu, mem, u64::from(f.linear), f.bus, f.bytes);
     };
     let index = {
         let mut tx = cell.borrow_mut();
@@ -1896,7 +1896,7 @@ fn transfer_read<const ROUTED: bool, const ORDER: u8>(
         i
     };
     if preparing(mem) {
-        let result = read_physical(cpu, mem, u64::from(f.linear), f.bus, f.bytes);
+        let result = read_physical_policy(cpu, mem, u64::from(f.linear), f.bus, f.bytes);
         cell.borrow_mut()
             .prepared_reads
             .push((f.bus, f.bytes, result.as_ref().ok().copied()));
@@ -1923,7 +1923,10 @@ fn transfer_read<const ROUTED: bool, const ORDER: u8>(
     } else {
         match mem.raw().read(f.bus, f.bytes) {
             Ok(value) => value,
-            Err(MemTrap::Mmio) if cpu.pending_mmio.is_some() => {
+            Err(MemTrap::Mmio)
+                if cpu.pending_mmio.is_some()
+                    && crate::vm::mmio::matching(cpu, f.bus, f.bytes, false, mem.bound_mmio()) =>
+            {
                 let value = cpu.pending_mmio.take().unwrap() & mask(f.bytes);
                 cpu.record_mmio_part(cpu.rip, f.bus | ((index as u64) << 32), value);
                 value
@@ -1976,7 +1979,7 @@ fn transfer_write<const ROUTED: bool, const ORDER: u8>(
     value: u64,
 ) -> Result<(), Exit> {
     let Some(cell) = mem.transaction() else {
-        return write_physical(cpu, mem, u64::from(f.linear), f.bus, f.bytes, value);
+        return write_physical_policy(cpu, mem, u64::from(f.linear), f.bus, f.bytes, value);
     };
     let value = value & mask(f.bytes);
     let index = {
@@ -1996,7 +1999,9 @@ fn transfer_write<const ROUTED: bool, const ORDER: u8>(
     }
     let device = mem.raw().region_kind(f.bus, f.bytes) == Ok(crate::RegionKind::Trap);
     if device {
-        if cpu.pending_mmio_write {
+        if cpu.pending_mmio_write
+            && crate::vm::mmio::matching(cpu, f.bus, f.bytes, true, mem.bound_mmio())
+        {
             cpu.pending_mmio_write = false;
             cpu.record_mmio_part(cpu.rip, f.bus | ((index as u64) << 32) | (1 << 63), value);
             mem.raw().note_device_write(f.bus, usize::from(f.bytes));
@@ -2386,7 +2391,7 @@ where
         proven: false,
     };
     if PAGED {
-        return execute::<false, 0, PAGED, V86>(
+        return execute::<false, 0, PAGED, V86, false>(
             ir,
             &view,
             cpu,
@@ -2396,7 +2401,7 @@ where
             task_switch,
         );
     }
-    execute_instruction::<false, 0, PAGED, V86>(
+    execute_instruction::<false, 0, PAGED, V86, false>(
         ir,
         &InstructionView {
             guest_start: ir.guest_start,
@@ -2828,11 +2833,17 @@ fn with_zeroed_temps<R>(count: usize, f: impl FnOnce(&mut [u64]) -> R) -> R {
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn execute<const ROUTED: bool, const ORDER: u8, const PAGED: bool, const V86: bool>(
+pub(super) fn execute<
+    const ROUTED: bool,
+    const ORDER: u8,
+    const PAGED: bool,
+    const V86: bool,
+    const BOUND: bool,
+>(
     block: &IrBlock,
     ir: &InstructionView<'_>,
     cpu: &mut CpuState,
-    original: &LegacyAccess<'_, ROUTED, ORDER, PAGED>,
+    original: &LegacyAccess<'_, ROUTED, ORDER, PAGED, BOUND>,
     temps: &mut [u64],
     context: MachineContext,
     task_switch: &mut tasks::SwitchState,
@@ -2840,7 +2851,7 @@ pub(super) fn execute<const ROUTED: bool, const ORDER: u8, const PAGED: bool, co
 where
     PagingMode<PAGED>: PagingStorage,
 {
-    execute_with_retry::<ROUTED, ORDER, PAGED, V86>(
+    execute_with_retry::<ROUTED, ORDER, PAGED, V86, BOUND>(
         block,
         ir,
         cpu,
@@ -2861,11 +2872,12 @@ pub(super) fn execute_with_retry<
     const ORDER: u8,
     const PAGED: bool,
     const V86: bool,
+    const BOUND: bool,
 >(
     block: &IrBlock,
     ir: &InstructionView<'_>,
     cpu: &mut CpuState,
-    original: &LegacyAccess<'_, ROUTED, ORDER, PAGED>,
+    original: &LegacyAccess<'_, ROUTED, ORDER, PAGED, BOUND>,
     temps: &mut [u64],
     context: MachineContext,
     task_switch: &mut tasks::SwitchState,
@@ -2942,8 +2954,10 @@ where
             tx.read_cursor = read;
             tx.write_cursor = write;
         }
-        let mut mem =
-            LegacyAccess::<ROUTED, ORDER, true>::new(&original.access.0, original.physical_mask);
+        let mut mem = LegacyAccess::<ROUTED, ORDER, true, BOUND>::new(
+            &original.access.0,
+            original.physical_mask,
+        );
         mem.writes = original.writes;
         mem.paging.transaction = Some(&tx);
         mem.paging.tlb = original.tlb();
@@ -2983,7 +2997,7 @@ where
             let mut preview_temps = std::mem::take(&mut tx.borrow_mut().preview_temps);
             preview_temps.clear();
             preview_temps.extend_from_slice(temps);
-            let preview = execute_instruction::<ROUTED, ORDER, true, V86>(
+            let preview = execute_instruction::<ROUTED, ORDER, true, V86, BOUND>(
                 block,
                 ir,
                 guard.cpu,
@@ -3038,7 +3052,7 @@ where
         );
         #[cfg(debug_assertions)]
         let untouched = Untouched::of(cpu);
-        let result = execute_instruction::<ROUTED, ORDER, true, V86>(
+        let result = execute_instruction::<ROUTED, ORDER, true, V86, BOUND>(
             block,
             ir,
             cpu,
@@ -4255,7 +4269,12 @@ pub(super) fn task_image<const ROUTED: bool, const ORDER: u8>(
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_retained<const ROUTED: bool, const ORDER: u8, const V86: bool>(
+pub(crate) fn execute_retained<
+    const ROUTED: bool,
+    const ORDER: u8,
+    const V86: bool,
+    const BOUND: bool,
+>(
     ir: &IrBlock,
     insn: Insn,
     cpu: &mut CpuState,
@@ -4269,13 +4288,13 @@ pub(crate) fn execute_retained<const ROUTED: bool, const ORDER: u8, const V86: b
     // (`lift::legacy` inserts it after `InsnStart`), or an IRET last. A V86
     // IRET has both: refused below IOPL 3, otherwise an IRET.
     let iret = matches!(ir.ops.last(), Some(IrOp::Legacy(L::Iret { .. })));
-    let lane = if matches!(ir.ops.get(1), Some(IrOp::Legacy(L::Privileged { .. }))) {
+    let lane = if !BOUND && matches!(ir.ops.get(1), Some(IrOp::Legacy(L::Privileged { .. }))) {
         execute_denied_fast::<ROUTED, ORDER, V86>(ir, cpu, memory, context, task_switch, retry, tlb)
     } else {
         None
     };
     let lane = match lane {
-        None if iret => execute_iret_fast::<ROUTED, ORDER, V86>(
+        None if !BOUND && iret => execute_iret_fast::<ROUTED, ORDER, V86>(
             ir,
             insn,
             cpu,
@@ -4297,7 +4316,7 @@ pub(crate) fn execute_retained<const ROUTED: bool, const ORDER: u8, const V86: b
         proven: false,
     };
     with_zeroed_temps(ir.temp_count as usize, |scratch| {
-        if !iret && insn.tlb {
+        if !BOUND && !iret && insn.tlb {
             if let Some(result) = execute_tlb_fast::<ROUTED, ORDER, V86>(
                 ir,
                 &view,
@@ -4313,9 +4332,9 @@ pub(crate) fn execute_retained<const ROUTED: bool, const ORDER: u8, const V86: b
                 return result.map(|outcome| (outcome, None));
             }
         }
-        let mut mem = LegacyAccess::<ROUTED, ORDER, true>::new(memory, u32::MAX);
+        let mut mem = LegacyAccess::<ROUTED, ORDER, true, BOUND>::new(memory, u32::MAX);
         mem.paging.tlb = Some(tlb);
-        execute_with_retry::<ROUTED, ORDER, true, V86>(
+        execute_with_retry::<ROUTED, ORDER, true, V86, BOUND>(
             ir,
             &view,
             cpu,
@@ -4415,7 +4434,7 @@ pub(super) fn execute_tlb_fast<const ROUTED: bool, const ORDER: u8, const V86: b
                     return Err(fast_miss_exit(cpu));
                 }
             }
-            execute_instruction::<ROUTED, ORDER, true, V86>(
+            execute_instruction::<ROUTED, ORDER, true, V86, false>(
                 block,
                 view,
                 cpu,
@@ -4776,7 +4795,7 @@ pub(crate) fn execute_far_fast<const ROUTED: bool, const ORDER: u8, const V86: b
             task_switch,
             Groups::SEGMENTS.with(Groups::LEDGER),
             |cpu, task_switch| {
-                execute_instruction::<ROUTED, ORDER, true, V86>(
+                execute_instruction::<ROUTED, ORDER, true, V86, false>(
                     ir,
                     &view,
                     cpu,
@@ -4996,7 +5015,7 @@ fn execute_iret_fast<const ROUTED: bool, const ORDER: u8, const V86: bool>(
         false,
         insn.writes,
         |cpu, mem, task_switch| {
-            execute_instruction::<ROUTED, ORDER, true, V86>(
+            execute_instruction::<ROUTED, ORDER, true, V86, false>(
                 ir,
                 &view,
                 cpu,
@@ -5080,7 +5099,7 @@ fn execute_denied_fast<const ROUTED: bool, const ORDER: u8, const V86: bool>(
                 true,
                 Groups::of_ops(&ir.ops),
                 |cpu, mem, tasks| {
-                    execute_instruction::<ROUTED, ORDER, true, V86>(
+                    execute_instruction::<ROUTED, ORDER, true, V86, false>(
                         ir, &view, cpu, mem, temps, context, tasks,
                     )
                 },
@@ -5111,19 +5130,24 @@ fn execute_denied_fast<const ROUTED: bool, const ORDER: u8, const V86: bool>(
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn strict_instruction<const ROUTED: bool, const ORDER: u8, const V86: bool>(
+pub(super) fn strict_instruction<
+    const ROUTED: bool,
+    const ORDER: u8,
+    const V86: bool,
+    const BOUND: bool,
+>(
     ir: &IrBlock,
     view: &InstructionView<'_>,
     insn: Insn,
     cpu: &mut CpuState,
-    mem: &mut LegacyAccess<'_, ROUTED, ORDER, true>,
+    mem: &mut LegacyAccess<'_, ROUTED, ORDER, true, BOUND>,
     temps: &mut [u64],
     context: MachineContext,
     task_switch: &mut tasks::SwitchState,
     retry: &mut Option<Transaction>,
 ) -> Result<Outcome, Exit> {
     let lane = strict_lane(cpu, mem, task_switch, insn.writes, |cpu, task_switch| {
-        execute_instruction::<ROUTED, ORDER, true, V86>(
+        execute_instruction::<ROUTED, ORDER, true, V86, BOUND>(
             ir,
             view,
             cpu,
@@ -5137,7 +5161,7 @@ pub(super) fn strict_instruction<const ROUTED: bool, const ORDER: u8, const V86:
         return result;
     }
     mem.paging.fast_operand = None;
-    execute_with_retry::<ROUTED, ORDER, true, V86>(
+    execute_with_retry::<ROUTED, ORDER, true, V86, BOUND>(
         ir,
         view,
         cpu,
@@ -5158,9 +5182,9 @@ pub(super) fn strict_instruction<const ROUTED: bool, const ORDER: u8, const V86:
 /// (and the descriptor page's A/D) through `descriptor_cas`, which is not
 /// undone. That is safe only because every access after `accessed` is inside
 /// a proved window and cannot miss; a debug build asserts it.
-fn strict_lane<const ROUTED: bool, const ORDER: u8>(
+fn strict_lane<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     cpu: &mut CpuState,
-    mem: &LegacyAccess<'_, ROUTED, ORDER, true>,
+    mem: &LegacyAccess<'_, ROUTED, ORDER, true, BOUND>,
     task_switch: &mut tasks::SwitchState,
     writes: Groups,
     run: impl FnOnce(&mut CpuState, &mut tasks::SwitchState) -> Result<Outcome, Exit>,
@@ -5712,7 +5736,7 @@ pub(super) fn access_operand(
 /// instruction whose `InsnStart` is op `from`: the walk after a compiled
 /// paged block deferred it (decision-32 §3).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_flat32_from<const ROUTED: bool, const ORDER: u8>(
+pub(crate) fn execute_flat32_from<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     ir: &IrBlock,
     insns: &[Insn],
     cpu: &mut CpuState,
@@ -5729,7 +5753,7 @@ pub(crate) fn execute_flat32_from<const ROUTED: bool, const ORDER: u8>(
         .legacy_context
         .is_some_and(|c| c.regime == legacy::MachineRegime::Virtual8086)
     {
-        return execute_ordinary_from::<ROUTED, ORDER, true>(
+        return execute_ordinary_from::<ROUTED, ORDER, true, BOUND>(
             ir,
             insns,
             cpu,
@@ -5743,7 +5767,7 @@ pub(crate) fn execute_flat32_from<const ROUTED: bool, const ORDER: u8>(
             from,
         );
     }
-    execute_ordinary_from::<ROUTED, ORDER, false>(
+    execute_ordinary_from::<ROUTED, ORDER, false, BOUND>(
         ir,
         insns,
         cpu,
@@ -5763,7 +5787,7 @@ pub(crate) fn execute_flat32_from<const ROUTED: bool, const ORDER: u8>(
 /// transaction ledger. V86 takes the same walk with V86 address checks.
 /// `insns` is the block's instruction table (`lanes`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn execute_flat32<const ROUTED: bool, const ORDER: u8>(
+pub(crate) fn execute_flat32<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     ir: &IrBlock,
     insns: &[Insn],
     cpu: &mut CpuState,
@@ -5779,7 +5803,7 @@ pub(crate) fn execute_flat32<const ROUTED: bool, const ORDER: u8>(
         .legacy_context
         .is_some_and(|c| c.regime == legacy::MachineRegime::Virtual8086)
     {
-        return execute_ordinary::<ROUTED, ORDER, true>(
+        return execute_ordinary::<ROUTED, ORDER, true, BOUND>(
             ir,
             insns,
             cpu,
@@ -5792,7 +5816,7 @@ pub(crate) fn execute_flat32<const ROUTED: bool, const ORDER: u8>(
             tlb,
         );
     }
-    execute_ordinary::<ROUTED, ORDER, false>(
+    execute_ordinary::<ROUTED, ORDER, false, BOUND>(
         ir,
         insns,
         cpu,
@@ -5851,7 +5875,7 @@ pub(super) fn ordinary_lane(
 /// The table has an entry per op of `ir` (`lanes_into`).
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn execute_ordinary<const ROUTED: bool, const ORDER: u8, const V86: bool>(
+fn execute_ordinary<const ROUTED: bool, const ORDER: u8, const V86: bool, const BOUND: bool>(
     ir: &IrBlock,
     insns: &[Insn],
     cpu: &mut CpuState,
@@ -5863,7 +5887,7 @@ fn execute_ordinary<const ROUTED: bool, const ORDER: u8, const V86: bool>(
     retry: &mut Option<Transaction>,
     tlb: &std::cell::RefCell<Tlb>,
 ) -> Progress {
-    execute_ordinary_from::<ROUTED, ORDER, V86>(
+    execute_ordinary_from::<ROUTED, ORDER, V86, BOUND>(
         ir,
         insns,
         cpu,
@@ -5880,7 +5904,12 @@ fn execute_ordinary<const ROUTED: bool, const ORDER: u8, const V86: bool>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn execute_ordinary_from<const ROUTED: bool, const ORDER: u8, const V86: bool>(
+fn execute_ordinary_from<
+    const ROUTED: bool,
+    const ORDER: u8,
+    const V86: bool,
+    const BOUND: bool,
+>(
     ir: &IrBlock,
     insns: &[Insn],
     cpu: &mut CpuState,
@@ -5895,14 +5924,14 @@ fn execute_ordinary_from<const ROUTED: bool, const ORDER: u8, const V86: bool>(
 ) -> Progress {
     let context = ir.legacy_context.expect("protected block context");
     let temps = scratch.reused(ir.temp_count as usize);
-    let mut mem = LegacyAccess::<ROUTED, ORDER, true>::new(memory, u32::MAX);
+    let mut mem = LegacyAccess::<ROUTED, ORDER, true, BOUND>::new(memory, u32::MAX);
     mem.paging.tlb = Some(tlb);
-    let mut pass = super::BlockPass::<ROUTED, ORDER, true, V86>::new(
+    let mut pass = super::BlockPass::<ROUTED, ORDER, true, V86, BOUND>::new(
         ir,
         insns,
         context,
         memory,
-        LegacyAccess::<ROUTED, ORDER>::new(memory, u32::MAX),
+        LegacyAccess::<ROUTED, ORDER, false, BOUND>::new(memory, u32::MAX),
         Some(mem),
         task_switch,
         exit_word,

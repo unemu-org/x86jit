@@ -88,10 +88,16 @@ fn memory_exit(cpu: &mut CpuState, trap: MemTrap, addr: u64, write: bool, value:
 // device word takes its value from the word's one transfer: its recorded
 // answer, the pending answer (at the low byte), or a word `MmioRead`. Any other
 // byte is the byte transfer of the eight-bit bus.
-fn device_byte(cpu: &mut CpuState, mem: &Memory, tag: u64, i: u8, size: u8) -> Result<u64, Exit> {
+fn device_byte<const BOUND: bool>(
+    cpu: &mut CpuState,
+    mem: &Memory,
+    tag: u64,
+    i: u8,
+    size: u8,
+) -> Result<u64, Exit> {
     let Some((word, byte)) = device_word(mem, tag, i, size) else {
         let addr = physical(tag, i);
-        let Some(value) = cpu.pending_mmio.take() else {
+        let Some(value) = crate::vm::mmio::read(cpu, addr, 1, BOUND) else {
             return Err(memory_exit(cpu, MemTrap::Mmio, addr, false, 0));
         };
         let value = value & 255;
@@ -101,7 +107,10 @@ fn device_byte(cpu: &mut CpuState, mem: &Memory, tag: u64, i: u8, size: u8) -> R
     let key = WORD_KEY | word;
     let value = if let Some(value) = cpu.mmio_part(cpu.rip, key) {
         value
-    } else if let Some(value) = cpu.pending_mmio.filter(|_| byte == 0) {
+    } else if let Some(value) = cpu
+        .pending_mmio
+        .filter(|_| byte == 0 && crate::vm::mmio::matching(cpu, word, 2, false, BOUND))
+    {
         cpu.pending_mmio = None;
         let value = value & 0xffff;
         cpu.record_mmio_part(cpu.rip, key, value);
@@ -116,7 +125,7 @@ fn device_byte(cpu: &mut CpuState, mem: &Memory, tag: u64, i: u8, size: u8) -> R
 // this, so its own loop keeps the shape it has without a device path.
 #[cold]
 #[inline(never)]
-fn device_read<const ROUTED: bool, const ORDER: u8>(
+fn device_read<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     cpu: &mut CpuState,
     mem: &Memory,
     tag: u64,
@@ -132,7 +141,7 @@ fn device_read<const ROUTED: bool, const ORDER: u8>(
         } else {
             match access.read(addr, 1) {
                 Ok(value) => value,
-                Err(MemTrap::Mmio) => device_byte(cpu, mem, tag, i, size)?,
+                Err(MemTrap::Mmio) => device_byte::<BOUND>(cpu, mem, tag, i, size)?,
                 Err(trap) => return Err(memory_exit(cpu, trap, addr, false, 0)),
             }
         };
@@ -155,7 +164,7 @@ fn contiguous(cpu: &CpuState, rip: u64, tag: u64, size: u8) -> Option<u64> {
         && (cpu.mmio_parts_len == 0 || cpu.mmio_parts_rip != rip))
         .then_some(first)
 }
-fn read<const ROUTED: bool, const ORDER: u8>(
+fn read<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     cpu: &mut CpuState,
     mem: &Memory,
     tag: u64,
@@ -181,9 +190,12 @@ fn read<const ROUTED: bool, const ORDER: u8>(
             match first.take().unwrap_or_else(|| mem.read(addr, 1)) {
                 Ok(value) => value,
                 Err(MemTrap::Mmio) if tag & WORD_BUS != 0 => {
-                    return device_read::<ROUTED, ORDER>(cpu, mem, tag, size, i, result)
+                    return device_read::<ROUTED, ORDER, BOUND>(cpu, mem, tag, size, i, result)
                 }
-                Err(MemTrap::Mmio) if cpu.pending_mmio.is_some() => {
+                Err(MemTrap::Mmio)
+                    if cpu.pending_mmio.is_some()
+                        && crate::vm::mmio::matching(cpu, physical(tag, i), 1, false, BOUND) =>
+                {
                     let value = cpu.pending_mmio.take().unwrap() & 255;
                     cpu.record_mmio_part(cpu.rip, addr, value);
                     value
@@ -195,7 +207,7 @@ fn read<const ROUTED: bool, const ORDER: u8>(
     }
     Ok(result)
 }
-fn write<const ROUTED: bool, const ORDER: u8>(
+fn write<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     cpu: &mut CpuState,
     mem: &Memory,
     tag: u64,
@@ -235,7 +247,7 @@ fn write<const ROUTED: bool, const ORDER: u8>(
             if trap != MemTrap::Mmio {
                 return Err(memory_exit(cpu, trap, addr, true, (value >> (8 * i)) & 255));
             }
-            return write_devices_first::<ROUTED, ORDER>(cpu, mem, tag, size, value, i);
+            return write_devices_first::<ROUTED, ORDER, BOUND>(cpu, mem, tag, size, value, i);
         }
     }
     let access = Access::<ROUTED, ORDER, _>::new(mem);
@@ -247,7 +259,10 @@ fn write<const ROUTED: bool, const ORDER: u8>(
             continue;
         }
         if let Err(trap) = access.write(addr, byte, 1) {
-            if trap == MemTrap::Mmio && cpu.pending_mmio_write {
+            if trap == MemTrap::Mmio
+                && cpu.pending_mmio_write
+                && crate::vm::mmio::matching(cpu, addr, 1, true, BOUND)
+            {
                 cpu.pending_mmio_write = false;
                 cpu.record_mmio_part(cpu.rip, key, byte);
             } else {
@@ -270,7 +285,7 @@ fn write<const ROUTED: bool, const ORDER: u8>(
 // low byte and keyed as a word.
 #[cold]
 #[inline(never)]
-fn write_devices_first<const ROUTED: bool, const ORDER: u8>(
+fn write_devices_first<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     cpu: &mut CpuState,
     mem: &Memory,
     tag: u64,
@@ -309,7 +324,10 @@ fn write_devices_first<const ROUTED: bool, const ORDER: u8>(
                 continue;
             }
             if let Err(trap) = access.write(addr, data, size) {
-                if trap == MemTrap::Mmio && cpu.pending_mmio_write {
+                if trap == MemTrap::Mmio
+                    && cpu.pending_mmio_write
+                    && crate::vm::mmio::matching(cpu, addr, size, true, BOUND)
+                {
                     cpu.pending_mmio_write = false;
                     cpu.record_mmio_part(cpu.rip, key, data);
                 } else {
@@ -322,7 +340,7 @@ fn write_devices_first<const ROUTED: bool, const ORDER: u8>(
 }
 
 #[inline(never)]
-pub(super) fn primitive<const ROUTED: bool, const ORDER: u8>(
+pub(super) fn primitive<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     op: &L,
     cpu: &mut CpuState,
     mem: &Memory,
@@ -336,15 +354,19 @@ pub(super) fn primitive<const ROUTED: bool, const ORDER: u8>(
             size,
             word_bus,
         } => {
-            temps[*dst as usize] =
-                read::<ROUTED, ORDER>(cpu, mem, read_val(*addr, temps) | bus(*word_bus), *size)?
+            temps[*dst as usize] = read::<ROUTED, ORDER, BOUND>(
+                cpu,
+                mem,
+                read_val(*addr, temps) | bus(*word_bus),
+                *size,
+            )?
         }
         L::WrappedStore {
             addr,
             value,
             size,
             word_bus,
-        } => write::<ROUTED, ORDER>(
+        } => write::<ROUTED, ORDER, BOUND>(
             cpu,
             mem,
             read_val(*addr, temps) | bus(*word_bus),
@@ -361,7 +383,7 @@ pub(super) fn primitive<const ROUTED: bool, const ORDER: u8>(
             len,
             word_bus,
         } => {
-            temps[*old as usize] = locked_rmw::<ROUTED, ORDER>(
+            temps[*old as usize] = locked_rmw::<ROUTED, ORDER, BOUND>(
                 cpu,
                 mem,
                 read_val(*addr, temps) | bus(*word_bus),
@@ -434,7 +456,7 @@ pub(super) fn primitive<const ROUTED: bool, const ORDER: u8>(
                 return Err(Exit::unknown_instruction(ip, *bytes, *len));
             }
             if *memory {
-                read::<ROUTED, ORDER>(cpu, mem, read_val(*addr, temps) | bus(*word_bus), 2)?;
+                read::<ROUTED, ORDER, BOUND>(cpu, mem, read_val(*addr, temps) | bus(*word_bus), 2)?;
             }
             if cpu.fpu_model == crate::FpuModel::None {
             } else if let Some(kind) = kind {
@@ -446,7 +468,7 @@ pub(super) fn primitive<const ROUTED: bool, const ORDER: u8>(
                 // (ASSUMED), and a load reads its first word again after the
                 // dummy read above: a known divergence from PRM §6.3 p. 6-8,
                 // where the 8087 captures that word (spec.md §5.2, xj-50w.26).
-                let memory = FpMemory::<ROUTED, ORDER> {
+                let memory = FpMemory::<ROUTED, ORDER, BOUND> {
                     memory: mem,
                     fault: Cell::new(None),
                     parts: RefCell::new(fp_parts(cpu)),
@@ -490,7 +512,7 @@ pub(super) fn primitive<const ROUTED: bool, const ORDER: u8>(
 // §2.8 p. 2-68) has no single host address (`locked_split`).
 #[cold]
 #[inline(never)]
-fn locked_rmw<const ROUTED: bool, const ORDER: u8>(
+fn locked_rmw<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     cpu: &mut CpuState,
     mem: &Memory,
     tag: u64,
@@ -501,17 +523,25 @@ fn locked_rmw<const ROUTED: bool, const ORDER: u8>(
 ) -> Result<u64, Exit> {
     let first = physical(tag, 0);
     if physical(tag, size - 1) != first + u64::from(size) - 1 {
-        return locked_split::<ROUTED, ORDER>(cpu, mem, tag, src, size, op, (ip, bytes, len));
+        return locked_split::<ROUTED, ORDER, BOUND>(
+            cpu,
+            mem,
+            tag,
+            src,
+            size,
+            op,
+            (ip, bytes, len),
+        );
     }
     match mem.atomic_rmw(first, src, size, op) {
         Ok(old) => Ok(old),
         Err(MemTrap::Mmio)
             if matches!(mem.region_kind(first, size), Ok(crate::RegionKind::Trap)) =>
         {
-            locked_device(cpu, mem, tag, src, size, op)
+            locked_device::<BOUND>(cpu, mem, tag, src, size, op)
         }
         Err(MemTrap::Mmio) => {
-            locked_mixed::<ROUTED, ORDER>(cpu, mem, tag, src, size, op, (ip, bytes, len))
+            locked_mixed::<ROUTED, ORDER, BOUND>(cpu, mem, tag, src, size, op, (ip, bytes, len))
         }
         Err(trap) => {
             let StepResult::Exit(exit) =
@@ -533,7 +563,7 @@ fn locked_rmw<const ROUTED: bool, const ORDER: u8>(
 // ordering barrier applies.
 #[cold]
 #[inline(never)]
-fn locked_device(
+fn locked_device<const BOUND: bool>(
     cpu: &mut CpuState,
     mem: &Memory,
     tag: u64,
@@ -541,8 +571,8 @@ fn locked_device(
     size: u8,
     op: crate::ir::RmwOp,
 ) -> Result<u64, Exit> {
-    let old = read::<false, 0>(cpu, mem, tag, size)?;
-    write::<false, 0>(cpu, mem, tag, size, updated(op, old, src))?;
+    let old = read::<false, 0, BOUND>(cpu, mem, tag, size)?;
+    write::<false, 0, BOUND>(cpu, mem, tag, size, updated(op, old, src))?;
     Ok(old)
 }
 
@@ -569,7 +599,7 @@ pub(super) fn updated(op: crate::ir::RmwOp, old: u64, src: u64) -> u64 {
 // `locked_device` and one only partly in them is `locked_mixed`.
 #[cold]
 #[inline(never)]
-fn locked_split<const ROUTED: bool, const ORDER: u8>(
+fn locked_split<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     cpu: &mut CpuState,
     mem: &Memory,
     tag: u64,
@@ -587,13 +617,21 @@ fn locked_split<const ROUTED: bool, const ORDER: u8>(
         })
         .count();
     if devices == usize::from(size) {
-        return locked_device(cpu, mem, tag, src, size, op);
+        return locked_device::<BOUND>(cpu, mem, tag, src, size, op);
     }
     if devices != 0 {
-        return locked_mixed::<ROUTED, ORDER>(cpu, mem, tag, src, size, op, (ip, bytes, len));
+        return locked_mixed::<ROUTED, ORDER, BOUND>(
+            cpu,
+            mem,
+            tag,
+            src,
+            size,
+            op,
+            (ip, bytes, len),
+        );
     }
-    let old = read::<ROUTED, ORDER>(cpu, mem, tag, size)?;
-    write::<ROUTED, ORDER>(cpu, mem, tag, size, updated(op, old, src))?;
+    let old = read::<ROUTED, ORDER, BOUND>(cpu, mem, tag, size)?;
+    write::<ROUTED, ORDER, BOUND>(cpu, mem, tag, size, updated(op, old, src))?;
     Ok(old)
 }
 
@@ -607,7 +645,7 @@ fn locked_split<const ROUTED: bool, const ORDER: u8>(
 // no region faults before any transfer (`integer::locked_pieces`).
 #[cold]
 #[inline(never)]
-fn locked_mixed<const ROUTED: bool, const ORDER: u8>(
+fn locked_mixed<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     cpu: &mut CpuState,
     mem: &Memory,
     tag: u64,
@@ -636,7 +674,7 @@ fn locked_mixed<const ROUTED: bool, const ORDER: u8>(
             if let Some(value) = cpu.mmio_part(owner, piece.addr) {
                 return Ok(value);
             }
-            let Some(value) = cpu.pending_mmio.take() else {
+            let Some(value) = crate::vm::mmio::read(cpu, piece.addr, piece.len, BOUND) else {
                 let exit = transfer_exit(cpu, MemTrap::Mmio, piece.addr, piece.len, false, 0);
                 return Err(locked_piece_exit(exit, size, piece));
             };
@@ -654,7 +692,9 @@ fn locked_mixed<const ROUTED: bool, const ORDER: u8>(
             if cpu.mmio_part(owner, key).is_some() {
                 return Ok(());
             }
-            if !cpu.pending_mmio_write {
+            if !cpu.pending_mmio_write
+                || !crate::vm::mmio::matching(cpu, piece.addr, piece.len, true, BOUND)
+            {
                 let exit = transfer_exit(cpu, MemTrap::Mmio, piece.addr, piece.len, true, value);
                 return Err(locked_piece_exit(exit, size, piece));
             }
@@ -696,7 +736,7 @@ fn nec_load_psw(cpu: &mut CpuState, value: u16) {
 }
 
 #[inline(never)]
-pub(super) fn nec<const ROUTED: bool, const ORDER: u8>(
+pub(super) fn nec<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     op: &L,
     cpu: &mut CpuState,
     mem: &Memory,
@@ -728,8 +768,9 @@ pub(super) fn nec<const ROUTED: bool, const ORDER: u8>(
             }
             if unsigned {
                 let cs = cpu.cs;
-                let flags =
-                    interrupt::<ROUTED, ORDER>(cpu, mem, 5, *saved_ip, *flags_set, *word_bus)?;
+                let flags = interrupt::<ROUTED, ORDER, BOUND>(
+                    cpu, mem, 5, *saved_ip, *flags_set, *word_bus,
+                )?;
                 temps[*taken as usize] = crate::legacy::report_interrupt20(5, cs, *saved_ip, flags);
             } else {
                 cpu.rip = u64::from(*saved_ip);
@@ -755,8 +796,9 @@ pub(super) fn nec<const ROUTED: bool, const ORDER: u8>(
                 return Err(nec_refusal(cpu, ip, U::NecEmulationSingleStep));
             }
             let cs = cpu.cs;
-            let flags =
-                interrupt::<ROUTED, ORDER>(cpu, mem, *vector, *saved_ip, *flags_set, *word_bus)?;
+            let flags = interrupt::<ROUTED, ORDER, BOUND>(
+                cpu, mem, *vector, *saved_ip, *flags_set, *word_bus,
+            )?;
             temps[*taken as usize] =
                 crate::legacy::report_interrupt20(*vector, cs, *saved_ip, flags);
             cpu.legacy.reserved =
@@ -802,7 +844,7 @@ pub(super) fn nec<const ROUTED: bool, const ORDER: u8>(
             length_register,
             word_bus,
         } => {
-            bit_field::<ROUTED, ORDER>(
+            bit_field::<ROUTED, ORDER, BOUND>(
                 cpu,
                 mem,
                 ip,
@@ -814,7 +856,7 @@ pub(super) fn nec<const ROUTED: bool, const ORDER: u8>(
             Ok(Nec::Fallthrough)
         }
         L::BcdString20 { op, source } => {
-            bcd_string::<ROUTED, ORDER>(cpu, mem, ip, *op, *source)?;
+            bcd_string::<ROUTED, ORDER, BOUND>(cpu, mem, ip, *op, *source)?;
             Ok(Nec::Fallthrough)
         }
         // NEC UM pp. 12-174–175 FPO2: the CPU computes the address and
@@ -839,7 +881,7 @@ pub(super) fn nec<const ROUTED: bool, const ORDER: u8>(
                 // the manual prints that odd/even split only for word
                 // transfers (TEST1 mem16 p. 12-83: 16/16/12; mem8 p. 12-82:
                 // 12). FPO1 on p. 12-174 gives the same clocks.
-                read::<ROUTED, ORDER>(cpu, mem, read_val(*addr, temps) | bus(*word_bus), 2)?;
+                read::<ROUTED, ORDER, BOUND>(cpu, mem, read_val(*addr, temps) | bus(*word_bus), 2)?;
             }
             Ok(Nec::Fallthrough)
         }
@@ -872,7 +914,7 @@ fn set_reg8(cpu: &mut CpuState, code: u8, value: u8) {
 // engine keeps them. Upper offset or length bits must be zero "for correct
 // operation" and no other result is described: refused before any transfer.
 #[allow(clippy::too_many_arguments)]
-fn bit_field<const ROUTED: bool, const ORDER: u8>(
+fn bit_field<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     cpu: &mut CpuState,
     mem: &Memory,
     ip: u64,
@@ -902,11 +944,11 @@ fn bit_field<const ROUTED: bool, const ORDER: u8>(
     let size = if end > 16 { 4 } else { 2 };
     let mask = ((1u64 << bits) - 1) << offset;
     if insert {
-        let old = read::<ROUTED, ORDER>(cpu, mem, tag, size)?;
+        let old = read::<ROUTED, ORDER, BOUND>(cpu, mem, tag, size)?;
         let field = ((cpu.gpr[RAX] & 0xffff) << offset) & mask;
-        write::<ROUTED, ORDER>(cpu, mem, tag, size, (old & !mask) | field)?;
+        write::<ROUTED, ORDER, BOUND>(cpu, mem, tag, size, (old & !mask) | field)?;
     } else {
-        let value = read::<ROUTED, ORDER>(cpu, mem, tag, size)?;
+        let value = read::<ROUTED, ORDER, BOUND>(cpu, mem, tag, size)?;
         cpu.write_gpr(RAX, (value & mask) >> offset, 2);
     }
     set_reg8(cpu, offset_register, (end & 15) as u8);
@@ -937,7 +979,7 @@ fn bcd_order_shows(src: u64, dst: u64, bytes: u64) -> bool {
 // flags), an overlap that would show the unstated transfer order, a device
 // byte (engine limit), a digit above 9 (found by RAM reads). An unmapped or
 // unwritable byte faults before the first store.
-fn bcd_string<const ROUTED: bool, const ORDER: u8>(
+fn bcd_string<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     cpu: &mut CpuState,
     mem: &Memory,
     ip: u64,
@@ -972,8 +1014,8 @@ fn bcd_string<const ROUTED: bool, const ORDER: u8>(
     }
     let valid = |byte: u64| byte & 0x0f <= 9 && byte >> 4 <= 9;
     for i in 0..bytes {
-        let a = read::<ROUTED, ORDER>(cpu, mem, dst + i, 1)?;
-        let b = read::<ROUTED, ORDER>(cpu, mem, src + i, 1)?;
+        let a = read::<ROUTED, ORDER, BOUND>(cpu, mem, dst + i, 1)?;
+        let b = read::<ROUTED, ORDER, BOUND>(cpu, mem, src + i, 1)?;
         if !valid(a) || !valid(b) {
             return Err(nec_refusal(cpu, ip, U::NecBcdDigit));
         }
@@ -988,8 +1030,8 @@ fn bcd_string<const ROUTED: bool, const ORDER: u8>(
     // reads and stores no longer changes the result.
     let (mut carry, mut zero) = (0, true);
     for i in 0..bytes {
-        let a = read::<ROUTED, ORDER>(cpu, mem, dst + i, 1)?;
-        let b = read::<ROUTED, ORDER>(cpu, mem, src + i, 1)?;
+        let a = read::<ROUTED, ORDER, BOUND>(cpu, mem, dst + i, 1)?;
+        let b = read::<ROUTED, ORDER, BOUND>(cpu, mem, src + i, 1)?;
         let mut digit = |a: u64, b: u64| {
             let value = if op == crate::legacy::BcdStringOp::Add {
                 a + b + carry
@@ -1008,7 +1050,7 @@ fn bcd_string<const ROUTED: bool, const ORDER: u8>(
         let result = (high << 4) | low;
         zero &= result == 0;
         if store {
-            write::<ROUTED, ORDER>(cpu, mem, dst + i, 1, result)?;
+            write::<ROUTED, ORDER, BOUND>(cpu, mem, dst + i, 1, result)?;
         }
     }
     cpu.flags.zf = zero;
@@ -1018,7 +1060,7 @@ fn bcd_string<const ROUTED: bool, const ORDER: u8>(
 
 /// The three words at SS:SP, each byte wrapping inside the segment
 /// (NEC V20/V30 UM p. 12-177 RETEM; §10 Fig. 10-1).
-pub(crate) fn read_frame<const ROUTED: bool, const ORDER: u8>(
+pub(crate) fn read_frame<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     cpu: &mut CpuState,
     mem: &Memory,
     word_bus: bool,
@@ -1026,7 +1068,7 @@ pub(crate) fn read_frame<const ROUTED: bool, const ORDER: u8>(
     let tag = bus_tag(cpu.ss, cpu.gpr[RSP]) | bus(word_bus);
     let mut words = [0; 3];
     for (i, word) in words.iter_mut().enumerate() {
-        *word = read::<ROUTED, ORDER>(cpu, mem, tag + 2 * i as u64, 2)? as u16;
+        *word = read::<ROUTED, ORDER, BOUND>(cpu, mem, tag + 2 * i as u64, 2)? as u16;
     }
     Ok(words)
 }
@@ -1037,7 +1079,7 @@ pub(crate) fn read_frame<const ROUTED: bool, const ORDER: u8>(
 /// report once the frame is written. Out of line, so that the walk's arm is
 /// one call and its hot loop is unchanged.
 #[inline(never)]
-pub(super) fn software_interrupt<const ROUTED: bool, const ORDER: u8>(
+pub(super) fn software_interrupt<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     op: &L,
     cpu: &mut CpuState,
     mem: &Memory,
@@ -1058,7 +1100,7 @@ pub(super) fn software_interrupt<const ROUTED: bool, const ORDER: u8>(
     if !overflow_only || cpu.flags.of {
         let cs = cpu.cs;
         let flags =
-            interrupt::<ROUTED, ORDER>(cpu, mem, *vector, *saved_ip, *flags_set, *word_bus)?;
+            interrupt::<ROUTED, ORDER, BOUND>(cpu, mem, *vector, *saved_ip, *flags_set, *word_bus)?;
         temps[*taken as usize] = crate::legacy::report_interrupt20(*vector, cs, *saved_ip, flags);
     } else {
         cpu.rip = u64::from(*saved_ip);
@@ -1074,7 +1116,7 @@ pub(super) fn software_interrupt<const ROUTED: bool, const ORDER: u8>(
 // UM p. A-28), visible to a device stack (spec.md §5.2, xj-50w.25). Returns
 // the FLAGS image the frame holds, for the delivery log.
 #[inline(never)]
-pub(crate) fn interrupt<const ROUTED: bool, const ORDER: u8>(
+pub(crate) fn interrupt<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     cpu: &mut CpuState,
     mem: &Memory,
     vector: u8,
@@ -1083,12 +1125,12 @@ pub(crate) fn interrupt<const ROUTED: bool, const ORDER: u8>(
     word_bus: bool,
 ) -> Result<u16, Exit> {
     let addr = (u64::from(vector) * 4) | bus(word_bus);
-    let ip = read::<ROUTED, ORDER>(cpu, mem, addr, 2)?;
-    let cs = read::<ROUTED, ORDER>(cpu, mem, addr + 2, 2)?;
+    let ip = read::<ROUTED, ORDER, BOUND>(cpu, mem, addr, 2)?;
+    let cs = read::<ROUTED, ORDER, BOUND>(cpu, mem, addr + 2, 2)?;
     let sp = cpu.gpr[RSP].wrapping_sub(6) & 0xffff;
     let flags = cpu.rflags() | u64::from(flags_set);
     let frame = u64::from(saved_ip) | (u64::from(cpu.cs) << 16) | ((flags & 0xffff) << 32);
-    write::<ROUTED, ORDER>(cpu, mem, bus_tag(cpu.ss, sp) | bus(word_bus), 6, frame)?;
+    write::<ROUTED, ORDER, BOUND>(cpu, mem, bus_tag(cpu.ss, sp) | bus(word_bus), 6, frame)?;
     cpu.write_gpr(RSP, sp, 2);
     cpu.flags.if_ = false;
     cpu.rflags_system &= !0x100;
@@ -1114,7 +1156,15 @@ pub(super) fn string_load<M: StrMem>(
     let mut value = 0;
     for i in 0..elem {
         let key = 32 + slot * 8 + u64::from(i);
-        let byte = if let Some(v) = cpu.mmio_part(rip, key) {
+        let byte = if let Some(v) = crate::vm::mmio::part(
+            cpu,
+            rip,
+            key,
+            physical(tag, i),
+            1,
+            false,
+            mem.external_mmio(),
+        ) {
             v
         } else {
             match mem.sload(physical(tag, i), 1) {
@@ -1122,9 +1172,27 @@ pub(super) fn string_load<M: StrMem>(
                 Err(MemTrap::Mmio) if tag & WORD_BUS != 0 => {
                     return string_load_rest(cpu, mem, (rip, slot), tag, elem, i, value)
                 }
-                Err(MemTrap::Mmio) if cpu.pending_mmio.is_some() => {
+                Err(MemTrap::Mmio)
+                    if cpu.pending_mmio.is_some()
+                        && crate::vm::mmio::matching(
+                            cpu,
+                            physical(tag, i),
+                            1,
+                            false,
+                            mem.external_mmio(),
+                        ) =>
+                {
                     let v = cpu.pending_mmio.take().unwrap() & 255;
-                    cpu.record_mmio_part(rip, key, v);
+                    crate::vm::mmio::record(
+                        cpu,
+                        rip,
+                        key,
+                        physical(tag, i),
+                        1,
+                        false,
+                        v,
+                        mem.external_mmio(),
+                    );
                     v
                 }
                 Err(trap) => {
@@ -1161,7 +1229,17 @@ pub(super) fn string_store<M: StrMem>(
     }
     for i in 0..elem {
         let key = 64 + u64::from(i);
-        if cpu.mmio_part(rip, key).is_some() {
+        if crate::vm::mmio::part(
+            cpu,
+            rip,
+            key,
+            physical(tag, i),
+            1,
+            true,
+            mem.external_mmio(),
+        )
+        .is_some()
+        {
             continue;
         }
         match mem.sstore(physical(tag, i), (value >> (8 * i)) & 255, 1) {
@@ -1169,9 +1247,27 @@ pub(super) fn string_store<M: StrMem>(
             Err(MemTrap::Mmio) if tag & WORD_BUS != 0 => {
                 return string_store_rest(cpu, mem, rip, tag, value, elem, i)
             }
-            Err(MemTrap::Mmio) if cpu.pending_mmio_write => {
+            Err(MemTrap::Mmio)
+                if cpu.pending_mmio_write
+                    && crate::vm::mmio::matching(
+                        cpu,
+                        physical(tag, i),
+                        1,
+                        true,
+                        mem.external_mmio(),
+                    ) =>
+            {
                 cpu.pending_mmio_write = false;
-                cpu.record_mmio_part(rip, key, (value >> (8 * i)) & 255);
+                crate::vm::mmio::record(
+                    cpu,
+                    rip,
+                    key,
+                    physical(tag, i),
+                    1,
+                    true,
+                    (value >> (8 * i)) & 255,
+                    mem.external_mmio(),
+                );
             }
             Err(trap) => {
                 record_fault_byte(cpu, rip, i);
@@ -1204,22 +1300,36 @@ fn string_device_load<M: StrMem>(
     i: u8,
     elem: u8,
 ) -> Result<u64, MemTrap> {
-    let Some((_, byte)) = string_word(mem, tag, i, elem) else {
-        let Some(value) = cpu.pending_mmio.take() else {
+    let Some((word, byte)) = string_word(mem, tag, i, elem) else {
+        let Some(value) = crate::vm::mmio::read(cpu, physical(tag, i), 1, mem.external_mmio())
+        else {
             record_fault_byte(cpu, rip, i);
             return Err(MemTrap::Mmio);
         };
         let value = value & 255;
-        cpu.record_mmio_part(rip, 32 + slot * 8 + u64::from(i), value);
+        crate::vm::mmio::record(
+            cpu,
+            rip,
+            32 + slot * 8 + u64::from(i),
+            physical(tag, i),
+            1,
+            false,
+            value,
+            mem.external_mmio(),
+        );
         return Ok(value);
     };
     let key = 32 + slot * 8 + 2;
-    let value = if let Some(value) = cpu.mmio_part(rip, key) {
+    let value = if let Some(value) =
+        crate::vm::mmio::part(cpu, rip, key, word, 2, false, mem.external_mmio())
+    {
         value
-    } else if let Some(value) = cpu.pending_mmio.filter(|_| byte == 0) {
+    } else if let Some(value) = cpu.pending_mmio.filter(|_| {
+        byte == 0 && crate::vm::mmio::matching(cpu, word, 2, false, mem.external_mmio())
+    }) {
         cpu.pending_mmio = None;
         let value = value & 0xffff;
-        cpu.record_mmio_part(rip, key, value);
+        crate::vm::mmio::record(cpu, rip, key, word, 2, false, value, mem.external_mmio());
         value
     } else {
         record_fault_marker(cpu, rip, FAULT_WORD);
@@ -1241,10 +1351,28 @@ fn string_device_store<M: StrMem>(
         Some(_) => 66,
         None => 64 + u64::from(i),
     };
-    if cpu.mmio_part(rip, key).is_some() {
+    if crate::vm::mmio::part(
+        cpu,
+        rip,
+        key,
+        physical(tag, i),
+        if key == 66 { 2 } else { 1 },
+        true,
+        mem.external_mmio(),
+    )
+    .is_some()
+    {
         return Ok(());
     }
-    if !cpu.pending_mmio_write {
+    if !cpu.pending_mmio_write
+        || !crate::vm::mmio::matching(
+            cpu,
+            physical(tag, i),
+            if key == 66 { 2 } else { 1 },
+            true,
+            mem.external_mmio(),
+        )
+    {
         record_fault_marker(cpu, rip, if key == 66 { FAULT_WORD } else { u64::from(i) });
         return Err(MemTrap::Mmio);
     }
@@ -1254,7 +1382,16 @@ fn string_device_store<M: StrMem>(
     } else {
         (value >> (8 * i)) & 255
     };
-    cpu.record_mmio_part(rip, key, data);
+    crate::vm::mmio::record(
+        cpu,
+        rip,
+        key,
+        physical(tag, i),
+        if key == 66 { 2 } else { 1 },
+        true,
+        data,
+        mem.external_mmio(),
+    );
     Ok(())
 }
 
@@ -1275,7 +1412,15 @@ fn string_load_rest<M: StrMem>(
 ) -> Result<u64, MemTrap> {
     for i in from..elem {
         let key = 32 + slot * 8 + u64::from(i);
-        let byte = if let Some(v) = cpu.mmio_part(rip, key) {
+        let byte = if let Some(v) = crate::vm::mmio::part(
+            cpu,
+            rip,
+            key,
+            physical(tag, i),
+            1,
+            false,
+            mem.external_mmio(),
+        ) {
             v
         } else {
             match mem.sload(physical(tag, i), 1) {
@@ -1303,7 +1448,17 @@ fn string_store_rest<M: StrMem>(
     from: u8,
 ) -> Result<(), MemTrap> {
     for i in from..elem {
-        if cpu.mmio_part(rip, 64 + u64::from(i)).is_some() {
+        if crate::vm::mmio::part(
+            cpu,
+            rip,
+            64 + u64::from(i),
+            physical(tag, i),
+            1,
+            true,
+            mem.external_mmio(),
+        )
+        .is_some()
+        {
             continue;
         }
         match mem.sstore(physical(tag, i), (value >> (8 * i)) & 255, 1) {
@@ -1332,7 +1487,7 @@ pub(super) fn port_string_fault(cpu: &mut CpuState, trap: MemTrap, tag: u64) -> 
 /// (NEC UM p. 12-28): DS1:IY, whose bytes wrap inside the segment. The store
 /// completes outside the walk, so it reads the bus width from the vCPU's
 /// catalogue entry (`model`).
-pub(crate) fn finish_port_input<const ROUTED: bool, const ORDER: u8>(
+pub(crate) fn finish_port_input<const ROUTED: bool, const ORDER: u8, const BOUND: bool>(
     cpu: &mut CpuState,
     mem: &Memory,
     model: Option<crate::CpuModel>,
@@ -1349,7 +1504,7 @@ pub(crate) fn finish_port_input<const ROUTED: bool, const ORDER: u8>(
             0,
         ));
     };
-    write::<ROUTED, ORDER>(
+    write::<ROUTED, ORDER, BOUND>(
         cpu,
         mem,
         p.base.wrapping_add(p.offset) | bus(word_bus),
@@ -1551,14 +1706,16 @@ pub(super) fn bus_evidence(cpu: &CpuState, coprocessor: bool) -> Box<[(u64, u64)
 // The compatibility FpMem trait returns bool. Retain the complete error here,
 // and keep coprocessor acknowledgements distinct from the CPU ESC dummy read.
 // The local ledger avoids borrowing CpuState while exec_x87 updates its FPU.
-struct FpMemory<'a, const ROUTED: bool, const ORDER: u8> {
+struct FpMemory<'a, const ROUTED: bool, const ORDER: u8, const BOUND: bool> {
     memory: &'a Memory,
     fault: Cell<Option<(MemTrap, u64, u64, bool)>>,
     parts: RefCell<Vec<(u64, u64)>>,
     pending_read: Cell<Option<u64>>,
     pending_write: Cell<bool>,
 }
-impl<const ROUTED: bool, const ORDER: u8> crate::x87::FpMem for FpMemory<'_, ROUTED, ORDER> {
+impl<const ROUTED: bool, const ORDER: u8, const BOUND: bool> crate::x87::FpMem
+    for FpMemory<'_, ROUTED, ORDER, BOUND>
+{
     fn load(&self, addr: u64, buf: &mut [u8]) -> bool {
         let memory = Access::<ROUTED, ORDER, _>::new(self.memory);
         for (i, byte) in buf.iter_mut().enumerate() {
@@ -1575,7 +1732,10 @@ impl<const ROUTED: bool, const ORDER: u8> crate::x87::FpMem for FpMemory<'_, ROU
             } else {
                 match memory.read(at, 1) {
                     Ok(value) => value,
-                    Err(MemTrap::Mmio) if self.pending_read.get().is_some() => {
+                    Err(MemTrap::Mmio)
+                        if self.pending_read.get().is_some()
+                            && (!BOUND || crate::vm::mmio::matches_bus(at, 1, false)) =>
+                    {
                         let value = self.pending_read.take().unwrap() & 255;
                         self.parts.borrow_mut().push((key, value));
                         value
@@ -1608,7 +1768,10 @@ impl<const ROUTED: bool, const ORDER: u8> crate::x87::FpMem for FpMemory<'_, ROU
                 continue;
             }
             if let Err(trap) = memory.write(at, u64::from(*byte), 1) {
-                if trap == MemTrap::Mmio && self.pending_write.replace(false) {
+                if trap == MemTrap::Mmio
+                    && self.pending_write.replace(false)
+                    && (!BOUND || crate::vm::mmio::matches_bus(at, 1, true))
+                {
                     self.parts.borrow_mut().push((key, u64::from(*byte)));
                 } else {
                     self.fault.set(Some((trap, at, u64::from(*byte), true)));
@@ -1623,5 +1786,37 @@ impl<const ROUTED: bool, const ORDER: u8> crate::x87::FpMem for FpMemory<'_, ROU
     }
     fn host_fault_recovery(&self) -> bool {
         ROUTED
+    }
+}
+
+#[inline(always)]
+pub(super) fn primitive_policy<const ROUTED: bool, const ORDER: u8>(
+    op: &L,
+    cpu: &mut CpuState,
+    mem: &Memory,
+    temps: &mut [u64],
+    ip: u64,
+    bound: bool,
+) -> Result<(), Exit> {
+    if bound {
+        primitive::<ROUTED, ORDER, true>(op, cpu, mem, temps, ip)
+    } else {
+        primitive::<ROUTED, ORDER, false>(op, cpu, mem, temps, ip)
+    }
+}
+
+#[inline(always)]
+pub(super) fn nec_policy<const ROUTED: bool, const ORDER: u8>(
+    op: &L,
+    cpu: &mut CpuState,
+    mem: &Memory,
+    temps: &mut [u64],
+    ip: u64,
+    bound: bool,
+) -> Result<Nec, Exit> {
+    if bound {
+        nec::<ROUTED, ORDER, true>(op, cpu, mem, temps, ip)
+    } else {
+        nec::<ROUTED, ORDER, false>(op, cpu, mem, temps, ip)
     }
 }

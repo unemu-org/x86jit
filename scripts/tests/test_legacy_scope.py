@@ -165,8 +165,10 @@ REVIEWED_ENTRY_POINTS = {
         # Feature-gated internal scalar paging witnesses; Machine profiles only.
         "interp::legacy::paging", "model::CpuModel",
         "interp::i8086::Nec", "interp::i8086::bus_evidence",
-        "interp::i8086::mod", "interp::i8086::nec", "interp::i8086::physical",
-        "interp::i8086::port_string_fault", "interp::i8086::primitive",
+        "interp::i8086::mod", "interp::i8086::physical",
+        "interp::i8086::port_string_fault",
+        # Const-policy wrappers of the same Machine-only primitives above.
+        "interp::i8086::primitive_policy", "interp::i8086::nec_policy",
         "interp::i8086::software_interrupt",
         "interp::i8086::string", "interp::i8086::string_evidence",
         "interp::i8086::string_load", "interp::i8086::string_store",

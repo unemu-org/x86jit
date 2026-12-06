@@ -567,6 +567,103 @@ pub(crate) fn exec_load<
     None
 }
 
+// External retries keep their checks outside the original transfer helper.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exec_load_policy<
+    const MACHINE: bool,
+    const DIRECT20: bool,
+    const ROUTED: bool,
+    const ORDER: u8,
+>(
+    cpu: &mut CpuState,
+    mem: &Access<ROUTED, ORDER, impl InterpreterMemory>,
+    temps: &mut [u64],
+    cur_addr: u64,
+    dst: &Temp,
+    addr: &Val,
+    size: &u8,
+) -> Option<InterpResult> {
+    if mem.0.bound_mmio() {
+        exec_load_bound::<MACHINE, DIRECT20, ROUTED, ORDER>(
+            cpu, mem, temps, cur_addr, dst, addr, size,
+        )
+    } else {
+        exec_load::<MACHINE, DIRECT20, ROUTED, ORDER>(cpu, mem, temps, cur_addr, dst, addr, size)
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exec_load_bound<
+    const MACHINE: bool,
+    const DIRECT20: bool,
+    const ROUTED: bool,
+    const ORDER: u8,
+>(
+    cpu: &mut CpuState,
+    mem: &Access<ROUTED, ORDER, impl InterpreterMemory>,
+    temps: &mut [u64],
+    cur_addr: u64,
+    dst: &Temp,
+    addr: &Val,
+    size: &u8,
+) -> Option<InterpResult> {
+    let _ordering = ordering::Barrier::<ORDER>::new(Some(ordering::Direction::Read), false);
+    let mem = mem.unordered();
+    let a = read_val(*addr, &*temps);
+    if MACHINE {
+        // Decision-16 §3: a later write can suspend this same instruction.
+        // Keep its completed device read, and consume answers only at MMIO.
+        if let Some(value) = cpu.mmio_part(cur_addr, a) {
+            temps[*dst as usize] = value & mask(*size);
+            return None;
+        }
+        if !DIRECT20 {
+            if let Some(value) = cpu
+                .machine_operand_view
+                .token()
+                .with(|view| view.read_bus::<ROUTED>(mem.0.normal(), a, *size))
+                .flatten()
+            {
+                #[cfg(test)]
+                ordering::EVENTS.with(|events| events.borrow_mut().push("read"));
+                temps[*dst as usize] = value;
+                return None;
+            }
+        }
+        match mem.read(a, *size) {
+            Ok(value) => temps[*dst as usize] = value,
+            Err(MemTrap::Mmio)
+                if cpu.pending_mmio.is_some()
+                    && crate::vm::mmio::matching(cpu, a, *size, false, mem.0.bound_mmio()) =>
+            {
+                let value = cpu.pending_mmio.take().unwrap() & mask(*size);
+                cpu.record_mmio_part(cur_addr, a, value);
+                temps[*dst as usize] = value;
+            }
+            Err(trap) => return Some(trap_out(cpu, cur_addr, trap, a, *size, AccessKind::Read, 0)),
+        }
+        return None;
+    }
+    // Resume after an MMIO read (§5.2): the block re-executes from the
+    // faulting instruction, so this first load consumes the value the
+    // embedder supplied via `complete_mmio_read` instead of re-trapping.
+    if mem.0.bound_mmio() && mem.0.normal().region_kind(a, *size) != Ok(crate::RegionKind::Trap) {
+        cpu.pending_mmio = None;
+    }
+    if let Some(v) = crate::vm::mmio::read(cpu, a, *size, mem.0.bound_mmio()) {
+        temps[*dst as usize] = v & mask(*size);
+    } else {
+        match mem.read(a, *size) {
+            Ok(v) => temps[*dst as usize] = v,
+            Err(t) => return Some(trap_out(cpu, cur_addr, t, a, *size, AccessKind::Read, 0)),
+        }
+    }
+    None
+}
+
 /// The load of an application walk with an MMIO retry open (spec.md §5.2).
 ///
 /// The answer the retry consumes is recorded in the retry ledger, bound to its
@@ -604,6 +701,74 @@ pub(crate) fn exec_load_retry<const ROUTED: bool, const ORDER: u8>(
     if let Some(v) = bound_answer(cpu, ir, cur_addr, key, mem.0.normal(), a, *size) {
         temps[*dst as usize] = v & mask(*size);
     } else if let Some(v) = cpu.pending_mmio.take() {
+        let v = v & mask(*size);
+        if cpu.mmio_retry_active {
+            record_bound_answer(cpu, ir, cur_addr, key, v);
+        }
+        temps[*dst as usize] = v;
+    } else {
+        match mem.read(a, *size) {
+            Ok(v) => temps[*dst as usize] = v,
+            Err(t) => {
+                let at = transfer_fault_addr(mem, t, a, *size);
+                return Some(trap_out(cpu, cur_addr, t, at, *size, AccessKind::Read, 0));
+            }
+        }
+    }
+    None
+}
+
+// External retries keep their checks outside the original transfer helper.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exec_load_retry_policy<const ROUTED: bool, const ORDER: u8>(
+    cpu: &mut CpuState,
+    mem: &Access<ROUTED, ORDER, impl InterpreterMemory>,
+    temps: &mut [u64],
+    cur_addr: u64,
+    ir: &IrBlock,
+    dst: &Temp,
+    addr: &Val,
+    size: &u8,
+) -> Option<InterpResult> {
+    if mem.0.bound_mmio() {
+        exec_load_retry_bound::<ROUTED, ORDER>(cpu, mem, temps, cur_addr, ir, dst, addr, size)
+    } else {
+        exec_load_retry::<ROUTED, ORDER>(cpu, mem, temps, cur_addr, ir, dst, addr, size)
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exec_load_retry_bound<const ROUTED: bool, const ORDER: u8>(
+    cpu: &mut CpuState,
+    mem: &Access<ROUTED, ORDER, impl InterpreterMemory>,
+    temps: &mut [u64],
+    cur_addr: u64,
+    ir: &IrBlock,
+    dst: &Temp,
+    addr: &Val,
+    size: &u8,
+) -> Option<InterpResult> {
+    if ir.mode == crate::CpuMode::Real16 && super::legacy::unified_read_retry(&ir.ops, cur_addr) {
+        return exec_load_bound::<true, false, ROUTED, ORDER>(
+            cpu, mem, temps, cur_addr, dst, addr, size,
+        );
+    }
+    let _ordering = ordering::Barrier::<ORDER>::new(Some(ordering::Direction::Read), false);
+    let mem = mem.unordered();
+    let a = read_val(*addr, &*temps);
+    let key = crate::state::bound_answer_key(a, *size, false);
+    if let Some(v) = bound_answer(cpu, ir, cur_addr, key, mem.0.normal(), a, *size) {
+        temps[*dst as usize] = v & mask(*size);
+    } else if let Some(v) = {
+        if mem.0.bound_mmio() && mem.0.normal().region_kind(a, *size) != Ok(crate::RegionKind::Trap)
+        {
+            cpu.pending_mmio = None;
+        }
+        crate::vm::mmio::read(cpu, a, *size, mem.0.bound_mmio())
+    } {
         let v = v & mask(*size);
         if cpu.mmio_retry_active {
             record_bound_answer(cpu, ir, cur_addr, key, v);
@@ -757,7 +922,7 @@ pub(crate) fn exec_store_plain<const ROUTED: bool, const ORDER: u8>(
     src: &Val,
     size: &u8,
 ) -> Option<InterpResult> {
-    exec_store(
+    exec_store_policy(
         cpu,
         mem,
         temps,
@@ -788,6 +953,70 @@ pub(crate) fn exec_store<const ROUTED: bool, const ORDER: u8>(
         // `complete_mmio_write`, the side effect is already done — consume
         // the ack and continue instead of re-trapping.
         if t == MemTrap::Mmio && cpu.pending_mmio_write {
+            cpu.pending_mmio_write = false;
+        } else {
+            // §16; SDM Vol 3A §7.5: a store crossing a mapping boundary reports the first
+            // unavailable byte after the whole transfer has failed atomically.
+            let at = if t == MemTrap::Unmapped {
+                (0..*size)
+                    .map(|i| a.wrapping_add(u64::from(i)))
+                    .find(|&at| {
+                        matches!(mem.probe_write_mode::<false>(at, 1), Err(MemTrap::Unmapped))
+                    })
+                    .unwrap_or(a)
+            } else {
+                a
+            };
+            return Some(trap_out(cpu, cur_addr, t, at, *size, AccessKind::Write, v));
+        }
+    }
+    None
+}
+
+// External retries keep their checks outside the original transfer helper.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exec_store_policy<const ROUTED: bool, const ORDER: u8>(
+    cpu: &mut CpuState,
+    mem: &Access<ROUTED, ORDER, impl InterpreterMemory>,
+    temps: &mut [u64],
+    cur_addr: u64,
+    address: impl FnOnce(&[u64]) -> u64,
+    src: &Val,
+    size: &u8,
+) -> Option<InterpResult> {
+    if mem.0.bound_mmio() {
+        exec_store_bound::<ROUTED, ORDER>(cpu, mem, temps, cur_addr, address, src, size)
+    } else {
+        exec_store::<ROUTED, ORDER>(cpu, mem, temps, cur_addr, address, src, size)
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exec_store_bound<const ROUTED: bool, const ORDER: u8>(
+    cpu: &mut CpuState,
+    mem: &Access<ROUTED, ORDER, impl InterpreterMemory>,
+    temps: &mut [u64],
+    cur_addr: u64,
+    address: impl FnOnce(&[u64]) -> u64,
+    src: &Val,
+    size: &u8,
+) -> Option<InterpResult> {
+    let _ordering = ordering::Barrier::<ORDER>::new(Some(ordering::Direction::Write), false);
+    let mem = mem.unordered();
+    let a = address(temps);
+    let v = read_val(*src, &*temps);
+    if let Err(t) = mem.write(a, v, *size) {
+        // Resume after an MMIO write (§5.2): the block re-executes from
+        // the faulting store. If the embedder acknowledged it via
+        // `complete_mmio_write`, the side effect is already done — consume
+        // the ack and continue instead of re-trapping.
+        if t == MemTrap::Mmio
+            && cpu.pending_mmio_write
+            && crate::vm::mmio::matching(cpu, a, *size, true, mem.0.bound_mmio())
+        {
             cpu.pending_mmio_write = false;
         } else {
             // §16; SDM Vol 3A §7.5: a store crossing a mapping boundary reports the first
@@ -945,7 +1174,7 @@ pub(crate) fn locked_device_operand<const ROUTED: bool, const ORDER: u8, M: Inte
         0
     } else if let Some(value) = bound_answer(cpu, ir, cur_addr, key, mem, addr, size) {
         value & m
-    } else if let Some(value) = cpu.pending_mmio.take() {
+    } else if let Some(value) = crate::vm::mmio::read(cpu, addr, size, mem.bound_mmio()) {
         let value = value & m;
         record_bound_answer(cpu, ir, cur_addr, key, value);
         value
@@ -961,7 +1190,8 @@ pub(crate) fn locked_device_operand<const ROUTED: bool, const ORDER: u8, M: Inte
         ));
     };
     let value = update.apply(prev, src, size);
-    if cpu.pending_mmio_write {
+    if cpu.pending_mmio_write && crate::vm::mmio::matching(cpu, addr, size, true, mem.bound_mmio())
+    {
         cpu.pending_mmio_write = false;
         Ok(prev)
     } else {
@@ -1251,7 +1481,9 @@ fn locked_split_operand<const ROUTED: bool, const ORDER: u8, M: InterpreterMemor
             let key = crate::state::bound_answer_key(piece.addr, piece.len, false);
             if let Some(value) = bound_answer(cpu, ir, cur_addr, key, mem, piece.addr, piece.len) {
                 Ok(value)
-            } else if let Some(value) = cpu.pending_mmio.take() {
+            } else if let Some(value) =
+                crate::vm::mmio::read(cpu, piece.addr, piece.len, mem.bound_mmio())
+            {
                 let value = value & mask(piece.len);
                 record_bound_answer(cpu, ir, cur_addr, key, value);
                 Ok(value)
@@ -1268,7 +1500,9 @@ fn locked_split_operand<const ROUTED: bool, const ORDER: u8, M: InterpreterMemor
             })
         },
         |cpu, piece, value| {
-            if cpu.pending_mmio_write {
+            if cpu.pending_mmio_write
+                && crate::vm::mmio::matching(cpu, piece.addr, piece.len, true, mem.bound_mmio())
+            {
                 cpu.pending_mmio_write = false;
                 Ok(())
             } else {

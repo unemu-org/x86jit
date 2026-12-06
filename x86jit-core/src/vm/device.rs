@@ -230,6 +230,7 @@ impl std::error::Error for DeviceRegistrationError {}
 
 const PENDING: u8 = 1;
 const OBSERVED: u8 = 2;
+const EXTERNAL_MMIO: u8 = 4;
 
 #[derive(Default)]
 pub(super) struct CpuRegistration {
@@ -244,6 +245,17 @@ impl CpuRegistration {
     }
     pub fn observe(&self) {
         self.status.fetch_or(OBSERVED, Ordering::Release);
+    }
+    pub fn external_mmio(&self, active: bool) {
+        let status = self.status.load(Ordering::Relaxed);
+        if (status & EXTERNAL_MMIO != 0) == active {
+            return;
+        }
+        if active {
+            self.status.fetch_or(EXTERNAL_MMIO, Ordering::Release);
+        } else {
+            self.status.fetch_and(!EXTERNAL_MMIO, Ordering::Release);
+        }
     }
     pub fn pending(&self) -> bool {
         self.status.load(Ordering::Acquire) & PENDING != 0
@@ -1150,8 +1162,8 @@ impl Run<'_> {
                     Exit::PortIo {
                         dir: PortDir::In, ..
                     } => cpu.complete_port_in(value),
-                    Exit::MmioRead { .. } => cpu.complete_mmio_read(value),
-                    Exit::MmioWrite { .. } => cpu.complete_mmio_write(),
+                    Exit::MmioRead { .. } => cpu.complete_mmio_read_unbound(value),
+                    Exit::MmioWrite { .. } => cpu.complete_mmio_write_unbound(),
                     // An OUT needs no completion, but its single-step trap
                     // is now held.
                     _ => cpu.refresh_device_pending(),
@@ -2117,14 +2129,14 @@ impl Vcpu {
             if max_steps != 0 && self.rep_restart20_pending() {
                 self.forget_edited_rep_restart20(vm);
             }
-            self.run_engine_devices::<{ super::DIRECT20_DISPATCH }, true, true, true>(
+            self.run_engine_devices::<{ super::DIRECT20_DISPATCH }, true, true, true, false>(
                 vm,
                 Some(max_steps),
                 options,
                 &mut devices,
             )
         } else {
-            self.run_engine_devices::<{ super::MACHINE_DISPATCH }, true, true, true>(
+            self.run_engine_devices::<{ super::MACHINE_DISPATCH }, true, true, true, false>(
                 vm,
                 Some(max_steps),
                 options,

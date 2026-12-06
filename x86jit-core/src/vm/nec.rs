@@ -192,7 +192,7 @@ impl Vcpu {
             0xfd => {
                 let word_bus =
                     crate::lift::i8086::word_bus(self.cpu_model.expect("NEC model").profile());
-                let [pc, ps, psw] = crate::interp::i8086::read_frame::<ROUTED, ORDER>(
+                let [pc, ps, psw] = crate::interp::i8086::read_frame::<ROUTED, ORDER, false>(
                     &mut self.cpu,
                     &vm.mem,
                     word_bus,
@@ -226,7 +226,7 @@ impl Vcpu {
                 // p. 12-176 reads "SP <- PS - 6"; taken as a misprint for
                 // SP - 6, the three-word frame its other lines push (ASSUMED).
                 let origin = self.delivery_origin(self.cpu.cs, u32::from(ip.wrapping_add(3)));
-                let flags = crate::interp::i8086::interrupt::<ROUTED, ORDER>(
+                let flags = crate::interp::i8086::interrupt::<ROUTED, ORDER, false>(
                     &mut self.cpu,
                     &vm.mem,
                     vector,

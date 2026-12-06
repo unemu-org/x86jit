@@ -875,7 +875,8 @@ fn bulk_redirection_discards_pending(backend: Box<dyn Backend>, store: bool, clo
         );
         cpu.complete_mmio_read(0x1234);
     }
-    assert_eq!(cpu.cpu.mmio_parts_len, 0, "pending-only completion");
+    // One transient descriptor binds the pending completion; no transfer has retired.
+    assert_eq!(cpu.cpu.mmio_parts_len, 1, "pending completion descriptor");
     if clone {
         let mut state = cpu.cpu.clone();
         state.rip = CODE + 0x100;
@@ -916,7 +917,8 @@ fn unsupported_step_abandons_retry(backend: Box<dyn Backend>, direct: bool) {
     cpu.complete_mmio_read(0x1111);
     assert!(matches!(cpu.run(&vm, None), Exit::MmioRead { addr, size: 8, .. } if addr == MMIO + 8));
     cpu.complete_mmio_read(0x2222);
-    assert_eq!(cpu.cpu.mmio_parts_len, 1);
+    // One completed transfer and the pending completion descriptor.
+    assert_eq!(cpu.cpu.mmio_parts_len, 2);
     // VMCALL is deliberately unsupported by the guest-agnostic engine.
     vm.write_bytes(CODE, &[0x0f, 0x01, 0xc1]).unwrap();
     let result = if direct {

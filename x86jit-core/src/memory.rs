@@ -6786,6 +6786,11 @@ pub(crate) fn with_host_page_size_for_test<T>(page: usize, run: impl FnOnce() ->
 pub(crate) struct Access<const ROUTED: bool, const ORDER: u8 = 0, M = Memory>(pub M);
 
 pub(crate) trait InterpreterMemory {
+    const BOUND: bool = false;
+    #[inline(always)]
+    fn bound_mmio(&self) -> bool {
+        Self::BOUND
+    }
     /// Whether this provider's scalar transfers perform a containment miss over
     /// adjacent RAM/ROM regions (`Memory` and [`SplitMemory`]). Only such a provider
     /// compiles the 16-byte vector-store path that checks both transfers before
@@ -6991,6 +6996,7 @@ pub(crate) struct OperandMemory<'a, M> {
     pub view: &'a crate::jit_abi::machine::OperandView,
 }
 impl<M: InterpreterMemory> InterpreterMemory for OperandMemory<'_, M> {
+    const BOUND: bool = M::BOUND;
     const WIDE_STORE: bool = M::WIDE_STORE;
     const SPLIT: bool = M::SPLIT;
     fn normal(&self) -> &Memory {
@@ -7240,6 +7246,73 @@ impl<const DEVICE: bool> InterpreterMemory for RunningMemory<'_, DEVICE> {
 // The provider of out-of-walk helpers (the Machine bus helpers, interrupt
 // delivery, state images): a containment miss over adjacent RAM/ROM regions is
 // performed here, out of line, where the helper already handles its miss.
+/// Only external retries select this provider. Keep the ordinary running
+/// provider's type and transfer helpers identical to their unbound forms.
+pub(crate) struct BoundMemory<'a, M>(pub &'a M);
+impl<M: InterpreterMemory> InterpreterMemory for BoundMemory<'_, M> {
+    const BOUND: bool = true;
+    const WIDE_STORE: bool = M::WIDE_STORE;
+    const SPLIT: bool = M::SPLIT;
+    #[inline(always)]
+    fn normal(&self) -> &Memory {
+        self.0.normal()
+    }
+    #[inline(always)]
+    fn running_code_page(&self) -> Option<u64> {
+        self.0.running_code_page()
+    }
+    #[inline(always)]
+    fn note_block_write(&self, addr: u64, len: usize) {
+        self.0.note_block_write(addr, len)
+    }
+    #[inline(always)]
+    fn note_host_block_write(&self, host: u64, addr: u64, len: usize) {
+        self.0.note_host_block_write(host, addr, len)
+    }
+    #[inline(always)]
+    fn note_unobserved_write(&self, addr: u64, len: usize) {
+        self.0.note_unobserved_write(addr, len)
+    }
+    #[inline(always)]
+    fn read<const ROUTED: bool>(&self, addr: u64, size: u8) -> Result<u64, MemTrap> {
+        self.0.read::<ROUTED>(addr, size)
+    }
+    #[inline(always)]
+    fn write<const ROUTED: bool>(&self, addr: u64, value: u64, size: u8) -> Result<(), MemTrap> {
+        self.0.write::<ROUTED>(addr, value, size)
+    }
+    #[inline(always)]
+    fn write_preflighted<const ROUTED: bool>(
+        &self,
+        addr: u64,
+        value: u64,
+        size: u8,
+    ) -> Result<(), MemTrap> {
+        self.0.write_preflighted::<ROUTED>(addr, value, size)
+    }
+    #[inline(always)]
+    fn write_preflighted_contained<const ROUTED: bool>(
+        &self,
+        addr: u64,
+        value: u64,
+        size: u8,
+    ) -> Result<(), MemTrap> {
+        self.0
+            .write_preflighted_contained::<ROUTED>(addr, value, size)
+    }
+    #[inline(always)]
+    fn probe_write<const ROUTED: bool>(&self, addr: u64, size: u8) -> Result<(), MemTrap> {
+        self.0.probe_write::<ROUTED>(addr, size)
+    }
+    #[inline(always)]
+    fn wide_read<const ROUTED: bool>(&self, addr: u64, bytes: &mut [u8]) -> Result<(), u64> {
+        self.0.wide_read::<ROUTED>(addr, bytes)
+    }
+    #[inline(always)]
+    fn wide_write<const ROUTED: bool>(&self, addr: u64, bytes: &[u8]) -> Result<(), u64> {
+        self.0.wide_write::<ROUTED>(addr, bytes)
+    }
+}
 impl InterpreterMemory for Memory {
     const WIDE_STORE: bool = true;
     const SPLIT: bool = true;
@@ -7288,6 +7361,7 @@ impl InterpreterMemory for Memory {
 pub(crate) struct SplitMemory<'a, M>(pub &'a M);
 
 impl<M: InterpreterMemory> InterpreterMemory for SplitMemory<'_, M> {
+    const BOUND: bool = M::BOUND;
     const WIDE_STORE: bool = M::WIDE_STORE;
     const SPLIT: bool = true;
     #[inline(always)]

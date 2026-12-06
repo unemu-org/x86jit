@@ -633,7 +633,7 @@ mod tests {
             let mut scratch = Vec::new();
             let mut info = RetireInfo::default();
             let result = if tier == 1 {
-                interpret_block_ordered::<false, true, 1>(
+                interpret_block_ordered::<false, true, 1, false>(
                     &ir,
                     &mut cpu,
                     &vm.mem,
@@ -641,7 +641,7 @@ mod tests {
                     &mut info,
                 )
             } else {
-                interpret_block_ordered::<false, true, 2>(
+                interpret_block_ordered::<false, true, 2, false>(
                     &ir,
                     &mut cpu,
                     &vm.mem,
@@ -749,7 +749,7 @@ mod tests {
             .unwrap();
             let mut cpu = real16_cpu();
             take_events();
-            let result = interpret_block_ordered::<ROUTED, true, TIER>(
+            let result = interpret_block_ordered::<ROUTED, true, TIER, false>(
                 &ir,
                 &mut cpu,
                 &vm.mem,
@@ -999,7 +999,7 @@ mod tests {
             cpu.xmm[0] = u128::MAX;
             cpu.xmm[1] = u128::MAX;
             take_events();
-            let result = interpret_block_ordered::<ROUTED, true, TIER>(
+            let result = interpret_block_ordered::<ROUTED, true, TIER, false>(
                 &ir,
                 &mut cpu,
                 mem,
